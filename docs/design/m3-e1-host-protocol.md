@@ -83,8 +83,9 @@ receipt qualifies only that interval (`candidate_intake.QUALIFIED_EXECUTION_INTE
 
 - Source: the per-trading-date tick archives that the official 30-day page
   (`TICK_SOURCE_URL`) links. Only links found verbatim on that page are fetched, through
-  `downloads.fetch` (official host, byte, expansion and time limits); `downloads.py` is part of
-  the source digest and is shipped with the frozen provenance sources.
+  `downloads.fetch` (official host, byte and time limits) and `downloads.inspect_archive`
+  (member and expansion limits); `downloads.py` is part of the source digest and is shipped
+  with the frozen provenance sources.
 - Session data: outright TMF rows of the planned contract inside the session's clock window,
   turned into the complete 1-minute grid by the repository's tick importer. Stored per slot:
   the bars, the tick count, the archive member digest and the archive digest (never ticks).
@@ -92,9 +93,11 @@ receipt qualifies only that interval (`candidate_intake.QUALIFIED_EXECUTION_INTE
   a trade; nothing is filled. The 13:45:00 closing tick joins the last bar.
 - Capture: only closed sessions of an earlier Taipei calendar day, at most
   `max_capture_sessions` (8) listed files per call. A session whose archive is unlisted or
-  not complete yet is skipped and stays pending. If the source cannot be reached, nothing is
-  written and the `capturing` claim is handed back (`store.release_capture`); if handing it
-  back fails, the plan is failed like any interrupted capture. A present but wrong file
+  not complete yet is skipped and stays pending (that call still writes the sessions that are
+  ready and leaves the plan `captured`). If the source cannot be reached (transport, HTTP
+  protocol or listing failure), nothing is written and the `capturing` claim is handed back
+  (`store.release_capture`); if handing it back fails, the plan is failed like any interrupted
+  capture. A present but wrong file
   (bad archive, changed schema, malformed ticks) fails the plan.
 - Window: at most `max_minute_sessions` (260) sessions, none on or after the contract's expiry
   day, every session `include_end`, `settlement_mode='unsettled_pnl'` with no settlement or
@@ -105,13 +108,15 @@ receipt qualifies only that interval (`candidate_intake.QUALIFIED_EXECUTION_INTE
   the dataset durably (`dataset_binding`, written only while it is still empty) before scoring.
 - Reader: `dataset_binding.bar_count` must equal `protocol.expected_bars` (one per session for
   `1d`, otherwise sessions x minutes / interval).
-- The 30-day archive window means a session not captured within about 30 days can never be
-  captured. Such a plan cannot complete; cancel it and freeze again on later dates.
+- The archives cover the last 30 trading dates only (about six weeks), so a session not
+  captured in time can never be captured. Such a plan cannot complete; cancel it. Coverage is
+  per product and stays consumed, so the replacement plan starts after the cancelled window.
 
 The initial reservation first enters `committing`. Only a post-commit timestamp
 before the first observation changes it to `reserved`; a crash/late commit cannot
 be retried. Capture exclusively claims `capturing` before the request and moves
-to quiescent `captured` only after a successful append. Evaluation and another
+to quiescent `captured` only after a successful append (a minute plan whose source cannot be
+reached hands the claim back to its previous status instead). Evaluation and another
 capture refuse while a capture is in flight; an interrupted capture is consumed
 and cannot resume. Only sessions closed before request start are admitted.
 Completion admission changes to

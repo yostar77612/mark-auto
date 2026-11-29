@@ -13,6 +13,7 @@ import csv
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
+from http.client import HTTPException
 import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -91,7 +92,7 @@ class SourceUnavailable(Exception):
 def _transport(function, *arguments):
     try:
         return function(*arguments)
-    except (ValidationError, OSError):
+    except (ValidationError, OSError, HTTPException):
         raise SourceUnavailable from None
 
 
@@ -107,8 +108,9 @@ def fetch_archive(url):
 def pending_slots(calendar, have, request_started_at):
     """Sessions worth asking for: not captured, closed, and from an earlier Taipei calendar day.
 
-    The archive of a trading date also carries that date's night session, so it is only
-    treated as final once the Taipei calendar day has moved on.
+    TAIFEX publishes a trading date's archive progressively (the file of a Monday already exists
+    on the Sunday before, holding only its night session) and says nothing about when the day
+    session is final, so a session is only asked for once the Taipei calendar day has moved on.
     """
     today = request_started_at.astimezone(ZoneInfo('Asia/Taipei')).date()
     return [
@@ -139,9 +141,11 @@ def _day_rows(contract_id, session, text):
     kept = []
     try:
         reader = csv.reader(io.StringIO(text, newline=''), strict=True)
-        if tuple(name.strip().lstrip('﻿') for name in next(reader)) != OFFICIAL_TICK_COLUMNS:
+        if tuple(name.strip().lstrip('\ufeff') for name in next(reader)) != OFFICIAL_TICK_COLUMNS:
             refuse()
         for fields in reader:
+            if not fields:  # a blank line is not a tick; the repository importer skips it too
+                continue
             if len(fields) != len(OFFICIAL_TICK_COLUMNS):
                 refuse()
             day, product, expiry, clock = (value.strip() for value in fields[:4])

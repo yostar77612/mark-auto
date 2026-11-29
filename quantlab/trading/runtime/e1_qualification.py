@@ -108,9 +108,9 @@ class E1QualificationHost:
 
         A no-new-session response does not evaluate or retry evaluation. Each
         later acquisition is a new explicit host call, with the same frozen plan.
-        A minute plan asks for at most a few sessions per call. When the official files cannot
-        be reached or do not list a session yet, nothing is written and the claim is handed
-        back, so a flaky connection never ends a window that took months to observe.
+        A minute plan asks for at most a few sessions per call. When the official source cannot
+        be reached, nothing is written and the claim is handed back, so a flaky connection never
+        ends a window that took months to observe; sessions it does not list yet stay pending.
         """
         if network_authorized is not True:
             protocol.refuse()

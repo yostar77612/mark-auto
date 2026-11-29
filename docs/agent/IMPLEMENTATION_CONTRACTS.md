@@ -8017,8 +8017,9 @@ Minute plans read the official per-date tick archives linked from the 30-day pag
 planned contract's day-session outright ticks and store the complete 1-minute grid per
 session (digests, never ticks); a minute without a trade is never filled and leaves the
 session uncaptured. At most eight listed sessions are captured per call, only from an
-earlier Taipei calendar day. An unreachable source hands the capture claim back
-(`store.release_capture`) without writing; a present but wrong file fails the plan.
+earlier Taipei calendar day. An unreachable source (transport, HTTP-protocol or listing
+failure) hands the capture claim back (`store.release_capture`) without writing; sessions the
+page does not list yet stay pending; a present but wrong file fails the plan.
 Minute windows hold at most 260 sessions, exclude the expiry day, require `include_end`
 sessions and `unsettled_pnl` without settlement or roll events. `evaluate` claims its single
 attempt, replays the dataset with no connection open, then binds it durably before scoring.

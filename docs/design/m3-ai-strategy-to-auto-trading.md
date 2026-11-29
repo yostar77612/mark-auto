@@ -187,7 +187,7 @@ M3-3 用性質測試（五個家族 + AST 規則 + 多組參數 + 固定亂數�
 - `behavior_hash` = sha256(`frozen_hash` + 資料集雜湊 + 交易明細)，不含 `source_digest`。升級程式後 `source_digest` 變了（證據顯示過期），引擎自動重跑 E2：
   `behavior_hash` 相同 → 證據更新為新來源指紋，策略照常；不同 → 該策略暫停（原因 `EVIDENCE_CHANGED`），等擁有者決定。
 - E2 的 `max_drawdown_pct` 與 `per_day_return` 以「配置金額」為分母，才能與模擬的 `VersionEquityTrack`（[performance.py](../../quantlab/trading/application/performance.py)）直接比較。
-- **E1 對分鐘 K 的限度**：F6 說明 v1 候選的統計驗證來自日 K。當沖（分鐘 K）建成時 UI 顯示警示「統計驗證來自日 K；5 分 K 的表現將在券商模擬階段確認」（第 11 節），
+- **E1 對分鐘 K 的限度**：F6 說明 v1 候選的統計驗證來自日 K（2026-11-29 起分 K E1 的證據不在此限，見 ADR 0009；建成對話框字串待 E1 登記庫接上時再更新）。當沖（分鐘 K）建成時 UI 顯示警示「統計驗證來自日 K；5 分 K 的表現將在券商模擬階段確認」（第 11 節），
   且券商模擬階段的門檻不放寬。要用分鐘 K 取得統計驗證，需要擁有者核准修改 G3（讓 v1 回測接受券商分鐘 K，OQ-1），不在本規格內。
 
 ## 7. 分層變更（精確）

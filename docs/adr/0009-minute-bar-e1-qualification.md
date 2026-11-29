@@ -15,8 +15,10 @@ days, which is a different strategy that no E1 receipt had tested. The interim g
 
 ## 決策
 
-The prospective protocol, registry, store, single-attempt rules and reader are unchanged.
-What changes is the data a plan freezes and reads:
+The prospective protocol, registry schema, single-attempt rules and reader checks are unchanged
+apart from three additions: a store function that hands back a capture claim, the reader's
+bar-count rule, and the order of evaluate's claim and binding (below). What changes is the data
+a plan freezes and reads:
 
 - The plan freezes `dataset_interval` in `1d`, `1m`, `5m` (policy `m3-e1-policy-v4`). A
   receipt qualifies only that interval: `1m` evidence qualifies `1m` execution, `5m`
@@ -36,8 +38,10 @@ What changes is the data a plan freezes and reads:
 - Sessions are captured only once closed and only from an earlier Taipei calendar day, at
   most eight per call, counting files the page actually lists so unlisted dates cannot
   starve later ones.
-- An unreachable source or a page that does not list a session hands the capture claim back
-  and writes nothing, so a flaky connection cannot end a window that took months to observe.
+- An unreachable source (a transport, HTTP-protocol or listing failure) hands the capture claim
+  back and writes nothing, so a flaky connection cannot end a window that took months to
+  observe. A session the page does not list, or whose archive is not complete yet, just stays
+  pending: that call still writes the sessions that are ready and leaves the plan `captured`.
   A file that is present but wrong (bad archive, changed schema, malformed ticks) ends the plan.
 - Evaluation is the unchanged engine and the unchanged statistics on one continuous series;
   the observations are the daily returns (last equity per trade date), so the 120-session,
@@ -47,8 +51,8 @@ What changes is the data a plan freezes and reads:
   `unsettled_pnl` with no settlement or roll events (their prices cannot exist before the
   window) and marks every session `include_end` so the closing tick is accepted.
 - `evaluate` claims its single attempt first, rebuilds the dataset with no lock held, then
-  binds it durably before scoring. The rebuild replays tens of thousands of bars, which is
-  longer than a connection's five-second deadline.
+  binds it durably before scoring. A 260-session window (78,000 bars) replays in about 7 s and a
+  120-session window (36,000 bars) in about 3 s, against a connection's five-second deadline.
 
 ## 後果
 
@@ -57,12 +61,22 @@ What changes is the data a plan freezes and reads:
   remains the estimate of execution behaviour. A minute receipt is not a guarantee that the
   intraday-flat execution will earn the measured returns.
 - The tick archives cover only the last 30 trading dates. A session not captured in time
-  can never be captured, the plan can never complete, and it must be cancelled and
-  re-frozen on later dates; its coverage stays consumed.
+  can never be captured and the plan can never complete. It must be cancelled, and because
+  coverage is kept per product and stays consumed, a replacement plan can only start after the
+  cancelled window has ended.
 - A genuinely empty minute makes the plan unusable for the same reason. Observed TMF day
   sessions are dense (two real archives, 108k and 135k day-session ticks, covered all 300
   minutes), so this is expected to be rare, and the alternative, fabricating bars, is
   refused.
+- E1 also trades 13:35 to 13:45 and its bars are built from official ticks (B+S halved, the
+  closing tick joined to the last bar), while the executor uses broker bars; the two
+  constructions may differ in detail.
+- Operation is manual and unforgiving: nothing schedules a capture, an archive not captured
+  within the last 30 trading dates is lost, a crash during a capture leaves the plan in
+  `capturing` for good, and both "try again later" and "the plan is over" surface as
+  `candidate_unavailable`. Far-month contracts trade thinner than the near month, so an empty
+  minute (which stops a plan from ever completing) is more likely there; the density claim above
+  rests on two near-month trading days.
 - Nothing here schedules or operates the protocol. The production catalog is still built
   without a qualification registry, so automatic builds stay unavailable until a trusted
   composition supplies one and the owner runs freeze, capture and evaluate on the host.

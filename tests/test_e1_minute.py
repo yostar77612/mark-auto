@@ -11,6 +11,7 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from dataclasses import replace
 from decimal import Decimal
+from http import client
 import hashlib
 import io
 import json
@@ -23,7 +24,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from quantlab.core import content_hash
+from quantlab.core import canonical_json, content_hash
 from quantlab.data import SessionCalendar, aggregate_ticks
 from quantlab.reporting import demo_config
 from quantlab.trading.domain.validation import DomainError
@@ -913,6 +914,243 @@ class MinuteEvaluationTests(MinuteTestCase):
         self.assertEqual(receipt['outcome'], direct)
         (evidence,) = read_e1_summaries(self.workspace, registry_path=self.registry)
         self.assertEqual((evidence.dataset_interval, evidence.verdict, evidence.sample_count), ('1m', direct['verdict'], 120))
+
+
+def calendar_with_expiry_day_last(count=120):
+    """Sessions of a minute plan whose last session is the contract's expiry day (closes 13:30, not 13:45)."""
+    rows = [dict(row) for row in minute_calendar(count).sessions]
+    last = rows[-1]
+    last['end'] = last['open'] + timedelta(hours=4, minutes=45)  # 13:30 Taipei, the TMF_EXPIRY_CLOSE
+    return SessionCalendar(rows, version='synthetic-e1-minute-calendar-v1'), last['trade_date']
+
+
+class WindowRuleIsolationTests(MinuteTestCase):
+    def test_a_minute_window_ending_on_the_expiry_day_refuses_but_the_day_before_is_fine(self):
+        # The pre-existing session-time rule accepts a 13:30 close on the expiry day, so only the new
+        # minute rule (trade_date >= expiry) can refuse this window.  Mutation: `>=` -> `>`.
+        calendar, expiry = calendar_with_expiry_day_last()
+        config = replace(self.config, instrument_expiries={CONTRACT: expiry})
+        self.refused(lambda: self.freeze('1m', calendar=calendar, config=config))
+        self.assertFalse(self.registry.exists())
+        # Control: the very same window is a valid DAILY plan, and moving the expiry one day later makes
+        # the minute window (whose last session then is the day BEFORE expiry, full 13:45 close) valid.
+        calendar_full = minute_calendar(120)
+        later = (self.calendar.sessions[-1]['open'] + timedelta(days=1)).date().isoformat()
+        reference = self.freeze('1m', calendar=calendar_full, config=replace(self.config, instrument_expiries={CONTRACT: later}))
+        self.assertEqual(self.status(reference), 'reserved')
+
+    def test_a_well_formed_roll_event_is_refused_for_minute_plans_only(self):
+        # `{'known_at': 1}` (the PR's own fixture) fails config decoding long before the roll rule, so it
+        # cannot isolate it.  A decodable roll event can.  Mutation: remove `config.roll_events`.
+        first = self.calendar.sessions[0]['open']
+        event = {
+            'known_at': first - timedelta(days=1),
+            'effective_at': first + timedelta(days=30),
+            'from_contract': CONTRACT,
+            'to_contract': base.NEXT_MONTH,
+        }
+        config = replace(self.config, roll_events=(event,), instrument_expiries={CONTRACT: '2027-12-15', base.NEXT_MONTH: '2028-01-19'})
+        self.refused(lambda: self.freeze('1m', config=config))
+        self.assertFalse(self.registry.exists())
+        # Control: protocol.validate_plan accepts this very config for a daily plan, so the refusal above
+        # is the minute rule and nothing else.
+        daily, _ = base.fixtures()
+        reference = self.host.freeze(
+            campaign_ref='synthetic-campaign', contract_id=CONTRACT, signal_spec_json=SPEC, calendar=daily, config=config, dataset_interval='1d'
+        )
+        self.assertEqual(self.status(reference), 'reserved')
+
+
+class EvaluationRaceTests(MinuteTestCase):
+    def test_a_plan_cancelled_during_the_replay_is_never_bound_or_scored(self):
+        # Mutation: drop `status='evaluating'` from the binding UPDATE.  Without it the binding is written
+        # onto the cancelled plan and the engine runs for nothing before the receipt write refuses.
+        reference = self.use_captured('1m')
+        real = source.captured_dataset
+
+        def cancelling(plan, captures):
+            self.host.cancel(reference)
+            return real(plan, captures)
+
+        with (
+            patch.object(source, 'captured_dataset', side_effect=cancelling),
+            patch.object(qualification, '_run_bounded') as scored,
+        ):
+            self.refused(lambda: self.host.evaluate(reference))
+        scored.assert_not_called()
+        self.assertEqual(self.status(reference), 'cancelled')
+        with store.connection(self.registry) as db:
+            self.assertIsNone(store.load(db, reference, self.workspace)[2])
+
+
+class CaptureIntegrityIsolationTests(MinuteTestCase):
+    def completed(self):
+        return self.use_captured('1m')
+
+    def edit_capture(self, reference, slot, edit=None, captured_at=None):
+        with base.database(self.registry) as db:
+            payload = json.loads(db.execute('SELECT payload FROM e1_captures WHERE reference=? AND slot=?', (reference, slot)).fetchone()[0])
+            if edit is not None:
+                edit(payload)
+                db.execute(
+                    'UPDATE e1_captures SET payload=? WHERE reference=? AND slot=?',
+                    (json.dumps(payload, sort_keys=True, separators=(',', ':')), reference, slot),
+                )
+            if captured_at is not None:
+                db.execute('UPDATE e1_captures SET captured_at=? WHERE reference=? AND slot=?', (captured_at, reference, slot))
+
+    def evaluate_refused(self, reference):
+        with patch.object(qualification, '_run_bounded', side_effect=complete_outcome):
+            self.refused(lambda: self.host.evaluate(reference))
+        self.assertEqual(self.status(reference), 'failed')
+
+    def test_a_valid_looking_edit_of_a_stored_bar_is_caught_by_the_capture_digest(self):
+        # Mutation: drop `content_hash(captured) != digest` in _minute_dataset.  The PR's tamper test sets an
+        # open price of 1, which Bar validation refuses anyway; a plausible +1 volume is only caught by the digest.
+        reference = self.completed()
+        self.edit_capture(reference, 7, edit=lambda payload: payload['row']['bars'][10].__setitem__(6, payload['row']['bars'][10][6] + 1))
+        self.evaluate_refused(reference)
+
+    def test_a_capture_stamped_before_its_session_closed_is_refused_at_replay(self):
+        # Mutation: drop `timestamp(captured_at) < session['end']` in _minute_dataset.
+        reference = self.completed()
+        self.edit_capture(reference, 3, captured_at=protocol.text_time(self.calendar.sessions[3]['end'] - timedelta(minutes=1)))
+        self.evaluate_refused(reference)
+
+    def test_the_reader_refuses_a_coherently_rewritten_receipt_with_the_wrong_bar_count(self):
+        # Mutation: drop the `bar_count == expected_bars` comparison in e1_reader.  The PR's test edits only the
+        # binding, which the receipt's own binding hash already refuses; rewriting binding hash and receipt hash
+        # together leaves the bar-count rule as the only defence.
+        reference = self.completed()
+        with patch.object(qualification, '_run_bounded', side_effect=complete_outcome):
+            self.host.evaluate(reference)
+        self.assertEqual(len(read_e1_summaries(self.workspace, registry_path=self.registry)), 1)
+        with base.database(self.registry) as db:
+            binding = json.loads(db.execute('SELECT dataset_binding FROM e1_plans WHERE reference=?', (reference,)).fetchone()[0])
+            receipt = json.loads(db.execute('SELECT receipt FROM e1_plans WHERE reference=?', (reference,)).fetchone()[0])
+            binding['bar_count'] = len(self.calendar.sessions)
+            receipt['dataset_binding_hash'] = content_hash(binding)
+            receipt['receipt_hash'] = content_hash({key: value for key, value in receipt.items() if key != 'receipt_hash'})
+            db.execute(
+                'UPDATE e1_plans SET dataset_binding=?, receipt=? WHERE reference=?',
+                (canonical_json(binding), canonical_json(receipt), reference),
+            )
+        with self.assertRaises(DomainError):
+            read_e1_summaries(self.workspace, registry_path=self.registry)
+
+
+class StoredRowIsolationTests(MinuteTestCase):
+    def setUp(self):
+        super().setUp()
+        reference = self.freeze('1m')
+        self.capture_once(reference)
+        with store.connection(self.registry) as db:
+            self.plan = store.load(db, reference, self.workspace)[0]
+        with base.database(self.registry) as db:
+            self.row = json.loads(db.execute('SELECT payload FROM e1_captures WHERE reference=? AND slot=3', (reference,)).fetchone()[0])['row']
+        self.session = self.calendar.sessions[3]
+
+    def bars_with(self, index, position, value):
+        bars = [list(item) for item in self.row['bars']]
+        bars[index][position] = value
+        return {**self.row, 'bars': bars}
+
+    def test_each_stored_timestamp_is_checked_on_its_own(self):
+        # Mutations: drop only the start check / only the end check of a stored 1-minute bar.  The PR's
+        # 'moved bar' case breaks both timestamps at once, so either check alone satisfies it.
+        start = self.row['bars'][20][0]
+        end = self.row['bars'][20][1]
+        for name, row in {
+            'end one minute late': self.bars_with(20, 1, self.row['bars'][21][1]),
+            'end equal to start': self.bars_with(20, 1, start),
+            'start one minute late': self.bars_with(20, 0, end),
+        }.items():
+            with self.subTest(name), self.assertRaises(DomainError):
+                source._minute_bars(self.plan, self.session, row, '2' * 64)
+
+
+class ArchiveEdgeIsolationTests(MinuteTestCase):
+    def test_a_malformed_tick_that_is_the_only_trade_of_its_minute_fails_instead_of_looking_empty(self):
+        # Mutation: drop `quality['malformed_rows']` from the first guard of _session_row.  The importer drops
+        # the malformed row, minute 10 then looks untraded and the session would be skipped silently forever.
+        trade_date = self.calendar.sessions[0]['trade_date']
+        rows = day_ticks(trade_date, base_price=20000, skip=(10,))
+        rows.append((trade_date.replace('-', ''), 'TMF', MONTH, '085500', 20000, 3, '-', '-', ' '))  # odd B+S quantity
+        plan = {'contract_id': CONTRACT, 'evidence_mode': 'production', 'calendar': {'version': self.calendar.version}}
+        with self.assertRaises(DomainError):
+            source._session_row(plan, self.calendar.sessions[0], csv_bytes(rows), '1' * 64)
+
+    def test_a_plan_with_nothing_due_makes_no_request_at_all(self):
+        # Mutation: drop `if not pending: return {}` in minute_rows (the listing page would be fetched, and an
+        # unreachable page would turn a quiet capture into an error).
+        reference = self.freeze('1m')
+        self.now = BEFORE + timedelta(hours=1)
+        with patch.object(source, 'fetch_page', side_effect=AssertionError('no request expected')):
+            self.assertIsNone(self.host.capture(reference, network_authorized=True))
+        self.assertEqual(self.status(reference), 'captured')
+
+
+class ListingFormatIsolationTests(MinuteTestCase):
+    def test_a_date_listed_only_as_a_fixed_width_rpt_is_not_listed_for_us(self):
+        # Mutation: drop `item['format'] == 'csv'`.  The rpt link would be fetched and the wrong member type
+        # would then end the plan; the session must simply stay pending.
+        reference = self.freeze('1m')
+        with store.connection(self.registry) as db:
+            plan = store.load(db, reference, self.workspace)[0]
+        trade_date = self.calendar.sessions[0]['trade_date']
+        year, month, day = trade_date.split('-')
+        rpt = f'https://www.taifex.com.tw/file/taifex/Dailydownload/Dailydownload/Daily_{year}_{month}_{day}.zip'
+        self.official.zips.pop(url_for(trade_date))
+        self.official.zips[rpt] = b'PK-rpt-never-fetched'
+        selected = source.minute_rows(plan, set(), AFTER)
+        self.assertNotIn(0, selected)
+        self.assertEqual(sorted(selected), list(range(1, 9)))
+        self.assertNotIn(rpt, self.official.requests)
+
+
+class ArchiveRowFilterIsolationTests(MinuteTestCase):
+    def session(self):
+        return self.calendar.sessions[0]
+
+    def test_rows_of_another_trade_date_inside_the_clock_window_never_enter(self):
+        # Mutation: drop the `day != stamp` term of _day_rows.  Without it the importer sees ticks the
+        # calendar does not cover and the whole session is refused (the plan would end).
+        trade_date = self.session()['trade_date']
+        rows = day_ticks(trade_date, base_price=20000)
+        foreign = [
+            ('20200101', 'TMF', MONTH, '100000', 99991, 2, '-', '-', ' '),
+            ('29990101', 'TMF', MONTH, '100000', 99992, 2, '-', '-', ' '),
+            (trade_date.replace('-', ''), 'TMF', MONTH + 'W2', '100000', 99993, 2, '-', '-', ' '),
+        ]
+        kept = source._day_rows(CONTRACT, self.session(), source._text(csv_bytes(rows + foreign)))
+        self.assertEqual(len(kept), len(rows))
+        plan = {'contract_id': CONTRACT, 'evidence_mode': 'production', 'calendar': {'version': self.calendar.version}}
+        clean = source._session_row(plan, self.session(), csv_bytes(rows), '1' * 64)
+        self.assertEqual(source._session_row(plan, self.session(), csv_bytes(rows + foreign), '1' * 64), clean)
+
+
+class ArchiveToleranceTests(MinuteTestCase):
+    """Findings, not mutations: both fail on the PR head (see the QA report)."""
+
+    def test_a_blank_line_in_the_archive_is_not_a_malformed_tick(self):
+        # The repository importer (csv.DictReader) skips blank lines; _day_rows must not end the plan over one.
+        session = self.calendar.sessions[0]
+        rows = day_ticks(session['trade_date'], base_price=20000)
+        raw = csv_bytes(rows)
+        plan = {'contract_id': CONTRACT, 'evidence_mode': 'production', 'calendar': {'version': self.calendar.version}}
+        clean = source._session_row(plan, session, raw, '1' * 64)
+        for name, variant in {'trailing blank line': raw + b'\r\n', 'blank line in the middle': raw.replace(b'\r\n', b'\r\n\r\n', 3)}.items():
+            with self.subTest(name):
+                self.assertEqual(source._session_row(plan, session, variant, '1' * 64), clean)
+
+    def test_http_protocol_errors_hand_the_claim_back_like_any_unreachable_source(self):
+        reference = self.freeze('1m')
+        for error in (client.IncompleteRead(b'abc', 10), client.BadStatusLine('x'), client.LineTooLong('status line')):
+            with self.subTest(type(error).__name__):
+                self.now = AFTER
+                with patch.object(source, 'fetch_archive', side_effect=error):
+                    self.refused(lambda: self.host.capture(reference, network_authorized=True))
+                self.assertEqual(self.status(reference), 'reserved')
 
 
 if __name__ == '__main__':
