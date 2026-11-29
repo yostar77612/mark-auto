@@ -16,7 +16,7 @@ def _verify_completion(db, reference, plan, binding, receipt, calendar):
         protocol.refuse()
     if any(not protocol.is_hash(binding[key]) for key in ('data_hash', 'source_hash', 'calendar_hash', 'capture_hash')):
         protocol.refuse()
-    if binding['source_type'] != 'official_local' or type(binding['bar_count']) is not int or binding['bar_count'] != len(calendar.sessions):
+    if binding['source_type'] != 'official_local' or type(binding['bar_count']) is not int or binding['bar_count'] != protocol.expected_bars(plan, calendar):
         protocol.refuse()
     if (
         receipt['protocol'] != protocol.PROTOCOL

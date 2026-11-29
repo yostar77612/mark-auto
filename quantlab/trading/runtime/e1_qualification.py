@@ -50,8 +50,12 @@ class E1QualificationHost:
     def __init__(self, workspace, *, registry_path):
         self.workspace, self.registry = store.safe_paths(workspace, registry_path)
 
-    def freeze(self, *, campaign_ref, contract_id, signal_spec_json, calendar, config, evidence_mode='production'):
-        """Freeze candidate, future calendar, source, costs and policy; consume once."""
+    def freeze(self, *, campaign_ref, contract_id, signal_spec_json, calendar, config, evidence_mode='production', dataset_interval='1d'):
+        """Freeze candidate, future calendar, source, costs and policy; consume once.
+
+        The data interval is frozen with the plan: '1d' reads the official daily report,
+        '1m' and '5m' the official tick archives, and a receipt qualifies only that interval.
+        """
         try:
             plan = protocol.make_plan(
                 workspace=self.workspace,
@@ -62,6 +66,7 @@ class E1QualificationHost:
                 calendar=calendar,
                 config=config,
                 evidence_mode=evidence_mode,
+                dataset_interval=dataset_interval,
             )
             return store.reserve(self.registry, self.workspace, plan)
         except Exception:
@@ -83,34 +88,53 @@ class E1QualificationHost:
         except Exception:
             pass
 
+    def _release(self, reference, status):
+        try:
+            store.release_capture(self.registry, self.workspace, reference, status)
+        except Exception:
+            return False
+        return True
+
+    @staticmethod
+    def _acquire(plan, have, request_started_at):
+        """slot -> (row, archive digest) for every session the official source can show now."""
+        if plan['dataset_interval'] != '1d':
+            return source.minute_rows(plan, have, request_started_at)
+        selected, response_digest = source.projected_rows(source.fetch_daily(), plan, request_started_at)
+        return {slot: (row, response_digest) for slot, row in selected.items()}
+
     def capture(self, reference, *, network_authorized=False):
-        """One explicit fetch; append immutable planned sessions, never overwrite.
+        """One explicit acquisition; append immutable planned sessions, never overwrite.
 
         A no-new-session response does not evaluate or retry evaluation. Each
         later acquisition is a new explicit host call, with the same frozen plan.
+        A minute plan asks for at most a few sessions per call. When the official source cannot
+        be reached, nothing is written and the claim is handed back, so a flaky connection never
+        ends a window that took months to observe; sessions it does not list yet stay pending.
         """
         if network_authorized is not True:
             protocol.refuse()
         claimed = False
+        prior_status = None
         try:
             plan, _, _, _ = self._load(reference, statuses=('reserved', 'captured'))
             with store.connection(self.registry, write=True) as db:
                 _, status, _, _ = store.load(db, reference, self.workspace)
                 if status not in ('reserved', 'captured'):
                     protocol.refuse()
-                claimed = True
+                claimed, prior_status = True, status
+                have = {slot for (slot,) in db.execute('SELECT slot FROM e1_captures WHERE reference=?', (reference,))}
                 db.execute("UPDATE e1_plans SET status='capturing' WHERE reference=?", (reference,))
             request_started_at = protocol.utc_now()
-            raw = source.fetch_daily()
+            selected = self._acquire(plan, have, request_started_at)
             captured_at = protocol.utc_now()
             if captured_at < request_started_at:
                 protocol.refuse()
-            selected, response_digest = source.projected_rows(raw, plan, request_started_at)
             with store.connection(self.registry, write=True) as db:
                 _, status, _, _ = store.load(db, reference, self.workspace)
                 if status != 'capturing':
                     protocol.refuse()
-                for slot, row in selected.items():
+                for slot, (row, response_digest) in selected.items():
                     prior = db.execute('SELECT payload FROM e1_captures WHERE reference=? AND slot=?', (reference, slot)).fetchone()
                     if prior is not None:
                         if protocol.decode(prior[0])['row'] != row:
@@ -122,6 +146,10 @@ class E1QualificationHost:
                         (reference, slot, canonical_json(payload), protocol.text_time(captured_at), content_hash(payload)),
                     )
                 db.execute("UPDATE e1_plans SET status='captured' WHERE reference=?", (reference,))
+        except source.SourceUnavailable:
+            if claimed and not self._release(reference, prior_status):
+                self._fail(reference)
+            raise DomainError('candidate_unavailable') from None
         except BaseException:
             if claimed:
                 self._fail(reference)
@@ -140,10 +168,20 @@ class E1QualificationHost:
                 if status not in ('reserved', 'captured'):
                     protocol.refuse()
                 claimed = True
+                db.execute("UPDATE e1_plans SET status='evaluating' WHERE reference=?", (reference,))
+            # The single attempt is claimed and durable. Rebuilding the dataset replays every captured
+            # bar (seconds for a minute plan), far past a connection's own deadline, so no lock is held.
+            with store.connection(self.registry) as db:
                 captures = db.execute('SELECT slot,payload,captured_at,digest FROM e1_captures WHERE reference=? ORDER BY slot', (reference,)).fetchall()
-                dataset, dataset_binding = source.captured_dataset(plan, captures)
-                dataset_binding['evaluation_started_at'] = protocol.text_time(protocol.utc_now())
-                db.execute("UPDATE e1_plans SET status='evaluating',dataset_binding=? WHERE reference=?", (canonical_json(dataset_binding), reference))
+            dataset, dataset_binding = source.captured_dataset(plan, captures)
+            dataset_binding['evaluation_started_at'] = protocol.text_time(protocol.utc_now())
+            with store.connection(self.registry, write=True) as db:
+                bound = db.execute(
+                    "UPDATE e1_plans SET dataset_binding=? WHERE reference=? AND status='evaluating' AND dataset_binding IS NULL",
+                    (canonical_json(dataset_binding), reference),
+                )
+                if bound.rowcount != 1:
+                    protocol.refuse()
             # Exact input dataset and one-attempt state are durable BEFORE scoring.
             outcome = _outcome(
                 _run_bounded(

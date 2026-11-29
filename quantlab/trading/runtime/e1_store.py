@@ -169,6 +169,15 @@ def verify_reservation(db, reference, plan):
         refuse()
 
 
+def release_capture(registry, workspace, reference, status):
+    """Hand an unproductive capture claim back; only the claim itself, never a result."""
+    if status not in ('reserved', 'captured'):
+        refuse()
+    with connection(registry, write=True) as db:
+        load(db, reference, workspace)
+        db.execute("UPDATE e1_plans SET status=? WHERE reference=? AND status='capturing'", (status, reference))
+
+
 def terminate(registry, workspace, reference, status):
     if status not in ('failed', 'cancelled'):
         refuse()

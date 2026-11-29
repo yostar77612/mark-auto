@@ -42,7 +42,7 @@ coverage identity; it does not pretend that future bar contents already exist.
 `e1_plans` and `e1_captures` are separate versioned records in the same authority.
 The exact observed dataset is frozen durably before the evaluation worker starts.
 
-## Evaluation policy (m3-e1-policy-v3, backtest review 2026-11-26)
+## Evaluation policy (m3-e1-policy-v4; the rules below date from the 2026-11-26 backtest review)
 
 - A frozen calendar has at least `minimum_observations` = 120 full-day sessions
   (about six months), so one regime cannot carry the verdict; a shorter window
@@ -75,10 +75,48 @@ The exact observed dataset is frozen durably before the evaluation worker starts
   evaluated or read as evidence (its policy and source digest differ). Its coverage
   stays consumed.
 
+## Minute plans (m3-e1-policy-v4, ADR 0009)
+
+`freeze(..., dataset_interval='1d' | '1m' | '5m')` freezes the interval with the plan. A
+receipt qualifies only that interval (`candidate_intake.QUALIFIED_EXECUTION_INTERVALS`):
+`1m` evidence qualifies `1m` execution, `5m` evidence `5m` execution, `1d` evidence none.
+
+- Source: the per-trading-date tick archives that the official 30-day page
+  (`TICK_SOURCE_URL`) links. Only links found verbatim on that page are fetched, through
+  `downloads.fetch` (official host, byte and time limits) and `downloads.inspect_archive`
+  (member and expansion limits); `downloads.py` is part of the source digest and is shipped
+  with the frozen provenance sources.
+- Session data: outright TMF rows of the planned contract inside the session's clock window,
+  turned into the complete 1-minute grid by the repository's tick importer. Stored per slot:
+  the bars, the tick count, the archive member digest and the archive digest (never ticks).
+  A `5m` plan buckets the stored 1-minute grid when the dataset is rebuilt. Every minute needs
+  a trade; nothing is filled. The 13:45:00 closing tick joins the last bar.
+- Capture: only closed sessions of an earlier Taipei calendar day, at most
+  `max_capture_sessions` (8) listed files per call. A session whose archive is unlisted or
+  not complete yet is skipped and stays pending (that call still writes the sessions that are
+  ready and leaves the plan `captured`). If the source cannot be reached (transport, HTTP
+  protocol or listing failure), nothing is written and the `capturing` claim is handed back
+  (`store.release_capture`); if handing it back fails, the plan is failed like any interrupted
+  capture. A present but wrong file
+  (bad archive, changed schema, malformed ticks) fails the plan.
+- Window: at most `max_minute_sessions` (260) sessions, none on or after the contract's expiry
+  day, every session `include_end`, `settlement_mode='unsettled_pnl'` with no settlement or
+  roll events.
+- Evaluation: the same engine and statistics over one continuous series; the observations are
+  the daily returns. `evaluate` claims the attempt (`evaluating`), rebuilds the dataset with
+  no connection open (a connection aborts statements five seconds after it opens), then binds
+  the dataset durably (`dataset_binding`, written only while it is still empty) before scoring.
+- Reader: `dataset_binding.bar_count` must equal `protocol.expected_bars` (one per session for
+  `1d`, otherwise sessions x minutes / interval).
+- The archives cover the last 30 trading dates only (about six weeks), so a session not
+  captured in time can never be captured. Such a plan cannot complete; cancel it. Coverage is
+  per product and stays consumed, so the replacement plan starts after the cancelled window.
+
 The initial reservation first enters `committing`. Only a post-commit timestamp
 before the first observation changes it to `reserved`; a crash/late commit cannot
 be retried. Capture exclusively claims `capturing` before the request and moves
-to quiescent `captured` only after a successful append. Evaluation and another
+to quiescent `captured` only after a successful append (a minute plan whose source cannot be
+reached hands the claim back to its previous status instead). Evaluation and another
 capture refuse while a capture is in flight; an interrupted capture is consumed
 and cannot resume. Only sessions closed before request start are admitted.
 Completion admission changes to
@@ -98,7 +136,8 @@ Stored captures and results are never AI conversation/tool/prompt material.
 
 - `trading/runtime/e1_protocol.py`: strict prospective plan/policy/source bindings.
 - `trading/runtime/e1_store.py`: shared atomic irreversible authority.
-- `trading/runtime/e1_source.py`: bounded fixed-source host HTTPS capture/import.
+- `trading/runtime/e1_source.py`: bounded fixed-source host HTTPS capture/import (daily report
+  and minute tick archives).
 - `trading/runtime/e1_qualification.py`: freeze/capture/single evaluation/receipt.
 - `trading/runtime/e1_reader.py`: metadata-only readonly E1 projection.
 - `trading/runtime/candidate_catalog.py`: explicit registry composition option.

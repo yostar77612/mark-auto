@@ -62,6 +62,7 @@ analysis = Analysis(
            (str(root / 'quantlab' / 'provider.py'), 'quantlab'),
            (str(root / 'quantlab' / 'manual_exchange.py'), 'quantlab'),
            # Prospective E1 source identities must remain verifiable when frozen.
+           (str(root / 'quantlab' / 'downloads.py'), 'quantlab'),
            (str(root / 'quantlab' / 'significance.py'), 'quantlab'),
            (str(root / 'quantlab' / 'verdict.py'), 'quantlab'),
            (str(root / 'quantlab' / 'configuration.py'), 'quantlab'),

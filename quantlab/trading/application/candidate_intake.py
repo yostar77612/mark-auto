@@ -27,12 +27,12 @@ if TYPE_CHECKING:
     from .signal_research import ExecutionEvidence
 
 
-# Evidence interval -> the execution intervals that evidence qualifies. E1 judges a
-# spec on daily bars, but execution re-evaluates it on one session's 1m/5m bars,
-# where every lookback counts minutes instead of days: a different strategy that
-# no E1 receipt has tested. Daily evidence therefore qualifies no execution
-# interval until E1 can judge the interval that will trade.
-QUALIFIED_EXECUTION_INTERVALS = MappingProxyType({'1d': ()})
+# Evidence interval -> the execution intervals that evidence qualifies. A spec judged on
+# daily bars is a different strategy once execution re-evaluates it on one session's 1m/5m
+# bars, where every lookback counts minutes instead of days, so daily evidence qualifies no
+# execution interval. Minute E1 judges the spec on the bars that will trade: 1m evidence
+# qualifies 1m execution and 5m evidence 5m execution, never each other.
+QUALIFIED_EXECUTION_INTERVALS = MappingProxyType({'1d': (), '1m': ('1m',), '5m': ('5m',)})
 
 
 @dataclass(frozen=True)
@@ -70,7 +70,7 @@ def _qualify(candidate: CandidateEvidence, request: AutoBuildRequest) -> None:
         raise DomainError('candidate_not_passed')
     if candidate.sample_count == 0:  # guard:candidate_samples
         raise DomainError('candidate_not_passed')
-    if candidate.dataset_family != 'TMF' or candidate.dataset_interval != '1d':  # guard:candidate_dataset
+    if candidate.dataset_family != 'TMF' or candidate.dataset_interval not in QUALIFIED_EXECUTION_INTERVALS:  # guard:candidate_dataset
         raise DomainError('candidate_data_mismatch')
     if request.bar_interval not in QUALIFIED_EXECUTION_INTERVALS.get(candidate.dataset_interval, ()):  # guard:candidate_interval
         raise DomainError('candidate_data_mismatch')
