@@ -169,12 +169,18 @@ class IntakeTests(unittest.TestCase):
         self.denied('candidate_data_mismatch', evidence=candidate(dataset_interval='5m'))
 
     def test_candidate_interval(self):
-        # Daily evidence must not qualify a spec that would trade on minute bars.
-        self.assertEqual(SHIPPED_QUALIFIED_INTERVALS, {'1d': ()})
+        # Evidence qualifies only the interval it was judged on, and daily evidence none.
+        self.assertEqual(SHIPPED_QUALIFIED_INTERVALS, {'1d': (), '1m': ('1m',), '5m': ('5m',)})
         with patch.object(candidate_intake, 'QUALIFIED_EXECUTION_INTERVALS', SHIPPED_QUALIFIED_MAPPING):
             for interval in ('1m', '5m'):
                 self.denied('candidate_data_mismatch', req=request(bar_interval=interval))
+                self.denied('candidate_data_mismatch', evidence=candidate(dataset_interval='1d'), req=request(bar_interval=interval))
+            self.denied('candidate_data_mismatch', evidence=candidate(dataset_interval='1m'), req=request(bar_interval='5m'))
+            self.denied('candidate_data_mismatch', evidence=candidate(dataset_interval='5m'), req=request(bar_interval='1m'))
             self.research.assert_not_called()
+            for interval in ('1m', '5m'):
+                built = self.build(evidence=candidate(dataset_interval=interval), req=request(strategy_id='auto-' + interval, account_ref='account-' + interval, bar_interval=interval))
+                self.assertEqual(built.record.auto.bar_interval, interval)
         with qualified(('5m',)):
             self.denied('candidate_data_mismatch', req=request(bar_interval='1m'))
             self.build(req=request(bar_interval='5m'))

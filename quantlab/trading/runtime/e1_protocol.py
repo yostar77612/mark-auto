@@ -4,7 +4,7 @@ A fresh registry or a source label is never proof that historical data was unsee
 Only a plan committed before every planned observation can be evaluated here.
 """
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import hashlib
 from pathlib import Path
@@ -21,8 +21,11 @@ from quantlab.value_bounds import _bounded_value
 
 PROTOCOL = 'm3-prospective-e1-v1'
 SOURCE_URL = 'https://openapi.taifex.com.tw/v1/DailyMarketReportFut'
+# Minute plans read the official per-trading-date tick archives that this page links.
+TICK_SOURCE_URL = 'https://www.taifex.com.tw/cht/3/futPrevious30DaysSalesData'
+INTERVAL_MINUTES = {'1m': 1, '5m': 5}
 POLICY = {
-    'version': 'm3-e1-policy-v3',
+    'version': 'm3-e1-policy-v4',
     'candidate_count': 1,
     'selection': 'frozen_before_first_observation',
     'returns': 'net_daily_returns_including_flat_days',
@@ -38,6 +41,12 @@ POLICY = {
     'minimum_closed_trades': 30,
     'regime_check': 'both_chronological_halves_compound_positive',
     'holdout_scope': 'product_all_delivery_months',
+    # The interval of the data is the interval that may later be traded: '1d' qualifies no
+    # execution interval, '1m' and '5m' qualify only themselves (candidate_intake).
+    'dataset_intervals': ['1d', '1m', '5m'],
+    'minute_data': 'official_ticks_day_session_complete_grid_never_filled_expiry_day_excluded',
+    'max_minute_sessions': 260,
+    'max_capture_sessions': 8,
     'max_bars': 10000,
     'max_runtime_seconds': 900,
     'worker_memory_mb': 512,
@@ -49,6 +58,7 @@ SOURCE_FILES = (
     'backtest.py',
     'strategies.py',
     'data.py',
+    'downloads.py',
     'significance.py',
     'verdict.py',
     'trading/domain/automatic_calendar.py',
@@ -145,6 +155,35 @@ def calendar_for(plan):
     return calendar
 
 
+def source_url_for(interval):
+    return SOURCE_URL if interval == '1d' else TICK_SOURCE_URL
+
+
+def expected_bars(plan, calendar):
+    """Bars a complete capture holds: one per daily session, else one per interval step."""
+    if plan['dataset_interval'] == '1d':
+        return len(calendar.sessions)
+    width = timedelta(minutes=INTERVAL_MINUTES[plan['dataset_interval']])
+    return sum(int((row['end'] - row['open']) / width) for row in calendar.sessions)
+
+
+def _validate_minute_window(plan, calendar, config, expiry):
+    """Minute evidence replays one continuous series: refuse windows the engine cannot score.
+
+    Every session must accept the closing tick; a daily or roll settlement needs prices that
+    cannot exist before the window; the expiry day closes early and the engine refuses an
+    open position there without a final settlement, so it never enters a minute window.
+    """
+    if (
+        len(calendar.sessions) > POLICY['max_minute_sessions']
+        or any(row.get('include_end') is not True or row['trade_date'] >= expiry for row in calendar.sessions)
+        or config.settlement_mode != 'unsettled_pnl'
+        or config.settlement_events
+        or config.roll_events
+    ):
+        refuse()
+
+
 def validate_plan(plan, *, workspace, registry, current_sources=True):
     if type(plan) is not dict or set(plan) != PLAN_KEYS:
         refuse()
@@ -152,9 +191,9 @@ def validate_plan(plan, *, workspace, registry, current_sources=True):
     if (
         plan['protocol'] != PROTOCOL
         or plan['policy'] != POLICY
-        or plan['source_url'] != SOURCE_URL
+        or plan['dataset_interval'] not in POLICY['dataset_intervals']
+        or plan['source_url'] != source_url_for(plan['dataset_interval'])
         or plan['dataset_family'] != 'TMF'
-        or plan['dataset_interval'] != '1d'
         or plan['evidence_mode'] not in ('production', 'synthetic_validation')
         or plan['workspace'] != str(workspace)
         or plan['registry'] != str(registry)
@@ -206,11 +245,13 @@ def validate_plan(plan, *, workspace, registry, current_sources=True):
         close = TMF_EXPIRY_CLOSE if row['trade_date'] == expiry else TMF_CLOSE
         if row['trade_date'] > expiry or row['open'].astimezone(taipei).time() != TMF_OPEN or row['end'].astimezone(taipei).time() != close:
             refuse()
+    if plan['dataset_interval'] != '1d':
+        _validate_minute_window(plan, calendar, config, expiry)
     return calendar, config
 
 
-def make_plan(*, workspace, registry, campaign_ref, contract_id, signal_spec_json, calendar, config, evidence_mode):
-    if not isinstance(calendar, SessionCalendar) or not isinstance(config, BacktestConfig):
+def make_plan(*, workspace, registry, campaign_ref, contract_id, signal_spec_json, calendar, config, evidence_mode, dataset_interval='1d'):
+    if not isinstance(calendar, SessionCalendar) or not isinstance(config, BacktestConfig) or dataset_interval not in POLICY['dataset_intervals']:
         refuse()
     plan = {
         'protocol': PROTOCOL,
@@ -225,9 +266,9 @@ def make_plan(*, workspace, registry, campaign_ref, contract_id, signal_spec_jso
         'calendar': {'version': calendar.version, 'sessions': [to_dict(row) for row in calendar.sessions]},
         'config': to_dict(config),
         'source_digest': source_digest(),
-        'source_url': SOURCE_URL,
+        'source_url': source_url_for(dataset_interval),
         'dataset_family': 'TMF',
-        'dataset_interval': '1d',
+        'dataset_interval': dataset_interval,
         'evidence_mode': evidence_mode,
         'policy': dict(POLICY),
     }

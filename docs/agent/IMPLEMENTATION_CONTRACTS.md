@@ -8007,3 +8007,20 @@ date it was read in), falling back to the previous trade date's last bar. Stock-
 futures. The symbol directory is version 3; version 2 caches remain readable. Strings
 orders3391-3395. Real continuous-contract get/kbars/ticks and the night display are
 unverified against the broker and pending owner check.
+
+## Minute-bar E1 (2026-11-29, ADR 0009)
+
+`E1QualificationHost.freeze(..., dataset_interval='1d'|'1m'|'5m')` freezes the data interval
+under policy `m3-e1-policy-v4`; `CandidateEvidence.dataset_interval` projects it and
+`QUALIFIED_EXECUTION_INTERVALS` qualifies only the same execution interval (`1d` none).
+Minute plans read the official per-date tick archives linked from the 30-day page, keep the
+planned contract's day-session outright ticks and store the complete 1-minute grid per
+session (digests, never ticks); a minute without a trade is never filled and leaves the
+session uncaptured. At most eight listed sessions are captured per call, only from an
+earlier Taipei calendar day. An unreachable source hands the capture claim back
+(`store.release_capture`) without writing; a present but wrong file fails the plan.
+Minute windows hold at most 260 sessions, exclude the expiry day, require `include_end`
+sessions and `unsettled_pnl` without settlement or roll events. `evaluate` claims its single
+attempt, replays the dataset with no connection open, then binds it durably before scoring.
+`downloads.py` joins `SOURCE_FILES` and the frozen provenance sources. No UiAction, IPC
+operation, AI tool, scheduler, order path or LIVE permission is added.
