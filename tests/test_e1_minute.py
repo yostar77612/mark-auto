@@ -207,7 +207,13 @@ def captured_template(interval, mode):
 
 
 def complete_outcome(function, args, **kwargs):
-    return {'value': {'verdict': 'statistical_edge', 'sample_count': len({bar.trade_date for bar in args[0].bars}), 'result_hash': content_hash(['synthetic-result', args[1]])}}
+    return {
+        'value': {
+            'verdict': 'statistical_edge',
+            'sample_count': len({bar.trade_date for bar in args[0].bars}),
+            'result_hash': content_hash(['synthetic-result', args[1]]),
+        }
+    }
 
 
 class MinuteTestCase(unittest.TestCase):
@@ -369,9 +375,7 @@ class MinutePlanTests(MinuteTestCase):
                     protocol.validate_plan({**plan, field: value}, workspace=self.workspace, registry=self.registry)
         daily, _ = base.fixtures()
         host = qualification.E1QualificationHost(self.workspace, registry_path=self.root / 'other' / 'registry.sqlite3')
-        daily_reference = host.freeze(
-            campaign_ref='synthetic-campaign', contract_id=CONTRACT, signal_spec_json=SPEC, calendar=daily, config=self.config
-        )
+        daily_reference = host.freeze(campaign_ref='synthetic-campaign', contract_id=CONTRACT, signal_spec_json=SPEC, calendar=daily, config=self.config)
         with store.connection(self.root / 'other' / 'registry.sqlite3') as db:
             daily_plan = store.load(db, daily_reference, self.workspace)[0]
         with self.assertRaises(DomainError):

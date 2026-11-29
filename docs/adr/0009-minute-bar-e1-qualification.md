@@ -66,4 +66,5 @@ What changes is the data a plan freezes and reads:
 - Nothing here schedules or operates the protocol. The production catalog is still built
   without a qualification registry, so automatic builds stay unavailable until a trusted
   composition supplies one and the owner runs freeze, capture and evaluate on the host.
-  No order path, LIVE permission or AI surface changes; production orders stay disabled.
+  No order path, LIVE permission or AI surface changes. The owner's 2026-11-01 D1 decision is
+  unchanged: production orders disabled by default.

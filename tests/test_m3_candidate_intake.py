@@ -179,7 +179,10 @@ class IntakeTests(unittest.TestCase):
             self.denied('candidate_data_mismatch', evidence=candidate(dataset_interval='5m'), req=request(bar_interval='1m'))
             self.research.assert_not_called()
             for interval in ('1m', '5m'):
-                built = self.build(evidence=candidate(dataset_interval=interval), req=request(strategy_id='auto-' + interval, account_ref='account-' + interval, bar_interval=interval))
+                built = self.build(
+                    evidence=candidate(dataset_interval=interval),
+                    req=request(strategy_id='auto-' + interval, account_ref='account-' + interval, bar_interval=interval),
+                )
                 self.assertEqual(built.record.auto.bar_interval, interval)
         with qualified(('5m',)):
             self.denied('candidate_data_mismatch', req=request(bar_interval='1m'))
