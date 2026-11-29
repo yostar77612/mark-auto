@@ -246,7 +246,7 @@ class E1QualificationTests(unittest.TestCase):
                 held, release = Event(), Event()
 
                 def hold():
-                    with original(registry, write=True):
+                    with original(registry, write=True, commit_busy_ms=2000):
                         held.set()
                         release.wait(5)
 
@@ -268,8 +268,12 @@ class E1QualificationTests(unittest.TestCase):
                     with store.connection(self.registry, **{name: bad}):
                         pass
 
-    def reader_during_reserve(self, hold_seconds):
-        """Patch the clock so a competing reader holds the lock from inside reserve() until just before COMMIT."""
+    def reader_during_reserve(self, hold_seconds=None):
+        """Patch the clock so a competing reader holds the lock from inside reserve() until just before COMMIT.
+
+        ``hold_seconds=None`` keeps it until the caller sets the returned event: SQLite's busy timeout is a sum of
+        sleeps, not wall-clock time, so a fixed timer can release the reader early on a loaded host.
+        """
         released, started = Event(), []
 
         def inside_reserve():
@@ -298,43 +302,81 @@ class E1QualificationTests(unittest.TestCase):
                 thread.start()
                 self.addCleanup(thread.join, 10)
                 self.assertTrue(held.wait(5))
-                timer = Timer(hold_seconds, released.set)
-                timer.start()
-                self.addCleanup(timer.cancel)
+                if hold_seconds is not None:
+                    timer = Timer(hold_seconds, released.set)
+                    timer.start()
+                    self.addCleanup(timer.cancel)
                 self.addCleanup(released.set)
             return self.now
 
         with store.connection(self.registry, write=True, create=True):
             pass  # schema exists, so the competitor's read has a table to lock
-        return patch.object(protocol, 'utc_now', side_effect=clock), started
+        return patch.object(protocol, 'utc_now', side_effect=clock), started, released
 
     def test_reservation_commit_waits_out_a_competitor_reader(self):
         # A competing freeze probing the lock briefly holds a read lock; the durable
         # reservation commit must wait it out instead of failing.
-        reader, started = self.reader_during_reserve(0.3)
+        reader, started, _ = self.reader_during_reserve(0.3)
         with reader:
             ref = self.freeze()
         self.assertEqual(started, [True])
         self.assertEqual(self.state(ref)[1], 'reserved')
 
     def test_reader_held_past_the_commit_wait_fails_closed_and_leaves_nothing_durable(self):
-        reader, started = self.reader_during_reserve(2.6)  # longer than the 2 s commit wait
+        reader, started, released = self.reader_during_reserve()  # held until the freeze has failed
         with reader:
+            began = time.monotonic()
             self.unavailable(self.freeze)
+            waited = time.monotonic() - began
+            released.set()
         self.assertEqual(started, [True])
+        self.assertGreaterEqual(waited, 1.9)  # it really waited out the commit wait; a COMMIT at 0 ms would fail at once
         with database(self.registry) as db:
             for table in ('reservations', 'coverage', 'e1_plans'):
                 self.assertEqual(db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0], 0, table)
         # Nothing was consumed, so the same window can still be frozen once the lock is free.
         self.assertTrue(protocol.is_hash(self.freeze()))
 
+    def test_writer_held_past_the_confirmation_wait_leaves_a_consumed_committing_plan(self):
+        original, calls, release = store.connection, [], Event()
+
+        def connection(registry, **options):
+            calls.append(options)
+            if len(calls) == 2:  # reserve()'s confirmation, right after the durable reservation
+                held = Event()
+
+                def hold():
+                    with original(registry, write=True, commit_busy_ms=2000):
+                        held.set()
+                        release.wait(15)
+
+                thread = Thread(target=hold)
+                thread.start()
+                self.addCleanup(thread.join, 15)
+                self.addCleanup(release.set)
+                self.assertTrue(held.wait(5))
+            return original(registry, **options)
+
+        with patch.object(store, 'connection', side_effect=connection):
+            began = time.monotonic()
+            self.unavailable(self.freeze)
+            waited = time.monotonic() - began
+            release.set()
+        self.assertGreaterEqual(waited, 1.9)  # it waited out the confirmation wait before giving up
+        # The reservation committed first, so the window is consumed and the plan can never resume.
+        with database(self.registry) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM coverage').fetchone()[0], 1)
+            self.assertEqual([row[0] for row in db.execute('SELECT status FROM e1_plans')], ['committing'])
+        self.unavailable(self.freeze)
+
     def test_begin_stays_fail_fast_while_another_writer_holds_the_lock(self):
+        plan = self.plan()
         with store.connection(self.registry, write=True, create=True):
             pass
         held, release = Event(), Event()
 
         def hold():
-            with store.connection(self.registry, write=True):
+            with store.connection(self.registry, write=True, commit_busy_ms=2000):
                 held.set()
                 release.wait(10)
 
@@ -344,7 +386,8 @@ class E1QualificationTests(unittest.TestCase):
         self.addCleanup(release.set)
         self.assertTrue(held.wait(5))
         started = time.monotonic()
-        self.unavailable(self.freeze)
+        with self.assertRaises(sqlite3.OperationalError):
+            store.reserve(self.registry, self.workspace, plan)
         self.assertLess(time.monotonic() - started, 1.0)  # the 2 s commit wait never applies to BEGIN
 
     def test_plan_frozen_under_an_older_shorter_minimum_can_still_be_cancelled(self):
@@ -361,8 +404,8 @@ class E1QualificationTests(unittest.TestCase):
         # ... but the store still loads it, so its end can be recorded; coverage stays consumed.
         self.assertIsNone(self.host.cancel(ref))
         self.assertEqual(self.state(ref)[1], 'cancelled')
-        self.now = BEFORE
-        self.unavailable(lambda: self.freeze(calendar=short))
+        with database(self.registry) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM coverage').fetchone()[0], 1)  # cancelling frees nothing
 
     def test_plan_frozen_by_an_older_source_version_cannot_be_captured_or_evaluated(self):
         with patch.object(protocol, 'source_digest', return_value='a' * 64), patch.object(protocol, 'RUNTIME_SOURCE_DIGEST', 'a' * 64):
@@ -374,8 +417,8 @@ class E1QualificationTests(unittest.TestCase):
         self.assertEqual(self.state(ref)[1], 'reserved')
         self.assertIsNone(self.host.cancel(ref))  # the current source can still end it
 
-    def test_validate_plan_refuses_a_foreign_policy_and_a_short_window(self):
-        plan = protocol.make_plan(
+    def plan(self):
+        return protocol.make_plan(
             workspace=self.workspace,
             registry=self.registry,
             campaign_ref='synthetic-campaign',
@@ -385,6 +428,18 @@ class E1QualificationTests(unittest.TestCase):
             config=self.config,
             evidence_mode='production',
         )
+
+    def test_reader_refuses_a_completed_plan_whose_policy_is_not_the_current_one(self):
+        # Completed under a different policy but the current source: only validate_plan can tell, so the
+        # reader must call it. 130 sessions keep the sample-count check out of the way.
+        with patch.dict(protocol.POLICY, minimum_closed_trades=1):
+            ref = self.freeze()
+            self.complete(ref)
+            self.assertEqual([row.candidate_ref for row in self.summaries()], [ref])
+        self.unavailable(self.summaries)
+
+    def test_validate_plan_refuses_a_foreign_policy_and_a_short_window(self):
+        plan = self.plan()
 
         def check(value):
             return protocol.validate_plan(value, workspace=self.workspace, registry=self.registry)
