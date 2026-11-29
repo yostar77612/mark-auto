@@ -178,6 +178,51 @@ def release_capture(registry, workspace, reference, status):
         db.execute("UPDATE e1_plans SET status=? WHERE reference=? AND status='capturing'", (status, reference))
 
 
+MAX_OVERVIEW_PLANS = 200
+
+
+def overview(registry, workspace):
+    """Calendar facts and state of this workspace's plans: never prices, bars, verdicts or results.
+
+    A plan that no longer verifies against its own reservation is listed as ``unreadable``
+    without detail, so one damaged row cannot hide the others.
+    """
+    rows = []
+    with connection(registry) as db:
+        references = [
+            row[0]
+            for row in db.execute('SELECT reference FROM e1_plans WHERE workspace=? ORDER BY reference LIMIT ?', (str(workspace), MAX_OVERVIEW_PLANS + 1))
+        ]
+        if len(references) > MAX_OVERVIEW_PLANS:
+            refuse()
+        for reference in references:
+            try:
+                plan, status, _, _ = load(db, reference, workspace)
+                days = [row['trade_date'] for row in calendar_for(plan).sessions]
+            except Exception:
+                rows.append({'reference': reference, 'status': 'unreadable'})
+                continue
+            captured = {slot for (slot,) in db.execute('SELECT slot FROM e1_captures WHERE reference=?', (reference,))}
+            rows.append(
+                {
+                    'reference': reference,
+                    'status': status,
+                    'interval': plan['dataset_interval'],
+                    'contract_id': plan['contract_id'],
+                    'evidence_mode': plan['evidence_mode'],
+                    'sessions': len(days),
+                    'first_date': days[0],
+                    'last_date': days[-1],
+                    'captured': len(captured),
+                    'pending_dates': [day for slot, day in enumerate(days) if slot not in captured],
+                    # A plan is bound to the exact E1 source it was frozen under; after any update of
+                    # those files it can no longer be captured, evaluated or read as evidence.
+                    'source_current': plan['source_digest'] == protocol.RUNTIME_SOURCE_DIGEST,
+                }
+            )
+    return tuple(rows)
+
+
 def terminate(registry, workspace, reference, status):
     if status not in ('failed', 'cancelled'):
         refuse()

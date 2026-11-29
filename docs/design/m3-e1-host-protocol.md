@@ -115,7 +115,7 @@ receipt qualifies only that interval (`candidate_intake.QUALIFIED_EXECUTION_INTE
 The initial reservation first enters `committing`. Only a post-commit timestamp
 before the first observation changes it to `reserved`; a crash/late commit cannot
 be retried. Capture exclusively claims `capturing` before the request and moves
-to quiescent `captured` only after a successful append (a minute plan whose source cannot be
+to quiescent `captured` after a successful append, even one that adds no session (a minute plan whose source cannot be
 reached hands the claim back to its previous status instead). Evaluation and another
 capture refuse while a capture is in flight; an interrupted capture is consumed
 and cannot resume. Only sessions closed before request start are admitted.
@@ -131,6 +131,42 @@ Historical terminal rows remain reserved but are not active evidence. Old-source
 receipts are ignored, never upgraded. Hash checks detect inconsistent records;
 they do not authenticate a registry coherently rewritten by an attacker.
 Stored captures and results are never AI conversation/tool/prompt material.
+
+## Operator tool (`tools/e1_host.py`)
+
+The protocol has no UI, IPC operation, AI tool or scheduler; the owner operates it from the host with
+`python -m tools.e1_host` (workspace and registry are the research app's own `AppPaths.state` and
+`research_controls(paths)` authority; `--bootstrap` selects another AppPaths root; nothing is
+created and no location is guessed).
+
+- `config-template` prints a backtest configuration with `REPLACE` placeholders that must be filled
+  with numbers the owner verified; `freeze` refuses a configuration that still contains one.
+- `freeze` is a dry run unless `--commit`: it validates exactly what a real freeze would, prints the
+  summary and writes nothing. The trading calendar is supplied by the owner (`--dates-file`, or
+  `--first/--last` weekdays minus `--holiday` days); nothing is inferred. The expiry comes from
+  `--expiry`, the configuration or the bundled verified table, and all that are present must agree.
+  Common refusals (fewer than 120 days, more than 260 minute days, first day not after today, minute
+  window reaching the expiry day) are explained in words before the protocol is called.
+- `capture` needs `--network`, takes at most `max_capture_sessions` listed sessions per call and
+  prints calendar facts only. `status` lists plans with state, interval, planned/captured/pending
+  trade dates and warns when a pending date is 28 calendar days old (capture soon) or 42 (the
+  archive has probably left the official page). `evaluate` and `cancel` need `--commit`; evaluate is
+  a single attempt. `summary` is the reader's own projection of completed production plans.
+- `E1QualificationHost.overview()` backs `status`: calendar dates and plan state only, never prices,
+  bars, verdicts or results; a plan that fails verification is listed as `unreadable`. It also says
+  whether the plan's source digest still equals the running code (`source_current`).
+- A plan is bound to the digest of the exact E1 source files (`SOURCE_FILES`) it was frozen under.
+  Any later change to those files, even a comment, makes the running code refuse to capture, evaluate
+  or read it, and the six-month window stays consumed. Freeze only on a build you will keep, and
+  install no update that touches those files until the plan has completed; `status` warns when a
+  plan has gone stale.
+- A planned day that turns out not to trade (a typhoon closure, a missed holiday) is never listed on
+  the official page, so the plan can never capture it and can never complete. The protocol has no
+  closed-session amendment; cancel the plan and freeze a new one after the cancelled window.
+- Production wiring is not done: the automatic-strategy catalog is still built without this
+  registry (`quantlab/trading/runtime/auto_strategy.py`), and a build also needs training-input
+  preparation that is not composed. Wiring needs the research workspace and registry to reach the
+  engine host processes (`RuntimeLaunch` crosses process boundaries), which is a separate change.
 
 ## Files and verification scope
 

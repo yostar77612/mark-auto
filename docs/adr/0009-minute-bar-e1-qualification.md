@@ -51,8 +51,9 @@ a plan freezes and reads:
   `unsettled_pnl` with no settlement or roll events (their prices cannot exist before the
   window) and marks every session `include_end` so the closing tick is accepted.
 - `evaluate` claims its single attempt first, rebuilds the dataset with no lock held, then
-  binds it durably before scoring. A 260-session window (78,000 bars) replays in about 7 s and a
-  120-session window (36,000 bars) in about 3 s, against a connection's five-second deadline.
+  binds it durably before scoring. A 260-session 1m window (78,000 bars) replays in about 7 s and a
+  120-session 1m window (36,000 bars) in about 3 s (a 260-session 5m window, 15,600 bars, about 2.7 s), against a
+  connection's five-second deadline.
 
 ## 後果
 
@@ -71,12 +72,18 @@ a plan freezes and reads:
 - E1 also trades 13:35 to 13:45 and its bars are built from official ticks (B+S halved, the
   closing tick joined to the last bar), while the executor uses broker bars; the two
   constructions may differ in detail.
+- A frozen plan is bound to the digest of the E1 source files, so installing a build that changes any
+  of them (even a comment) strands every plan in flight for the remaining months.
 - Operation is manual and unforgiving: nothing schedules a capture, an archive not captured
   within the last 30 trading dates is lost, a crash during a capture leaves the plan in
-  `capturing` for good, and both "try again later" and "the plan is over" surface as
+  `capturing` (it can still be cancelled, never resumed), and both "try again later" and "the plan is over" surface as
   `candidate_unavailable`. Far-month contracts trade thinner than the near month, so an empty
   minute (which stops a plan from ever completing) is more likely there; the density claim above
-  rests on two near-month trading days.
+  rests on two near-month trading days. A planned day that never trades (a typhoon closure) is
+  never listed, so the plan cannot complete; the owner supplies the calendar and must cancel and
+  re-freeze if that happens.
+- `tools/e1_host.py` lets the owner freeze (dry run unless `--commit`), capture (`--network`), inspect,
+  evaluate and cancel; it still needs an owner who remembers to run it.
 - Nothing here schedules or operates the protocol. The production catalog is still built
   without a qualification registry, so automatic builds stay unavailable until a trusted
   composition supplies one and the owner runs freeze, capture and evaluate on the host.

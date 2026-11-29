@@ -221,6 +221,13 @@ class E1QualificationHost:
                 self._fail(reference)
             raise DomainError('candidate_unavailable') from None
 
+    def overview(self):
+        """Plan states and calendar facts for the operator; never prices, bars, verdicts or counts of results."""
+        try:
+            return store.overview(self.registry, self.workspace)
+        except Exception:
+            raise DomainError('candidate_unavailable') from None
+
     def cancel(self, reference):
         try:
             store.terminate(self.registry, self.workspace, reference, 'cancelled')
