@@ -59,6 +59,32 @@ def fake_calendar(days):
     return types.SimpleNamespace(sessions=[{'trade_date': day} for day in days])
 
 
+def one_case(cls):
+    """Run every scenario of a class as sub-tests of a single test case, each on a fresh fixture.
+
+    The scenarios are ordinary test methods (setUp, cleanups and subTest keep them isolated and individually
+    reported), but the runner sees one case per class. Every CI shard discovers every test case, and about
+    70 extra cases were enough to tip the Linux 3.12 paper-remaining slices, which never run these tests,
+    into an unrelated native Qt crash (the same 70 trivial cases reproduce it)."""
+    scenarios = {name: member for name, member in vars(cls).items() if name.startswith('test_') and callable(member)}
+    for name in scenarios:
+        delattr(cls, name)
+
+    def test_scenarios(self):
+        self.doCleanups()
+        for name, scenario in sorted(scenarios.items()):
+            with self.subTest(name):
+                self.setUp()
+                try:
+                    scenario(self)
+                finally:
+                    self.doCleanups()
+
+    test_scenarios.__doc__ = 'All scenarios of ' + cls.__name__ + ' (see one_case).'
+    cls.test_scenarios = test_scenarios
+    return cls
+
+
 class ToolTestCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(mkdtemp(prefix='markauto-e1-tool-'))
@@ -141,11 +167,13 @@ class ToolTestCase(unittest.TestCase):
         return _TEMPLATE['reference']
 
 
+@one_case
 class FixtureTests(unittest.TestCase):
     def test_the_copied_fixture_constants_are_the_minute_tests_own(self):
         self.assertEqual((BEFORE, AFTER, CONTRACT, SPEC), (minute.BEFORE, minute.AFTER, minute.CONTRACT, minute.SPEC))
 
 
+@one_case
 class ConfigAndFreezeTests(ToolTestCase):
     def test_the_template_cannot_be_used_as_is(self):
         with redirect_stderr(StringIO()):
@@ -274,6 +302,7 @@ class ConfigAndFreezeTests(ToolTestCase):
         self.assertIn('沒有已完成的正式評估', text)
 
 
+@one_case
 class AuthorityTests(ToolTestCase):
     def test_a_missing_workspace_is_refused_without_creating_it(self):
         empty = self.root / 'Nowhere'
@@ -309,6 +338,7 @@ class AuthorityTests(ToolTestCase):
         self.assertIn('尚未凍結', text)
 
 
+@one_case
 class CaptureEvaluateTests(ToolTestCase):
     def test_capture_needs_the_network_flag_and_asks_for_nothing_without_it(self):
         reference = self.frozen('1m')
@@ -407,6 +437,7 @@ class CaptureEvaluateTests(ToolTestCase):
         self.assertEqual(code, 1)
 
 
+@one_case
 class OverviewTests(ToolTestCase):
     def test_a_damaged_plan_is_listed_without_hiding_the_others(self):
         good = self.frozen('1m')
@@ -471,6 +502,7 @@ def weekdays(first, last):
     return [(a + timedelta(days=n)).isoformat() for n in range((b - a).days + 1) if (a + timedelta(days=n)).weekday() < 5]
 
 
+@one_case
 class ReaderCollisionTests(ToolTestCase):
     """status is a reader; a capture or an evaluation that commits at the same moment must not lose its plan."""
 
@@ -542,6 +574,7 @@ class ReaderCollisionTests(ToolTestCase):
         self.assertEqual(self.stored_status(), 'completed')
 
 
+@one_case
 class OperatorGuidanceTests(ToolTestCase):
     def test_evaluate_with_days_missing_is_refused_without_consuming_the_plan(self):
         reference = self.frozen('1m')
@@ -675,6 +708,7 @@ class OperatorGuidanceTests(ToolTestCase):
         self.assertNotIn('請考慮取消', text)
 
 
+@one_case
 class CalendarGuardTests(ToolTestCase):
     def test_a_weekend_date_in_a_dates_file_is_refused(self):
         listed = self.write('weekend.txt', '\n'.join(sorted({*self.days, '2027-01-09'})))
@@ -742,6 +776,7 @@ class CalendarGuardTests(ToolTestCase):
         self.assertIn('小數請寫成字串', hint.getvalue())
 
 
+@one_case
 class KillSurvivingMutations(ToolTestCase):
     def test_status_never_reads_the_capture_payload_column(self):
         reference = self.frozen('1m')
@@ -839,6 +874,7 @@ class KillSurvivingMutations(ToolTestCase):
         self.assertNotIn(good, text)
 
 
+@one_case
 class LockWaitTests(ToolTestCase):
     def hold_a_read(self, seconds):
         """A status-style reader: a read transaction (SHARED lock) that stays open for `seconds`."""
