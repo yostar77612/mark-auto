@@ -173,14 +173,70 @@ def release_capture(registry, workspace, reference, status):
     """Hand an unproductive capture claim back; only the claim itself, never a result."""
     if status not in ('reserved', 'captured'):
         refuse()
-    with connection(registry, write=True) as db:
+    with connection(registry, write=True, busy_ms=2000, commit_busy_ms=2000) as db:
         load(db, reference, workspace)
         db.execute("UPDATE e1_plans SET status=? WHERE reference=? AND status='capturing'", (status, reference))
+
+
+def window_taken(registry, plan):
+    """Would reserve() refuse this plan's window as already taken? Read-only, so a dry run can say so."""
+    if not registry.is_file():
+        return False
+    _, (contract, start, end) = reservation_values(content_hash(plan), plan)
+    product = coverage_product(contract)
+    with connection(registry, busy_ms=2000) as db:
+        return db.execute(_PRODUCT_OVERLAP_SQL, (product, len(product) + 1, product + ':', end, start)).fetchone() is not None
+
+
+MAX_OVERVIEW_PLANS = 200
+
+
+def overview(registry, workspace):
+    """Calendar facts and state of this workspace's plans: never prices, bars, verdicts or results.
+
+    A plan that no longer verifies against its own reservation is listed as ``unreadable``
+    without detail, so one damaged row cannot hide the others.
+    """
+    rows = []
+    with connection(registry, busy_ms=2000) as db:
+        references = [
+            row[0]
+            for row in db.execute('SELECT reference FROM e1_plans WHERE workspace=? ORDER BY reference LIMIT ?', (str(workspace), MAX_OVERVIEW_PLANS + 1))
+        ]
+        if len(references) > MAX_OVERVIEW_PLANS:
+            refuse()
+        for reference in references:
+            try:
+                plan, status, _, _ = load(db, reference, workspace)
+                days = [row['trade_date'] for row in calendar_for(plan).sessions]
+            except Exception:
+                rows.append({'reference': reference, 'status': 'unreadable'})
+                continue
+            captured = {slot for (slot,) in db.execute('SELECT slot FROM e1_captures WHERE reference=?', (reference,))}
+            rows.append(
+                {
+                    'reference': reference,
+                    'status': status,
+                    'interval': plan['dataset_interval'],
+                    'contract_id': plan['contract_id'],
+                    'evidence_mode': plan['evidence_mode'],
+                    'sessions': len(days),
+                    'first_date': days[0],
+                    'last_date': days[-1],
+                    'captured': len(captured),
+                    'pending_dates': [day for slot, day in enumerate(days) if slot not in captured],
+                    # A plan is bound to the exact E1 source it was frozen under; after any update of
+                    # those files it can no longer be captured, evaluated or read as evidence.
+                    'source_current': plan['source_digest'] == protocol.RUNTIME_SOURCE_DIGEST,
+                    'frozen_digest': plan['source_digest'][:12],
+                }
+            )
+    return tuple(rows)
 
 
 def terminate(registry, workspace, reference, status):
     if status not in ('failed', 'cancelled'):
         refuse()
-    with connection(registry, write=True) as db:
+    with connection(registry, write=True, busy_ms=2000, commit_busy_ms=2000) as db:
         load(db, reference, workspace)
         db.execute("UPDATE e1_plans SET status=? WHERE reference=? AND status IN ('reserved','captured','capturing','evaluating')", (status, reference))
