@@ -32,6 +32,14 @@ a plan freezes and reads:
   never enter), lets the repository's tick importer build the 1-minute grid, and stores that
   grid (at most 300 bars) with the archive and member digests. Ticks are not stored. A `5m`
   plan derives its buckets from the complete stored 1-minute grid when the dataset is rebuilt.
+- The same archives may instead be read from files already on the owner's computer (the official file
+  name, or the app's own download cache entry named by its digest), which removes the 30-trading-date
+  deadline for every day that was saved. Nothing else changes: the session must still yield its complete
+  real day of ticks, a file that does not hold the day it is named for is just an incomplete day, a date
+  with several different files is left pending, and each stored session records whether it came from
+  the official site or a local file. This trusts a local file as far as the host is already trusted
+  (ADR 0008 states that a coherent rewrite by the same user is not detected); it does not let evidence
+  predate the plan, because the plan is frozen before the days it names and the files are checked for those days.
 - Every minute of the declared session must hold at least one trade. A minute nobody traded
   in is never filled in; the session is then simply not captured yet, because the archive
   of a trading date can be published late. The closing tick at 13:45:00 joins the last bar.

@@ -11,6 +11,7 @@ dry run until you add --commit, and the only step that touches the network (capt
         --holiday 2027-02-08 ... [--expiry 2027-01-20] [--commit]
     python -m tools.e1_host status
     python -m tools.e1_host capture --reference REF --network
+    python -m tools.e1_host capture --reference REF --from-app-cache      (or --from-dir FOLDER)
     python -m tools.e1_host evaluate --reference REF --commit
     python -m tools.e1_host summary
     python -m tools.e1_host cancel --reference REF --commit
@@ -126,6 +127,12 @@ def authority(arguments):
     if not workspace.is_dir():
         raise Usage(f'找不到研究工作區：{workspace}')
     return workspace, controls / 'holdout-registry.sqlite3'
+
+
+def app_cache(arguments):
+    """The app's own download cache: AppPaths.cache of the same root the registry comes from."""
+    paths = AppPaths(Path(arguments.bootstrap)) if arguments.bootstrap else AppPaths.discover()
+    return Path(paths.cache)
 
 
 def host_for(arguments):
@@ -381,19 +388,44 @@ def _row(host, reference):
         return None
 
 
+LOCAL_CAPTURE_CALLS = 40
+
+
 def capture(arguments, out):
-    if not arguments.network:
-        raise Usage('擷取會連線到 www.taifex.com.tw 下載官方逐筆檔（每次最多 8 個交易日）；請加上 --network 明確同意。')
-    host = host_for(arguments)
-    try:
-        host.capture(arguments.reference, network_authorized=True)
-    except DomainError:
-        print(
-            '這次沒有擷取。可能原因：來源連不上（計畫保持原狀，可稍後重試）、計畫已終止、計畫是用舊版程式凍結的，或檔案內容不合格。請執行 status 查看計畫狀態。',
-            file=out,
+    chosen = [bool(arguments.network), bool(arguments.from_dir), bool(arguments.from_app_cache)]
+    if sum(chosen) != 1:
+        raise Usage(
+            '請指定一個擷取來源：--network（連線到 www.taifex.com.tw 下載官方逐筆檔，每次最多 8 個交易日）、'
+            '--from-dir 資料夾（讀取該資料夾裡已存的官方檔，不連線），或 --from-app-cache（讀取 App 自己的下載存檔，不連線）。'
         )
-        return 1
-    print('擷取完成。', file=out)
+    directory = None
+    if arguments.from_dir or arguments.from_app_cache:
+        directory = Path(arguments.from_dir) if arguments.from_dir else app_cache(arguments)
+        if not directory.is_absolute() or not directory.is_dir():
+            raise Usage(f'找不到資料夾（需要完整路徑）：{directory}')
+    host = host_for(arguments)
+    # Reading local files costs no request, so a call keeps going while it still adds sessions.
+    calls = 1 if directory is None else LOCAL_CAPTURE_CALLS
+    before = None
+    for _ in range(calls):
+        try:
+            host.capture(arguments.reference, network_authorized=directory is None, archive_directory=directory)
+        except DomainError:
+            print(
+                '這次沒有擷取。可能原因：來源連不上或資料夾無法讀取（計畫保持原狀，可稍後重試）、計畫已終止、計畫是用舊版程式凍結的，或檔案內容不合格。'
+                '請執行 status 查看計畫狀態。',
+                file=out,
+            )
+            return 1
+        row = _row(host, arguments.reference)
+        count = None if row is None else row['captured']
+        if count == before:
+            break
+        before = count
+    print(
+        '擷取完成。' if directory is None else f'擷取完成（讀取資料夾 {directory}，沒有連線）。資料夾裡沒有、或同一天有多個不同檔案的日期會維持待擷取。',
+        file=out,
+    )
     return status(arguments, out)
 
 
@@ -504,9 +536,11 @@ def parser():
     first.add_argument('--commit', action='store_true')
     listing = commands.add_parser('status', help='列出計畫與日曆事實（不含價格或結果）')
     listing.add_argument('--reference')
-    taking = commands.add_parser('capture', help='擷取已收盤的交易日（連線，需 --network）')
+    taking = commands.add_parser('capture', help='擷取已收盤的交易日（--network 連線官方網站，或讀取已存的官方檔）')
     taking.add_argument('--reference', required=True)
-    taking.add_argument('--network', action='store_true')
+    taking.add_argument('--network', action='store_true', help='連線到期交所官方網站下載')
+    taking.add_argument('--from-dir', help='讀取這個資料夾裡已存的官方檔（Daily_YYYY_MM_DD.zip，或 App 下載存檔的版面）；不連線')
+    taking.add_argument('--from-app-cache', action='store_true', help='讀取 App 自己的下載存檔（AppPaths.cache）；不連線')
     scoring = commands.add_parser('evaluate', help='評估（只有一次機會，需 --commit）')
     scoring.add_argument('--reference', required=True)
     scoring.add_argument('--commit', action='store_true')

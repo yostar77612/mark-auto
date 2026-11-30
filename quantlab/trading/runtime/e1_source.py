@@ -15,7 +15,10 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 from http.client import HTTPException
 import io
+import os
 from pathlib import Path
+import re
+import stat
 from tempfile import TemporaryDirectory
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
@@ -85,6 +88,13 @@ def projected_rows(raw, plan, request_started_at):
     return selected, hashlib.sha256(raw).hexdigest()
 
 
+ORIGINS = ('official_site', 'local_file')
+ARCHIVE_NAME = re.compile(r'Daily_(\d{4})_(\d{2})_(\d{2})\.zip')
+MAX_LOCAL_FILES = 5000
+MAX_LOCAL_DEPTH = 4
+_REPARSE_POINT = 0x400
+
+
 class SourceUnavailable(Exception):
     """The official files cannot be reached or are not listed yet; trying consumed nothing."""
 
@@ -103,6 +113,79 @@ def fetch_page():
 
 def fetch_archive(url):
     return downloads.fetch(url, limit=downloads.MAX_DOWNLOAD)
+
+
+def _linked(info):
+    """A symbolic link or a Windows reparse point (junction); the scan never follows either."""
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, 'st_file_attributes', 0) & _REPARSE_POINT)
+
+
+def _local_candidate(root, current, name):
+    """(trade date, path) for a file in a layout we accept, else None.
+
+    Accepted: a flat official name (Daily_YYYY_MM_DD.zip, as downloaded from the official page), or the
+    app's own download cache entry <date>/csv/<sha256>/archive.zip, whose directory names the archive's digest.
+    """
+    match = ARCHIVE_NAME.fullmatch(name)
+    if match is not None:
+        return '-'.join(match.groups()), os.path.join(current, name)
+    relative = Path(current).relative_to(root).parts
+    if name == 'archive.zip' and len(relative) == 3 and relative[1] == 'csv' and re.fullmatch('[a-f0-9]{64}', relative[2]):
+        try:
+            return date.fromisoformat(relative[0]).isoformat(), os.path.join(current, name)
+        except ValueError:
+            return None
+    return None
+
+
+def local_archives(directory, dates):
+    """trade date -> the bytes of the one official archive for that date found under ``directory``.
+
+    Only regular files in the two accepted layouts, never through a link, at most MAX_LOCAL_FILES entries
+    and MAX_LOCAL_DEPTH levels. A date with several different files (the app keeps a copy per content hash)
+    is ambiguous and left out, so it stays pending until the folder holds exactly one. An app cache entry
+    whose bytes do not match the digest in its folder name is ignored.
+    """
+    root = Path(directory)
+    try:
+        info = root.lstat()
+    except OSError:
+        raise SourceUnavailable from None
+    if not root.is_absolute() or _linked(info) or not stat.S_ISDIR(info.st_mode):
+        raise SourceUnavailable
+    candidates, scanned = {}, 0
+    try:
+        for current, folders, names in os.walk(root, followlinks=False):
+            depth = len(Path(current).relative_to(root).parts)
+            folders[:] = [] if depth >= MAX_LOCAL_DEPTH else [name for name in folders if not _linked(os.lstat(os.path.join(current, name)))]
+            for name in names:
+                scanned += 1
+                if scanned > MAX_LOCAL_FILES:
+                    raise SourceUnavailable
+                found = _local_candidate(root, current, name)
+                if found is not None and found[0] in dates:
+                    candidates.setdefault(found[0], []).append(found[1])
+    except OSError:
+        raise SourceUnavailable from None
+    archives = {}
+    for day, paths in candidates.items():
+        blobs = {}
+        for path in paths:
+            try:
+                info = os.lstat(path)
+                if _linked(info) or not stat.S_ISREG(info.st_mode) or info.st_size > downloads.MAX_DOWNLOAD:
+                    continue
+                with open(path, 'rb') as stream:
+                    raw = stream.read(downloads.MAX_DOWNLOAD + 1)
+            except OSError:
+                raise SourceUnavailable from None
+            digest = hashlib.sha256(raw).hexdigest()
+            if os.path.basename(path) == 'archive.zip' and Path(path).parent.name != digest:
+                continue
+            blobs[digest] = raw
+        if len(blobs) == 1:
+            archives[day] = next(iter(blobs.values()))
+    return archives
 
 
 def pending_slots(calendar, have, request_started_at):
@@ -164,7 +247,7 @@ def _bar_row(bar):
     return [text_time(bar.timestamp), text_time(bar.end), str(bar.open), str(bar.high), str(bar.low), str(bar.close), bar.volume]
 
 
-def _session_row(plan, session, content, member_sha256):
+def _session_row(plan, session, content, member_sha256, origin):
     """The session's complete 1-minute grid, or None while the archive is not complete."""
     kept = _day_rows(plan['contract_id'], session, _text(content))
     if not kept:
@@ -188,37 +271,51 @@ def _session_row(plan, session, content, member_sha256):
         return None
     if not quality['valid'] or quality['errors'] or len(dataset.bars) != int((session['end'] - session['open']) / timedelta(minutes=1)):
         refuse()
-    return {'bars': [_bar_row(bar) for bar in dataset.bars], 'tick_count': len(kept), 'member_sha256': member_sha256}
+    return {'bars': [_bar_row(bar) for bar in dataset.bars], 'tick_count': len(kept), 'member_sha256': member_sha256, 'origin': origin}
 
 
-def minute_rows(plan, have, request_started_at):
+def _archive_row(plan, session, raw, origin):
+    try:
+        members = downloads.inspect_archive(raw, 'csv')
+    except ValidationError:
+        refuse()
+    if len(members) != 1:
+        refuse()
+    return _session_row(plan, session, members[0]['content'], members[0]['sha256'], origin)
+
+
+def minute_rows(plan, have, request_started_at, *, directory=None):
     """slot -> (row, archive digest) for sessions whose official archive is complete.
 
-    A transport or listing problem raises SourceUnavailable; a file that is present but wrong
-    (bad archive, unexpected schema, malformed ticks) refuses and ends the plan.
+    The archives come from the official page, or, with ``directory``, from files already on this computer
+    (no request is made). A transport or listing problem raises SourceUnavailable; a file that is present
+    but wrong (bad archive, unexpected schema, malformed ticks) refuses and ends the plan.
     """
     calendar = calendar_for(plan)
     pending = pending_slots(calendar, have, request_started_at)
     if not pending:
         return {}
-    try:
-        links = {item['trade_date']: item['source_url'] for item in downloads.discover(_transport(fetch_page)) if item['format'] == 'csv'}
-    except ValidationError:
-        raise SourceUnavailable from None
-    # The cap counts files that are actually listed, so sessions the page no longer (or not
-    # yet) offers can never starve the ones behind them.
-    wanted = [slot for slot in pending if calendar.sessions[slot]['trade_date'] in links][: POLICY['max_capture_sessions']]
+    cap = POLICY['max_capture_sessions']
+    if directory is not None:
+        archives = local_archives(directory, {calendar.sessions[slot]['trade_date'] for slot in pending})
+        wanted = [slot for slot in pending if calendar.sessions[slot]['trade_date'] in archives][:cap]
+        fetch = lambda session: archives[session['trade_date']]  # noqa: E731
+        origin = 'local_file'
+    else:
+        try:
+            links = {item['trade_date']: item['source_url'] for item in downloads.discover(_transport(fetch_page)) if item['format'] == 'csv'}
+        except ValidationError:
+            raise SourceUnavailable from None
+        wanted = [slot for slot in pending if calendar.sessions[slot]['trade_date'] in links][:cap]
+        fetch = lambda session: _transport(fetch_archive, links[session['trade_date']])  # noqa: E731
+        origin = 'official_site'
+    # The cap counts files that are actually available, so sessions the page no longer (or not
+    # yet) offers, or the folder does not hold, can never starve the ones behind them.
     selected = {}
     for slot in wanted:
         session = calendar.sessions[slot]
-        raw = _transport(fetch_archive, links[session['trade_date']])
-        try:
-            members = downloads.inspect_archive(raw, 'csv')
-        except ValidationError:
-            refuse()
-        if len(members) != 1:
-            refuse()
-        row = _session_row(plan, session, members[0]['content'], members[0]['sha256'])
+        raw = fetch(session)
+        row = _archive_row(plan, session, raw, origin)
         if row is not None:
             selected[slot] = (row, hashlib.sha256(raw).hexdigest())
     return selected
@@ -228,7 +325,8 @@ def _minute_bars(plan, session, row, source_id):
     minutes = int((session['end'] - session['open']) / timedelta(minutes=1))
     if (
         type(row) is not dict
-        or set(row) != {'bars', 'tick_count', 'member_sha256'}
+        or set(row) != {'bars', 'tick_count', 'member_sha256', 'origin'}
+        or row['origin'] not in ORIGINS
         or type(row['bars']) is not list
         or len(row['bars']) != minutes
         or type(row['tick_count']) is not int

@@ -15,6 +15,7 @@ from quantlab.trading.runtime import e1_source as source
 from quantlab.trading.runtime import e1_store as store
 from quantlab.trading.runtime.v1_signal_source import validated_spec
 from quantlab.verdict import LEVELS, half_sample_flags, judge
+from pathlib import Path
 import sqlite3
 import time
 
@@ -101,23 +102,28 @@ class E1QualificationHost:
         return True
 
     @staticmethod
-    def _acquire(plan, have, request_started_at):
-        """slot -> (row, archive digest) for every session the official source can show now."""
+    def _acquire(plan, have, request_started_at, directory):
+        """slot -> (row, archive digest) for every session the chosen source can show now."""
         if plan['dataset_interval'] != '1d':
-            return source.minute_rows(plan, have, request_started_at)
+            return source.minute_rows(plan, have, request_started_at, directory=directory)
+        if directory is not None:
+            protocol.refuse()
         selected, response_digest = source.projected_rows(source.fetch_daily(), plan, request_started_at)
         return {slot: (row, response_digest) for slot, row in selected.items()}
 
-    def capture(self, reference, *, network_authorized=False):
+    def capture(self, reference, *, network_authorized=False, archive_directory=None):
         """One explicit acquisition; append immutable planned sessions, never overwrite.
 
         A no-new-session response does not evaluate or retry evaluation. Each
         later acquisition is a new explicit host call, with the same frozen plan.
+        ``archive_directory`` (minute plans only) replaces the request: the official archives already saved there,
+        in the official file name or in the app's download cache layout, are read instead and nothing is fetched.
         A minute plan asks for at most a few sessions per call. When the official source cannot
         be reached, nothing is written and the claim is handed back, so a flaky connection never
         ends a window that took months to observe; sessions it does not list yet stay pending.
         """
-        if network_authorized is not True:
+        # Exactly one source: an explicit network action, or official archives already on this computer.
+        if (network_authorized is True) == (archive_directory is not None) or (archive_directory is not None and not isinstance(archive_directory, Path)):
             protocol.refuse()
         claimed = False
         prior_status = None
@@ -133,7 +139,7 @@ class E1QualificationHost:
             # Only a claim that committed is a claim: a lock that stopped the commit leaves the plan untouched.
             claimed = True
             request_started_at = protocol.utc_now()
-            selected = self._acquire(plan, have, request_started_at)
+            selected = self._acquire(plan, have, request_started_at, archive_directory)
             captured_at = protocol.utc_now()
             if captured_at < request_started_at:
                 protocol.refuse()

@@ -8033,7 +8033,9 @@ operation, AI tool, scheduler, order path or LIVE permission is added.
 `AppPaths.state` workspace and `research_controls(paths)` registry (`--bootstrap` selects another
 root; nothing is created or guessed). Freeze is a dry run unless `--commit`; evaluate and cancel need
 `--commit`; capture needs `--network`. The owner supplies the trading calendar and the expiry; the
-tool explains refusals before calling the protocol (including an already taken window, read-only) and prints calendar
+tool captures from `--network`, `--from-dir FOLDER` or `--from-app-cache` (exactly one; the last two read official archives already
+saved on the computer, `E1QualificationHost.capture(archive_directory=...)`, minute plans only, no request, rows record `origin`)
+and explains refusals before calling the protocol (including an already taken window, read-only) and prints calendar
 facts and plan states only; evaluate refuses without consuming the plan while days are uncaptured or the last day is
 not over, and cancel refuses a plan that cannot be cancelled. Every host transaction after a plan exists waits up to 2 s
 for a lock (a status read must not end a capture or an evaluation; the reader behind summary does not wait and may say it cannot
