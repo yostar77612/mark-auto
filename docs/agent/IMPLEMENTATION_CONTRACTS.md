@@ -8025,3 +8025,20 @@ sessions and `unsettled_pnl` without settlement or roll events. `evaluate` claim
 attempt, replays the dataset with no connection open, then binds it durably before scoring.
 `downloads.py` joins `SOURCE_FILES` and the frozen provenance sources. No UiAction, IPC
 operation, AI tool, scheduler, order path or LIVE permission is added.
+
+## E1 operator tool (2026-11-29)
+
+`python -m tools.e1_host` (`config-template`, `freeze`, `status`, `capture`, `evaluate`, `summary`,
+`cancel`) operates the prospective E1 protocol from the host against the research app's own
+`AppPaths.state` workspace and `research_controls(paths)` registry (`--bootstrap` selects another
+root; nothing is created or guessed). Freeze is a dry run unless `--commit`; evaluate and cancel need
+`--commit`; capture needs `--network`. The owner supplies the trading calendar and the expiry; the
+tool explains refusals before calling the protocol (including an already taken window, read-only) and prints calendar
+facts and plan states only; evaluate refuses without consuming the plan while days are uncaptured or the last day is
+not over, and cancel refuses a plan that cannot be cancelled. Every host transaction after a plan exists waits up to 2 s
+for a lock (a status read must not end a capture or an evaluation; the reader behind summary does not wait and may say it cannot
+read, which is repeatable) and a plan is only claimed once the claim committed. An evaluation running while another window
+cancels the same plan loses its result; do not run anything else against a plan while it evaluates.
+`E1QualificationHost.overview()` / `e1_store.overview()` (at most 200 plans, unverifiable plans listed
+as `unreadable`) back `status`. No UiAction, IPC operation, AI tool, scheduler, order path or LIVE
+permission is added, and the automatic-strategy catalog is deliberately still unwired.

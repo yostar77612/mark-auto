@@ -1130,7 +1130,7 @@ class ArchiveRowFilterIsolationTests(MinuteTestCase):
 
 
 class ArchiveToleranceTests(MinuteTestCase):
-    """Findings, not mutations: both fail on the PR head (see the QA report)."""
+    """Real archives are tolerated where the repository importer is: blank lines, HTTP protocol errors."""
 
     def test_a_blank_line_in_the_archive_is_not_a_malformed_tick(self):
         # The repository importer (csv.DictReader) skips blank lines; _day_rows must not end the plan over one.

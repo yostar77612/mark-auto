@@ -108,9 +108,9 @@ def fetch_archive(url):
 def pending_slots(calendar, have, request_started_at):
     """Sessions worth asking for: not captured, closed, and from an earlier Taipei calendar day.
 
-    TAIFEX publishes a trading date's archive progressively (the file of a Monday already exists
-    on the Sunday before, holding only its night session) and says nothing about when the day
-    session is final, so a session is only asked for once the Taipei calendar day has moved on.
+    A trading date's archive is published progressively (a real Monday file already existed on the
+    Sunday before, holding only its night session), so a session is conservatively asked for only
+    once the Taipei calendar day has moved on.
     """
     today = request_started_at.astimezone(ZoneInfo('Asia/Taipei')).date()
     return [
