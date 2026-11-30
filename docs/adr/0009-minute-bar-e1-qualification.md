@@ -80,8 +80,8 @@ a plan freezes and reads:
   `candidate_unavailable`. Far-month contracts trade thinner than the near month, so an empty
   minute (which stops a plan from ever completing) is more likely there; the density claim above
   rests on two near-month trading days. A planned day that never trades (a typhoon closure) is
-  never listed, so the plan cannot complete; the owner supplies the calendar and must cancel and
-  re-freeze if that happens.
+  never listed, so the plan cannot complete; the owner supplies the calendar and must cancel the plan
+  and freeze a new one on the dates after the cancelled window if that happens.
 - `tools/e1_host.py` lets the owner freeze (dry run unless `--commit`), capture (`--network`), inspect,
   evaluate and cancel; it still needs an owner who remembers to run it at least weekly, and a source
   checkout that stays pinned (see the protocol document).

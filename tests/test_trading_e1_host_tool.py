@@ -824,5 +824,218 @@ class KillSurvivingMutations(ToolTestCase):
         self.assertNotIn(good, text)
 
 
+class LockWaitTests(ToolTestCase):
+    def hold_a_read(self, seconds):
+        """A status-style reader: a read transaction (SHARED lock) that stays open for `seconds`."""
+        release, started = threading.Event(), threading.Event()
+
+        def reader():
+            with store.connection(self.registry) as db:
+                db.execute('SELECT reference FROM e1_plans').fetchall()
+                started.set()
+                release.wait(15)
+
+        thread = threading.Thread(target=reader)
+        thread.start()
+        started.wait(10)
+        timer = threading.Timer(seconds, release.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        self.addCleanup(release.set)
+        self.addCleanup(thread.join, 20)
+
+    def hold_a_write(self, seconds):
+        """Another writer: BEGIN IMMEDIATE held (RESERVED lock) for `seconds`."""
+        release, started = threading.Event(), threading.Event()
+
+        def writer():
+            with store.connection(self.registry, write=True) as db:
+                db.execute('SELECT reference FROM e1_plans').fetchall()
+                started.set()
+                release.wait(15)
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        started.wait(10)
+        timer = threading.Timer(seconds, release.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        self.addCleanup(release.set)
+        self.addCleanup(thread.join, 20)
+
+    def pend_a_writer(self, seconds):
+        """A writer waiting at COMMIT for a reader: while it waits, SQLite refuses NEW readers (PENDING lock)."""
+        self.hold_a_read(seconds)
+        started = threading.Event()
+
+        def writer():
+            started.set()
+            with store.connection(self.registry, write=True, busy_ms=2000, commit_busy_ms=2000) as db:
+                db.execute('UPDATE e1_plans SET status=status')
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        started.wait(10)
+        time.sleep(0.2)  # the writer is now parked in its commit, holding the PENDING lock
+        self.addCleanup(thread.join, 20)
+
+    def stored_status(self):
+        with closing(sqlite3.connect(self.registry)) as db:
+            return db.execute('SELECT status FROM e1_plans').fetchone()[0]
+
+    def inject_before_next_read_after_a_write(self, action):
+        """Run `action` right before the first read connection that follows a write connection (evaluate: the capture read after the claim)."""
+        original = store.connection
+        seen = {'wrote': False, 'done': False}
+
+        @contextmanager
+        def spy(registry, **kw):
+            if kw.get('write'):
+                seen['wrote'] = True
+            elif seen['wrote'] and not seen['done']:
+                seen['done'] = True
+                action()
+            with original(registry, **kw) as db:
+                yield db
+
+        return patch.object(store, 'connection', spy)
+
+    # ---- the writes of evaluate (N01d, N01e) and capture/cancel/release (N02c, N08, N09)
+
+    def test_a_reader_during_the_evaluate_binding_write_only_delays_it(self):
+        """N01d: the dataset binding write waits for a reader instead of failing the plan."""
+        reference = self.use_template()
+        real = source.captured_dataset
+
+        def dataset_then_a_reader(plan, captures):
+            result = real(plan, captures)
+            self.hold_a_read(0.4)
+            return result
+
+        with (
+            patch.object(source, 'captured_dataset', side_effect=dataset_then_a_reader),
+            patch.object(qualification, '_run_bounded', side_effect=minute.complete_outcome),
+        ):
+            code, text = self.run_tool('evaluate', '--reference', reference, '--commit')
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored_status(), 'completed')
+
+    def test_a_reader_during_the_evaluate_receipt_write_only_delays_it(self):
+        """N01e: the receipt write waits for a reader instead of failing a finished evaluation."""
+        reference = self.use_template()
+
+        def scored_then_a_reader(function, args, **kwargs):
+            outcome = minute.complete_outcome(function, args, **kwargs)
+            self.hold_a_read(0.4)
+            return outcome
+
+        with patch.object(qualification, '_run_bounded', side_effect=scored_then_a_reader):
+            code, text = self.run_tool('evaluate', '--reference', reference, '--commit')
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored_status(), 'completed')
+
+    def test_another_writer_during_the_capture_claim_only_delays_it(self):
+        """N02c: BEGIN waits for a competing writer (the begin wait, not only the commit wait)."""
+        reference = self.frozen('1m')
+        self.now = AFTER
+        self.hold_a_write(0.4)
+        code, text = self.run_tool('capture', '--reference', reference, '--network')
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored_status(), 'captured')
+
+    def test_cancel_waits_for_a_reader(self):
+        """N09: terminate() waits for a reader, so a status read cannot make cancel fail."""
+        reference = self.frozen('1m')
+        self.hold_a_read(0.4)
+        code, text = self.run_tool('cancel', '--reference', reference, '--commit')
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored_status(), 'cancelled')
+
+    def test_handing_the_claim_back_waits_for_a_reader(self):
+        """N08: an unreachable source plus a reader must hand the claim back, not fail the plan."""
+        reference = self.frozen('1m')
+        self.now = AFTER
+
+        def unreachable_with_a_reader():
+            self.hold_a_read(0.4)
+            raise OSError('down')
+
+        with patch.object(source, 'fetch_page', side_effect=unreachable_with_a_reader):
+            code, text = self.run_tool('capture', '--reference', reference, '--network')
+        self.assertEqual(code, 1)
+        self.assertEqual(self.stored_status(), 'reserved')
+
+    # ---- claims: only a committed claim counts (N04; N03 is covered by the controller's capture test)
+
+    def test_a_lock_that_stops_the_evaluate_claim_leaves_the_plan_untouched(self):
+        """N04: claimed is set after the claim commit; otherwise _fail ends the plan once the reader lets go."""
+        reference = self.use_template()
+        self.hold_a_read(2.4)  # outlasts the 2 s claim wait, ends before _fail's own 2 s wait does
+        with patch.object(qualification, '_run_bounded', side_effect=minute.complete_outcome):
+            code, text = self.run_tool('evaluate', '--reference', reference, '--commit')
+        self.assertEqual(code, 1, text)
+        self.assertEqual(self.stored_status(), 'captured')
+        self.assertIn('沒有被消耗', text)
+
+    # ---- reads that wait (N06, N07, N10): a writer parked at COMMIT makes SQLite refuse new readers
+
+    def test_status_waits_while_a_writer_is_parked_at_commit(self):
+        """N10: overview() waits instead of reporting the registry unreadable."""
+        self.frozen('1m')
+        self.pend_a_writer(0.6)
+        code, text = self.run_tool('status')
+        self.assertEqual(code, 0, text)
+        self.assertNotIn('無法讀取登記庫', text)
+
+    def test_the_capture_load_waits_while_a_writer_is_parked_at_commit(self):
+        """N06: _load's read waits, so the capture is not refused on a transient lock."""
+        reference = self.frozen('1m')
+        self.now = AFTER
+        self.pend_a_writer(0.6)
+        code, text = self.run_tool('capture', '--reference', reference, '--network')
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored_status(), 'captured')
+
+    def test_the_evaluate_dataset_read_after_the_claim_waits(self):
+        """N07: the read that follows the claim must wait; failing it would consume the plan."""
+        reference = self.use_template()
+        with (
+            self.inject_before_next_read_after_a_write(lambda: self.pend_a_writer(0.6)),
+            patch.object(qualification, '_run_bounded', side_effect=minute.complete_outcome),
+        ):
+            code, text = self.run_tool('evaluate', '--reference', reference, '--commit')
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored_status(), 'completed')
+
+    # ---- smaller guards the 57 tests let through (N11, N14, T18)
+
+    def test_the_dry_run_waits_while_a_writer_is_parked_at_commit(self):
+        """N11: window_taken() waits instead of refusing the dry run as 'registry unreadable'."""
+        self.frozen('1m')
+        self.pend_a_writer(0.6)
+        window = ('--first', '2027-07-01', '--last', '2027-12-15')
+        code, text = self.run_tool(*self.freeze_arguments(interval='1d', window=window, holidays=()))
+        self.assertEqual(code, 0, text)
+
+    def test_status_names_both_digests_of_a_stranded_plan(self):
+        """N14: the frozen digest is shown in full 12 characters next to the current one."""
+        self.frozen('1m')
+        frozen, current = protocol.RUNTIME_SOURCE_DIGEST[:12], 'f' * 64
+        with patch.object(protocol, 'RUNTIME_SOURCE_DIGEST', current):
+            text = self.run_tool('status')[1]
+        self.assertIn(frozen, text)
+        self.assertIn(current[:12], text)
+
+    def test_capture_of_a_stranded_plan_says_why_and_keeps_it(self):
+        """T18: the refusal names the old-source cause."""
+        reference = self.frozen('1m')
+        self.now = AFTER
+        with patch.object(protocol, 'RUNTIME_SOURCE_DIGEST', '0' * 64):
+            code, text = self.run_tool('capture', '--reference', reference, '--network')
+        self.assertEqual(code, 1)
+        self.assertIn('舊版程式', text)
+        self.assertEqual(self.stored_status(), 'reserved')
+
+
 if __name__ == '__main__':
     unittest.main()
