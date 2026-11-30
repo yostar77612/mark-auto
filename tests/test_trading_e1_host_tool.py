@@ -4,14 +4,18 @@ Synthetic archives in the real file layout stand in for TAIFEX; nothing touches 
 the owner's real research workspace (an AppPaths root in a temporary directory is always given).
 """
 
-from contextlib import closing, redirect_stderr
-from datetime import timedelta
+from contextlib import closing, contextmanager, redirect_stderr
+from datetime import date, datetime, timedelta, timezone
+import importlib
+import io
 from io import StringIO
 import json
 from pathlib import Path
 import shutil
 import sqlite3
 from tempfile import mkdtemp
+import threading
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -23,12 +27,22 @@ from quantlab.trading.runtime import e1_qualification as qualification
 from quantlab.trading.runtime import e1_source as source
 from quantlab.trading.runtime import e1_store as store
 from tests import test_e1_minute as minute
-from tools import e1_host
+
+
+class _LazyTool:
+    """tools.e1_host pulls in the research workspace stack; keep that out of test discovery, which every CI shard runs."""
+
+    def __getattr__(self, name):
+        return getattr(importlib.import_module('tools.e1_host'), name)
+
+
+e1_host = _LazyTool()
 
 BEFORE, AFTER, CONTRACT, SPEC = minute.BEFORE, minute.AFTER, minute.CONTRACT, minute.SPEC
 HOLIDAYS = ('2027-02-08', '2027-02-09', '2027-02-10')
 RANGE = ('--first', '2027-01-04', '--last', '2027-06-30')
 EXPIRY = '2027-12-15'
+_TEMPLATE = {}
 
 
 def fake_calendar(days):
@@ -95,11 +109,26 @@ class ToolTestCase(unittest.TestCase):
         return qualification.E1QualificationHost(self.bootstrap / 'state-v1', registry_path=self.registry)
 
     def use_template(self):
-        """A frozen plan with every session captured (the capture calls are the slow part)."""
-        reference = self.frozen('1m')
-        for _ in range(20):
-            self.assertEqual(self.capture(reference)[0], 0)
-        return reference
+        """A frozen plan with every session captured. The capture calls are the slow part, so one copy is
+        built per run and restored into the same bootstrap path (the plan embeds its absolute paths)."""
+        if not _TEMPLATE:
+            base = Path(mkdtemp(prefix='markauto-e1-tool-template-'))
+            unittest.addModuleCleanup(shutil.rmtree, base, True)
+            bootstrap = base / 'MarkAuto'
+            (bootstrap / 'state-v1').mkdir(parents=True)
+            own, self.bootstrap, self.now = self.bootstrap, bootstrap, BEFORE
+            reference = self.frozen('1m')
+            for _ in range(20):
+                self.assertEqual(self.capture(reference)[0], 0)
+            with closing(sqlite3.connect(self.registry)) as live, closing(sqlite3.connect(base / 'template.sqlite3')) as stored:
+                live.backup(stored)
+            _TEMPLATE.update(bootstrap=bootstrap, reference=reference, database=base / 'template.sqlite3')
+            self.bootstrap = own
+        self.bootstrap = _TEMPLATE['bootstrap']
+        with closing(sqlite3.connect(_TEMPLATE['database'])) as stored, closing(sqlite3.connect(self.registry)) as live:
+            stored.backup(live)
+        self.now = AFTER
+        return _TEMPLATE['reference']
 
 
 class ConfigAndFreezeTests(ToolTestCase):
@@ -136,7 +165,7 @@ class ConfigAndFreezeTests(ToolTestCase):
     def test_the_same_window_cannot_be_frozen_twice(self):
         self.frozen('1m')
         code, text = self.run_tool(*self.freeze_arguments('--commit', interval='5m'))
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn('重疊', text)
 
     def test_every_refusal_is_explained_before_anything_is_tried(self):
@@ -170,7 +199,7 @@ class ConfigAndFreezeTests(ToolTestCase):
         self.assertIn('到期日缺少或互相矛盾', text)
         # A verified bundled expiry must agree with --expiry as well.
         known = {'expiry_date': '2027-12-15'}
-        with patch.object(e1_host, 'lookup_expiry', return_value=known):
+        with patch('tools.e1_host.lookup_expiry', return_value=known):
             self.config_file = self.write('config-plain.json', canonical_json(demo_config()))
             code, text = self.run_tool(*self.freeze_arguments())
             self.assertEqual(code, 0, text)
@@ -254,7 +283,7 @@ class AuthorityTests(ToolTestCase):
             seen.append(True)
             return e1_host.AppPaths(self.bootstrap)
 
-        with patch.object(e1_host.AppPaths, 'discover', side_effect=discover):
+        with patch('tools.e1_host.AppPaths.discover', side_effect=discover):
             code, text = self.run_tool('status', bootstrap=False)
         self.assertEqual(seen, [True])
         self.assertIn(code, (0, 1))
@@ -299,8 +328,8 @@ class CaptureEvaluateTests(ToolTestCase):
         first = self.days[0]
         for age, expected, absent in (
             (10, '已到期可擷取', '請盡快'),
-            (30, '請盡快執行 capture', '很可能已從期交所頁面消失'),
-            (50, '很可能已從期交所頁面消失', None),
+            (30, '請盡快執行 capture', '可能已從期交所頁面消失'),
+            (50, '可能已從期交所頁面消失', None),
         ):
             with self.subTest(age=age):
                 self.now = self.official_day(first) + timedelta(days=age)
@@ -336,7 +365,7 @@ class CaptureEvaluateTests(ToolTestCase):
             self.assertEqual(self.run_tool('evaluate', '--reference', reference, '--commit')[0], 0)
             code, text = self.run_tool('evaluate', '--reference', reference, '--commit')
         self.assertEqual(code, 1)
-        self.assertIn('已被消耗', text)
+        self.assertIn('不能評估', text)
 
     def test_summary_lists_the_reader_projection_of_completed_plans(self):
         reference = self.use_template()
@@ -358,7 +387,7 @@ class CaptureEvaluateTests(ToolTestCase):
         code, text = self.run_tool('status')
         self.assertIn('已取消', text)
         code, text = self.run_tool(*self.freeze_arguments('--commit'))
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         code, text = self.run_tool('cancel', '--reference', 'f' * 64, '--commit')
         self.assertEqual(code, 1)
 
@@ -389,6 +418,7 @@ class OverviewTests(ToolTestCase):
                 'captured',
                 'pending_dates',
                 'source_current',
+                'frozen_digest',
             },
         )
         code, text = self.run_tool('status')
@@ -419,6 +449,379 @@ class OverviewTests(ToolTestCase):
         self.registry.unlink()
         with self.assertRaises(qualification.DomainError):
             host.overview()
+
+
+def weekdays(first, last):
+    a, b = date.fromisoformat(first), date.fromisoformat(last)
+    return [(a + timedelta(days=n)).isoformat() for n in range((b - a).days + 1) if (a + timedelta(days=n)).weekday() < 5]
+
+
+class ReaderCollisionTests(ToolTestCase):
+    """status is a reader; a capture or an evaluation that commits at the same moment must not lose its plan."""
+
+    def hold_a_read(self, seconds):
+        release, started = threading.Event(), threading.Event()
+
+        def reader():
+            with store.connection(self.registry) as db:
+                db.execute('SELECT reference FROM e1_plans').fetchall()
+                started.set()
+                release.wait(15)
+
+        thread = threading.Thread(target=reader)
+        thread.start()
+        started.wait(10)
+        timer = threading.Timer(seconds, release.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        self.addCleanup(release.set)
+        self.addCleanup(thread.join, 20)
+        return release
+
+    def stored_status(self):
+        with closing(sqlite3.connect(self.registry)) as db:
+            return db.execute('SELECT status FROM e1_plans').fetchone()[0]
+
+    def test_a_short_read_during_the_capture_claim_only_delays_it(self):
+        reference = self.frozen('1m')
+        self.now = AFTER
+        self.hold_a_read(0.4)
+        code, text = self.run_tool('capture', '--reference', reference, '--network')
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored_status(), 'captured')
+
+    def test_a_read_that_outlasts_the_wait_leaves_the_plan_untouched_and_retryable(self):
+        reference = self.frozen('1m')
+        self.now = AFTER
+        self.hold_a_read(4)
+        code, text = self.run_tool('capture', '--reference', reference, '--network')
+        self.assertEqual(code, 1)
+        self.assertEqual(self.stored_status(), 'reserved')
+        self.assertIn('稍後重試', text)
+        time.sleep(2.5)
+        self.assertEqual(self.capture(reference)[0], 0)
+
+    def test_a_lock_that_stops_the_capture_write_hands_the_claim_back(self):
+        reference = self.frozen('1m')
+        self.now = AFTER
+        real = source.minute_rows
+
+        def rows_then_a_reader(plan, have, started):
+            selected = real(plan, have, started)
+            self.hold_a_read(2.4)
+            return selected
+
+        with patch.object(source, 'minute_rows', side_effect=rows_then_a_reader):
+            code, text = self.run_tool('capture', '--reference', reference, '--network')
+        self.assertEqual(code, 1)
+        self.assertEqual(self.stored_status(), 'reserved')
+        with closing(sqlite3.connect(self.registry)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM e1_captures').fetchone()[0], 0)
+
+    def test_a_short_read_during_the_evaluate_claim_only_delays_it(self):
+        reference = self.use_template()
+        self.hold_a_read(0.4)
+        with patch.object(qualification, '_run_bounded', side_effect=minute.complete_outcome):
+            code, text = self.run_tool('evaluate', '--reference', reference, '--commit')
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored_status(), 'completed')
+
+
+class OperatorGuidanceTests(ToolTestCase):
+    def test_evaluate_with_days_missing_is_refused_without_consuming_the_plan(self):
+        reference = self.frozen('1m')
+        self.assertEqual(self.capture(reference)[0], 0)
+        code, text = self.run_tool('evaluate', '--reference', reference, '--commit')
+        self.assertEqual(code, 1)
+        self.assertIn('沒有被消耗', text)
+        self.assertIn(f'還有 {len(self.days) - 8} 天沒有擷取', text)
+        with closing(sqlite3.connect(self.registry)) as db:
+            self.assertEqual(db.execute('SELECT status FROM e1_plans').fetchone()[0], 'captured')
+
+    def test_evaluate_before_the_last_day_is_over_is_refused_without_consuming_the_plan(self):
+        reference = self.use_template()
+        self.now = BEFORE.replace(year=2027, month=6, day=30, hour=4)
+        code, text = self.run_tool('evaluate', '--reference', reference, '--commit')
+        self.assertEqual(code, 1)
+        self.assertIn('還沒過完', text)
+        self.assertNotIn('已被消耗', text)
+        with closing(sqlite3.connect(self.registry)) as db:
+            self.assertEqual(db.execute('SELECT status FROM e1_plans').fetchone()[0], 'captured')
+
+    def test_evaluate_that_fails_after_the_claim_says_the_plan_is_consumed(self):
+        reference = self.use_template()
+        with patch.object(qualification, '_run_bounded', side_effect=RuntimeError('worker died')):
+            code, text = self.run_tool('evaluate', '--reference', reference, '--commit')
+        self.assertEqual(code, 1)
+        self.assertIn('已被消耗', text)
+        self.assertIn('請勿中斷', text)
+
+    def test_evaluate_of_a_stranded_or_unknown_plan_is_refused(self):
+        reference = self.use_template()
+        with patch.object(protocol, 'RUNTIME_SOURCE_DIGEST', '0' * 64):
+            code, text = self.run_tool('evaluate', '--reference', reference, '--commit')
+        self.assertEqual(code, 1)
+        self.assertIn('舊版程式', text)
+        code, text = self.run_tool('evaluate', '--reference', 'f' * 64, '--commit')
+        self.assertEqual(code, 1)
+        self.assertIn('找不到', text)
+
+    def test_cancel_of_a_plan_that_cannot_be_cancelled_changes_nothing_and_says_so(self):
+        reference = self.frozen('1m')
+        for state in ('completed', 'failed', 'committing', 'cancelled'):
+            with closing(sqlite3.connect(self.registry)) as db, db:
+                db.execute('UPDATE e1_plans SET status=?', (state,))
+            code, text = self.run_tool('cancel', '--reference', reference, '--commit')
+            self.assertEqual(code, 1, (state, text))
+            self.assertNotIn('已取消。', text)
+            with closing(sqlite3.connect(self.registry)) as db:
+                self.assertEqual(db.execute('SELECT status FROM e1_plans').fetchone()[0], state)
+
+    def test_a_stranded_plan_can_still_be_cancelled(self):
+        reference = self.frozen('1m')
+        with patch.object(protocol, 'RUNTIME_SOURCE_DIGEST', '0' * 64):
+            self.assertEqual(self.run_tool('cancel', '--reference', reference, '--commit')[0], 0)
+        self.assertIn('已取消', self.run_tool('status')[1])
+
+    def test_a_plan_stuck_in_capturing_can_still_be_cancelled(self):
+        reference = self.frozen('1m')
+        with closing(sqlite3.connect(self.registry)) as db, db:
+            db.execute("UPDATE e1_plans SET status='capturing'")
+        self.assertEqual(self.run_tool('cancel', '--reference', reference, '--commit')[0], 0)
+
+    def test_the_stranded_digests_are_shown_and_a_completed_plan_is_not_silently_hidden(self):
+        reference = self.use_template()
+        with patch.object(qualification, '_run_bounded', side_effect=minute.complete_outcome):
+            self.assertEqual(self.run_tool('evaluate', '--reference', reference, '--commit')[0], 0)
+        self.assertIn('結論 statistical_edge', self.run_tool('summary')[1])
+        new = 'f' * 64
+        with patch.object(protocol, 'RUNTIME_SOURCE_DIGEST', new), patch.object(protocol, 'source_digest', lambda: new):
+            status_text = self.run_tool('status')[1]
+            summary_text = self.run_tool('summary')[1]
+        self.assertIn('完成後程式版本又變了', status_text)
+        self.assertIn('ffffffffffff', status_text)
+        self.assertIn('沒有已完成的正式評估', summary_text)
+        self.assertIn('讀不到結果', summary_text)
+
+    def test_every_line_the_tool_prints_survives_a_cp950_pipe(self):
+        reference = self.frozen('1m')
+        self.now = self.days_after(self.days[0], 30)
+        with closing(sqlite3.connect(self.registry)) as db, db:
+            db.execute('INSERT INTO e1_plans SELECT ?,workspace,plan,?,NULL,NULL,reserved_at FROM e1_plans', ('a' * 64, 'reserved'))
+        for command in (
+            ['status'],
+            ['status', '--reference', reference],
+            ['summary'],
+            ['cancel', '--reference', reference],
+            ['evaluate', '--reference', reference],
+            ['capture', '--reference', reference],
+            ['freeze'],
+            self.freeze_arguments(),
+            ['cancel', '--reference', 'f' * 64, '--commit'],
+        ):
+            out = io.TextIOWrapper(io.BytesIO(), encoding='cp950', errors='strict')
+            try:
+                with redirect_stderr(StringIO()):
+                    e1_host.main(['--bootstrap', str(self.bootstrap), *command], out=out)
+            except SystemExit:
+                pass
+            out.flush()
+        with patch.object(protocol, 'RUNTIME_SOURCE_DIGEST', '0' * 64):
+            out = io.TextIOWrapper(io.BytesIO(), encoding='cp950', errors='strict')
+            e1_host.main(['--bootstrap', str(self.bootstrap), 'status'], out=out)
+            out.flush()
+        out = io.TextIOWrapper(io.BytesIO(), encoding='cp950', errors='strict')
+        e1_host.main(['--bootstrap', str(self.bootstrap), *self.freeze_arguments('--commit')], out=out)
+        out.flush()
+
+    def days_after(self, day, age):
+        year, month, number = (int(part) for part in day.split('-'))
+        return BEFORE.replace(year=year, month=month, day=number, hour=6) + timedelta(days=age)
+
+    def test_the_capture_hint_names_the_weekly_rhythm_and_the_number_of_runs(self):
+        reference = self.frozen('1m')
+        self.now = self.days_after(self.days[20], 3)
+        code, text = self.run_tool('status', '--reference', reference)
+        pending = sum(1 for day in self.days if day < self.now.astimezone(e1_host.TAIPEI).date().isoformat())
+        self.assertIn(f'已到期可擷取 {pending} 天', text)
+        self.assertIn(f'約需執行 capture {-(-pending // 8)} 次', text)
+
+    def test_the_freeze_output_asks_for_a_weekly_capture(self):
+        code, text = self.run_tool(*self.freeze_arguments('--commit'))
+        self.assertEqual(code, 0, text)
+        self.assertIn('至少每週執行一次 capture', text)
+        self.assertNotIn('每隔數週', text)
+
+    def test_the_lost_archive_warning_does_not_push_towards_an_irreversible_cancel(self):
+        reference = self.frozen('1m')
+        self.now = self.days_after(self.days[0], 50)
+        text = self.run_tool('status', '--reference', reference)[1]
+        self.assertIn('先執行 capture 確認', text)
+        self.assertNotIn('請考慮取消', text)
+
+
+class CalendarGuardTests(ToolTestCase):
+    def test_a_weekend_date_in_a_dates_file_is_refused(self):
+        listed = self.write('weekend.txt', '\n'.join(sorted({*self.days, '2027-01-09'})))
+        code, text = self.run_tool(*self.freeze_arguments(window=('--dates-file', listed), holidays=()))
+        self.assertEqual(code, 2, text)
+        self.assertIn('週六或週日', text)
+        self.assertIn('2027-01-09', text)
+        self.assertFalse(self.registry.exists())
+
+    def test_the_preview_lists_the_weekdays_left_out_so_holidays_can_be_checked(self):
+        code, text = self.run_tool(*self.freeze_arguments())
+        self.assertEqual(code, 0, text)
+        self.assertIn('範圍內沒有列入的平日 3 天', text)
+        for holiday in HOLIDAYS:
+            self.assertIn(holiday, text)
+        code, text = self.run_tool(*self.freeze_arguments(holidays=()))
+        self.assertIn('範圍內沒有列入的平日 0 天（視為休市）：無', text)
+
+    def test_a_long_list_of_left_out_weekdays_is_shortened(self):
+        listed = self.write('sparse.txt', '\n'.join(self.days[::3]))
+        code, text = self.run_tool(*self.freeze_arguments(window=('--dates-file', listed), holidays=()))
+        self.assertEqual(code, 2)
+        self.assertIn('交易日只有', text)
+        sparse = e1_host.unlisted_weekdays(self.days[::3])
+        self.assertGreater(len(sparse), 40)
+        self.assertIn('……（共', e1_host._listing(sparse))
+
+    def test_a_dry_run_notices_that_the_window_is_already_taken(self):
+        self.frozen('1m')
+        code, text = self.run_tool(*self.freeze_arguments(interval='5m'))
+        self.assertEqual(code, 2)
+        self.assertIn('重疊', text)
+
+    def test_a_dry_run_on_an_unreadable_registry_says_it_cannot_check(self):
+        self.registry.parent.mkdir(parents=True)
+        self.registry.write_bytes(b'this is not a database')
+        code, text = self.run_tool(*self.freeze_arguments())
+        self.assertEqual(code, 2)
+        self.assertIn('無法讀取既有登記庫', text)
+
+    def test_a_non_utf8_dates_file_is_a_usage_error_not_a_traceback(self):
+        path = self.write('cp950-days.txt', '')
+        (self.files / 'cp950-days.txt').write_bytes('2027-01-04\n日期\n'.encode('cp950'))
+        code, text = self.run_tool(*self.freeze_arguments(window=('--dates-file', path), holidays=()))
+        self.assertEqual(code, 2, text)
+        self.assertIn('UTF-8', text)
+
+    def test_a_malformed_instrument_expiries_is_a_usage_error_not_a_traceback(self):
+        for value in ([], 'x', None, 5, {CONTRACT: ['2027-12-15']}):
+            config = json.loads(canonical_json(demo_config()))
+            config['instrument_expiries'] = value
+            self.config_file = self.write('config-shape.json', json.dumps(config))
+            code, text = self.run_tool(*self.freeze_arguments())
+            self.assertEqual(code, 2, (value, text))
+
+    def test_the_decimal_hint_is_shown_where_a_config_is_refused(self):
+        config = json.loads(canonical_json(demo_config()))
+        config['costs']['tax_rate'] = 0.00002
+        self.config_file = self.write('config-float.json', json.dumps(config))
+        code, text = self.run_tool(*self.freeze_arguments())
+        self.assertEqual(code, 2)
+        self.assertIn('"0.00002"', text)
+        with redirect_stderr(StringIO()) as hint:
+            self.run_tool('config-template')
+        self.assertIn('小數請寫成字串', hint.getvalue())
+
+
+class KillSurvivingMutations(ToolTestCase):
+    def test_status_never_reads_the_capture_payload_column(self):
+        reference = self.frozen('1m')
+        self.capture(reference)
+        reads = []
+        original = store.connection
+
+        @contextmanager
+        def spy(registry, **kw):
+            with original(registry, **kw) as db:
+
+                def authorizer(action, a1, a2, dbname, source):
+                    if action == sqlite3.SQLITE_READ:
+                        reads.append((a1, a2))
+                    return sqlite3.SQLITE_OK
+
+                db.set_authorizer(authorizer)
+                yield db
+
+        with patch.object(store, 'connection', spy):
+            self.assertEqual(self.run_tool('status')[0], 0)
+            self.assertEqual(self.run_tool('summary')[0], 0)
+        self.assertIn(('e1_plans', 'plan'), reads)
+        self.assertNotIn(('e1_captures', 'payload'), reads)
+
+    def test_a_daily_window_may_end_on_the_expiry_day_with_its_early_close(self):
+        listed = self.write('days.txt', '\n'.join(weekdays('2027-06-01', EXPIRY)))
+        code, text = self.run_tool(*self.freeze_arguments(interval='1d', window=('--dates-file', listed), holidays=()))
+        self.assertEqual(code, 0, text)
+
+    def test_overview_lists_only_this_workspaces_plans(self):
+        good = self.frozen('1m')
+        host = self.host()
+        with closing(sqlite3.connect(self.registry)) as db, db:
+            plan = db.execute('SELECT plan FROM e1_plans WHERE reference=?', (good,)).fetchone()[0]
+            db.execute('INSERT INTO e1_plans VALUES (?,?,?,?,?,?,?)', ('b' * 64, 'C:/some/other/workspace', plan, 'reserved', None, None, None))
+        self.assertEqual([row['reference'] for row in host.overview()], [good])
+
+    def test_first_day_equal_to_today_in_taipei_is_explained_and_tomorrow_is_fine(self):
+        self.now = datetime(2027, 1, 3, 16, 30, tzinfo=timezone.utc)
+        code, text = self.run_tool(*self.freeze_arguments())
+        self.assertEqual(code, 2, text)
+        self.assertIn('晚於今天', text)
+        self.now = datetime(2027, 1, 3, 15, 30, tzinfo=timezone.utc)
+        code, text = self.run_tool(*self.freeze_arguments())
+        self.assertEqual(code, 0, text)
+
+    def test_a_daily_window_with_days_after_the_expiry_is_explained(self):
+        listed = self.write('after-expiry.txt', '\n'.join(weekdays('2027-06-01', '2027-12-16')))
+        code, text = self.run_tool(*self.freeze_arguments(interval='1d', window=('--dates-file', listed), holidays=()))
+        self.assertEqual(code, 2, text)
+        self.assertIn('晚於到期日', text)
+
+    def test_the_range_skips_weekends_and_listed_holidays_by_an_independent_count(self):
+        code, text = self.run_tool(*self.freeze_arguments(window=('--first', '2027-01-04', '--last', '2027-01-10'), holidays=('2027-01-06',)))
+        self.assertEqual(code, 2, text)
+        self.assertIn('交易日只有 4 天', text)
+
+    def test_capture_warning_thresholds_have_exact_boundaries(self):
+        reference = self.frozen('1m')
+        for age, soon, lost in ((27, False, False), (28, True, False), (42, True, False), (43, False, True)):
+            with self.subTest(age=age):
+                self.now = self.days_after(self.days[0], age)
+                code, text = self.run_tool('status', '--reference', reference)
+                self.assertEqual(code, 0)
+                self.assertEqual('請盡快執行 capture' in text, soon, text)
+                self.assertEqual('可能已從期交所頁面消失' in text, lost, text)
+
+    def days_after(self, day, age):
+        year, month, number = (int(part) for part in day.split('-'))
+        return BEFORE.replace(year=year, month=month, day=number, hour=6) + timedelta(days=age)
+
+    def test_terminal_plans_never_get_capture_warnings(self):
+        reference = self.frozen('1m')
+        self.now = self.days_after(self.days[0], 50)
+        for state in ('cancelled', 'failed', 'completed'):
+            with closing(sqlite3.connect(self.registry)) as db, db:
+                db.execute('UPDATE e1_plans SET status=?', (state,))
+            code, text = self.run_tool('status', '--reference', reference)
+            self.assertEqual(code, 0)
+            self.assertNotIn('請盡快', text, state)
+            self.assertNotIn('消失', text, state)
+
+    def test_status_reference_selects_only_that_plan(self):
+        good = self.frozen('1m')
+        host = self.host()
+        with closing(sqlite3.connect(self.registry)) as db, db:
+            plan = db.execute('SELECT plan FROM e1_plans WHERE reference=?', (good,)).fetchone()[0]
+            db.execute('INSERT INTO e1_plans VALUES (?,?,?,?,?,?,?)', ('a' * 64, str(host.workspace), plan, 'reserved', None, None, None))
+        text = self.run_tool('status', '--reference', good)[1]
+        self.assertIn(good, text)
+        self.assertNotIn('a' * 64, text)
+        text = self.run_tool('status', '--reference', 'a' * 64)[1]
+        self.assertIn('資料無法驗證', text)
+        self.assertNotIn(good, text)
 
 
 if __name__ == '__main__':

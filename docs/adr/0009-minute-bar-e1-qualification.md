@@ -51,9 +51,9 @@ a plan freezes and reads:
   `unsettled_pnl` with no settlement or roll events (their prices cannot exist before the
   window) and marks every session `include_end` so the closing tick is accepted.
 - `evaluate` claims its single attempt first, rebuilds the dataset with no lock held, then
-  binds it durably before scoring. A 260-session 1m window (78,000 bars) replays in about 7 s and a
-  120-session 1m window (36,000 bars) in about 3 s (a 260-session 5m window, 15,600 bars, about 2.7 s), against a
-  connection's five-second deadline.
+  binds it durably before scoring. Rebuilding the dataset takes about 2 s for a 120-session 1m window (36,000 bars) and 4 to 7 s for a
+  260-session one (78,000 bars), a 260-session 5m window (15,600 bars) about 2 s (measured on two
+  machines, load dependent), against a connection's five-second deadline; scoring is separate.
 
 ## 後果
 
@@ -63,8 +63,8 @@ a plan freezes and reads:
   intraday-flat execution will earn the measured returns.
 - The tick archives cover only the last 30 trading dates. A session not captured in time
   can never be captured and the plan can never complete. It must be cancelled, and because
-  coverage is kept per product and stays consumed, a replacement plan can only start after the
-  cancelled window has ended.
+  coverage is kept per product and stays consumed, a new plan can only freeze on dates after the
+  cancelled window has ended; the cancelled window cannot be frozen again.
 - A genuinely empty minute makes the plan unusable for the same reason. Observed TMF day
   sessions are dense (two real archives, 108k and 135k day-session ticks, covered all 300
   minutes), so this is expected to be rare, and the alternative, fabricating bars, is
@@ -83,7 +83,8 @@ a plan freezes and reads:
   never listed, so the plan cannot complete; the owner supplies the calendar and must cancel and
   re-freeze if that happens.
 - `tools/e1_host.py` lets the owner freeze (dry run unless `--commit`), capture (`--network`), inspect,
-  evaluate and cancel; it still needs an owner who remembers to run it.
+  evaluate and cancel; it still needs an owner who remembers to run it at least weekly, and a source
+  checkout that stays pinned (see the protocol document).
 - Nothing here schedules or operates the protocol. The production catalog is still built
   without a qualification registry, so automatic builds stay unavailable until a trusted
   composition supplies one and the owner runs freeze, capture and evaluate on the host.

@@ -15,7 +15,12 @@ from quantlab.trading.runtime import e1_source as source
 from quantlab.trading.runtime import e1_store as store
 from quantlab.trading.runtime.v1_signal_source import validated_spec
 from quantlab.verdict import LEVELS, half_sample_flags, judge
+import sqlite3
 import time
+
+# A reader (the operator's status) may hold a lock for a few milliseconds at the very moment a
+# claim or write commits. Waiting briefly is what keeps such a collision from ending a plan.
+WAIT = {'busy_ms': 2000, 'commit_busy_ms': 2000}
 
 
 def _evaluate(dataset, spec_json, config):
@@ -73,7 +78,7 @@ class E1QualificationHost:
             raise DomainError('candidate_unavailable') from None
 
     def _load(self, reference, *, statuses):
-        with store.connection(self.registry) as db:
+        with store.connection(self.registry, busy_ms=2000) as db:
             plan, status, binding, receipt = store.load(db, reference, self.workspace)
         if status not in statuses or receipt is not None:
             protocol.refuse()
@@ -118,34 +123,40 @@ class E1QualificationHost:
         prior_status = None
         try:
             plan, _, _, _ = self._load(reference, statuses=('reserved', 'captured'))
-            with store.connection(self.registry, write=True) as db:
+            with store.connection(self.registry, write=True, **WAIT) as db:
                 _, status, _, _ = store.load(db, reference, self.workspace)
                 if status not in ('reserved', 'captured'):
                     protocol.refuse()
-                claimed, prior_status = True, status
+                prior_status = status
                 have = {slot for (slot,) in db.execute('SELECT slot FROM e1_captures WHERE reference=?', (reference,))}
                 db.execute("UPDATE e1_plans SET status='capturing' WHERE reference=?", (reference,))
+            # Only a claim that committed is a claim: a lock that stopped the commit leaves the plan untouched.
+            claimed = True
             request_started_at = protocol.utc_now()
             selected = self._acquire(plan, have, request_started_at)
             captured_at = protocol.utc_now()
             if captured_at < request_started_at:
                 protocol.refuse()
-            with store.connection(self.registry, write=True) as db:
-                _, status, _, _ = store.load(db, reference, self.workspace)
-                if status != 'capturing':
-                    protocol.refuse()
-                for slot, (row, response_digest) in selected.items():
-                    prior = db.execute('SELECT payload FROM e1_captures WHERE reference=? AND slot=?', (reference, slot)).fetchone()
-                    if prior is not None:
-                        if protocol.decode(prior[0])['row'] != row:
-                            protocol.refuse()
-                        continue
-                    payload = {'row': row, 'response_digest': response_digest}
-                    db.execute(
-                        'INSERT INTO e1_captures VALUES (?,?,?,?,?)',
-                        (reference, slot, canonical_json(payload), protocol.text_time(captured_at), content_hash(payload)),
-                    )
-                db.execute("UPDATE e1_plans SET status='captured' WHERE reference=?", (reference,))
+            try:
+                with store.connection(self.registry, write=True, **WAIT) as db:
+                    _, status, _, _ = store.load(db, reference, self.workspace)
+                    if status != 'capturing':
+                        protocol.refuse()
+                    for slot, (row, response_digest) in selected.items():
+                        prior = db.execute('SELECT payload FROM e1_captures WHERE reference=? AND slot=?', (reference, slot)).fetchone()
+                        if prior is not None:
+                            if protocol.decode(prior[0])['row'] != row:
+                                protocol.refuse()
+                            continue
+                        payload = {'row': row, 'response_digest': response_digest}
+                        db.execute(
+                            'INSERT INTO e1_captures VALUES (?,?,?,?,?)',
+                            (reference, slot, canonical_json(payload), protocol.text_time(captured_at), content_hash(payload)),
+                        )
+                    db.execute("UPDATE e1_plans SET status='captured' WHERE reference=?", (reference,))
+            except sqlite3.OperationalError:
+                # The write rolled back as a whole (a lock that outlasted the wait): nothing was kept, so hand the claim back.
+                raise source.SourceUnavailable from None
         except source.SourceUnavailable:
             if claimed and not self._release(reference, prior_status):
                 self._fail(reference)
@@ -163,19 +174,20 @@ class E1QualificationHost:
             plan, calendar, config, _ = self._load(reference, statuses=('reserved', 'captured'))
             if max(row['end'] for row in calendar.sessions) > protocol.utc_now():
                 protocol.refuse()
-            with store.connection(self.registry, write=True) as db:
+            with store.connection(self.registry, write=True, **WAIT) as db:
                 _, status, _, _ = store.load(db, reference, self.workspace)
                 if status not in ('reserved', 'captured'):
                     protocol.refuse()
-                claimed = True
                 db.execute("UPDATE e1_plans SET status='evaluating' WHERE reference=?", (reference,))
+            # Only a claim that committed consumes the plan: a lock that stopped the commit leaves it untouched.
+            claimed = True
             # The single attempt is claimed and durable. Rebuilding the dataset replays every captured
             # bar (seconds for a minute plan), far past a connection's own deadline, so no lock is held.
-            with store.connection(self.registry) as db:
+            with store.connection(self.registry, busy_ms=2000) as db:
                 captures = db.execute('SELECT slot,payload,captured_at,digest FROM e1_captures WHERE reference=? ORDER BY slot', (reference,)).fetchall()
             dataset, dataset_binding = source.captured_dataset(plan, captures)
             dataset_binding['evaluation_started_at'] = protocol.text_time(protocol.utc_now())
-            with store.connection(self.registry, write=True) as db:
+            with store.connection(self.registry, write=True, **WAIT) as db:
                 bound = db.execute(
                     "UPDATE e1_plans SET dataset_binding=? WHERE reference=? AND status='evaluating' AND dataset_binding IS NULL",
                     (canonical_json(dataset_binding), reference),
@@ -210,7 +222,7 @@ class E1QualificationHost:
                 'outcome': outcome,
             }
             receipt['receipt_hash'] = content_hash(receipt)
-            with store.connection(self.registry, write=True) as db:
+            with store.connection(self.registry, write=True, **WAIT) as db:
                 stored, status, binding, previous = store.load(db, reference, self.workspace)
                 if status != 'evaluating' or previous is not None or binding != dataset_binding or stored != plan:
                     protocol.refuse()
@@ -225,6 +237,13 @@ class E1QualificationHost:
         """Plan states and calendar facts for the operator; never prices, bars, verdicts or counts of results."""
         try:
             return store.overview(self.registry, self.workspace)
+        except Exception:
+            raise DomainError('candidate_unavailable') from None
+
+    def window_taken(self, plan):
+        """Read-only: is this plan's date window already consumed by an earlier plan or campaign?"""
+        try:
+            return store.window_taken(self.registry, plan)
         except Exception:
             raise DomainError('candidate_unavailable') from None
 

@@ -19,6 +19,7 @@ The workspace and the irreversible registry are the ones the research app uses (
 control); --bootstrap selects another AppPaths root. The trading calendar is yours to supply:
 nothing is inferred, so check every date against TAIFEX's official calendar before --commit.
 status shows calendar facts and plan states only, never prices, bars or verdicts.
+Do not run status while a capture or an evaluation is running in another window.
 """
 
 import argparse
@@ -46,6 +47,8 @@ MAX_INPUT_BYTES = 256 * 1024
 # The official page lists the last 30 trading dates, about six calendar weeks.
 CAPTURE_SOON_DAYS = 28
 CAPTURE_LOST_DAYS = 42
+SHOWN_DATES = 40
+LIVE_STATES = ('reserved', 'captured', 'capturing', 'evaluating')
 PLACEHOLDER = 'REPLACE'
 CONFIG_TEMPLATE = {
     'initial_cash': PLACEHOLDER,
@@ -75,6 +78,7 @@ STATE_TEXT = {
     'cancelled': '已取消（日期視窗仍被占用）',
     'unreadable': '資料無法驗證',
 }
+WARNING = '[警告]'
 
 
 class Usage(Exception):
@@ -85,7 +89,10 @@ def _read(path):
     path = Path(path)
     if not path.is_file() or path.stat().st_size > MAX_INPUT_BYTES:
         raise Usage(f'找不到檔案或檔案過大：{path}')
-    return path.read_text(encoding='utf-8-sig')
+    try:
+        return path.read_text(encoding='utf-8-sig')
+    except UnicodeDecodeError:
+        raise Usage(f'檔案必須是 UTF-8 文字（PowerShell 5 的 > 會寫成 UTF-16，請改用 Out-File -Encoding utf8）：{path}') from None
 
 
 def _json(path):
@@ -158,13 +165,32 @@ def trading_days(arguments):
         raise Usage('交易日清單裡有無法解析的日期（需 YYYY-MM-DD）。') from None
     if len(days) != len(found):
         raise Usage('交易日清單裡有重複的日期。')
+    weekend = [day for day in days if date.fromisoformat(day).weekday() >= 5]
+    if weekend:
+        raise Usage('清單裡有週六或週日（期貨日盤不開市，多一個不開市的日子會讓計畫永遠無法完成）：' + '、'.join(weekend[:10]))
     return days
+
+
+def unlisted_weekdays(days):
+    """Weekdays between the first and last day that the calendar leaves out: the holidays to double check."""
+    if not days:
+        return []
+    first, last = date.fromisoformat(days[0]), date.fromisoformat(days[-1])
+    listed = set(days)
+    return [
+        (first + timedelta(days=n)).isoformat()
+        for n in range((last - first).days + 1)
+        if (first + timedelta(days=n)).weekday() < 5 and (first + timedelta(days=n)).isoformat() not in listed
+    ]
 
 
 def expiry_for(arguments, config):
     month = arguments.contract.rsplit(':', 1)[-1]
     known = lookup_expiry('TMF', month)
-    chosen = {value for value in (arguments.expiry, config.get('instrument_expiries', {}).get(arguments.contract), known and known['expiry_date']) if value}
+    declared = config.get('instrument_expiries', {})
+    if type(declared) is not dict or any(type(value) is not str for value in declared.values()):
+        raise Usage('設定檔的 instrument_expiries 必須是 {合約: "YYYY-MM-DD"} 物件。')
+    chosen = {value for value in (arguments.expiry, declared.get(arguments.contract), known and known['expiry_date']) if value}
     if len(chosen) != 1:
         raise Usage('到期日缺少或互相矛盾；請用 --expiry 給出期交所公告的最後交易日，並與設定檔、內建已驗證資料一致。')
     expiry = chosen.pop()
@@ -212,6 +238,11 @@ def problems_of(arguments, days, expiry):
     return found
 
 
+def _listing(days):
+    shown = '、'.join(days[:SHOWN_DATES])
+    return shown + (f'……（共 {len(days)} 天）' if len(days) > SHOWN_DATES else '')
+
+
 def freeze(arguments, out):
     host = host_for(arguments)
     try:
@@ -233,8 +264,8 @@ def freeze(arguments, out):
         built = config_from_json(config)
         calendar = calendar_for_days(days, arguments.contract, arguments.interval, expiry)
         spec = _read(arguments.spec)
-        # Validate exactly what a real freeze would, without writing anything.
-        protocol.make_plan(
+        # Validate exactly what a real freeze would, and read (never write) whether its window is taken.
+        plan = protocol.make_plan(
             workspace=host.workspace,
             registry=host.registry,
             campaign_ref=arguments.campaign_ref,
@@ -248,12 +279,23 @@ def freeze(arguments, out):
     except Usage:
         raise
     except Exception:
-        raise Usage('協定拒絕這份計畫（候選規格、設定檔或日曆不合格）。沒有寫入任何東西。') from None
+        raise Usage('協定拒絕這份計畫（候選規格、設定檔或日曆不合格；設定檔裡的小數請寫成字串，例如 "0.00002"）。沒有寫入任何東西。') from None
+    try:
+        taken = host.window_taken(plan)
+    except DomainError:
+        raise Usage('無法讀取既有登記庫，所以無法確認日期視窗是否已被占用；沒有寫入任何東西。') from None
+    if taken:
+        raise Usage('這段日期與既有計畫重疊（同一商品的所有月份共用，取消或失敗的計畫也仍占用）；沒有寫入任何東西。')
+    skipped = unlisted_weekdays(days)
     print('計畫預覽（尚未凍結，沒有寫入任何東西）', file=out)
     print(f'  合約 {arguments.contract}　週期 {arguments.interval}　模式 {"合成驗證（不構成證據）" if arguments.synthetic else "正式"}', file=out)
     print(f'  交易日 {len(days)} 天：{days[0]} ～ {days[-1]}　到期日 {expiry}', file=out)
-    print('  日曆是你提供的；請對照期交所官方行事曆確認每個交易日，缺一天這個計畫就永遠無法完成。', file=out)
-    print('  計畫綁定凍結當下的程式版本：之後任何更新只要動到 E1 相關原始碼，這個計畫就無法再擷取或評估，請在完成前不要更新程式。', file=out)
+    print(f'  範圍內沒有列入的平日 {len(skipped)} 天（視為休市）：{_listing(skipped) if skipped else "無"}', file=out)
+    print('  日曆是你提供的；請對照期交所官方行事曆逐一核對上面的休市日與所有交易日，缺一天、多一天都會讓這個計畫永遠無法完成。', file=out)
+    print(
+        '  計畫綁定凍結當下的程式版本：之後任何更新只要動到 E1 相關原始碼，這個計畫就無法再擷取、評估或讀取結果；請固定在這個版本上操作，直到完成並記下 summary。',
+        file=out,
+    )
     if not arguments.commit:
         print('確認無誤後加上 --commit 才會凍結。凍結後無法修改，這段日期也不能再用於其他計畫。', file=out)
         return 0
@@ -268,10 +310,10 @@ def freeze(arguments, out):
             dataset_interval=arguments.interval,
         )
     except DomainError:
-        print('凍結被拒絕：日期視窗可能與既有計畫重疊（同一商品所有月份共用），或時間已不在第一個交易日之前。', file=out)
+        print('凍結被拒絕：可能是日期視窗剛被占用、時間已不在第一個交易日之前，或登記庫無法使用。沒有凍結任何東西。', file=out)
         return 1
     print(f'已凍結。計畫編號：{reference}', file=out)
-    print("下一步：每隔數週執行 capture（只保留最近 30 個交易日，漏掉就補不回來）。", file=out)
+    print('下一步：至少每週執行一次 capture，直到 status 顯示「已到期可擷取」為 0（期交所只保留最近 30 個交易日，漏掉就補不回來）。', file=out)
     return 0
 
 
@@ -284,18 +326,35 @@ def describe(row, today, out):
         f'  {row["contract_id"]}　週期 {row["interval"]}　{"合成驗證" if row["evidence_mode"] != "production" else "正式"}　{STATE_TEXT.get(row["status"], row["status"])}',
         file=out,
     )
-    if not row['source_current'] and row['status'] in ('reserved', 'captured', 'capturing', 'evaluating'):
-        print('  ⚠ 這個計畫是用舊版程式凍結的：目前安裝的程式無法再擷取或評估它（已存資料仍在，日期視窗仍被占用）。', file=out)
+    if not row['source_current']:
+        if row['status'] in LIVE_STATES:
+            print(
+                f'  {WARNING} 這個計畫是用舊版程式凍結的（凍結 {row["frozen_digest"]}、目前 {protocol.RUNTIME_SOURCE_DIGEST[:12]}）：'
+                '目前安裝的程式無法再擷取或評估它（已存資料仍在，日期視窗仍被占用）。',
+                file=out,
+            )
+        elif row['status'] == 'completed':
+            print(
+                f'  {WARNING} 這個計畫完成後程式版本又變了（凍結 {row["frozen_digest"]}、目前 {protocol.RUNTIME_SOURCE_DIGEST[:12]}）：summary 讀不到它的結果。',
+                file=out,
+            )
     pending = row['pending_dates']
     print(f'  交易日 {row["sessions"]} 天（{row["first_date"]} ～ {row["last_date"]}），已擷取 {row["captured"]} 天，待擷取 {len(pending)} 天', file=out)
     past = [day for day in pending if date.fromisoformat(day) < today]
     if past and row['status'] in ('reserved', 'captured'):
         age = (today - date.fromisoformat(past[0])).days
-        print(f'  最早待擷取：{past[0]}（已過 {age} 天）；已到期可擷取 {len(past)} 天', file=out)
+        runs = -(-len(past) // protocol.POLICY['max_capture_sessions'])
+        print(
+            f'  最早待擷取：{past[0]}（已過 {age} 天）；已到期可擷取 {len(past)} 天，每次最多 {protocol.POLICY["max_capture_sessions"]} 天，約需執行 capture {runs} 次',
+            file=out,
+        )
         if age > CAPTURE_LOST_DAYS:
-            print('  ⚠ 這一天的檔案很可能已從期交所頁面消失，計畫恐怕無法完成；請考慮取消並在之後的日期重新凍結。', file=out)
+            print(
+                f'  {WARNING} 這一天的檔案可能已從期交所頁面消失（遇長假時 30 個交易日會超過 42 天，所以不一定）：先執行 capture 確認；仍取不到才考慮取消。',
+                file=out,
+            )
         elif age >= CAPTURE_SOON_DAYS:
-            print('  ⚠ 請盡快執行 capture：期交所只保留最近 30 個交易日。', file=out)
+            print(f'  {WARNING} 請盡快執行 capture：期交所只保留最近 30 個交易日。', file=out)
 
 
 def status(arguments, out):
@@ -315,6 +374,13 @@ def status(arguments, out):
     return 0
 
 
+def _row(host, reference):
+    try:
+        return next((row for row in host.overview() if row['reference'] == reference), None)
+    except DomainError:
+        return None
+
+
 def capture(arguments, out):
     if not arguments.network:
         raise Usage('擷取會連線到 www.taifex.com.tw 下載官方逐筆檔（每次最多 8 個交易日）；請加上 --network 明確同意。')
@@ -322,7 +388,10 @@ def capture(arguments, out):
     try:
         host.capture(arguments.reference, network_authorized=True)
     except DomainError:
-        print('這次沒有擷取：來源連不上（計畫保持原狀，可稍後重試），或計畫已終止、檔案內容不合格。請執行 status 查看計畫狀態。', file=out)
+        print(
+            '這次沒有擷取。可能原因：來源連不上（計畫保持原狀，可稍後重試）、計畫已終止、計畫是用舊版程式凍結的，或檔案內容不合格。請執行 status 查看計畫狀態。',
+            file=out,
+        )
         return 1
     print('擷取完成。', file=out)
     return status(arguments, out)
@@ -332,19 +401,42 @@ def evaluate(arguments, out):
     if not arguments.commit:
         raise Usage('評估只有一次機會，失敗或中斷後不能重來；確認所有交易日都已擷取、且最後一天已收盤後，加上 --commit。')
     host = host_for(arguments)
+    row = _row(host, arguments.reference)
+    if row is None or row['status'] == 'unreadable':
+        print('找不到這個計畫，或它無法驗證。沒有評估，計畫沒有被消耗。', file=out)
+        return 1
+    reasons = []
+    if row['status'] not in ('reserved', 'captured'):
+        reasons.append(f'計畫狀態是「{STATE_TEXT.get(row["status"], row["status"])}」，不能評估。')
+    elif not row['source_current']:
+        reasons.append('計畫是用舊版程式凍結的，目前的程式無法評估它。')
+    else:
+        if row['pending_dates']:
+            reasons.append(f'還有 {len(row["pending_dates"])} 天沒有擷取（{_listing(row["pending_dates"])}）；現在評估會讓計畫作廢。')
+        today = protocol.utc_now().astimezone(TAIPEI).date()
+        if date.fromisoformat(row['last_date']) >= today:
+            reasons.append(f'最後一個交易日 {row["last_date"]} 還沒過完。')
+    if reasons:
+        print('沒有評估，計畫沒有被消耗：\n' + '\n'.join(reasons), file=out)
+        return 1
+    print('評估進行中，最長約 15 分鐘；請勿中斷，也不要同時執行其他指令（中斷會讓計畫作廢）。', file=out)
     try:
         host.evaluate(arguments.reference)
     except DomainError:
-        print('評估沒有完成，這個計畫已被消耗。請執行 status 查看計畫狀態。', file=out)
+        after = _row(host, arguments.reference)
+        if after is not None and after['status'] in ('failed', 'evaluating'):
+            print('評估沒有完成，這個計畫已被消耗。請執行 status 查看計畫狀態。', file=out)
+        else:
+            print('評估沒有開始，計畫沒有被消耗；請執行 status 查看計畫狀態後再試。', file=out)
         return 1
-    print('評估完成。請執行 summary 查看結果。', file=out)
+    print('評估完成。請執行 summary 查看結果，並立刻記下結論。', file=out)
     return 0
 
 
 def summary(arguments, out):
-    workspace, registry = authority(arguments)
+    host = host_for(arguments)
     try:
-        rows = read_e1_summaries(workspace, registry_path=registry)
+        rows = read_e1_summaries(host.workspace, registry_path=host.registry)
     except DomainError:
         print('無法讀取評估結果（登記庫不可用，或有紀錄無法驗證）。', file=out)
         return 1
@@ -354,6 +446,12 @@ def summary(arguments, out):
         print(
             f'{row.candidate_ref}　週期 {row.dataset_interval}　結論 {row.verdict}　樣本 {row.sample_count} 天　完成於 {row.completed_at.isoformat()}', file=out
         )
+    try:
+        stranded = [r for r in host.overview() if r['status'] == 'completed' and r['evidence_mode'] == 'production' and not r['source_current']]
+    except DomainError:
+        stranded = []
+    if stranded:
+        print(f'{WARNING} 另有 {len(stranded)} 個已完成的正式計畫因程式版本與凍結時不同而讀不到結果（資料仍在登記庫，請用凍結時的版本讀取）。', file=out)
     return 0
 
 
@@ -361,10 +459,17 @@ def cancel(arguments, out):
     if not arguments.commit:
         raise Usage('取消後計畫無法恢復，且日期視窗仍被占用；確定要取消請加上 --commit。')
     host = host_for(arguments)
+    row = _row(host, arguments.reference)
+    if row is None:
+        print('找不到這個計畫。', file=out)
+        return 1
+    if row['status'] not in LIVE_STATES:
+        print(f'計畫狀態是「{STATE_TEXT.get(row["status"], row["status"])}」，不能也不需要取消；沒有改動任何東西。', file=out)
+        return 1
     try:
         host.cancel(arguments.reference)
     except DomainError:
-        print('找不到這個計畫。', file=out)
+        print('取消沒有成功；請執行 status 查看計畫狀態。', file=out)
         return 1
     print('已取消。', file=out)
     return 0
@@ -373,6 +478,7 @@ def cancel(arguments, out):
 def template(arguments, out):
     print(json.dumps(CONFIG_TEMPLATE, indent=2, ensure_ascii=False), file=out)
     print('# 把每個 REPLACE 換成你確認過的數字（手續費、期交稅、保證金等）；範本刻意不能直接使用。', file=sys.stderr)
+    print('# 小數請寫成字串，例如 "tax_rate": "0.00002"（JSON 的小數會被拒絕）；整數可以直接寫。', file=sys.stderr)
     return 0
 
 
