@@ -541,17 +541,6 @@
             "symbol": "MinuteTestCase.setUp"
           },
           "count": 1
-        },
-        {
-          "row": {
-            "file": "tests/test_trading_e1_host_tool.py",
-            "kind": "assignment",
-            "name": "days",
-            "occurrence": 1,
-            "receiver": "self",
-            "symbol": "ToolTestCase.setUp"
-          },
-          "count": 1
         }
       ]
     },
