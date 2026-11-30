@@ -1050,6 +1050,25 @@ class LockWaitTests(ToolTestCase):
         self.assertIn('舊版程式', text)
         self.assertEqual(self.stored_status(), 'reserved')
 
+    def test_a_plan_cancelled_in_another_window_during_its_evaluation_says_the_result_was_discarded(self):
+        """The evaluate refusal when the plan was cancelled while it was being scored: it ran, the result is gone."""
+        reference = self.use_template()
+
+        def scored_then_cancelled_elsewhere(function, args, **kwargs):
+            outcome = minute.complete_outcome(function, args, **kwargs)
+            self.assertEqual(self.run_tool('cancel', '--reference', reference, '--commit')[0], 0)
+            return outcome
+
+        with patch.object(qualification, '_run_bounded', side_effect=scored_then_cancelled_elsewhere):
+            code, text = self.run_tool('evaluate', '--reference', reference, '--commit')
+        self.assertEqual(code, 1, text)
+        self.assertEqual(self.stored_status(), 'cancelled')
+        with closing(sqlite3.connect(self.registry)) as db:
+            self.assertIsNone(db.execute('SELECT receipt FROM e1_plans').fetchone()[0])
+        self.assertIn('評估期間這個計畫被取消了', text)
+        self.assertIn('結果被丟棄', text)
+        self.assertNotIn('沒有被消耗', text)
+
 
 if __name__ == '__main__':
     unittest.main()

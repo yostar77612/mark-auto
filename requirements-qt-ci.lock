@@ -3,8 +3,9 @@
 # repeated Qt calls corrupt mortal singleton refcounts and abort finalization.
 # Verified 6.11.2 compatibility wheels preserve refs and pass unchanged tests.
 # Linux CP312 uses the same 6.11.2 wheels (2026-11-30): with 6.12.0 the Linux 3.12 slices segfaulted at the
-# first MarketTerminalWidget in 15 of 17 runs of a tree that only added test cases, while 6.11.2 on Linux
-# 3.11 and 6.12.0 on Windows never did. Windows CP311/312 retain 6.12.0. No other profile fallback.
+# first MarketTerminalWidget in most runs (about 16 of 20, PR 278 and its experiments) of a tree that only
+# added test cases, and in none of the runs with 6.11.2, nor on Linux 3.11 (6.11.2) or Windows (6.12.0).
+# The cause is statistical, not proven. Windows CP311/312 retain 6.12.0. No other profile fallback.
 # Windows CP313 product/build dependencies remain in requirements-desktop.lock.
 # Always install with --require-hashes --only-binary=:all:.
 
