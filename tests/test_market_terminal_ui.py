@@ -3,7 +3,6 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-import gc
 from pathlib import Path
 import tempfile
 import time
@@ -184,21 +183,10 @@ class TerminalTests(unittest.TestCase):
         self.app.processEvents()
 
     def wait_for(self, predicate):
-        # Cyclic garbage collection that fires while Qt dispatches events can finalise a wrapper of an
-        # earlier test's widget in the middle of a dispatch (the intermittent native crash of the first
-        # pump after earlier Qt tests; it appears or vanishes with unrelated allocation changes). Collect
-        # here, at a safe point, and keep the collector out of the pump.
-        gc.collect()
-        collecting = gc.isenabled()
-        gc.disable()
-        try:
-            deadline = time.monotonic() + 3
-            while not predicate() and time.monotonic() < deadline:
-                self.app.processEvents()
-                QTest.qWait(5)
-        finally:
-            if collecting:
-                gc.enable()
+        deadline = time.monotonic() + 3
+        while not predicate() and time.monotonic() < deadline:
+            self.app.processEvents()
+            QTest.qWait(5)
         self.assertTrue(predicate())
 
     def test_search_keyboard_switches_without_adding_and_five_periods(self):

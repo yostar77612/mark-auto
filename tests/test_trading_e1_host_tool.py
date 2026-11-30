@@ -26,19 +26,29 @@ from quantlab.trading.runtime import e1_protocol as protocol
 from quantlab.trading.runtime import e1_qualification as qualification
 from quantlab.trading.runtime import e1_source as source
 from quantlab.trading.runtime import e1_store as store
-from tests import test_e1_minute as minute
 
 
-class _LazyTool:
-    """tools.e1_host pulls in the research workspace stack; keep that out of test discovery, which every CI shard runs."""
+class _Lazy:
+    """Import a module on first use. Every CI shard imports every test module while it discovers tests, and a
+    second copy of tests.test_e1_minute (about 1,200 lines of cases, imported here as tests.*) was enough to
+    tip the Linux 3.12 paper-remaining slices into an unrelated native Qt crash; tools.e1_host pulls in the
+    research workspace stack. Neither is needed unless these tests actually run."""
 
-    def __getattr__(self, name):
-        return getattr(importlib.import_module('tools.e1_host'), name)
+    def __init__(self, name):
+        self._name = name
+
+    def __getattr__(self, attribute):
+        return getattr(importlib.import_module(self._name), attribute)
 
 
-e1_host = _LazyTool()
+minute = _Lazy('tests.test_e1_minute')
+e1_host = _Lazy('tools.e1_host')
 
-BEFORE, AFTER, CONTRACT, SPEC = minute.BEFORE, minute.AFTER, minute.CONTRACT, minute.SPEC
+UTC = timezone.utc
+BEFORE = datetime(2027, 1, 1, tzinfo=UTC)
+AFTER = BEFORE + timedelta(days=200)
+CONTRACT = 'TAIFEX:TMF:202712'
+SPEC = json.dumps({'strategy_id': 'synthetic_contract_test', 'family': 'trend', 'parameters': {'fast': 2, 'slow': 5}, 'rules': {}})
 HOLIDAYS = ('2027-02-08', '2027-02-09', '2027-02-10')
 RANGE = ('--first', '2027-01-04', '--last', '2027-06-30')
 EXPIRY = '2027-12-15'
@@ -129,6 +139,11 @@ class ToolTestCase(unittest.TestCase):
             stored.backup(live)
         self.now = AFTER
         return _TEMPLATE['reference']
+
+
+class FixtureTests(unittest.TestCase):
+    def test_the_copied_fixture_constants_are_the_minute_tests_own(self):
+        self.assertEqual((BEFORE, AFTER, CONTRACT, SPEC), (minute.BEFORE, minute.AFTER, minute.CONTRACT, minute.SPEC))
 
 
 class ConfigAndFreezeTests(ToolTestCase):
