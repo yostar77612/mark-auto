@@ -58,7 +58,7 @@ The exact observed dataset is frozen durably before the evaluation worker starts
   be retried on another. Campaign holdouts keep their per-contract check; an E1
   window is frozen before its first session, so they cannot inform its receipt.
 - Lock waits are bounded and explicit (`connection(busy_ms=, commit_busy_ms=)`, each
-  0..2000 ms, default 0). Only `reserve()` waits, in two places:
+  0..2000 ms, default 0). `reserve()` waits in two places:
   - Its first transaction waits up to 2 s at COMMIT, never at BEGIN, for a competitor
     that merely probes the lock. A reader that outlasts that wait fails the freeze
     closed: the transaction rolls back, nothing is durable and the window is still free.
@@ -66,8 +66,16 @@ The exact observed dataset is frozen durably before the evaluation worker starts
     writer that will itself refuse. A reader that outlasts that wait also raises, but
     the reservation is already durable: the plan stays `committing`, its coverage is
     consumed and it can never be resumed.
-  Every other E1 store transaction fails fast on a lock. The 2 s is SQLite's nominal
-  busy timeout (a sum of sleeps, not wall-clock time), so a loaded host can wait longer.
+  The operator's own reads can collide with a write (the status command is a reader that holds
+  a lock for a few milliseconds), so everything the host does after a plan exists waits the same
+  2 s (BEGIN and COMMIT): capture's claim and write, evaluate's claim, binding and receipt,
+  `release_capture`, `terminate`, and the reads of `_load`, evaluate's capture read, `overview` and
+  `window_taken`. A plan is only treated as claimed once the claim's commit succeeded, so a lock that
+  stops that commit leaves the plan untouched (the call fails and can be repeated). A lock that stops
+  capture's final write rolls it back as a whole and the claim is handed back; a lock that outlasts
+  the wait on evaluate's later writes consumes the plan like any failure after the claim.
+  The 2 s is SQLite's nominal busy timeout (a sum of sleeps, not wall-clock time), so a loaded host
+  can wait longer.
 - The 120-session minimum is enforced where a plan becomes live (`validate_plan`,
   used by freeze, capture, evaluate and the reader), not in the structural
   `calendar_for`. A plan frozen under an older, shorter minimum therefore stays
@@ -115,7 +123,7 @@ receipt qualifies only that interval (`candidate_intake.QUALIFIED_EXECUTION_INTE
 The initial reservation first enters `committing`. Only a post-commit timestamp
 before the first observation changes it to `reserved`; a crash/late commit cannot
 be retried. Capture exclusively claims `capturing` before the request and moves
-to quiescent `captured` only after a successful append (a minute plan whose source cannot be
+to quiescent `captured` after a successful append, even one that adds no session (a minute plan whose source cannot be
 reached hands the claim back to its previous status instead). Evaluation and another
 capture refuse while a capture is in flight; an interrupted capture is consumed
 and cannot resume. Only sessions closed before request start are admitted.
@@ -131,6 +139,55 @@ Historical terminal rows remain reserved but are not active evidence. Old-source
 receipts are ignored, never upgraded. Hash checks detect inconsistent records;
 they do not authenticate a registry coherently rewritten by an attacker.
 Stored captures and results are never AI conversation/tool/prompt material.
+
+## Operator tool (`tools/e1_host.py`)
+
+The protocol has no UI, IPC operation, AI tool or scheduler; the owner operates it from the host with
+`python -m tools.e1_host` (workspace and registry are the research app's own `AppPaths.state` and
+`research_controls(paths)` authority; `--bootstrap` selects another AppPaths root; no location is
+guessed, and only `freeze --commit` creates anything, the registry file and its directory).
+
+- `config-template` prints a backtest configuration with `REPLACE` placeholders that must be filled
+  with numbers the owner verified; `freeze` refuses a configuration that still contains one.
+- `freeze` is a dry run unless `--commit`: it builds the plan with the protocol's own validation,
+  reads (never writes) whether its window is already taken, prints the summary and writes nothing.
+  The trading calendar is supplied by the owner (`--dates-file`, or `--first/--last` weekdays minus
+  `--holiday` days); a weekend date is refused, and the preview lists every weekday inside the range
+  that the calendar leaves out, so a missed holiday or a wrongly listed day can be checked against
+  the official calendar. Nothing is inferred. The expiry comes from
+  `--expiry`, the configuration or the bundled verified table, and all that are present must agree.
+  Common refusals (fewer than 120 days, more than 260 minute days, first day not after today, minute
+  window reaching the expiry day) are explained in words before the protocol is called.
+- `capture` needs `--network`, takes at most `max_capture_sessions` listed sessions per call and
+  prints calendar facts only. `status` lists plans with state, interval, planned/captured/pending
+  trade dates and warns when a pending date is at least 28 calendar days old (capture soon) or more
+  than 42 (the archive may have left the official page; a long holiday can stretch 30 trading dates
+  past 42 days, so run capture before concluding). Each capture call takes at most 8 sessions, so the
+  rhythm is at least weekly, repeating until the due count in `status` is 0.
+  `evaluate` and `cancel` need `--commit`. Before the single evaluation attempt is claimed the tool
+  checks the plan state, that its source is current, that no planned day is uncaptured and that the
+  last day is over, and says so without consuming the plan; once evaluation starts it must not be
+  interrupted. `cancel` refuses (exit 1, nothing changed) a plan that is already completed, failed,
+  committing or cancelled. `summary` is the reader's own projection of completed production plans
+  and says how many completed plans it cannot read because the source changed.
+- `E1QualificationHost.overview()` backs `status`: calendar dates and plan state only, never prices,
+  bars, verdicts or results; a plan that fails verification is listed as `unreadable`. It also says
+  whether the plan's source digest still equals the running code (`source_current`) and the first
+  12 characters of the digest it was frozen under.
+- A plan is bound to the digest of the exact E1 source files (`SOURCE_FILES`) it was frozen under.
+  Any later change to those files, even a comment, makes the running code refuse to capture, evaluate
+  or read it, and the six-month window stays consumed. The tool runs from a source checkout, so a
+  `git pull` or a branch switch there is enough: run it from a dedicated worktree pinned at the
+  commit the plan was frozen on, and keep it there until the plan has completed and `summary` has
+  been written down. A completed plan is stranded the same way: after an update `summary` no longer
+  lists it. `status` shows the frozen and the current digest and warns for live and completed plans.
+- A planned day that turns out not to trade (a typhoon closure, a missed holiday) is never listed on
+  the official page, so the plan can never capture it and can never complete. The protocol has no
+  closed-session amendment; cancel the plan and freeze a new one after the cancelled window.
+- Production wiring is not done: the automatic-strategy catalog is still built without this
+  registry (`quantlab/trading/runtime/auto_strategy.py`), and a build also needs training-input
+  preparation that is not composed. Wiring needs the research workspace and registry to reach the
+  engine host processes (`RuntimeLaunch` crosses process boundaries), which is a separate change.
 
 ## Files and verification scope
 

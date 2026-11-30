@@ -1030,6 +1030,7 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `quantlab/trading/runtime/market_daily.py` | 99 | composition | `quantlab/trading/runtime/market_daily.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 | `desktop_app/features/trading/series_reader.py` | 57 | presentation | `desktop_app/features/trading/series_reader.py` | series_reader: tail-first chart series reads shared by the sector board, market terminal and legacy watch (OPT-1 P8, P11) |
 | `desktop_app/strings/backtest_review.py` | 6 | shared | `desktop_app/strings/backtest_review.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `tools/e1_host.py` | 431 | tooling | `tools/e1_host.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 
