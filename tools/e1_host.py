@@ -426,6 +426,8 @@ def evaluate(arguments, out):
         after = _row(host, arguments.reference)
         if after is not None and after['status'] in ('failed', 'evaluating'):
             print('評估沒有完成，這個計畫已被消耗。請執行 status 查看計畫狀態。', file=out)
+        elif after is not None and after['status'] == 'cancelled':
+            print('評估期間這個計畫被取消了：評估已經跑過，但結果被丟棄，計畫已被消耗。', file=out)
         else:
             print('評估沒有開始，計畫沒有被消耗；請執行 status 查看計畫狀態後再試。', file=out)
         return 1

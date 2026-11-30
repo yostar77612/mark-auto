@@ -29,10 +29,9 @@ from quantlab.trading.runtime import e1_store as store
 
 
 class _Lazy:
-    """Import a module on first use. Every CI shard imports every test module while it discovers tests, and a
-    second copy of tests.test_e1_minute (about 1,200 lines of cases, imported here as tests.*) was enough to
-    tip the Linux 3.12 paper-remaining slices into an unrelated native Qt crash; tools.e1_host pulls in the
-    research workspace stack. Neither is needed unless these tests actually run."""
+    """Import a module on first use, so that test discovery (which every CI shard performs for every test
+    module) does not load tests.test_e1_minute a second time or the research workspace stack behind
+    tools.e1_host unless these tests actually run."""
 
     def __init__(self, name):
         self._name = name
