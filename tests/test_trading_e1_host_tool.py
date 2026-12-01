@@ -1122,20 +1122,20 @@ class LocalArchiveTests(ToolTestCase):
 
     def test_a_folder_of_official_files_is_captured_without_any_request(self):
         reference = self.frozen('1m')
-        folder = self.flat_folder()
+        folder = self.flat_folder(only=self.days[:20])  # three calls of eight; the whole window is the counting test below
         code, text = self.capture_local(reference, '--from-dir', str(folder))
         self.assertEqual(code, 0, text)
         self.assertIn('沒有連線', text)
-        self.assertIn(f'已擷取 {len(self.days)} 天', text)
+        self.assertIn('已擷取 20 天', text)
         self.assertEqual(self.official.requests, [])
         self.assertEqual({row['origin'] for row in (item['row'] for item in self.stored(reference).values())}, {'local_file'})
 
     def test_the_apps_download_cache_is_read_in_its_own_layout(self):
         reference = self.frozen('1m')
-        self.app_cache()
+        self.app_cache(only=self.days[:10])
         code, text = self.capture_local(reference, '--from-app-cache')
         self.assertEqual(code, 0, text)
-        self.assertIn(f'已擷取 {len(self.days)} 天', text)
+        self.assertIn('已擷取 10 天', text)
         self.assertEqual(self.official.requests, [])
 
     def test_the_two_sources_store_the_same_bars_and_differ_only_in_origin(self):
@@ -1145,7 +1145,7 @@ class LocalArchiveTests(ToolTestCase):
         with closing(sqlite3.connect(self.registry)) as db, db:
             db.execute('DELETE FROM e1_captures')
             db.execute("UPDATE e1_plans SET status='reserved'")
-        self.capture_local(reference, '--from-dir', str(self.flat_folder()))
+        self.capture_local(reference, '--from-dir', str(self.flat_folder(only=self.days[:16])))
         by_file = self.stored(reference)
         # one request-driven call takes eight days, a local run keeps going while it adds days
         self.assertEqual(sorted(by_site), list(range(8)))
