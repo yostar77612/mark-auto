@@ -89,7 +89,7 @@ def projected_rows(raw, plan, request_started_at):
 
 
 ORIGINS = ('official_site', 'local_file')
-ARCHIVE_NAME = re.compile(r'Daily_(\d{4})_(\d{2})_(\d{2})\.zip')
+ARCHIVE_NAME = r'Daily_(\d{4})_(\d{2})_(\d{2})\.zip'
 MAX_LOCAL_FILES = 5000
 MAX_LOCAL_DEPTH = 4
 _REPARSE_POINT = 0x400
@@ -126,7 +126,7 @@ def _local_candidate(root, current, name):
     Accepted: a flat official name (Daily_YYYY_MM_DD.zip, as downloaded from the official page), or the
     app's own download cache entry <date>/csv/<sha256>/archive.zip, whose directory names the archive's digest.
     """
-    match = ARCHIVE_NAME.fullmatch(name)
+    match = re.fullmatch(ARCHIVE_NAME, name)
     if match is not None:
         return '-'.join(match.groups()), os.path.join(current, name)
     relative = Path(current).relative_to(root).parts
