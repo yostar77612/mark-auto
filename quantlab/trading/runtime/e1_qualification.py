@@ -1,7 +1,7 @@
 """Trusted host orchestration for prospective single-candidate E1 evaluation.
 
 No method is an AI tool or IPC handler. Capture requires a separate explicit host
-network action. Public operations return only a reference or no value, never OOS
+acquisition: a network action, or (minute plans) official archives already saved on this computer. Public operations return only a reference or no value, never OOS
 results. Real data is used only when the owner later operates this host workflow.
 """
 
@@ -106,8 +106,6 @@ class E1QualificationHost:
         """slot -> (row, archive digest) for every session the chosen source can show now."""
         if plan['dataset_interval'] != '1d':
             return source.minute_rows(plan, have, request_started_at, directory=directory)
-        if directory is not None:
-            protocol.refuse()
         selected, response_digest = source.projected_rows(source.fetch_daily(), plan, request_started_at)
         return {slot: (row, response_digest) for slot, row in selected.items()}
 
@@ -129,6 +127,8 @@ class E1QualificationHost:
         prior_status = None
         try:
             plan, _, _, _ = self._load(reference, statuses=('reserved', 'captured'))
+            if archive_directory is not None and plan['dataset_interval'] == '1d':
+                protocol.refuse()  # before the claim: a refusal after it would end the plan
             with store.connection(self.registry, write=True, **WAIT) as db:
                 _, status, _, _ = store.load(db, reference, self.workspace)
                 if status not in ('reserved', 'captured'):

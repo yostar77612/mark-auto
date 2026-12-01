@@ -8019,7 +8019,7 @@ session (digests, never ticks); a minute without a trade is never filled and lea
 session uncaptured. At most eight listed sessions are captured per call, only from an
 earlier Taipei calendar day. An unreachable source (transport, HTTP-protocol or listing
 failure) hands the capture claim back (`store.release_capture`) without writing; sessions the
-page does not list yet stay pending; a present but wrong file fails the plan.
+page does not list yet stay pending; a present but wrong file from the site fails the plan, while a damaged local file only leaves its day pending.
 Minute windows hold at most 260 sessions, exclude the expiry day, require `include_end`
 sessions and `unsettled_pnl` without settlement or roll events. `evaluate` claims its single
 attempt, replays the dataset with no connection open, then binds it durably before scoring.
@@ -8032,7 +8032,7 @@ operation, AI tool, scheduler, order path or LIVE permission is added.
 `cancel`) operates the prospective E1 protocol from the host against the research app's own
 `AppPaths.state` workspace and `research_controls(paths)` registry (`--bootstrap` selects another
 root; nothing is created or guessed). Freeze is a dry run unless `--commit`; evaluate and cancel need
-`--commit`; capture needs `--network`. The owner supplies the trading calendar and the expiry; the
+`--commit`; capture needs exactly one source (below). The owner supplies the trading calendar and the expiry; the
 tool captures from `--network`, `--from-dir FOLDER` or `--from-app-cache` (exactly one; the last two read official archives already
 saved on the computer, `E1QualificationHost.capture(archive_directory=...)`, minute plans only, no request, rows record `origin`)
 and explains refusals before calling the protocol (including an already taken window, read-only) and prints calendar

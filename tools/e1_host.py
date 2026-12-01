@@ -352,12 +352,12 @@ def describe(row, today, out):
         age = (today - date.fromisoformat(past[0])).days
         runs = -(-len(past) // protocol.POLICY['max_capture_sessions'])
         print(
-            f'  最早待擷取：{past[0]}（已過 {age} 天）；已到期可擷取 {len(past)} 天，每次最多 {protocol.POLICY["max_capture_sessions"]} 天，約需執行 capture {runs} 次',
+            f'  最早待擷取：{past[0]}（已過 {age} 天）；已到期可擷取 {len(past)} 天，每次最多 {protocol.POLICY["max_capture_sessions"]} 天，約需執行 capture {runs} 次（檔案已存在本機時，--from-dir 或 --from-app-cache 一次讀完）',
             file=out,
         )
         if age > CAPTURE_LOST_DAYS:
             print(
-                f'  {WARNING} 這一天的檔案可能已從期交所頁面消失（遇長假時 30 個交易日會超過 42 天，所以不一定）：先執行 capture 確認；仍取不到才考慮取消。',
+                f'  {WARNING} 這一天的檔案可能已從期交所頁面消失（遇長假時 30 個交易日會超過 42 天，所以不一定）：先執行 capture 確認（本機已存的檔案可用 --from-dir 或 --from-app-cache 補上）；仍取不到才考慮取消。',
                 file=out,
             )
         elif age >= CAPTURE_SOON_DAYS:
@@ -412,8 +412,13 @@ def capture(arguments, out):
             host.capture(arguments.reference, network_authorized=directory is None, archive_directory=directory)
         except DomainError:
             print(
-                '這次沒有擷取。可能原因：來源連不上或資料夾無法讀取（計畫保持原狀，可稍後重試）、計畫已終止、計畫是用舊版程式凍結的，或檔案內容不合格。'
-                '請執行 status 查看計畫狀態。',
+                (
+                    '這次沒有擷取。可能原因：來源連不上（計畫保持原狀，可稍後重試）、計畫已終止、計畫是用舊版程式凍結的，或檔案內容不合格。'
+                    if directory is None
+                    else '這次沒有擷取。可能原因：資料夾無法讀取、資料夾太大（最多讀 5000 個檔案與 5000 個資料夾；計畫保持原狀，整理後可重試）、'
+                    '計畫已終止、計畫是用舊版程式凍結的，或這是日 K 計畫（讀取本機檔案只支援分 K 計畫）。'
+                )
+                + '請執行 status 查看計畫狀態。',
                 file=out,
             )
             return 1
@@ -423,7 +428,10 @@ def capture(arguments, out):
             break
         before = count
     print(
-        '擷取完成。' if directory is None else f'擷取完成（讀取資料夾 {directory}，沒有連線）。資料夾裡沒有、或同一天有多個不同檔案的日期會維持待擷取。',
+        '擷取完成。'
+        if directory is None
+        else f'擷取完成（讀取資料夾 {directory}，沒有連線）。資料夾裡沒有、檔案損壞或不是該日的完整日盤、'
+        '或同一天有多個不同檔案（例如 App 下載存檔同一天留有兩個版本，請只留一份）的日期會維持待擷取；整理後再執行一次即可。',
         file=out,
     )
     return status(arguments, out)

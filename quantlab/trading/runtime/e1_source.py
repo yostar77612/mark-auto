@@ -30,6 +30,7 @@ from quantlab.core import Bar, ValidationError, canonical_json, content_hash
 # dataset must be built by exactly the code that builds every other official dataset.
 from quantlab.data import OFFICIAL_TICK_COLUMNS, SessionCalendar, _dataset, _quality, import_taifex, validate_dataset
 from quantlab.strict_json import loads
+from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime.e1_protocol import (
     INTERVAL_MINUTES,
     POLICY,
@@ -91,6 +92,7 @@ def projected_rows(raw, plan, request_started_at):
 ORIGINS = ('official_site', 'local_file')
 ARCHIVE_NAME = r'Daily_(\d{4})_(\d{2})_(\d{2})\.zip'
 MAX_LOCAL_FILES = 5000
+MAX_LOCAL_FOLDERS = 5000
 MAX_LOCAL_DEPTH = 4
 _REPARSE_POINT = 0x400
 
@@ -141,10 +143,11 @@ def _local_candidate(root, current, name):
 def local_archives(directory, dates):
     """trade date -> the bytes of the one official archive for that date found under ``directory``.
 
-    Only regular files in the two accepted layouts, never through a link, at most MAX_LOCAL_FILES entries
-    and MAX_LOCAL_DEPTH levels. A date with several different files (the app keeps a copy per content hash)
-    is ambiguous and left out, so it stays pending until the folder holds exactly one. An app cache entry
-    whose bytes do not match the digest in its folder name is ignored.
+    Only regular files in the two accepted layouts, never through a link, at most MAX_LOCAL_FILES files,
+    MAX_LOCAL_FOLDERS folders (the root included) and MAX_LOCAL_DEPTH levels; more raises SourceUnavailable.
+    A sub-folder the operating system will not list is skipped. A date with several different files (the app
+    keeps a copy per content hash) is ambiguous and left out, so it stays pending until the folder holds exactly
+    one. An app cache entry whose bytes do not match the digest in its folder name is ignored.
     """
     root = Path(directory)
     try:
@@ -153,9 +156,12 @@ def local_archives(directory, dates):
         raise SourceUnavailable from None
     if not root.is_absolute() or _linked(info) or not stat.S_ISDIR(info.st_mode):
         raise SourceUnavailable
-    candidates, scanned = {}, 0
+    candidates, scanned, visited = {}, 0, 0
     try:
         for current, folders, names in os.walk(root, followlinks=False):
+            visited += 1
+            if visited > MAX_LOCAL_FOLDERS:
+                raise SourceUnavailable
             depth = len(Path(current).relative_to(root).parts)
             folders[:] = [] if depth >= MAX_LOCAL_DEPTH else [name for name in folders if not _linked(os.lstat(os.path.join(current, name)))]
             for name in names:
@@ -183,6 +189,8 @@ def local_archives(directory, dates):
             if os.path.basename(path) == 'archive.zip' and Path(path).parent.name != digest:
                 continue
             blobs[digest] = raw
+            if len(blobs) > 1:
+                break  # ambiguous: no need to hold any more bytes
         if len(blobs) == 1:
             archives[day] = next(iter(blobs.values()))
     return archives
@@ -288,8 +296,10 @@ def minute_rows(plan, have, request_started_at, *, directory=None):
     """slot -> (row, archive digest) for sessions whose official archive is complete.
 
     The archives come from the official page, or, with ``directory``, from files already on this computer
-    (no request is made). A transport or listing problem raises SourceUnavailable; a file that is present
-    but wrong (bad archive, unexpected schema, malformed ticks) refuses and ends the plan.
+    (no request is made). A transport or listing problem raises SourceUnavailable. From the official page a file
+    that is present but wrong (bad archive, unexpected schema, malformed ticks) refuses and ends the plan; a
+    damaged or mis-saved file of the owner's is only an unusable day, which stays pending, so a download that
+    stopped half way can be replaced without losing a window that took months to observe.
     """
     calendar = calendar_for(plan)
     pending = pending_slots(calendar, have, request_started_at)
@@ -315,7 +325,12 @@ def minute_rows(plan, have, request_started_at, *, directory=None):
     for slot in wanted:
         session = calendar.sessions[slot]
         raw = fetch(session)
-        row = _archive_row(plan, session, raw, origin)
+        try:
+            row = _archive_row(plan, session, raw, origin)
+        except DomainError:
+            if origin == 'official_site':
+                raise
+            continue
         if row is not None:
             selected[slot] = (row, hashlib.sha256(raw).hexdigest())
     return selected

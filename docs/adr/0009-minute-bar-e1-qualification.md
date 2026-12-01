@@ -37,9 +37,12 @@ a plan freezes and reads:
   deadline for every day that was saved. Nothing else changes: the session must still yield its complete
   real day of ticks, a file that does not hold the day it is named for is just an incomplete day, a date
   with several different files is left pending, and each stored session records whether it came from
-  the official site or a local file. This trusts a local file as far as the host is already trusted
-  (ADR 0008 states that a coherent rewrite by the same user is not detected); it does not let evidence
-  predate the plan, because the plan is frozen before the days it names and the files are checked for those days.
+  the official site or a local file. A local file is weaker than the site path: the site is reached over
+  TLS, while a local file is only as good as whoever can write that folder (ADR 0008 states that a coherent
+  rewrite by the same user is not detected, and `origin` is the way to tell the two apart afterwards). It does
+  not let evidence predate the plan, because the plan is frozen before the days it names and the files are
+  checked for those days. A damaged or mis-saved local file is only an unusable day (it stays pending), not
+  the end of the plan, because the owner can simply replace it.
 - Every minute of the declared session must hold at least one trade. A minute nobody traded
   in is never filled in; the session is then simply not captured yet, because the archive
   of a trading date can be published late. The closing tick at 13:45:00 joins the last bar.
@@ -50,7 +53,7 @@ a plan freezes and reads:
   back and writes nothing, so a flaky connection cannot end a window that took months to
   observe. A session the page does not list, or whose archive is not complete yet, just stays
   pending: that call still writes the sessions that are ready and leaves the plan `captured`.
-  A file that is present but wrong (bad archive, changed schema, malformed ticks) ends the plan.
+  A file from the site that is present but wrong (bad archive, changed schema, malformed ticks) ends the plan.
 - Evaluation is the unchanged engine and the unchanged statistics on one continuous series;
   the observations are the daily returns (last equity per trade date), so the 120-session,
   30-closed-trade and half-sample rules mean exactly what they meant for daily plans.
@@ -90,7 +93,7 @@ a plan freezes and reads:
   rests on two near-month trading days. A planned day that never trades (a typhoon closure) is
   never listed, so the plan cannot complete; the owner supplies the calendar and must cancel the plan
   and freeze a new one on the dates after the cancelled window if that happens.
-- `tools/e1_host.py` lets the owner freeze (dry run unless `--commit`), capture (`--network`), inspect,
+- `tools/e1_host.py` lets the owner freeze (dry run unless `--commit`), capture (`--network`, `--from-dir` or `--from-app-cache`), inspect,
   evaluate and cancel; it still needs an owner who remembers to run it at least weekly, and a source
   checkout that stays pinned (see the protocol document).
 - Nothing here schedules or operates the protocol. The production catalog is still built
