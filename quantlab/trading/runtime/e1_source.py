@@ -285,7 +285,7 @@ def _session_row(plan, session, content, member_sha256, origin):
 def _archive_row(plan, session, raw, origin):
     try:
         members = downloads.inspect_archive(raw, 'csv')
-    except ValidationError:
+    except Exception:  # untrusted bytes: zipfile raises more than BadZipFile (a bad directory offset is a ValueError)
         refuse()
     if len(members) != 1:
         refuse()

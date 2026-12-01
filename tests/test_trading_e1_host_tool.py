@@ -17,6 +17,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import stat
+import struct
 from tempfile import mkdtemp
 import threading
 import time
@@ -1506,6 +1507,55 @@ class LocalArchiveTests(ToolTestCase):
 
         with patch.object(source.os, 'lstat', side_effect=pretend_directory):
             self.assertEqual(sorted(source.local_archives(folder, set(self.days))), [self.days[1]])
+
+    def test_a_cache_entry_holding_a_complete_archive_under_the_wrong_digest_is_ignored(self):
+        # Since a damaged file is only an unusable day, a bad cache entry must be a *complete* archive to prove the digest check.
+        reference = self.frozen('1m')
+        files = self.archive_files()
+        first, second = self.days[:2]
+        cache = self.root / 'wrongdigest'
+        for day, digest in ((first, hashlib.sha256(files[second]).hexdigest()), (second, hashlib.sha256(files[second]).hexdigest())):
+            entry = cache / day / 'csv' / digest
+            entry.mkdir(parents=True)
+            (entry / 'archive.zip').write_bytes(files[day])
+        self.capture_local(reference, '--from-dir', str(cache))
+        self.assertEqual(self.stored(reference).keys(), {1})
+
+    def test_a_local_archive_with_a_corrupt_directory_offset_is_an_unusable_day(self):
+        # zipfile raises ValueError (not BadZipFile) when the end-of-directory record points to a negative position.
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[:2])
+        path = folder / self.archive_name(self.days[0])
+        data = bytearray(path.read_bytes())
+        struct.pack_into('<I', data, data.rfind(b'PK\x05\x06') + 16, 0xFFFFFFFF)
+        path.write_bytes(bytes(data))
+        code, text = self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored_status(reference), 'captured')
+        self.assertEqual(self.stored(reference).keys(), {1})
+
+    def test_a_local_archive_with_two_members_is_an_unusable_day(self):
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[:2])
+        day = self.days[0]
+        (folder / self.archive_name(day)).write_bytes(minute.zip_bytes(minute.csv_bytes(minute.day_ticks(day, base_price=1)), names=('a.csv', 'b.csv')))
+        code, text = self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored(reference).keys(), {1})
+
+    def test_the_local_failure_message_names_the_local_causes(self):
+        reference = self.frozen('1d')
+        code, text = self.capture_local(reference, '--from-dir', str(self.flat_folder(only=self.days[:1])))
+        self.assertEqual(code, 1, text)
+        self.assertIn('資料夾太大', text)
+        self.assertNotIn('來源連不上', text)
+
+    def test_the_site_failure_message_names_the_site_causes(self):
+        self.official.zips[next(iter(self.official.zips))] = b'PK-not-really'
+        code, text = self.capture(self.frozen('1m'))
+        self.assertEqual(code, 1, text)
+        self.assertIn('來源連不上', text)
+        self.assertNotIn('資料夾太大', text)
 
 
 if __name__ == '__main__':
