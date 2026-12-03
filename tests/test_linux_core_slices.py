@@ -15,7 +15,65 @@ from tests import test_core_shards as core_fixture
 from tools import run_test_group as group
 
 
+OVERFLOW_FIXTURE = 'test_e1_minute'
+
+
+class LinuxOverflowSliceTests(unittest.TestCase):
+    """The third Linux slice is an explicit list of whole modules; every other module keeps the side it had."""
+
+    EXPECTED = frozenset(
+        {
+            'test_analysis_recovery_ui',
+            'test_desktop_market_smoke',
+            'test_desktop_smoke_terminal',
+            'test_desktop_unified_research',
+            'test_e1_minute',
+            'test_import_graph',
+            'test_live_market_service',
+            'test_m2_daily_retention',
+            'test_m2_daily_runtime',
+            'test_m2_manual_daily_baseline',
+            'test_observer_symbol_pins',
+            'test_official_daily_large_pump',
+            'test_smoke_timeout_diagnostics',
+            'test_trading_application',
+            'test_trading_e1_host_tool',
+            'test_ui_snapshot',
+        }
+    )
+
+    def test_the_overflow_modules_are_pinned_and_real(self):
+        self.assertEqual(group.LINUX_CORE_SLICES, ('desktop-trading', 'paper-remaining', 'overflow'))
+        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v2')
+        self.assertEqual(group.LINUX_OVERFLOW_MODULES, self.EXPECTED)
+        tests = Path(__file__).resolve().parent
+        for module in self.EXPECTED:
+            self.assertTrue((tests / (module + '.py')).is_file(), module)
+            self.assertEqual(group.linux_core_slice_for_module(module), 'overflow', module)
+            self.assertNotIn(module, group.RESEARCH_MODULES)
+
+    def test_every_other_module_keeps_its_two_slice_side_and_windows_shards_are_unchanged(self):
+        tests = Path(__file__).resolve().parent
+        for path in sorted(tests.glob('test_*.py')):
+            module = path.stem
+            if module in group.RESEARCH_MODULES or module in self.EXPECTED:
+                continue
+            shard = group.core_shard_for_module(module)
+            self.assertEqual(group.linux_core_slice_for_module(module), 'desktop-trading' if shard in ('desktop', 'trading') else 'paper-remaining', module)
+        # the Windows side of a moved module is whatever it always was
+        self.assertEqual(group.core_shard_for_module('test_e1_minute'), 'remaining')
+        self.assertEqual(group.core_shard_for_module('test_trading_e1_host_tool'), 'trading')
+        self.assertEqual(group.core_shard_for_module('test_desktop_smoke_terminal'), 'desktop')
+        self.assertEqual(group.core_shard_for_module('test_import_graph'), 'paper')
+
+
 class LinuxCoreSliceTests(unittest.TestCase):
+    @staticmethod
+    def write_suite(root, **keywords):
+        core_fixture.CoreShardRunnerTests().write_suite(root, **keywords)
+        # one synthetic module on the overflow list, with the same fixture body as the others
+        (root / (OVERFLOW_FIXTURE + '.py')).write_text((root / 'test_paper.py').read_text(encoding='utf-8'), encoding='utf-8')
+
     def run_slice(self, root, name, drift=None):
         code = "import sys\nfrom tools import run_test_group as g\ng.sys.platform='linux'\n"
         if drift is not None:
@@ -39,23 +97,24 @@ class LinuxCoreSliceTests(unittest.TestCase):
         )
         return result, json.loads(output.read_text(encoding='utf-8'))
 
-    def test_actual_two_job_union_preserves_modules_order_fixtures_and_native_results(self):
+    def test_actual_three_job_union_preserves_modules_order_fixtures_and_native_results(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            core_fixture.CoreShardRunnerTests().write_suite(root)
+            self.write_suite(root)
             reports = []
             for name, modules in (
                 ('desktop-trading', ('test_desktop_synthetic', 'test_trading_synthetic')),
                 ('paper-remaining', ('test_future_synthetic', 'test_paper')),
+                ('overflow', (OVERFLOW_FIXTURE,)),
             ):
                 result, report = self.run_slice(root, name)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 expected = [module + '.Fixture.' + method for module in modules for method in ('test_a', 'test_b')]
                 for key in ('selected_ids', 'started_ids', 'stopped_ids'):
                     self.assertEqual(report[key], expected)
-                self.assertEqual(report['tests_run'], 4)
+                self.assertEqual(report['tests_run'], len(expected))
                 self.assertTrue(report['run_completed'])
-                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v1')
+                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v2')
                 self.assertEqual(report['local_identity_before'], report['local_identity_after'])
                 self.assertEqual(report['source_sha256_after'], report['core_slice_context']['source_sha256'])
                 self.assertEqual(report['core_slice_context']['run_attempt'], '2')
@@ -64,17 +123,18 @@ class LinuxCoreSliceTests(unittest.TestCase):
                         self.assertEqual(result.stdout.count(marker + module), 1)
                 self.assertNotIn('test_research', result.stdout)
                 reports.append(report)
-            selected = reports[0]['started_ids'] + reports[1]['started_ids']
+            selected = sum((report['started_ids'] for report in reports), [])
             self.assertEqual(len(selected), len(set(selected)))
             self.assertEqual(set(selected), set(reports[0]['partitions']['core']))
-            self.assertEqual(reports[0]['core_slice_assignments'], reports[1]['core_slice_assignments'])
-            self.assertEqual(reports[0]['core_slice_context'], reports[1]['core_slice_context'])
+            for report in reports[1:]:
+                self.assertEqual(reports[0]['core_slice_assignments'], report['core_slice_assignments'])
+                self.assertEqual(reports[0]['core_slice_context'], report['core_slice_context'])
 
     def test_actual_failure_and_skip_remain_owned_by_unmodified_result(self):
         for outcome, code, field in (("self.fail('synthetic failure')", 1, 'failures'), ("self.skipTest('synthetic skip')", 0, 'skipped')):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                core_fixture.CoreShardRunnerTests().write_suite(root, outcome=outcome)
+                self.write_suite(root, outcome=outcome)
                 result, report = self.run_slice(root, 'desktop-trading')
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(report['tests_run'], 4)
@@ -87,7 +147,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
         for drift in ('portable_source_identity', 'execution_identity'):
             with self.subTest(drift=drift), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                core_fixture.CoreShardRunnerTests().write_suite(root)
+                self.write_suite(root)
                 result, report = self.run_slice(root, 'paper-remaining', drift)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertTrue(report['run_completed'])

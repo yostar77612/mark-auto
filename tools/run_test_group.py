@@ -91,8 +91,34 @@ LEGACY_DESKTOP_MODULES = frozenset(
         'test_ui_redesign_data_results',
     }
 )
-LINUX_CORE_SLICES = ('desktop-trading', 'paper-remaining')
-LINUX_CORE_PLAN = 'linux-core-whole-modules-v1'
+LINUX_CORE_SLICES = ('desktop-trading', 'paper-remaining', 'overflow')
+LINUX_CORE_PLAN = 'linux-core-whole-modules-v2'
+# With two Linux slices each job needed 8-10 minutes on a fast runner and more than 15 on a slow one (the same job
+# ranged from 8.8 to over 15 minutes across runs of identical code, and per-module times scaled together, so it is
+# the runner, not a test): paper-remaining and UI paper-remaining were cancelled by the unchanged 900 s job cap in most
+# recent runs, main included. A third slice takes sixteen whole modules from both sides (about 335 s of tests each on
+# a fast runner, so even a 1.7x slower runner stays near 12 minutes). Every other module keeps the side it had; the
+# Windows shards are untouched. No test limit or timeout changes.
+LINUX_OVERFLOW_MODULES = frozenset(
+    {
+        'test_analysis_recovery_ui',
+        'test_desktop_market_smoke',
+        'test_desktop_smoke_terminal',
+        'test_desktop_unified_research',
+        'test_e1_minute',
+        'test_import_graph',
+        'test_live_market_service',
+        'test_m2_daily_retention',
+        'test_m2_daily_runtime',
+        'test_m2_manual_daily_baseline',
+        'test_observer_symbol_pins',
+        'test_official_daily_large_pump',
+        'test_smoke_timeout_diagnostics',
+        'test_trading_application',
+        'test_trading_e1_host_tool',
+        'test_ui_snapshot',
+    }
+)
 
 
 def core_shard_for_module(module):
@@ -108,7 +134,10 @@ def core_shard_for_module(module):
 
 
 def linux_core_slice_for_module(module):
-    return 'desktop-trading' if core_shard_for_module(module) in ('desktop', 'trading') else 'paper-remaining'
+    shard = core_shard_for_module(module)
+    if module in LINUX_OVERFLOW_MODULES:
+        return 'overflow'
+    return 'desktop-trading' if shard in ('desktop', 'trading') else 'paper-remaining'
 
 
 def linux_core_assignments(suite):
