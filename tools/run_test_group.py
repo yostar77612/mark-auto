@@ -65,22 +65,36 @@ PAPER_MODULES = frozenset(
 # runner cancelled it and cost a full rerun, while 'paper' used about 90-150 s. These ten whole modules are the
 # costliest in 'remaining' on both Python profiles (about 245 s on 3.11, 177 s on 3.12) and move to the 'paper'
 # runner. Linux merges paper and remaining into one slice, so its partition is unchanged. Whole modules only.
+# core-modules-v6: 'remaining' (Windows) still ranged from 8.2 to 15.2 minutes for identical code on different runners
+# (the 3.11 job was cancelled at the cap once more, every module scaling together by ~1.8x) while 'paper' needed about 200 s.
+# Ten more whole modules (about 177 s of tests on 3.12, 145 s on 3.11 on a fast runner; test_e1_minute alone is 70 s) join
+# 'paper', leaving about 390 s of tests in 'remaining' and 370 s in 'paper' on 3.12. No test limit or timeout changes.
 BALANCE_MODULES = frozenset(
     {
+        'test_chatgpt_plan',
+        'test_core_shards',
+        'test_e1_minute',
+        'test_e1_qualification',
+        'test_idea_research',
         'test_import_graph',
+        'test_live_market_service',
+        'test_m2_automatic_engine',
         'test_m2_daily_retention',
         'test_m2_daily_runtime',
         'test_m2_manual_daily_baseline',
         'test_m3_integration',
+        'test_market_terminal_ui',
+        'test_minute_research_host',
         'test_observer_symbol_pins',
         'test_official_daily_large_pump',
         'test_research_analysis',
         'test_ui_snapshot',
+        'test_update_install',
         'test_wf_wizard',
     }
 )
 CORE_SHARDS = ('desktop', 'paper', 'remaining', 'trading')
-CORE_SHARD_PLAN = 'core-modules-v5'
+CORE_SHARD_PLAN = 'core-modules-v6'
 # c054 Windows remaining log: these two additional UI modules account for
 # approximately 118 seconds. Keep them whole and retain the fifteen-minute cap.
 LEGACY_DESKTOP_MODULES = frozenset(
