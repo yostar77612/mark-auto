@@ -15,6 +15,28 @@ from tests import test_core_shards as core_fixture
 from tools import run_test_group as group
 
 
+class LinuxBalanceTests(unittest.TestCase):
+    """The Linux slices are balanced by two named whole modules; Windows shards and everything else keep their side."""
+
+    def test_the_two_balance_modules_change_only_the_linux_side(self):
+        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v2')
+        self.assertEqual(group.LINUX_TO_DESKTOP_TRADING, frozenset({'test_e1_minute'}))
+        self.assertEqual(group.LINUX_TO_PAPER_REMAINING, frozenset({'test_trading_application'}))
+        self.assertFalse(group.LINUX_TO_DESKTOP_TRADING & group.LINUX_TO_PAPER_REMAINING)
+        tests = Path(__file__).resolve().parent
+        for module in group.LINUX_TO_DESKTOP_TRADING | group.LINUX_TO_PAPER_REMAINING:
+            self.assertTrue((tests / (module + '.py')).is_file(), module)
+        # Windows shards: unchanged by the Linux balance
+        self.assertEqual(group.core_shard_for_module('test_e1_minute'), 'remaining')
+        self.assertEqual(group.core_shard_for_module('test_trading_application'), 'trading')
+        # Linux slices: the two modules swap sides, a neighbour on each side does not
+        self.assertEqual(group.linux_core_slice_for_module('test_e1_minute'), 'desktop-trading')
+        self.assertEqual(group.linux_core_slice_for_module('test_trading_application'), 'paper-remaining')
+        self.assertEqual(group.linux_core_slice_for_module('test_e1_qualification'), 'paper-remaining')
+        self.assertEqual(group.linux_core_slice_for_module('test_trading_e1_host_tool'), 'desktop-trading')
+        self.assertEqual(group.linux_core_slice_for_module('test_desktop_ui'), 'desktop-trading')
+
+
 class LinuxCoreSliceTests(unittest.TestCase):
     def run_slice(self, root, name, drift=None):
         code = "import sys\nfrom tools import run_test_group as g\ng.sys.platform='linux'\n"
@@ -55,7 +77,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
                     self.assertEqual(report[key], expected)
                 self.assertEqual(report['tests_run'], 4)
                 self.assertTrue(report['run_completed'])
-                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v1')
+                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v2')
                 self.assertEqual(report['local_identity_before'], report['local_identity_after'])
                 self.assertEqual(report['source_sha256_after'], report['core_slice_context']['source_sha256'])
                 self.assertEqual(report['core_slice_context']['run_attempt'], '2')

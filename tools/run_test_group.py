@@ -92,7 +92,15 @@ LEGACY_DESKTOP_MODULES = frozenset(
     }
 )
 LINUX_CORE_SLICES = ('desktop-trading', 'paper-remaining')
-LINUX_CORE_PLAN = 'linux-core-whole-modules-v1'
+LINUX_CORE_PLAN = 'linux-core-whole-modules-v2'
+# Linux 'paper-remaining' (offline, Python 3.12) ran at 834-844 s of tests plus about 65 s of setup against its 900 s
+# cap and was cancelled in five of six recent runs (main included), while 'desktop-trading' needed about 590 s.
+# Two whole modules change side, measured on one run of every Linux job: test_e1_minute (about 96 s offline, 64 s UI)
+# joins the E1 host tool tests in 'desktop-trading', and test_trading_application (about 25 s offline, 32 s UI) goes
+# the other way so the UI 'desktop-trading' job, which has the least headroom, does not take the whole move. The
+# Windows shards are untouched (core_shard_for_module is unchanged). No test limit or timeout changes.
+LINUX_TO_DESKTOP_TRADING = frozenset({'test_e1_minute'})
+LINUX_TO_PAPER_REMAINING = frozenset({'test_trading_application'})
 
 
 def core_shard_for_module(module):
@@ -108,6 +116,10 @@ def core_shard_for_module(module):
 
 
 def linux_core_slice_for_module(module):
+    if module in LINUX_TO_DESKTOP_TRADING:
+        return 'desktop-trading'
+    if module in LINUX_TO_PAPER_REMAINING:
+        return 'paper-remaining'
     return 'desktop-trading' if core_shard_for_module(module) in ('desktop', 'trading') else 'paper-remaining'
 
 
