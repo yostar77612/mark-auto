@@ -1032,6 +1032,9 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `desktop_app/strings/backtest_review.py` | 6 | shared | `desktop_app/strings/backtest_review.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 | `tools/e1_host.py` | 431 | tooling | `tools/e1_host.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 | `quantlab/research_core/domain/validation_metrics.py` | 375 | domain | `quantlab/research_core/domain/validation_metrics.py` | Pure shared research validation metrics (DSR, drawdown recovery, top-K exclusion, cost stress, parameter plateau, WF window stability). |
+| `quantlab/trading/domain/stock_daily_portfolio.py` | 303 | domain | `quantlab/trading/domain/stock_daily_portfolio.py` | Pure domain primitives for Taiwan cash-equity daily portfolio research (TWSE/TPEX tick bands, entitlements, whole-lot risk sizing). |
+| `quantlab/trading/application/stock_daily_portfolio.py` | 583 | application | `quantlab/trading/application/stock_daily_portfolio.py` | Multi-stock daily portfolio research engine for Categories A & B with corporate-action entitlements and suspension handling. |
+| `quantlab/trading/adapters/storage/readonly_official_daily.py` | 271 | infrastructure | `quantlab/trading/adapters/storage/readonly_official_daily.py` | Strictly read-only SQLite adapter for KlineStore-format official daily stock databases. |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 
