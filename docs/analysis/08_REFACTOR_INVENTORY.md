@@ -1035,6 +1035,9 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `quantlab/trading/domain/stock_future_research.py` | 290 | domain | `quantlab/trading/domain/stock_future_research.py` | Pure domain rules for TAIFEX single-stock futures intraday research (date-versioned tick bands, risk sizing, sparse minute aggregation). |
 | `quantlab/trading/application/stock_future_research.py` | 235 | application | `quantlab/trading/application/stock_future_research.py` | Single-stock futures intraday research runner reusing App typed strategy signals, FeeSchedule and InstrumentSpec. |
 | `quantlab/trading/adapters/storage/readonly_snapshot.py` | 135 | infrastructure | `quantlab/trading/adapters/storage/readonly_snapshot.py` | Read-only SQLite URI (?mode=ro&immutable=1) snapshot reader and TAIFEX stock-future specs loader. |
+| `quantlab/trading/domain/stock_daily_portfolio.py` | 326 | domain | `quantlab/trading/domain/stock_daily_portfolio.py` | Pure domain primitives for Taiwan cash-equity daily portfolio research (TWSE/TPEX tick bands, price limits, entitlements, whole-lot risk sizing). |
+| `quantlab/trading/application/stock_daily_portfolio.py` | 638 | application | `quantlab/trading/application/stock_daily_portfolio.py` | Multi-stock daily portfolio research engine for Categories A & B with price-limit, corporate-action entitlement, and suspension handling. |
+| `quantlab/trading/adapters/storage/readonly_official_daily.py` | 271 | infrastructure | `quantlab/trading/adapters/storage/readonly_official_daily.py` | Strictly read-only SQLite adapter for KlineStore-format official daily stock databases. |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 
