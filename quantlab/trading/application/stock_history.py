@@ -40,9 +40,14 @@ class StockHistorySync:
         trading_date(today)
         if end > today:
             raise DomainError('official_stock_invalid', 'only already closed dates may be imported')
-        bars, payloads, total_bytes = [], [], 0
+        bars, no_trade_days, payloads, total_bytes = [], [], [], 0
+        month_observations = getattr(self.source, 'month_observations', None)
         for month in months_between(start, end):
-            observations, payload = self.source.month(instrument_id, month)
+            if callable(month_observations):
+                observations, month_no_trade, payload = month_observations(instrument_id, month)
+                no_trade_days.extend(day for day in month_no_trade if start <= day.trade_date < end)
+            else:
+                observations, payload = self.source.month(instrument_id, month)
             bars.extend(b for b in observations if start <= b.trade_date < end)
             total_bytes += len(payload.raw)
             if total_bytes > 64 * 1024 * 1024:
@@ -52,7 +57,7 @@ class StockHistorySync:
         if total_bytes + len(payload.raw) > 64 * 1024 * 1024:
             raise DomainError('official_stock_invalid', 'complete refresh byte limit')
         payloads.append(payload)
-        batch = OfficialStockBatch(instrument_id, start, end, tuple(bars), events, tuple(payloads))
+        batch = OfficialStockBatch(instrument_id, start, end, tuple(bars), events, tuple(payloads), no_trade_days=tuple(no_trade_days))
         self.store.import_daily(batch)
         return batch
 
@@ -86,7 +91,8 @@ class StockHistorySync:
         if not expected or calendar.days[0] > start or calendar.days[-1] < end:
             raise DomainError('calendar_missing', 'calendar must cover the complete research range')
         batch = self.store.daily_history(instrument_id, start, end)
-        if tuple(b.trade_date for b in batch.bars) != expected:
+        observed = tuple(sorted({*(b.trade_date for b in batch.bars), *(d.trade_date for d in batch.no_trade_days)}))
+        if not batch.bars or observed != expected:
             raise DomainError('official_stock_coverage_missing', 'daily observations do not match the verified calendar')
         return batch
 

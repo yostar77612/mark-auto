@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Protocol
 
-from quantlab.trading.domain.stock_history import CorporateAction, DailyStockBar
+from quantlab.trading.domain.stock_history import CorporateAction, DailyStockBar, OfficialNoTradeDay
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,7 @@ class OfficialStockBatch:
     events: tuple[CorporateAction, ...]
     payloads: tuple[OfficialPayload, ...]
     arrived_at: datetime | None = None
+    no_trade_days: tuple[OfficialNoTradeDay, ...] = ()
 
 
 @dataclass(frozen=True)
