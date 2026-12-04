@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+import re
 from zoneinfo import ZoneInfo
 
 from .arithmetic import decimal_operation
@@ -154,6 +155,63 @@ def parse_stock_future_specs(payload: Mapping[str, object]) -> dict[str, StockFu
     return result
 
 
+def third_wednesday(year: int, month: int) -> date:
+    """Return TAIFEX's standard monthly final settlement date (third Wednesday)."""
+    integer(year, 'year', 1990)
+    integer(month, 'month', 1)
+    if month > 12:
+        raise DomainError('validation_failed', 'month must be in 1..12')
+    first = date(year, month, 1)
+    # Wednesday is weekday 2 (Mon=0, Tue=1, Wed=2)
+    days_until_wed = (2 - first.weekday()) % 7
+    return first + timedelta(days=days_until_wed + 14)
+
+
+def is_stock_future_expiry_date(
+    trade_date: date,
+    *,
+    expiry_dates: frozenset[date] = frozenset(),
+    expiry_overrides: tuple[tuple[str, date], ...] = (),
+    use_third_wednesday_default: bool = True,
+) -> bool:
+    """Return True if ``trade_date`` is a TAIFEX stock-future final settlement day.
+
+    When ``use_third_wednesday_default`` is True (the default), every month's
+    third Wednesday is treated as an expiry day unless that ``YYYY-MM`` month
+    appears in ``expiry_overrides`` (for example, holiday postponements such as
+    ``('2026-02', date(2026, 2, 23))``). Any date in ``expiry_dates`` is always
+    treated as an expiry day.
+    """
+    trading_date(trade_date)
+    if trade_date in expiry_dates:
+        return True
+    month_key = f'{trade_date.year:04d}-{trade_date.month:02d}'
+    override_map = dict(expiry_overrides)
+    if month_key in override_map:
+        return trade_date == override_map[month_key]
+    if use_third_wednesday_default:
+        return trade_date == third_wednesday(trade_date.year, trade_date.month)
+    return False
+
+
+@decimal_operation
+def stock_future_fee_schedule(
+    spec_record: StockFutureSpecRecord,
+    *,
+    standard_fee: Decimal = Decimal('50'),
+    mini_fee: Decimal = Decimal('30'),
+    slippage_ticks: int = 1,
+) -> FeeSchedule:
+    """Build an immutable FeeSchedule bound to standard (2,000-share) vs mini (100-share) contract type."""
+    if not isinstance(spec_record, StockFutureSpecRecord):
+        raise DomainError('validation_failed', 'StockFutureSpecRecord required')
+    decimal_value(standard_fee, 'standard_fee', nonnegative=True)
+    decimal_value(mini_fee, 'mini_fee', nonnegative=True)
+    integer(slippage_ticks, 'slippage_ticks', 0)
+    per_contract = mini_fee if spec_record.is_mini else standard_fee
+    return FeeSchedule.taiwan(futures_fee_per_contract=per_contract, slippage_ticks=slippage_ticks)
+
+
 @dataclass(frozen=True)
 class StockFutureIntradaySettings:
     """Explicit intraday research parameters for single-stock futures."""
@@ -166,6 +224,8 @@ class StockFutureIntradaySettings:
     cutoff_minute: int = 13 * 60 + 35
     expiry_cutoff_minute: int = 13 * 60 + 20
     expiry_dates: frozenset[date] = frozenset()
+    expiry_overrides: tuple[tuple[str, date], ...] = ()
+    use_third_wednesday_default: bool = True
     min_holding_bars: int = 1
     max_holding_bars: int = 240
     protective_stop_pct: Decimal | None = None
@@ -188,6 +248,23 @@ class StockFutureIntradaySettings:
             raise DomainError('validation_failed', 'intraday cutoff must precede 13:45 day close')
         if not isinstance(self.expiry_dates, frozenset) or any(type(d) is not date for d in self.expiry_dates):
             raise DomainError('validation_failed', 'expiry_dates must be frozenset of date')
+        if type(self.expiry_overrides) is not tuple:
+            raise DomainError('validation_failed', 'expiry_overrides must be tuple of (YYYY-MM, date)')
+        seen_months: set[str] = set()
+        for item in self.expiry_overrides:
+            if (
+                type(item) is not tuple
+                or len(item) != 2
+                or type(item[0]) is not str
+                or not re.fullmatch(r'\d{4}-(?:0[1-9]|1[0-2])', item[0])
+                or type(item[1]) is not date
+            ):
+                raise DomainError('validation_failed', 'expiry_overrides entries must be (YYYY-MM, date)')
+            if item[0] in seen_months:
+                raise DomainError('validation_failed', f'duplicate expiry override month {item[0]}')
+            seen_months.add(item[0])
+        if type(self.use_third_wednesday_default) is not bool:
+            raise DomainError('validation_failed', 'use_third_wednesday_default must be boolean')
         integer(self.min_holding_bars, 'min_holding_bars', 0)
         integer(self.max_holding_bars, 'max_holding_bars', 1)
         if self.min_holding_bars > self.max_holding_bars:

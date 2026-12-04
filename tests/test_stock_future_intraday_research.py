@@ -25,8 +25,11 @@ from quantlab.trading.domain.stock_future_research import (
     StockFutureSpecRecord,
     adverse_fill_price,
     aggregate_day_minutes,
+    is_stock_future_expiry_date,
     risk_sized_contracts,
+    stock_future_fee_schedule,
     stock_future_price_bands,
+    third_wednesday,
 )
 from quantlab.trading.domain.strategy import Rule, StrategyDefinition, StrategyParameters
 from quantlab.trading.domain.validation import DomainError
@@ -261,7 +264,7 @@ class StockFutureIntradayEngineTests(unittest.TestCase):
 
     def test_rejects_non_stock_future_strategy(self):
         spec_rec = StockFutureSpecRecord('TAIFEX:CDFR1', 'CD', '2330', '台積電', 2000)
-        fees = FeeSchedule.taiwan(futures_fee_per_contract=Decimal('50'), slippage_ticks=1)
+        fees = stock_future_fee_schedule(spec_rec, standard_fee=Decimal('50'), mini_fee=Decimal('30'))
         bad_form = StrategyForm(
             name='bad',
             market=Market.STOCK,
@@ -280,6 +283,99 @@ class StockFutureIntradayEngineTests(unittest.TestCase):
         bars = (_bar('TAIFEX:CDFR1', d, 8, 45, '100', '100', '100', '100'), _bar('TAIFEX:CDFR1', d, 8, 46, '100', '100', '100', '100'))
         with self.assertRaises(DomainError):
             research_stock_future_intraday(bad_strategy, spec_rec, bars, fees)
+
+    def test_third_wednesday_defaults_to_1320_expiry_cutoff_and_supports_holiday_override(self):
+        # Regression for QA F1: 2026-06-17 is the third Wednesday of June 2026.
+        self.assertEqual(third_wednesday(2026, 6), date(2026, 6, 17))
+        self.assertTrue(is_stock_future_expiry_date(date(2026, 6, 17)))
+        self.assertFalse(is_stock_future_expiry_date(date(2026, 6, 16)))
+
+        spec_rec = StockFutureSpecRecord('TAIFEX:CDFR1', 'CD', '2330', '台積電', 2000)
+        fees = stock_future_fee_schedule(spec_rec, standard_fee=Decimal('50'), mini_fee=Decimal('30'))
+        d = date(2026, 6, 17)
+        bars = (
+            _bar('TAIFEX:CDFR1', d, 8, 45, '200', '200', '200', '200'),
+            _bar('TAIFEX:CDFR1', d, 8, 46, '200', '200', '200', '200'),
+            _bar('TAIFEX:CDFR1', d, 8, 47, '200', '200', '200', '200'),
+            _bar('TAIFEX:CDFR1', d, 8, 48, '200', '200', '200', '200'),
+            _bar('TAIFEX:CDFR1', d, 8, 49, '201', '205', '201', '205'),
+            _bar('TAIFEX:CDFR1', d, 8, 50, '206', '210', '206', '210'),  # enter
+            _bar('TAIFEX:CDFR1', d, 13, 20, '212', '212', '212', '212'),  # forced flat at 13:20 on expiry!
+            _bar('TAIFEX:CDFR1', d, 13, 29, '220', '220', '220', '220'),  # must NOT hold to 13:29
+        )
+        # Default settings (empty expiry_dates) must still force flat at 13:20 on third Wednesday
+        res = research_stock_future_intraday(
+            _strategy('TAIFEX:CDFR1', Side.BUY, 'MA_CROSS'),
+            spec_rec,
+            bars,
+            fees,
+            settings=StockFutureIntradaySettings(interval='1m', fixed_contracts=1),
+        )
+        self.assertEqual(len(res.trades), 1)
+        self.assertEqual(res.trades[0].exit_index, 6)
+        self.assertEqual(res.trades[0].exit, Decimal('211.5'))
+
+        # Holiday override: Feb 2026 settlement moved from 2026-02-18 to 2026-02-23
+        overrides = (('2026-02', date(2026, 2, 23)),)
+        self.assertFalse(is_stock_future_expiry_date(date(2026, 2, 18), expiry_overrides=overrides))
+        self.assertTrue(is_stock_future_expiry_date(date(2026, 2, 23), expiry_overrides=overrides))
+
+        d_feb = date(2026, 2, 23)
+        bars_feb = tuple(
+            _bar('TAIFEX:CDFR1', d_feb, b.start.astimezone(TAIPEI).hour, b.start.astimezone(TAIPEI).minute, str(b.open), str(b.high), str(b.low), str(b.close))
+            for b in bars
+        )
+        res_feb = research_stock_future_intraday(
+            _strategy('TAIFEX:CDFR1', Side.BUY, 'MA_CROSS'),
+            spec_rec,
+            bars_feb,
+            fees,
+            settings=StockFutureIntradaySettings(interval='1m', fixed_contracts=1, expiry_overrides=overrides),
+        )
+        self.assertEqual(res_feb.trades[0].exit_index, 6)
+
+    def test_stock_future_fee_schedule_binds_standard_and_mini_contract_fees(self):
+        # Regression for QA F2: identical prices produce distinct costs for standard (50/side, 2000 sh) vs mini (30/side, 100 sh)
+        std_spec = StockFutureSpecRecord('TAIFEX:CDFR1', 'CD', '2330', '台積電', 2000)
+        mini_spec = StockFutureSpecRecord('TAIFEX:QFFR1', 'QF', '2330', '台積電', 100)
+        std_fees = stock_future_fee_schedule(std_spec, standard_fee=Decimal('50'), mini_fee=Decimal('30'), slippage_ticks=1)
+        mini_fees = stock_future_fee_schedule(mini_spec, standard_fee=Decimal('50'), mini_fee=Decimal('30'), slippage_ticks=1)
+        self.assertEqual(std_fees.futures_fee_per_contract, Decimal('50'))
+        self.assertEqual(mini_fees.futures_fee_per_contract, Decimal('30'))
+        self.assertNotEqual(std_fees.version, mini_fees.version)
+
+        d = date(2026, 6, 1)
+
+        def make_bars(iid: str) -> tuple[LiveBar, ...]:
+            return (
+                _bar(iid, d, 8, 45, '200', '200', '200', '200'),
+                _bar(iid, d, 8, 46, '200', '200', '200', '200'),
+                _bar(iid, d, 8, 47, '200', '200', '200', '200'),
+                _bar(iid, d, 8, 48, '200', '200', '200', '200'),
+                _bar(iid, d, 8, 49, '201', '205', '201', '205'),
+                _bar(iid, d, 8, 50, '206', '210', '206', '210'),
+                _bar(iid, d, 13, 35, '212', '212', '212', '212'),
+            )
+
+        res_std = research_stock_future_intraday(
+            _strategy('TAIFEX:CDFR1', Side.BUY, 'MA_CROSS'),
+            std_spec,
+            make_bars('TAIFEX:CDFR1'),
+            std_fees,
+            settings=StockFutureIntradaySettings(interval='1m', fixed_contracts=1),
+        )
+        res_mini = research_stock_future_intraday(
+            _strategy('TAIFEX:QFFR1', Side.BUY, 'MA_CROSS'),
+            mini_spec,
+            make_bars('TAIFEX:QFFR1'),
+            mini_fees,
+            settings=StockFutureIntradaySettings(interval='1m', fixed_contracts=1),
+        )
+        # Standard: 2 * (50 + ceil(206.5*2000*0.00002)=9 / 211.5*2000*0.00002=9) = 118
+        # Mini: 2 * (30 + ceil(206.5*100*0.00002=0.413)=1 / ceil(0.423)=1) = 62
+        self.assertEqual(res_std.costs, Decimal('118'))
+        self.assertEqual(res_mini.costs, Decimal('62'))
+        self.assertNotEqual(res_std.costs, res_mini.costs)
 
 
 class ReadOnlySnapshotAdapterTests(unittest.TestCase):

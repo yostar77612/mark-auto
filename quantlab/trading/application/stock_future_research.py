@@ -28,6 +28,7 @@ from quantlab.trading.domain.stock_future_research import (
     StockFutureSpecRecord,
     adverse_fill_price,
     aggregate_day_minutes,
+    is_stock_future_expiry_date,
     risk_sized_contracts,
 )
 from quantlab.trading.domain.strategy import CompletedBar
@@ -113,7 +114,13 @@ def _completed(bar: LiveBar) -> CompletedBar:
 
 
 def _cutoff_for(settings: StockFutureIntradaySettings, trade_date: date) -> int:
-    return settings.expiry_cutoff_minute if trade_date in settings.expiry_dates else settings.cutoff_minute
+    is_expiry = is_stock_future_expiry_date(
+        trade_date,
+        expiry_dates=settings.expiry_dates,
+        expiry_overrides=settings.expiry_overrides,
+        use_third_wednesday_default=settings.use_third_wednesday_default,
+    )
+    return settings.expiry_cutoff_minute if is_expiry else settings.cutoff_minute
 
 
 def _is_forced_exit(settings: StockFutureIntradaySettings, bars: tuple[LiveBar, ...], index: int) -> bool:
