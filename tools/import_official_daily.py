@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from quantlab.trading.adapters.official.daily_signal_events import parse_daily_signal_events
-from quantlab.trading.adapters.official.stock_data import MAX_BYTES, StockDataSource, parse_daily, stock_identity, tpex_events_url
+from quantlab.trading.adapters.official.stock_data import MAX_BYTES, StockDataSource, parse_daily, parse_daily_month, stock_identity, tpex_events_url
 from quantlab.trading.adapters.storage.kline_store import KlineStore
 from quantlab.trading.application.stock_history import StockHistorySync
 from quantlab.trading.domain.validation import DomainError
@@ -90,6 +90,15 @@ class OfficialDailyImportSource:
         _monthly_identity(payload, instrument_id)
         return rows, payload
 
+    def month_observations(self, instrument_id, month):
+        candidates = [p for p in self.payloads if _scope(p) == (instrument_id, ('daily', month, None))]
+        if len(candidates) != 1:
+            raise DomainError('official_stock_invalid', 'one explicit monthly response required')
+        payload = candidates[0]
+        rows, no_trade_days = parse_daily_month(payload.raw, instrument_id, month)
+        _monthly_identity(payload, instrument_id)
+        return rows, no_trade_days, payload
+
     def events(self, instrument_id, start, end):
         candidates = []
         for payload in self.payloads:
@@ -129,6 +138,11 @@ class _DownloadSource:
         rows, payload = self.daily.month(instrument_id, month)
         _monthly_identity(payload, instrument_id)
         return rows, payload
+
+    def month_observations(self, instrument_id, month):
+        rows, no_trade_days, payload = self.daily.month_observations(instrument_id, month)
+        _monthly_identity(payload, instrument_id)
+        return rows, no_trade_days, payload
 
     def events(self, instrument_id, start, end):
         url = daily_events_url(start, end, stock_identity(instrument_id)[0])
@@ -190,6 +204,7 @@ def import_official_daily(
         'start': start.isoformat(),
         'end_exclusive': end.isoformat(),
         'bars': len(batch.bars),
+        'no_trade_days': len(batch.no_trade_days),
         'events': len(batch.events),
         'source_digest': source_digest,
         'cache_warning': warning,

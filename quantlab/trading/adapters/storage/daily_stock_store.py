@@ -7,7 +7,7 @@ import sqlite3
 import json
 from collections.abc import Callable
 
-from quantlab.trading.domain.stock_history import CashDividendAction, CorporateAction, DailyStockBar, valid_digest
+from quantlab.trading.domain.stock_history import CashDividendAction, CorporateAction, DailyStockBar, OfficialNoTradeDay, valid_digest
 from quantlab.trading.domain.validation import DomainError, aware, identity, trading_date
 from quantlab.trading.ports.stock_history import OfficialPayload, OfficialStockBatch, OfficialStockManifest
 
@@ -51,6 +51,10 @@ class DailyStockStorage:
             CREATE TABLE IF NOT EXISTS official_stock_coverage (
                 instrument_id TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
                 PRIMARY KEY(instrument_id,start_date,end_date));
+            CREATE TABLE IF NOT EXISTS official_stock_no_trade_days (
+                instrument_id TEXT NOT NULL, trade_date TEXT NOT NULL,
+                source_digest TEXT NOT NULL, source TEXT NOT NULL CHECK(source='OFFICIAL'),
+                PRIMARY KEY(instrument_id,trade_date));
         ''')
         for table in ('official_stock_payloads', 'official_stock_batches'):
             if 'arrived_at' not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
@@ -114,7 +118,7 @@ class DailyStockStorage:
         identity(batch.instrument_id)
         trading_date(batch.start)
         trading_date(batch.end)
-        if batch.start >= batch.end or not batch.bars or not batch.payloads:
+        if batch.start >= batch.end or not (batch.bars or batch.no_trade_days) or not batch.payloads:
             raise DomainError('official_stock_invalid', 'nonempty dated official import required')
         payloads = {(p.source_url, p.digest): p for p in batch.payloads}
         if len(payloads) != len(batch.payloads) or len(payloads) > MAX_HISTORY_SOURCES:
@@ -127,12 +131,16 @@ class DailyStockStorage:
         if len(json.dumps(sorted(payloads)).encode()) > MAX_MANIFEST_BYTES:
             raise DomainError('official_stock_invalid', 'official manifest byte limit')
         digests = {p.digest for p in batch.payloads}
-        for items, attr in ((batch.bars, 'trade_date'), (batch.events, 'ex_date')):
+        for items, attr in ((batch.bars, 'trade_date'), (batch.no_trade_days, 'trade_date'), (batch.events, 'ex_date')):
             days = [getattr(item, attr) for item in items]
             if len(days) != len(set(days)) or any(not batch.start <= day < batch.end for day in days):
                 raise DomainError('official_stock_invalid', 'duplicate or out-of-range observation')
             if any(item.instrument_id != batch.instrument_id or item.source_digest not in digests for item in items):
                 raise DomainError('official_stock_invalid', 'observation source mismatch')
+        if any(type(item) is not OfficialNoTradeDay for item in batch.no_trade_days):
+            raise DomainError('official_stock_invalid', 'unsupported no-trade day observation')
+        if {b.trade_date for b in batch.bars} & {d.trade_date for d in batch.no_trade_days}:
+            raise DomainError('official_stock_invalid', 'bar and no-trade day overlap')
         if any((e.source_url, e.source_digest) not in payloads for e in batch.events):
             raise DomainError('official_stock_invalid', 'event source mismatch')
         if any(type(e) not in (CorporateAction, CashDividendAction) for e in batch.events):
@@ -169,7 +177,12 @@ class DailyStockStorage:
                 )
                 # A fully validated refresh replaces only its own half-open interval.
                 # DELETE/INSERT share one transaction; any failure rolls everything back.
-                for table, column in (('bars_1d', 'trade_date'), ('corporate_actions', 'ex_date'), ('stock_cash_entitlements', 'ex_date')):
+                for table, column in (
+                    ('bars_1d', 'trade_date'),
+                    ('official_stock_no_trade_days', 'trade_date'),
+                    ('corporate_actions', 'ex_date'),
+                    ('stock_cash_entitlements', 'ex_date'),
+                ):
                     self._write(
                         f'DELETE FROM {table} WHERE instrument_id=? AND {column}>=? AND {column}<?',
                         (batch.instrument_id, batch.start.isoformat(), batch.end.isoformat()),
@@ -180,6 +193,10 @@ class DailyStockStorage:
                         (b.instrument_id, b.trade_date.isoformat(), *(str(v) for v in (b.open, b.high, b.low, b.close)), b.volume, b.source_digest, b.source)
                         for b in batch.bars
                     ],
+                )
+                self._write_many(
+                    'INSERT INTO official_stock_no_trade_days VALUES(?,?,?,?)',
+                    [(d.instrument_id, d.trade_date.isoformat(), d.source_digest, d.source) for d in batch.no_trade_days],
                 )
                 self._write_many(
                     'INSERT INTO corporate_actions VALUES(?,?,?,?,?,?)',
@@ -332,10 +349,16 @@ class DailyStockStorage:
         try:
             with self.lock:
                 rows = self.db.execute('SELECT * FROM bars_1d WHERE instrument_id=? AND trade_date>=? AND trade_date<? ORDER BY trade_date', args).fetchall()
+                no_trade_rows = self.db.execute(
+                    'SELECT instrument_id,trade_date,source_digest,source FROM official_stock_no_trade_days '
+                    'WHERE instrument_id=? AND trade_date>=? AND trade_date<? ORDER BY trade_date',
+                    args,
+                ).fetchall()
                 event_rows = self.db.execute(
                     'SELECT * FROM corporate_actions WHERE instrument_id=? AND ex_date>=? AND ex_date<? ORDER BY ex_date', args
                 ).fetchall()
                 bars = tuple(DailyStockBar(row[0], date.fromisoformat(row[1]), *(Decimal(v) for v in row[2:6]), row[6], row[7], row[8]) for row in rows)
+                no_trade_days = tuple(OfficialNoTradeDay(row[0], date.fromisoformat(row[1]), row[2], row[3]) for row in no_trade_rows)
                 cash_rows = self.db.execute(
                     'SELECT ex_date,cash_per_share,payment_date,source_digest,facts_digest FROM stock_cash_entitlements '
                     'WHERE instrument_id=? AND ex_date>=? AND ex_date<?',
@@ -352,14 +375,15 @@ class DailyStockStorage:
                     )
                     for url, digest, _ in metadata
                 )
-            digests = {b.source_digest for b in bars} | {e.source_digest for e in events}
+            digests = {b.source_digest for b in bars} | {d.source_digest for d in no_trade_days} | {e.source_digest for e in events}
             if (
                 not digests <= {p.digest for p in payloads}
+                or {b.trade_date for b in bars} & {d.trade_date for d in no_trade_days}
                 or {(p.source_url, p.digest) for p in payloads} != sources
                 or any(sha256(p.raw).hexdigest() != p.digest for p in payloads)
             ):
                 raise ValueError('missing/corrupt official provenance')
-            return OfficialStockBatch(instrument_id, start, end, bars, events, payloads, arrived_at)
+            return OfficialStockBatch(instrument_id, start, end, bars, events, payloads, arrived_at, no_trade_days)
         except (ValueError, TypeError, ArithmeticError, sqlite3.DatabaseError):
             raise DomainError('official_stock_invalid', 'cached daily data/provenance invalid') from None
 

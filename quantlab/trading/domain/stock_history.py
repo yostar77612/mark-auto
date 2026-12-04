@@ -41,6 +41,22 @@ class DailyStockBar:
 
 
 @dataclass(frozen=True)
+class OfficialNoTradeDay:
+    """Exchange-attested zero-volume no-trade / suspended day; never fabricates OHLC."""
+
+    instrument_id: str
+    trade_date: date
+    source_digest: str
+    source: str = 'OFFICIAL'
+
+    def __post_init__(self):
+        identity(self.instrument_id)
+        trading_date(self.trade_date)
+        if self.source != 'OFFICIAL' or not valid_digest(self.source_digest):
+            raise DomainError('validation_failed', 'official no-trade day provenance')
+
+
+@dataclass(frozen=True)
 class CorporateAction:
     instrument_id: str
     ex_date: date
