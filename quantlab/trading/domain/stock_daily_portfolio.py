@@ -168,6 +168,7 @@ class StockDailyPortfolioSettings:
     entitlement_mode: str = 'EXACT_OR_RATIO'  # 'EXACT_OR_RATIO' or 'STRICT_EXPLICIT_ONLY'
     holding_category: str | None = None  # optional 'A' (3..10d) or 'B' (20..65d)
     close_open_at_end: bool = True
+    respect_price_limits: bool = True
 
     def __post_init__(self) -> None:
         decimal_value(self.initial_cash, 'initial_cash', positive=True)
@@ -204,6 +205,28 @@ class StockDailyPortfolioSettings:
             raise DomainError('validation_failed', 'unsupported entitlement_mode')
         if type(self.close_open_at_end) is not bool:
             raise DomainError('validation_failed', 'close_open_at_end must be boolean')
+        if type(self.respect_price_limits) is not bool:
+            raise DomainError('validation_failed', 'respect_price_limits must be boolean')
+
+
+@decimal_operation
+def stock_limit_prices(spec: InstrumentSpec, reference_price: Decimal) -> tuple[Decimal, Decimal]:
+    """Compute TWSE/TPEX +/-10% daily price limits rounded inward to valid tick boundaries.
+
+    Returns ``(limit_up, limit_down)`` where:
+    - ``limit_up`` is ``reference_price * 1.10`` floored to a legal tick (never exceeding +10%)
+    - ``limit_down`` is ``reference_price * 0.90`` ceiled to a legal tick (never exceeding -10%)
+    """
+    decimal_value(reference_price, 'reference_price', positive=True)
+    limit_up = spec.round_price(reference_price * Decimal('1.10'), up=False)
+    limit_down = spec.round_price(reference_price * Decimal('0.90'), up=True)
+    return limit_up, limit_down
+
+
+def is_locked_limit_down(bar: DailyStockBar, limit_down: Decimal) -> bool:
+    """Return True when a stock stays locked at limit-down for the entire session (one-price bar)."""
+    decimal_value(limit_down, 'limit_down', positive=True)
+    return bar.open == bar.high == bar.low == bar.close and bar.close <= limit_down
 
 
 @decimal_operation

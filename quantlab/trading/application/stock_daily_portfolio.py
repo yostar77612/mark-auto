@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import date, datetime, timezone
-from decimal import Decimal, ROUND_FLOOR
+from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 from enum import Enum
 from hashlib import sha256
 import json
@@ -35,7 +35,9 @@ from quantlab.trading.domain.stock_daily_portfolio import (
     StockEntitlementFacts,
     adverse_stock_fill_price,
     common_stock_spec,
+    is_locked_limit_down,
     risk_sized_stock_lots,
+    stock_limit_prices,
 )
 from quantlab.trading.domain.stock_history import CashDividendAction, CorporateAction, DailyStockBar, price_series
 from quantlab.trading.domain.strategy import CompletedBar
@@ -86,6 +88,8 @@ class StockDailyPortfolioResult:
     rejected_entries: int
     cost_version: str
     fingerprint: str
+    limit_blocked_entries: int = 0
+    limit_deferred_exits: int = 0
 
 
 register(StockEntitlementFacts, StockDailySeries, StockDailyPortfolioSettings, PortfolioTrade, StockDailyPortfolioResult)
@@ -168,6 +172,7 @@ class _OpenPosition:
     stop_level: Decimal | None
     planned_risk_twd: Decimal
     accrued_cash_dividends: Decimal = Decimal('0')
+    deferred_exit_reason: str | None = None
 
 
 def _stop_level_for(spec: InstrumentSpec, ref_price: Decimal, stop_pct: Decimal | None) -> Decimal | None:
@@ -205,8 +210,22 @@ def _apply_ex_date_entitlement(
     elif event is not None:
         if entitlement_mode == 'STRICT_EXPLICIT_ONLY':
             raise DomainError('stock_entitlement_unknown', 'held stock crosses corporate action without explicit entitlement facts')
+        old_shares = pos.current_shares
         if event.reference_price > event.previous_close:
-            raise DomainError('stock_entitlement_unknown', 'reverse split or capital reduction requires explicit entitlement facts')
+            # Capital reduction / reverse split in inferred mode: preserve value via share consolidation
+            # so research runs never need to drop future capital-reduction stocks (avoiding selection bias).
+            new_shares = max(
+                1,
+                int((Decimal(old_shares) * event.previous_close / event.reference_price).to_integral_value(rounding=ROUND_HALF_UP)),
+            )
+            adjusted_ref = pos.stop_reference_price * (event.reference_price / event.previous_close)
+            if adjusted_ref > 0:
+                pos.stop_reference_price = adjusted_ref
+                pos.stop_level = _stop_level_for(spec, adjusted_ref, stop_pct)
+            pos.current_shares = new_shares
+            if pos.stop_level is not None and pos.stop_level < pos.stop_reference_price:
+                pos.planned_risk_twd = fees.loss_at_stop(spec, pos.stop_reference_price, pos.stop_level, pos.current_shares, Side.BUY)
+            return Decimal('0'), None, 0, True
         cash_per_share = event.previous_close - event.reference_price
         stock_ratio = Decimal('0')
         pay_date = event.ex_date
@@ -319,6 +338,8 @@ def research_stock_daily_portfolio(
     stock_dividend_events = 0
     inferred_entitlement_events = 0
     rejected_entries = 0
+    limit_blocked_entries = 0
+    limit_deferred_exits = 0
 
     prev_eod_equity = settings.initial_cash
     peak_equity = settings.initial_cash
@@ -398,6 +419,17 @@ def research_stock_daily_portfolio(
                 if inferred:
                     inferred_entitlement_events += 1
 
+        # Precompute daily +/-10% price limits (ex-date uses official reference_price; regular days use prior close).
+        limits_today: dict[str, tuple[Decimal, Decimal]] = {}
+        if settings.respect_price_limits:
+            for inst_id in by_id:
+                if trade_day not in bars_by_id_day[inst_id]:
+                    continue
+                ev_today = events_by_id_day[inst_id].get(trade_day)
+                limit_ref = ev_today.reference_price if ev_today is not None else last_close.get(inst_id)
+                if limit_ref is not None:
+                    limits_today[inst_id] = stock_limit_prices(specs[inst_id], limit_ref)
+
         # Build adjusted signal histories strictly from prior completed days (trade_date < trade_day).
         histories: dict[str, tuple[CompletedBar, ...]] = {}
         for inst_id in by_id:
@@ -410,6 +442,7 @@ def research_stock_daily_portfolio(
                 histories[inst_id] = _adjusted_signal_history(by_id[inst_id], window)
 
         closed_today: set[str] = set()
+        deferred_today: set[str] = set()
 
         # C. Manage existing positions at open (only for stocks trading today; suspended positions carry forward).
         for inst_id in sorted(list(positions)):
@@ -419,11 +452,18 @@ def research_stock_daily_portfolio(
             pos = positions[inst_id]
             age = day_idx - pos.entry_day_index
             hist = histories.get(inst_id)
+            deferred_reason = pos.deferred_exit_reason
             rule_exit = bool(hist) and age >= settings.min_holding_days and exit_signal(strategy, hist, decision_at)
             max_exit = age >= settings.max_holding_days
             end_exit = settings.close_open_at_end and is_last_day
-            if max_exit or rule_exit or end_exit:
-                reason = 'max_days' if max_exit else ('rule' if rule_exit else 'end_of_period')
+            if deferred_reason is not None or max_exit or rule_exit or end_exit:
+                reason = deferred_reason if deferred_reason is not None else ('max_days' if max_exit else ('rule' if rule_exit else 'end_of_period'))
+                lim_pair = limits_today.get(inst_id)
+                if lim_pair is not None and is_locked_limit_down(bar_today, lim_pair[1]):
+                    pos.deferred_exit_reason = reason
+                    limit_deferred_exits += 1
+                    deferred_today.add(inst_id)
+                    continue
                 close_position(pos, trade_day, day_idx, bar_today.open, reason)
                 del positions[inst_id]
                 closed_today.add(inst_id)
@@ -454,6 +494,11 @@ def research_stock_daily_portfolio(
 
                 for _, inst_id in entry_candidates:
                     bar_today = bars_by_id_day[inst_id][trade_day]
+                    lim_pair = limits_today.get(inst_id)
+                    if lim_pair is not None and bar_today.open >= lim_pair[0]:
+                        rejected_entries += 1
+                        limit_blocked_entries += 1
+                        continue
                     spec = specs[inst_id]
                     entry_price = adverse_stock_fill_price(spec, bar_today.open, 1, fees.slippage_ticks)
                     stop_level = _stop_level_for(spec, entry_price, stop_pct)
@@ -498,11 +543,19 @@ def research_stock_daily_portfolio(
 
         # E. Intrabar protective stop check (including entry day) for all stocks trading today.
         for inst_id in sorted(list(positions)):
+            if inst_id in deferred_today:
+                continue
             bar_today = bars_by_id_day[inst_id].get(trade_day)
             if bar_today is None:
                 continue
             pos = positions[inst_id]
             if pos.stop_level is not None and bar_today.low <= pos.stop_level:
+                lim_pair = limits_today.get(inst_id)
+                if lim_pair is not None and is_locked_limit_down(bar_today, lim_pair[1]):
+                    if pos.deferred_exit_reason is None:
+                        pos.deferred_exit_reason = 'stop'
+                    limit_deferred_exits += 1
+                    continue
                 stop_ref = min(bar_today.open, pos.stop_level)
                 close_position(pos, trade_day, day_idx, stop_ref, 'stop')
                 del positions[inst_id]
@@ -580,4 +633,6 @@ def research_stock_daily_portfolio(
         rejected_entries=rejected_entries,
         cost_version=fees.version,
         fingerprint=fingerprint,
+        limit_blocked_entries=limit_blocked_entries,
+        limit_deferred_exits=limit_deferred_exits,
     )

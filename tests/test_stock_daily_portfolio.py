@@ -29,7 +29,9 @@ from quantlab.trading.domain.stock_daily_portfolio import (
     StockEntitlementFacts,
     common_stock_fee_schedule,
     common_stock_spec,
+    is_locked_limit_down,
     risk_sized_stock_lots,
+    stock_limit_prices,
 )
 from quantlab.trading.domain.stock_history import CashDividendAction, CorporateAction, DailyStockBar
 from quantlab.trading.domain.strategy import Rule, StrategyDefinition, StrategyParameters
@@ -223,6 +225,21 @@ class TestStockDailyPortfolioDomain(unittest.TestCase):
             StockDailyPortfolioSettings(min_holding_days=10, max_holding_days=60, holding_category='B')
         with self.assertRaises(DomainError):
             StockDailyPortfolioSettings(entitlement_mode='INVALID')
+        with self.assertRaises(DomainError):
+            StockDailyPortfolioSettings(respect_price_limits='yes')  # type: ignore[arg-type]
+
+    def test_stock_limit_prices_tick_rounding_across_bands(self) -> None:
+        spec = common_stock_spec('TWSE:2330', effective_at=datetime(2025, 1, 2, 9, 0, tzinfo=TAIPEI))
+        # Exact boundary: 100 -> +10% = 110.0, -10% = 90.0.
+        self.assertEqual(stock_limit_prices(spec, Decimal('100')), (Decimal('110.0'), Decimal('90.0')))
+        # Inward tick rounding: 99 * 1.10 = 108.9 -> floor to 0.5 tick = 108.5; 99 * 0.90 = 89.1 (exact 0.1 tick).
+        self.assertEqual(stock_limit_prices(spec, Decimal('99')), (Decimal('108.5'), Decimal('89.1')))
+        # 113 * 1.10 = 124.3 -> floor 124.0; 113 * 0.90 = 101.7 -> ceil 102.0.
+        self.assertEqual(stock_limit_prices(spec, Decimal('113')), (Decimal('124.0'), Decimal('102.0')))
+        bar_locked = _make_bar('TWSE:2330', date(2025, 1, 3), '90', '90', '90', '90')
+        bar_opened = _make_bar('TWSE:2330', date(2025, 1, 3), '90', '92', '90', '91')
+        self.assertTrue(is_locked_limit_down(bar_locked, Decimal('90.0')))
+        self.assertFalse(is_locked_limit_down(bar_opened, Decimal('90.0')))
 
 
 class TestStockDailyPortfolioEngine(unittest.TestCase):
@@ -400,17 +417,273 @@ class TestStockDailyPortfolioEngine(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, 'stock_entitlement_unknown')
 
-        # Reverse split / capital reduction (reference_price > previous_close) always requires explicit facts.
+        # Capital reduction / reverse split (reference_price > previous_close):
+        # - STRICT_EXPLICIT_ONLY still raises stock_entitlement_unknown.
         rev_ev = CorporateAction(inst, ex_day, Decimal('100'), Decimal('125'), DIGEST_B, 'https://www.twse.com.tw/rwd/zh/exRight/TWT49U')
-        rev_series = StockDailySeries(instrument_id=inst, bars=bars, events=(rev_ev,))
+        rev_bars = tuple(
+            _make_bar(inst, d, '125' if i >= 8 else c, '125' if i >= 8 else c, '125' if i >= 8 else c, '125' if i >= 8 else c)
+            for i, (d, c) in enumerate(zip(days, raw_closes))
+        )
+        rev_series = StockDailySeries(instrument_id=inst, bars=rev_bars, events=(rev_ev,))
         with self.assertRaises(DomainError) as ctx2:
             research_stock_daily_portfolio(
                 strat,
                 (rev_series,),
                 fees,
-                settings=StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, entitlement_mode='EXACT_OR_RATIO'),
+                settings=StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, entitlement_mode='STRICT_EXPLICIT_ONLY'),
             )
         self.assertEqual(ctx2.exception.code, 'stock_entitlement_unknown')
+
+    def test_inferred_capital_reduction_consolidates_shares_and_adjusts_stop(self) -> None:
+        days = _trading_days(date(2025, 6, 9), 15)
+        inst = 'TWSE:2409'
+        ex_day = days[8]
+        # Enter on day 6 at 10 (stop 5% -> 9.5); day 8 capital reduction: previous_close=10 -> reference_price=25 (2.5:1 consolidation).
+        # 1,000 shares -> 400 shares; stop reference scales 2.5x to 25 (stop_level = 23.75).
+        # On day 9 price drops to 23.5 -> MUST trigger the adjusted stop!
+        bars = []
+        for idx, d in enumerate(days):
+            if idx < 5:
+                bars.append(_make_bar(inst, d, '9.5', '9.5', '9.5', '9.5'))
+            elif idx < 8:
+                bars.append(_make_bar(inst, d, '10', '10', '10', '10'))
+            elif idx == 8:
+                bars.append(_make_bar(inst, d, '25', '25', '25', '25'))
+            elif idx == 9:
+                bars.append(_make_bar(inst, d, '24', '24.5', '23.5', '24'))
+            else:
+                bars.append(_make_bar(inst, d, '24', '24', '24', '24'))
+        ev = CorporateAction(inst, ex_day, Decimal('10'), Decimal('25'), DIGEST_A, 'https://www.twse.com.tw/rwd/zh/exRight/TWT49U')
+        series = StockDailySeries(instrument_id=inst, bars=tuple(bars), events=(ev,))
+        fees = common_stock_fee_schedule(slippage_ticks=0)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=6, stop_fraction=Decimal('0.05'))
+        settings = StockDailyPortfolioSettings(
+            min_holding_days=3,
+            max_holding_days=6,
+            protective_stop_pct=Decimal('0.05'),
+            entitlement_mode='EXACT_OR_RATIO',
+            holding_category='A',
+        )
+
+        res = research_stock_daily_portfolio(strat, (series,), fees, settings=settings)
+        self.assertEqual(res.inferred_entitlement_events, 1)
+        # Value preserved on ex_date: old_shares * 10 == new_shares * 25 -> exact 0% daily return!
+        self.assertEqual(dict(res.daily_returns)[ex_day], Decimal('0'))
+        first = res.trades[0]
+        self.assertEqual(first.exit_date, days[9])
+        self.assertEqual(first.exit_reason, 'stop')
+        self.assertEqual(first.exit_shares * 5, first.entry_shares * 2)  # exact 2/5 consolidation
+        self.assertEqual(first.exit_price, Decimal('23.75'))
+        self.assertEqual(res.net_pnl, sum((t.net_pnl for t in res.trades), Decimal('0')))
+
+        # Non-exact ratio (10 -> 15 => odd-lot share count rounded) also runs cleanly without raising and reconciles.
+        odd_bars = tuple(
+            _make_bar(inst, d, '15' if i >= 8 else ('9.5' if i < 5 else '10'), '15' if i >= 8 else ('9.5' if i < 5 else '10'), '15' if i >= 8 else ('9.5' if i < 5 else '10'), '15' if i >= 8 else ('9.5' if i < 5 else '10'))
+            for i, d in enumerate(days)
+        )
+        odd_ev = CorporateAction(inst, ex_day, Decimal('10'), Decimal('15'), DIGEST_B, 'https://www.twse.com.tw/rwd/zh/exRight/TWT49U')
+        odd_res = research_stock_daily_portfolio(
+            strat,
+            (StockDailySeries(instrument_id=inst, bars=odd_bars, events=(odd_ev,)),),
+            fees,
+            settings=settings,
+        )
+        self.assertEqual(odd_res.inferred_entitlement_events, 1)
+        self.assertNotEqual(odd_res.trades[0].exit_shares % 1000, 0)
+        self.assertEqual(odd_res.net_pnl, sum((t.net_pnl for t in odd_res.trades), Decimal('0')))
+
+    def test_limit_up_open_blocks_entry_and_ex_date_uses_reference_price(self) -> None:
+        days = _trading_days(date(2025, 10, 1), 14)
+        inst = 'TWSE:2603'
+        # Day 5 closes at 100 (triggers MA_CROSS entry for day 6).
+        # Day 6 opens at 110 (exact +10% limit-up!) -> blocked when respect_price_limits=True!
+        # Days 7..13 drop to 90 so no subsequent MA_CROSS entry triggers.
+        bars = []
+        for idx, d in enumerate(days):
+            if idx < 5:
+                bars.append(_make_bar(inst, d, '95', '95', '95', '95'))
+            elif idx == 5:
+                bars.append(_make_bar(inst, d, '100', '100', '100', '100'))
+            elif idx == 6:
+                bars.append(_make_bar(inst, d, '110', '110', '108', '108'))
+            else:
+                bars.append(_make_bar(inst, d, '90', '90', '90', '90'))
+        series = StockDailySeries(instrument_id=inst, bars=tuple(bars))
+        fees = common_stock_fee_schedule(slippage_ticks=0)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=6, stop_fraction=Decimal('0.05'))
+
+        res_strict = research_stock_daily_portfolio(
+            strat,
+            (series,),
+            fees,
+            settings=StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, respect_price_limits=True, holding_category='A'),
+        )
+        self.assertEqual(res_strict.limit_blocked_entries, 1)
+        self.assertEqual(res_strict.rejected_entries, 1)
+        self.assertTrue(all(t.entry_date != days[6] for t in res_strict.trades))
+
+        res_off = research_stock_daily_portfolio(
+            strat,
+            (series,),
+            fees,
+            settings=StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, respect_price_limits=False, holding_category='A'),
+        )
+        self.assertEqual(len(res_off.trades), 1)
+        self.assertEqual(res_off.trades[0].entry_date, days[6])
+        self.assertEqual(res_off.trades[0].entry_price, Decimal('110'))
+
+        # On ex_date (day 6), previous_close=100, reference_price=90 -> limit-up is 99 (NOT 110)!
+        # Opening at 99 on ex_date must be blocked under respect_price_limits=True!
+        ex_bars = list(bars)
+        ex_bars[6] = _make_bar(inst, days[6], '99', '99', '90', '90')
+        ex_ev = CashDividendAction(
+            inst, days[6], Decimal('100'), Decimal('90'), DIGEST_A, 'https://www.twse.com.tw/rwd/zh/exRight/TWT49U', Decimal('10'), days[10]
+        )
+        res_ex = research_stock_daily_portfolio(
+            strat,
+            (StockDailySeries(instrument_id=inst, bars=tuple(ex_bars), events=(ex_ev,)),),
+            fees,
+            settings=StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, respect_price_limits=True, holding_category='A'),
+        )
+        self.assertEqual(res_ex.limit_blocked_entries, 1)
+        self.assertTrue(all(t.entry_date != days[6] for t in res_ex.trades))
+
+    def test_all_day_locked_limit_down_defers_stop_and_max_days_exit_until_tradable_open(self) -> None:
+        days = _trading_days(date(2025, 10, 20), 14)
+        inst = 'TWSE:2882'
+        # Enters day 6 at 100 (stop 95).
+        # Day 7: all-day locked limit-down at 90 (90/90/90/90) -> stop MUST defer!
+        # Day 8: all-day locked limit-down again at 81 (81/81/81/81) -> MUST defer again!
+        # Day 9: opens at 76, high 78, low 75, close 77 (tradable!) -> exits at open 76!
+        bars = []
+        for idx, d in enumerate(days):
+            if idx < 5:
+                bars.append(_make_bar(inst, d, '95', '95', '95', '95'))
+            elif idx in (5, 6):
+                bars.append(_make_bar(inst, d, '100', '100', '100', '100'))
+            elif idx == 7:
+                bars.append(_make_bar(inst, d, '90', '90', '90', '90'))
+            elif idx == 8:
+                bars.append(_make_bar(inst, d, '81', '81', '81', '81'))
+            elif idx == 9:
+                bars.append(_make_bar(inst, d, '76', '78', '75', '77'))
+            else:
+                bars.append(_make_bar(inst, d, '75', '75', '75', '75'))
+        series = StockDailySeries(instrument_id=inst, bars=tuple(bars))
+        fees = common_stock_fee_schedule(slippage_ticks=0)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=6, stop_fraction=Decimal('0.05'))
+
+        res_lim = research_stock_daily_portfolio(
+            strat,
+            (series,),
+            fees,
+            settings=StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, respect_price_limits=True, holding_category='A'),
+        )
+        self.assertEqual(len(res_lim.trades), 1)
+        tr = res_lim.trades[0]
+        self.assertEqual(tr.exit_date, days[9])
+        self.assertEqual(tr.exit_price, Decimal('76'))
+        self.assertEqual(tr.exit_reason, 'stop')
+        self.assertEqual(res_lim.limit_deferred_exits, 2)
+        self.assertEqual(res_lim.net_pnl, tr.net_pnl)
+
+        # Contrast with respect_price_limits=False: unrealistically fills stop at 90 on day 7!
+        res_off = research_stock_daily_portfolio(
+            strat,
+            (series,),
+            fees,
+            settings=StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, respect_price_limits=False, holding_category='A'),
+        )
+        self.assertEqual(res_off.trades[0].exit_date, days[7])
+        self.assertEqual(res_off.trades[0].exit_price, Decimal('90'))
+        self.assertLess(res_lim.net_pnl, res_off.net_pnl)
+
+        # Also verify non-stop max_days exit defers on all-day locked limit-down (40 TWD stock with 15% stop=34 -> 6,000 risk <= 10,000).
+        bars_max_lock = []
+        for idx, d in enumerate(days):
+            if idx < 5:
+                bars_max_lock.append(_make_bar(inst, d, '38', '38', '38', '38'))
+            elif idx < 9:
+                bars_max_lock.append(_make_bar(inst, d, '40', '40', '40', '40'))
+            elif idx == 9:
+                # Day 9 = entry day 6 + 3 = max_days=3; all-day locked limit-down at 36 (40*0.90) -> MUST defer!
+                bars_max_lock.append(_make_bar(inst, d, '36', '36', '36', '36'))
+            elif idx == 10:
+                bars_max_lock.append(_make_bar(inst, d, '35', '35.5', '34.5', '35'))
+            else:
+                bars_max_lock.append(_make_bar(inst, d, '35', '35', '35', '35'))
+        strat_wide = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=3, stop_fraction=Decimal('0.15'))
+        res_max_lock = research_stock_daily_portfolio(
+            strat_wide,
+            (StockDailySeries(instrument_id=inst, bars=tuple(bars_max_lock)),),
+            fees,
+            settings=StockDailyPortfolioSettings(
+                min_holding_days=3,
+                max_holding_days=3,
+                protective_stop_pct=Decimal('0.15'),
+                respect_price_limits=True,
+                holding_category='A',
+            ),
+        )
+        self.assertEqual(res_max_lock.limit_deferred_exits, 1)
+        self.assertEqual(res_max_lock.trades[0].exit_date, days[10])
+        self.assertEqual(res_max_lock.trades[0].exit_price, Decimal('35'))
+        self.assertEqual(res_max_lock.trades[0].exit_reason, 'max_days')
+
+    def test_limit_down_open_that_opens_up_intrabar_exits_at_open(self) -> None:
+        days = _trading_days(date(2025, 11, 3), 14)
+        inst = 'TWSE:2886'
+        # Enters day 6 at 100 (stop 95).
+        # Day 7: opens at limit-down 90, but opens up intrabar (high 93, close 92) -> MUST exit on day 7 at open 90!
+        bars = []
+        for idx, d in enumerate(days):
+            if idx < 5:
+                bars.append(_make_bar(inst, d, '95', '95', '95', '95'))
+            elif idx in (5, 6):
+                bars.append(_make_bar(inst, d, '100', '100', '100', '100'))
+            elif idx == 7:
+                bars.append(_make_bar(inst, d, '90', '93', '90', '92'))
+            else:
+                bars.append(_make_bar(inst, d, '90', '90', '90', '90'))
+        series = StockDailySeries(instrument_id=inst, bars=tuple(bars))
+        fees = common_stock_fee_schedule(slippage_ticks=0)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=6, stop_fraction=Decimal('0.05'))
+
+        res = research_stock_daily_portfolio(
+            strat,
+            (series,),
+            fees,
+            settings=StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, respect_price_limits=True, holding_category='A'),
+        )
+        self.assertEqual(len(res.trades), 1)
+        tr = res.trades[0]
+        self.assertEqual(tr.exit_date, days[7])
+        self.assertEqual(tr.exit_price, Decimal('90'))
+        self.assertEqual(tr.exit_reason, 'stop')
+        self.assertEqual(res.limit_deferred_exits, 0)
+
+        # Also test max_days exit on a day that opens at limit-down (90) and opens up intrabar (high 92): exits at open 90.
+        bars_max = []
+        for idx, d in enumerate(days):
+            if idx < 5:
+                bars_max.append(_make_bar(inst, d, '95', '95', '95', '95'))
+            elif idx < 9:
+                bars_max.append(_make_bar(inst, d, '100', '100', '100', '100'))
+            elif idx == 9:
+                # Day 9 = entry day 6 + 3 = max_holding_days=3; opens at limit-down 90 and opens up to 92.
+                bars_max.append(_make_bar(inst, d, '90', '92', '90', '91'))
+            else:
+                bars_max.append(_make_bar(inst, d, '90', '90', '90', '90'))
+        res_max = research_stock_daily_portfolio(
+            strat,
+            (StockDailySeries(instrument_id=inst, bars=tuple(bars_max)),),
+            fees,
+            settings=StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=3, respect_price_limits=True, holding_category='A'),
+        )
+        self.assertEqual(res_max.trades[0].exit_date, days[9])
+        self.assertEqual(res_max.trades[0].exit_price, Decimal('90'))
+        self.assertEqual(res_max.trades[0].exit_reason, 'max_days')
+        self.assertEqual(res_max.limit_deferred_exits, 0)
 
     def test_suspension_extends_holding_past_max_days(self) -> None:
         days = _trading_days(date(2025, 7, 1), 15)
