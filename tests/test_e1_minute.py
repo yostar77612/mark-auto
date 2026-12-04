@@ -399,7 +399,7 @@ class OfficialRowTests(MinuteTestCase):
 
     def row(self, rows, index=0, plan=None):
         raw = csv_bytes(rows)
-        return source._session_row(plan or self.plan(), self.session(index), raw, '1' * 64)
+        return source._session_row(plan or self.plan(), self.session(index), raw, '1' * 64, 'official_site')
 
     def test_day_rows_keep_only_the_planned_contract_inside_the_session_window(self):
         trade_date = self.session()['trade_date']
@@ -437,6 +437,7 @@ class OfficialRowTests(MinuteTestCase):
         result = self.row(rows)
         self.assertEqual(result['tick_count'], 601)
         self.assertEqual(result['member_sha256'], '1' * 64)
+        self.assertEqual(result['origin'], 'official_site')
         expected = oracle(trade_date, rows)
         self.assertEqual(len(result['bars']), 300)
         self.assertEqual(len(expected), 300)
@@ -496,7 +497,7 @@ class OfficialRowTests(MinuteTestCase):
             'calendar': {'version': self.calendar.version},
             'dataset_interval': '5m',
         }
-        result = source._session_row(plan, session, csv_bytes(rows), '1' * 64)
+        result = source._session_row(plan, session, csv_bytes(rows), '1' * 64, 'official_site')
         minutes = source._minute_bars(plan, session, result, '2' * 64)
         buckets = source._rebucket(minutes, 5)
         ticks = []
@@ -1078,7 +1079,7 @@ class ArchiveEdgeIsolationTests(MinuteTestCase):
         rows.append((trade_date.replace('-', ''), 'TMF', MONTH, '085500', 20000, 3, '-', '-', ' '))  # odd B+S quantity
         plan = {'contract_id': CONTRACT, 'evidence_mode': 'production', 'calendar': {'version': self.calendar.version}}
         with self.assertRaises(DomainError):
-            source._session_row(plan, self.calendar.sessions[0], csv_bytes(rows), '1' * 64)
+            source._session_row(plan, self.calendar.sessions[0], csv_bytes(rows), '1' * 64, 'official_site')
 
     def test_a_plan_with_nothing_due_makes_no_request_at_all(self):
         # Mutation: drop `if not pending: return {}` in minute_rows (the listing page would be fetched, and an
@@ -1125,8 +1126,8 @@ class ArchiveRowFilterIsolationTests(MinuteTestCase):
         kept = source._day_rows(CONTRACT, self.session(), source._text(csv_bytes(rows + foreign)))
         self.assertEqual(len(kept), len(rows))
         plan = {'contract_id': CONTRACT, 'evidence_mode': 'production', 'calendar': {'version': self.calendar.version}}
-        clean = source._session_row(plan, self.session(), csv_bytes(rows), '1' * 64)
-        self.assertEqual(source._session_row(plan, self.session(), csv_bytes(rows + foreign), '1' * 64), clean)
+        clean = source._session_row(plan, self.session(), csv_bytes(rows), '1' * 64, 'official_site')
+        self.assertEqual(source._session_row(plan, self.session(), csv_bytes(rows + foreign), '1' * 64, 'official_site'), clean)
 
 
 class ArchiveToleranceTests(MinuteTestCase):
@@ -1138,10 +1139,10 @@ class ArchiveToleranceTests(MinuteTestCase):
         rows = day_ticks(session['trade_date'], base_price=20000)
         raw = csv_bytes(rows)
         plan = {'contract_id': CONTRACT, 'evidence_mode': 'production', 'calendar': {'version': self.calendar.version}}
-        clean = source._session_row(plan, session, raw, '1' * 64)
+        clean = source._session_row(plan, session, raw, '1' * 64, 'official_site')
         for name, variant in {'trailing blank line': raw + b'\r\n', 'blank line in the middle': raw.replace(b'\r\n', b'\r\n\r\n', 3)}.items():
             with self.subTest(name):
-                self.assertEqual(source._session_row(plan, session, variant, '1' * 64), clean)
+                self.assertEqual(source._session_row(plan, session, variant, '1' * 64, 'official_site'), clean)
 
     def test_http_protocol_errors_hand_the_claim_back_like_any_unreachable_source(self):
         reference = self.freeze('1m')
