@@ -1,4 +1,4 @@
-"""Regression tests for official TWSE/TPEX zero-volume '--' no-trade days (PR-5)."""
+"""Regression tests for official TWSE/TPEX all-'--' no-trade days (PR-5 & PR-6)."""
 
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ from tools import import_official_daily as tool
 FIXTURES = Path(__file__).parent / 'fixtures' / 'official_daily_no_trade'
 TWSE_1101_RAW = (FIXTURES / 'TWSE_1101_202508.json').read_bytes()
 TPEX_5314_RAW = (FIXTURES / 'TPEX_5314_202111.json').read_bytes()
+TPEX_5314_202112_RAW = (FIXTURES / 'TPEX_5314_202112.json').read_bytes()
+TPEX_7584_202606_RAW = (FIXTURES / 'TPEX_7584_202606.json').read_bytes()
 TPEX_4749_RAW = (FIXTURES / 'TPEX_4749_202111.json').read_bytes()
 
 
@@ -98,6 +100,34 @@ class TestOfficialDailyNoTradeParser(unittest.TestCase):
         self.assertEqual(bars[0].trade_date, date(2021, 11, 2))
         self.assertEqual(bars[0].volume, 5_000)
 
+    def test_real_tpex_5314_202112_all_dashes_with_nonzero_thousand_shares(self) -> None:
+        bars, no_trade = parse_daily_month(TPEX_5314_202112_RAW, 'TPEX:5314', date(2021, 12, 1))
+        self.assertEqual(len(bars), 20)
+        # 2021-12-10 has 成交仟股='1', 筆數='55' with all four OHLC='--' (non-regular-session trades);
+        # 2021-12-27 has 成交仟股='0' with all four OHLC='--'.
+        self.assertEqual([d.trade_date for d in no_trade], [date(2021, 12, 10), date(2021, 12, 27)])
+        self.assertEqual(parse_daily(TPEX_5314_202112_RAW, 'TPEX:5314', date(2021, 12, 1)), bars)
+        bar_dates = {b.trade_date for b in bars}
+        self.assertNotIn(date(2021, 12, 10), bar_dates)
+        self.assertNotIn(date(2021, 12, 27), bar_dates)
+        # Non-regular-session volume from 2021-12-10 must not be folded into any traded bar.
+        raw_rows = json.loads(TPEX_5314_202112_RAW.decode('utf-8-sig'))['tables'][0]['data']
+        expected_traded_vol = sum(int(r[1].replace(',', '')) * 1000 for r in raw_rows if r[3] != '--')
+        self.assertEqual(sum(b.volume for b in bars), expected_traded_vol)
+        self.assertEqual(all(d.source_digest == sha256(TPEX_5314_202112_RAW).hexdigest() for d in no_trade), True)
+
+    def test_real_tpex_7584_202606_all_dashes_with_nonzero_lots_column(self) -> None:
+        bars, no_trade = parse_daily_month(TPEX_7584_202606_RAW, 'TPEX:7584', date(2026, 6, 1))
+        self.assertEqual(len(bars), 20)
+        # 2026-06-23 uses the newer '成交張數' column with value '1' and all four OHLC='--'.
+        self.assertEqual([d.trade_date for d in no_trade], [date(2026, 6, 23)])
+        self.assertEqual(parse_daily(TPEX_7584_202606_RAW, 'TPEX:7584', date(2026, 6, 1)), bars)
+        self.assertNotIn(date(2026, 6, 23), {b.trade_date for b in bars})
+        raw_rows = json.loads(TPEX_7584_202606_RAW.decode('utf-8-sig'))['tables'][0]['data']
+        expected_traded_vol = sum(int(r[1].replace(',', '')) * 1000 for r in raw_rows if r[3] != '--')
+        self.assertEqual(sum(b.volume for b in bars), expected_traded_vol)
+        self.assertEqual(no_trade[0].source_digest, sha256(TPEX_7584_202606_RAW).hexdigest())
+
     def test_real_tpex_4749_pre_ipo_empty_month_is_still_rejected(self) -> None:
         with self.assertRaises(DomainError) as ctx:
             parse_daily(TPEX_4749_RAW, 'TPEX:4749', date(2021, 11, 1))
@@ -106,11 +136,12 @@ class TestOfficialDailyNoTradeParser(unittest.TestCase):
             parse_daily_month(TPEX_4749_RAW, 'TPEX:4749', date(2021, 11, 1))
         self.assertEqual(ctx2.exception.code, 'official_stock_invalid')
 
-    def test_strict_validation_rejects_partial_dashes_nonzero_vol_dashes_and_duplicates(self) -> None:
+    def test_strict_validation_rejects_partial_dashes_invalid_volume_and_duplicates(self) -> None:
         base_twse = json.loads(TWSE_1101_RAW.decode('utf-8-sig'))
         bad_rows_cases = {
             'partial dash with zero volume': ['114/08/13', '0', '0', '--', '24.00', '--', '--', ' 0.00', '0', ''],
-            'all dashes with positive volume': ['114/08/13', '1,000', '24,000', '--', '--', '--', '--', ' 0.00', '1', ''],
+            'partial dash with positive volume': ['114/08/13', '1,000', '24,000', '24.00', '--', '--', '--', ' 0.00', '1', ''],
+            'all dashes with invalid non-numeric volume': ['114/08/13', '--', '0', '--', '--', '--', '--', ' 0.00', '0', ''],
             'zero numeric price': ['114/08/13', '0', '0', '0.00', '0.00', '0.00', '0.00', ' 0.00', '0', ''],
             'duplicate date bar and no-trade': ['114/08/12', '0', '0', '--', '--', '--', '--', ' 0.00', '0', ''],
         }
@@ -121,6 +152,13 @@ class TestOfficialDailyNoTradeParser(unittest.TestCase):
             with self.subTest(label), self.assertRaises(DomainError) as ctx:
                 parse_daily_month(raw, 'TWSE:1101', date(2025, 8, 1))
             self.assertEqual(ctx.exception.code, 'official_stock_invalid')
+
+        # Positive volume with all four OHLC == '--' IS accepted as OfficialNoTradeDay (never a fabricated bar).
+        mutated_ok = json.loads(json.dumps(base_twse))
+        mutated_ok['data'][8] = ['114/08/13', '1,000', '24,000', '--', '--', '--', '--', ' 0.00', '1', '']
+        bars_ok, no_trade_ok = parse_daily_month(json.dumps(mutated_ok, ensure_ascii=False).encode('utf-8'), 'TWSE:1101', date(2025, 8, 1))
+        self.assertEqual(len(bars_ok), 20)
+        self.assertEqual([d.trade_date for d in no_trade_ok], [date(2025, 8, 13)])
 
     def test_full_month_official_suspension_produces_only_no_trade_days(self) -> None:
         raw = json.dumps(
@@ -307,6 +345,46 @@ class TestOfficialDailyNoTradeStorageAndCalendar(unittest.TestCase):
         with self.assertRaises(DomainError) as ctx2:
             unattested.validate_previous_closes(cal)
         self.assertEqual(ctx2.exception.code, 'daily_signal_not_available')
+
+    def test_importer_and_history_accept_real_tpex_all_dashes_with_volume(self) -> None:
+        cases = (
+            (
+                'TPEX:5314',
+                date(2021, 12, 1),
+                date(2022, 1, 1),
+                TPEX_5314_202112_RAW,
+                datetime(2022, 1, 5, tzinfo=timezone.utc),
+                [date(2021, 12, 10), date(2021, 12, 27)],
+            ),
+            ('TPEX:7584', date(2026, 6, 1), date(2026, 7, 1), TPEX_7584_202606_RAW, datetime(2026, 7, 5, tzinfo=timezone.utc), [date(2026, 6, 23)]),
+        )
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / 'official_pr6.sqlite3'
+            for idx, (inst_id, start, end, raw_month, now_utc, expected_no_trade) in enumerate(cases):
+                ev_url = tpex_events_url(start, end)
+                responses = {
+                    daily_url(inst_id, start): raw_month,
+                    ev_url: _empty_tpex_events(start, end),
+                }
+                res = tool.import_official_daily(
+                    db_path,
+                    inst_id,
+                    start,
+                    end,
+                    consent_download=True,
+                    archive=Path(tmp) / f'arc_{idx}',
+                    transport=responses.__getitem__,
+                    clock=lambda dt=now_utc: dt,
+                )
+                self.assertEqual((res['status'], res['bars'], res['no_trade_days']), ('IMPORTED', 20, len(expected_no_trade)))
+                with closing(KlineStore(db_path)) as store:
+                    batch = store.daily_history(inst_id, start, end)
+                self.assertEqual(len(batch.bars), 20)
+                self.assertEqual([d.trade_date for d in batch.no_trade_days], expected_no_trade)
+                all_days = sorted({*(b.trade_date for b in batch.bars), *(d.trade_date for d in batch.no_trade_days)})
+                cal = _calendar_for(all_days, f'cal-{idx}')
+                history = OfficialDailyHistory(inst_id, batch.bars, (), now_utc, 'c' * 64, no_trade_days=batch.no_trade_days)
+                self.assertEqual(len(history.raw_completed(cal)), 20)
 
 
 if __name__ == '__main__':

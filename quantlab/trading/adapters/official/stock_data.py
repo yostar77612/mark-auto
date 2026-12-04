@@ -120,14 +120,14 @@ def _rows(fields, rows):
         yield dict(zip(fields, row))
 
 
-def _is_official_no_trade_row(row: dict, prices: tuple[str, ...], volume: Decimal) -> bool:
-    """Return True only when the exchange explicitly marks zero regular-lot volume and all four OHLC as '--'."""
-    return volume == 0 and all(isinstance(row[key], str) and row[key].strip() == '--' for key in prices)
+def _is_official_no_trade_row(row: dict, prices: tuple[str, ...]) -> bool:
+    """Return True only when the exchange explicitly marks all four regular-session OHLC fields as '--'."""
+    return all(isinstance(row[key], str) and row[key].strip() == '--' for key in prices)
 
 
 @decimal_operation
 def parse_daily_month(raw: bytes, instrument_id: str, month: date) -> tuple[tuple[DailyStockBar, ...], tuple[OfficialNoTradeDay, ...]]:
-    """Parse one monthly TWSE/TPEX response into traded bars and attested zero-volume '--' no-trade days."""
+    """Parse one monthly TWSE/TPEX response into traded bars and attested all-'--' no-trade days."""
     exchange, _ = stock_identity(instrument_id)
     body = _document(raw)
     digest = sha256(raw).hexdigest()
@@ -152,7 +152,7 @@ def parse_daily_month(raw: bytes, instrument_id: str, month: date) -> tuple[tupl
             volume = _number(row[volume_key]) * (1 if exchange == 'TWSE' else 1000)
             if volume != volume.to_integral_value():
                 raise ValueError('fractional shares')
-            if _is_official_no_trade_row(row, prices, volume):
+            if _is_official_no_trade_row(row, prices):
                 no_trade.append(OfficialNoTradeDay(instrument_id, day, digest))
             else:
                 bars.append(DailyStockBar(instrument_id, day, *(_number(row[key]) for key in prices), int(volume), digest))
