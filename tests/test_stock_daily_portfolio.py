@@ -251,10 +251,24 @@ class TestStockDailyPortfolioEngine(unittest.TestCase):
         # while backward-adjusted price stays flat/rising so MA_CROSS does NOT falsely exit!
         ex_day = days[8]
         raw_closes = [
-            '100', '100', '100', '100', '100',  # 0..4
-            '105', '105', '106',                # 5..7 (entry day 6 open at 105)
-            '96', '97', '98', '99', '100',      # 8..12 (ex-div 10 TWD on day 8)
-            '101', '102', '103', '104', '105',  # 13..17
+            '100',
+            '100',
+            '100',
+            '100',
+            '100',  # 0..4
+            '105',
+            '105',
+            '106',  # 5..7 (entry day 6 open at 105)
+            '96',
+            '97',
+            '98',
+            '99',
+            '100',  # 8..12 (ex-div 10 TWD on day 8)
+            '101',
+            '102',
+            '103',
+            '104',
+            '105',  # 13..17
         ]
         bars = tuple(_make_bar(inst, d, c, c, c, c) for d, c in zip(days, raw_closes))
         ev = CashDividendAction(
@@ -478,7 +492,14 @@ class TestStockDailyPortfolioEngine(unittest.TestCase):
 
         # Non-exact ratio (10 -> 15 => odd-lot share count rounded) also runs cleanly without raising and reconciles.
         odd_bars = tuple(
-            _make_bar(inst, d, '15' if i >= 8 else ('9.5' if i < 5 else '10'), '15' if i >= 8 else ('9.5' if i < 5 else '10'), '15' if i >= 8 else ('9.5' if i < 5 else '10'), '15' if i >= 8 else ('9.5' if i < 5 else '10'))
+            _make_bar(
+                inst,
+                d,
+                '15' if i >= 8 else ('9.5' if i < 5 else '10'),
+                '15' if i >= 8 else ('9.5' if i < 5 else '10'),
+                '15' if i >= 8 else ('9.5' if i < 5 else '10'),
+                '15' if i >= 8 else ('9.5' if i < 5 else '10'),
+            )
             for i, d in enumerate(days)
         )
         odd_ev = CorporateAction(inst, ex_day, Decimal('10'), Decimal('15'), DIGEST_B, 'https://www.twse.com.tw/rwd/zh/exRight/TWT49U')
@@ -839,7 +860,19 @@ class TestReadOnlyOfficialDailySnapshot(unittest.TestCase):
                 'tables': [
                     {
                         'fields': ['除權息日期', '代號', '名稱', '除權息前收盤價', '除權息參考價', '權值', '息值', '現金股利', '每仟股無償配股'],
-                        'data': [[f'{tpex_ex.year - 1911}/{tpex_ex.month:02d}/{tpex_ex.day:02d}', '6488', '環球晶', '110.00', '100.00', '10.00', '0.00', '0.00', '100.00']],
+                        'data': [
+                            [
+                                f'{tpex_ex.year - 1911}/{tpex_ex.month:02d}/{tpex_ex.day:02d}',
+                                '6488',
+                                '環球晶',
+                                '110.00',
+                                '100.00',
+                                '10.00',
+                                '0.00',
+                                '0.00',
+                                '100.00',
+                            ]
+                        ],
                     }
                 ]
             },

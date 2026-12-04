@@ -298,15 +298,9 @@ def research_stock_daily_portfolio(
         raise DomainError('validation_failed', 'protective_stop_pct or strategy.parameters.stop_fraction required for risk sizing')
 
     by_id: dict[str, StockDailySeries] = {s.instrument_id: s for s in universe}
-    bars_by_id_day: dict[str, dict[date, DailyStockBar]] = {
-        s.instrument_id: {b.trade_date: b for b in s.bars} for s in universe
-    }
-    events_by_id_day: dict[str, dict[date, CorporateAction]] = {
-        s.instrument_id: {e.ex_date: e for e in s.events} for s in universe
-    }
-    entitlements_by_id_day: dict[str, dict[date, StockEntitlementFacts]] = {
-        s.instrument_id: {f.ex_date: f for f in s.entitlements} for s in universe
-    }
+    bars_by_id_day: dict[str, dict[date, DailyStockBar]] = {s.instrument_id: {b.trade_date: b for b in s.bars} for s in universe}
+    events_by_id_day: dict[str, dict[date, CorporateAction]] = {s.instrument_id: {e.ex_date: e for e in s.events} for s in universe}
+    entitlements_by_id_day: dict[str, dict[date, StockEntitlementFacts]] = {s.instrument_id: {f.ex_date: f for f in s.entitlements} for s in universe}
 
     if calendar_dates is not None:
         cal = tuple(calendar_dates)
@@ -483,7 +477,8 @@ def research_stock_daily_portfolio(
                 # Pre-open equity estimate uses cash + receivables + open positions marked at today's open (or prior close if suspended).
                 pre_open_mtm = sum(
                     (
-                        Decimal(p.current_shares) * (bars_by_id_day[p.instrument_id][trade_day].open if trade_day in bars_by_id_day[p.instrument_id] else last_close[p.instrument_id])
+                        Decimal(p.current_shares)
+                        * (bars_by_id_day[p.instrument_id][trade_day].open if trade_day in bars_by_id_day[p.instrument_id] else last_close[p.instrument_id])
                         for p in positions.values()
                     ),
                     Decimal('0'),

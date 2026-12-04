@@ -202,8 +202,7 @@ class ReadOnlyOfficialDailySnapshot:
         cash_map: dict[str, tuple] = {}
         if 'stock_cash_entitlements' in self._tables:
             cash_rows = self._db.execute(
-                'SELECT ex_date, cash_per_share, payment_date, source_digest '
-                'FROM stock_cash_entitlements WHERE instrument_id=? AND ex_date>=? AND ex_date<=?',
+                'SELECT ex_date, cash_per_share, payment_date, source_digest FROM stock_cash_entitlements WHERE instrument_id=? AND ex_date>=? AND ex_date<=?',
                 (instrument_id, start_date.isoformat(), end_date.isoformat()),
             ).fetchall()
             cash_map = {row[0]: row[1:] for row in cash_rows}
