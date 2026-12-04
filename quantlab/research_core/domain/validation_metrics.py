@@ -94,9 +94,12 @@ def deflated_sharpe_ratio(
 ) -> DeflatedSharpeResult:
     """Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio on per-period returns.
 
-    Uses a conservative floor ``1 / sqrt(T - 1)`` for the cross-sectional trial
-    Sharpe standard deviation so ``expected_max_sharpe`` strictly increases with
-    ``trial_count`` even when ``trial_sharpes`` are clustered or unavailable.
+    ``trial_sharpes``, when supplied, must be per-period (non-annualized) Sharpe
+    ratios on the exact same periodicity as ``returns`` (e.g. daily Sharpe ratios
+    when ``returns`` are daily returns). Uses a conservative floor ``1 / sqrt(T - 1)``
+    for the cross-sectional trial Sharpe standard deviation so ``expected_max_sharpe``
+    strictly increases with ``trial_count`` even when ``trial_sharpes`` are clustered
+    or unavailable.
     """
     if type(trial_count) is not int or trial_count < 1:
         raise ValidationError('trial_count must be an integer >= 1')
@@ -191,8 +194,10 @@ class DrawdownRecoveryResult:
     max_recovery_calendar_days: int
     max_recovery_trading_days: int
     unrecovered_at_end: bool
-    worst_episode_start: date | None
-    worst_episode_end: date | None
+    worst_calendar_episode_start: date | None
+    worst_calendar_episode_end: date | None
+    worst_trading_episode_start: date | None
+    worst_trading_episode_end: date | None
     passed: bool
 
 
@@ -202,11 +207,17 @@ def max_drawdown_recovery(
     max_calendar_days: int = 183,
     max_trading_days: int = 126,
 ) -> DrawdownRecoveryResult:
-    """Compute compounded max drawdown and longest recovery duration.
+    """Compute compounded max drawdown and longest recovery durations independently.
 
-    Compounds starting from equity ``1`` before the first trading date. If the
-    curve ends underwater, the ongoing episode duration from the prior peak to
-    the final date is included and ``unrecovered_at_end`` is ``True``.
+    Compounds starting from initial equity ``1`` prior to the first trading date.
+    If the very first trading day has a negative return, that drawdown episode's
+    start date is recorded as the first trading date (representing initial equity
+    ``1`` entering day 1) while its trading-day count starts from index ``-1``
+    (so recovering on day 2 counts as 1 calendar day and 2 trading days).
+
+    Calendar-day and trading-day maxima are tracked independently across all
+    drawdown episodes (including an ongoing unrecovered drawdown at the end of
+    the series) and both must satisfy their respective limits to pass.
     """
     if type(max_calendar_days) is not int or max_calendar_days < 0:
         raise ValidationError('max_calendar_days must be a nonnegative integer')
@@ -241,8 +252,10 @@ def max_drawdown_recovery(
         max_dd = Decimal(0)
         max_cal = 0
         max_trd = 0
-        worst_start: date | None = None
-        worst_end: date | None = None
+        worst_cal_start: date | None = None
+        worst_cal_end: date | None = None
+        worst_trd_start: date | None = None
+        worst_trd_end: date | None = None
 
         for idx, (day, ret) in enumerate(parsed):
             equity *= Decimal(1) + ret
@@ -250,9 +263,12 @@ def max_drawdown_recovery(
                 if in_drawdown and dd_start_date is not None:
                     cal_days = (day - dd_start_date).days
                     trd_days = idx - dd_start_idx
-                    if (cal_days, trd_days) > (max_cal, max_trd):
-                        max_cal, max_trd = cal_days, trd_days
-                        worst_start, worst_end = dd_start_date, day
+                    if cal_days > max_cal:
+                        max_cal = cal_days
+                        worst_cal_start, worst_cal_end = dd_start_date, day
+                    if trd_days > max_trd:
+                        max_trd = trd_days
+                        worst_trd_start, worst_trd_end = dd_start_date, day
                     in_drawdown = False
                     dd_start_date = None
                 peak = equity
@@ -273,9 +289,12 @@ def max_drawdown_recovery(
             last_day = parsed[-1][0]
             cal_days = (last_day - dd_start_date).days
             trd_days = (len(parsed) - 1) - dd_start_idx
-            if (cal_days, trd_days) > (max_cal, max_trd):
-                max_cal, max_trd = cal_days, trd_days
-                worst_start, worst_end = dd_start_date, last_day
+            if cal_days > max_cal:
+                max_cal = cal_days
+                worst_cal_start, worst_cal_end = dd_start_date, last_day
+            if trd_days > max_trd:
+                max_trd = trd_days
+                worst_trd_start, worst_trd_end = dd_start_date, last_day
 
     passed = max_cal <= max_calendar_days and max_trd <= max_trading_days
     return DrawdownRecoveryResult(
@@ -284,8 +303,10 @@ def max_drawdown_recovery(
         max_recovery_calendar_days=max_cal,
         max_recovery_trading_days=max_trd,
         unrecovered_at_end=unrecovered,
-        worst_episode_start=worst_start,
-        worst_episode_end=worst_end,
+        worst_calendar_episode_start=worst_cal_start,
+        worst_calendar_episode_end=worst_cal_end,
+        worst_trading_episode_start=worst_trd_start,
+        worst_trading_episode_end=worst_trd_end,
         passed=passed,
     )
 

@@ -100,9 +100,42 @@ class DrawdownRecoveryTests(unittest.TestCase):
         self.assertEqual(res.max_recovery_calendar_days, 10)
         self.assertEqual(res.max_recovery_trading_days, 3)
         self.assertFalse(res.unrecovered_at_end)
-        self.assertEqual(res.worst_episode_start, start)
-        self.assertEqual(res.worst_episode_end, start + timedelta(days=10))
+        self.assertEqual(res.worst_calendar_episode_start, start)
+        self.assertEqual(res.worst_calendar_episode_end, start + timedelta(days=10))
+        self.assertEqual(res.worst_trading_episode_start, start)
+        self.assertEqual(res.worst_trading_episode_end, start + timedelta(days=10))
         self.assertTrue(res.passed)
+
+    def test_calendar_and_trading_maxima_tracked_independently_across_episodes(self):
+        # Regression for QA F1:
+        # Episode 1: 177 calendar days, 127 trading days (exceeds 126 trading-day limit)
+        # Episode 2: 180 calendar days, 105 trading days (longer calendar, within both limits)
+        ep1_peak = date(2025, 1, 2)
+        ep1_end = ep1_peak + timedelta(days=177)
+        series = [(ep1_peak, Decimal('0.10'))]
+        # 126 underwater trading days + 1 recovery day = 127 trading days spanning 177 calendar days
+        for step in range(1, 127):
+            day = ep1_peak + timedelta(days=step)
+            series.append((day, Decimal('-0.05') if step == 1 else Decimal('0')))
+        series.append((ep1_end, Decimal('0.10')))  # recovers on day +177 -> (177 cal, 127 trd)
+
+        ep2_peak = ep1_end + timedelta(days=5)
+        ep2_end = ep2_peak + timedelta(days=180)
+        series.append((ep2_peak, Decimal('0.05')))
+        # 104 underwater trading days + 1 recovery day = 105 trading days spanning 180 calendar days
+        for step in range(1, 105):
+            day = ep2_peak + timedelta(days=step)
+            series.append((day, Decimal('-0.05') if step == 1 else Decimal('0')))
+        series.append((ep2_end, Decimal('0.10')))  # recovers on day +180 -> (180 cal, 105 trd)
+
+        res = max_drawdown_recovery(series, max_calendar_days=183, max_trading_days=126)
+        self.assertEqual(res.max_recovery_calendar_days, 180)
+        self.assertEqual(res.max_recovery_trading_days, 127)
+        self.assertEqual(res.worst_calendar_episode_start, ep2_peak)
+        self.assertEqual(res.worst_calendar_episode_end, ep2_end)
+        self.assertEqual(res.worst_trading_episode_start, ep1_peak)
+        self.assertEqual(res.worst_trading_episode_end, ep1_end)
+        self.assertFalse(res.passed)
 
     def test_unrecovered_long_drawdown_fails_threshold(self):
         start = date(2025, 1, 2)
