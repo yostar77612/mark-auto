@@ -61,7 +61,7 @@ class LinuxOverflowSliceTests(unittest.TestCase):
             shard = group.core_shard_for_module(module)
             self.assertEqual(group.linux_core_slice_for_module(module), 'desktop-trading' if shard in ('desktop', 'trading') else 'paper-remaining', module)
         # the Windows side of a moved module is whatever it always was
-        self.assertEqual(group.core_shard_for_module('test_e1_minute'), 'remaining')
+        self.assertEqual(group.core_shard_for_module('test_e1_minute'), 'paper')  # core-modules-v6 balance, no effect on Linux
         self.assertEqual(group.core_shard_for_module('test_trading_e1_host_tool'), 'trading')
         self.assertEqual(group.core_shard_for_module('test_desktop_smoke_terminal'), 'desktop')
         self.assertEqual(group.core_shard_for_module('test_import_graph'), 'paper')
