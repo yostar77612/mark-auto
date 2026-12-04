@@ -94,6 +94,23 @@ receipt qualifies only that interval (`candidate_intake.QUALIFIED_EXECUTION_INTE
   `downloads.fetch` (official host, byte and time limits) and `downloads.inspect_archive`
   (member and expansion limits); `downloads.py` is part of the source digest and is shipped
   with the frozen provenance sources.
+- Local archives instead of a request: `capture(reference, archive_directory=Path)` (exactly one of
+  `network_authorized=True` or `archive_directory`; minute plans only) reads official archives already saved on
+  this computer, so the 30-trading-date window of the official page stops being a deadline for every day the
+  owner has saved. Accepted layouts: the official file name `Daily_YYYY_MM_DD.zip` (flat or in sub-folders up to 4
+  levels deep) and the app's download cache entry `<date>/csv/<sha256>/archive.zip` (its folder name must be the
+  archive's SHA-256, otherwise it is ignored; the folder is always read relative to the root that was given).
+  At most 5,000 files and 5,000 folders are scanned (more refuses the call and hands the claim back), a
+  sub-folder the operating system will not list is skipped, links and Windows reparse points are never
+  followed, files above the download limit are ignored, and a date with several different files is
+  ambiguous and stays pending. Minute plans only: a `1d` plan refuses before any claim is taken. Everything after the bytes are in hand is identical to the site path (archive
+  checks, one member, day-session rows of the planned contract and date, complete minute grid, closed-day rule),
+  so a file that does not hold the date it is named for is simply an incomplete day (and so is a damaged,
+  truncated or mis-saved local file, which stays pending and can be replaced), and the stored row records
+  `origin` (`official_site` or `local_file`) beside the archive digest. A local file is weaker than the site
+  path: nothing authenticates it as the official bytes (the site is reached over TLS, a folder is only as
+  trustworthy as whoever can write to it, and `origin` is what tells the two apart afterwards), but a session
+  still needs its complete real day of ticks and the plan was frozen before that day.
 - Session data: outright TMF rows of the planned contract inside the session's clock window,
   turned into the complete 1-minute grid by the repository's tick importer. Stored per slot:
   the bars, the tick count, the archive member digest and the archive digest (never ticks).
@@ -105,8 +122,9 @@ receipt qualifies only that interval (`candidate_intake.QUALIFIED_EXECUTION_INTE
   ready and leaves the plan `captured`). If the source cannot be reached (transport, HTTP
   protocol or listing failure), nothing is written and the `capturing` claim is handed back
   (`store.release_capture`); if handing it back fails, the plan is failed like any interrupted
-  capture. A present but wrong file
-  (bad archive, changed schema, malformed ticks) fails the plan.
+  capture. From the official site a present but wrong file
+  (bad archive, changed schema, malformed ticks) fails the plan; a local file like that is only an unusable
+  day and stays pending.
 - Window: at most `max_minute_sessions` (260) sessions, none on or after the contract's expiry
   day, every session `include_end`, `settlement_mode='unsettled_pnl'` with no settlement or
   roll events.
@@ -117,7 +135,7 @@ receipt qualifies only that interval (`candidate_intake.QUALIFIED_EXECUTION_INTE
 - Reader: `dataset_binding.bar_count` must equal `protocol.expected_bars` (one per session for
   `1d`, otherwise sessions x minutes / interval).
 - The archives cover the last 30 trading dates only (about six weeks), so a session not
-  captured in time can never be captured. Such a plan cannot complete; cancel it. Coverage is
+  captured in time can never be captured from the site (a copy already saved on this computer can still be read with the local source). Without such a copy the plan cannot complete; cancel it. Coverage is
   per product and stays consumed, so the replacement plan starts after the cancelled window.
 
 The initial reservation first enters `committing`. Only a post-commit timestamp
@@ -158,8 +176,10 @@ guessed, and only `freeze --commit` creates anything, the registry file and its 
   `--expiry`, the configuration or the bundled verified table, and all that are present must agree.
   Common refusals (fewer than 120 days, more than 260 minute days, first day not after today, minute
   window reaching the expiry day) are explained in words before the protocol is called.
-- `capture` needs `--network`, takes at most `max_capture_sessions` listed sessions per call and
-  prints calendar facts only. `status` lists plans with state, interval, planned/captured/pending
+- `capture` needs exactly one source: `--network` (the official site), `--from-dir FOLDER` or `--from-app-cache`
+  (the app's own `AppPaths.cache`, filled by the data page's download button; it is empty until that has been used).
+  A request-driven call takes at most `max_capture_sessions` listed sessions; a local run keeps calling while it
+  still adds sessions (at most 40 calls), and prints calendar facts only. `status` lists plans with state, interval, planned/captured/pending
   trade dates and warns when a pending date is at least 28 calendar days old (capture soon) or more
   than 42 (the archive may have left the official page; a long holiday can stretch 30 trading dates
   past 42 days, so run capture before concluding). Each capture call takes at most 8 sessions, so the

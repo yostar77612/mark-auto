@@ -5,14 +5,19 @@ the owner's real research workspace (an AppPaths root in a temporary directory i
 """
 
 from contextlib import closing, contextmanager, redirect_stderr
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+import hashlib
 import importlib
 import io
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
+import struct
 from tempfile import mkdtemp
 import threading
 import time
@@ -520,8 +525,8 @@ class ReaderCollisionTests(ToolTestCase):
         self.now = AFTER
         real = source.minute_rows
 
-        def rows_then_a_reader(plan, have, started):
-            selected = real(plan, have, started)
+        def rows_then_a_reader(plan, have, started, **kwargs):
+            selected = real(plan, have, started, **kwargs)
             self.hold_a_read(2.4)
             return selected
 
@@ -1068,6 +1073,489 @@ class LockWaitTests(ToolTestCase):
         self.assertIn('評估期間這個計畫被取消了', text)
         self.assertIn('結果被丟棄', text)
         self.assertNotIn('沒有被消耗', text)
+
+
+class LocalArchiveTests(ToolTestCase):
+    """capture --from-dir / --from-app-cache: the official archives already on this computer, no request."""
+
+    def archive_files(self):
+        """date -> bytes of the synthetic official archives the Official double serves."""
+        return {url.rsplit('Daily_', 1)[1][:-4].replace('_', '-'): raw for url, raw in self.official.zips.items()}
+
+    def flat_folder(self, name='saved', only=None):
+        folder = self.root / name
+        folder.mkdir()
+        for day, raw in self.archive_files().items():
+            if only is None or day in only:
+                (folder / ('Daily_' + day.replace('-', '_') + '.zip')).write_bytes(raw)
+        return folder
+
+    def app_cache(self, only=None):
+        cache = self.bootstrap / 'cache'
+        for day, raw in self.archive_files().items():
+            if only is None or day in only:
+                digest = hashlib.sha256(raw).hexdigest()
+                entry = cache / day / 'csv' / digest
+                entry.mkdir(parents=True)
+                (entry / 'archive.zip').write_bytes(raw)
+                (entry / 'manifest.json').write_text('{}', encoding='utf-8')
+        (cache / 'latest.json').write_text('{}', encoding='utf-8')
+        return cache
+
+    def offline(self):
+        return (
+            patch.object(source, 'fetch_page', side_effect=AssertionError('no request expected')),
+            patch.object(source, 'fetch_archive', side_effect=AssertionError('no request expected')),
+        )
+
+    def capture_local(self, reference, *argument, **keywords):
+        self.now = AFTER
+        first, second = self.offline()
+        with first, second:
+            return self.run_tool('capture', '--reference', reference, *argument, **keywords)
+
+    def stored(self, reference):
+        with closing(sqlite3.connect(self.registry)) as db:
+            return {
+                slot: json.loads(payload) for slot, payload in db.execute('SELECT slot,payload FROM e1_captures WHERE reference=? ORDER BY slot', (reference,))
+            }
+
+    def test_a_folder_of_official_files_is_captured_without_any_request(self):
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[:20])  # three calls of eight; the whole window is the counting test below
+        code, text = self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(code, 0, text)
+        self.assertIn('沒有連線', text)
+        self.assertIn('已擷取 20 天', text)
+        self.assertEqual(self.official.requests, [])
+        self.assertEqual({row['origin'] for row in (item['row'] for item in self.stored(reference).values())}, {'local_file'})
+
+    def test_the_apps_download_cache_is_read_in_its_own_layout(self):
+        reference = self.frozen('1m')
+        self.app_cache(only=self.days[:10])
+        code, text = self.capture_local(reference, '--from-app-cache')
+        self.assertEqual(code, 0, text)
+        self.assertIn('已擷取 10 天', text)
+        self.assertEqual(self.official.requests, [])
+
+    def test_the_two_sources_store_the_same_bars_and_differ_only_in_origin(self):
+        reference = self.frozen('1m')
+        self.assertEqual(self.capture(reference)[0], 0)
+        by_site = self.stored(reference)
+        with closing(sqlite3.connect(self.registry)) as db, db:
+            db.execute('DELETE FROM e1_captures')
+            db.execute("UPDATE e1_plans SET status='reserved'")
+        self.capture_local(reference, '--from-dir', str(self.flat_folder(only=self.days[:16])))
+        by_file = self.stored(reference)
+        # one request-driven call takes eight days, a local run keeps going while it adds days
+        self.assertEqual(sorted(by_site), list(range(8)))
+        self.assertLessEqual(set(by_site), set(by_file))
+        for slot in by_site:
+            self.assertEqual({**by_site[slot]['row'], 'origin': None}, {**by_file[slot]['row'], 'origin': None})
+            self.assertEqual(by_site[slot]['response_digest'], by_file[slot]['response_digest'])
+            self.assertEqual((by_site[slot]['row']['origin'], by_file[slot]['row']['origin']), ('official_site', 'local_file'))
+
+    def test_days_the_folder_does_not_hold_stay_pending_and_a_later_file_completes_them(self):
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[:5] + self.days[10:15])
+        code, text = self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(code, 0, text)
+        self.assertIn('已擷取 10 天', text)
+        self.assertEqual(self.stored(reference).keys(), {0, 1, 2, 3, 4, 10, 11, 12, 13, 14})
+        for day in self.days[5:10]:
+            (folder / ('Daily_' + day.replace('-', '_') + '.zip')).write_bytes(self.archive_files()[day])
+        self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(len(self.stored(reference)), 15)
+
+    def test_a_day_with_two_different_files_is_ambiguous_and_stays_pending(self):
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[:3])
+        day = self.days[1]
+        sub = folder / 'older'
+        sub.mkdir()
+        (sub / ('Daily_' + day.replace('-', '_') + '.zip')).write_bytes(minute.zip_bytes(minute.csv_bytes(minute.day_ticks(day, base_price=5))))
+        self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(self.stored(reference).keys(), {0, 2})
+        (sub / ('Daily_' + day.replace('-', '_') + '.zip')).write_bytes(self.archive_files()[day])
+        self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(self.stored(reference).keys(), {0, 1, 2})
+
+    def test_an_app_cache_entry_whose_bytes_do_not_match_its_folder_name_is_ignored(self):
+        reference = self.frozen('1m')
+        cache = self.app_cache(only=self.days[:2])
+        entry = next((cache / self.days[0] / 'csv').iterdir())
+        (entry / 'archive.zip').write_bytes(b'PK-tampered')
+        self.capture_local(reference, '--from-app-cache')
+        self.assertEqual(self.stored(reference).keys(), {1})
+
+    def test_an_archive_filed_under_the_wrong_date_is_not_complete_not_a_failure(self):
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[:2])
+        first, second = (folder / ('Daily_' + day.replace('-', '_') + '.zip') for day in self.days[:2])
+        swapped = first.read_bytes()
+        first.write_bytes(second.read_bytes())
+        second.write_bytes(swapped)
+        code, text = self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored(reference), {})
+        self.assertEqual(self.stored_status(reference), 'captured')
+
+    def stored_status(self, reference):
+        with closing(sqlite3.connect(self.registry)) as db:
+            return db.execute('SELECT status FROM e1_plans WHERE reference=?', (reference,)).fetchone()[0]
+
+    def damaged_local_file(self, payload):
+        """A saved file that is not a usable archive leaves only its own day pending; the plan lives on."""
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[:2])
+        name = folder / self.archive_name(self.days[0])
+        good = name.read_bytes()
+        name.write_bytes(good[: len(good) // 2] if payload is None else payload)
+        code, text = self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored_status(reference), 'captured')
+        self.assertEqual(self.stored(reference).keys(), {1})
+        self.assertIn('損壞', text)
+        name.write_bytes(good)  # the owner replaces the file
+        self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(self.stored(reference).keys(), {0, 1})
+
+    def test_a_zero_byte_local_file_does_not_end_the_plan(self):
+        self.damaged_local_file(b'')
+
+    def test_a_saved_error_page_named_like_an_archive_does_not_end_the_plan(self):
+        self.damaged_local_file(b'<html><body>Access denied</body></html>')
+
+    def test_a_truncated_local_archive_does_not_end_the_plan(self):
+        self.damaged_local_file(None)
+
+    def test_an_archive_that_is_not_the_official_csv_does_not_end_the_plan(self):
+        self.damaged_local_file(minute.zip_bytes(b'not,the,official,columns\n1,2,3,4\n'))
+
+    def test_the_site_still_ends_the_plan_for_the_same_wrong_file(self):
+        reference = self.frozen('1m')
+        self.official.zips[next(iter(self.official.zips))] = b'PK-not-really'
+        self.assertEqual(self.capture(reference)[0], 1)
+        self.assertEqual(self.stored_status(reference), 'failed')
+
+    def test_exactly_one_source_must_be_chosen(self):
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[:2])
+        self.now = AFTER
+        for argument in ((), ('--network', '--from-dir', str(folder)), ('--from-dir', str(folder), '--from-app-cache'), ('--network', '--from-app-cache')):
+            with self.subTest(argument):
+                code, text = self.run_tool('capture', '--reference', reference, *argument)
+                self.assertEqual(code, 2, text)
+                self.assertIn('請指定一個擷取來源', text)
+        self.assertEqual(self.official.requests, [])
+        self.assertEqual(self.stored(reference), {})
+
+    def test_the_host_refuses_two_sources_none_a_non_path_and_a_daily_plan(self):
+        reference = self.frozen('1m')
+        host = self.host()
+        folder = self.flat_folder(only=self.days[:2])
+        self.now = AFTER
+        for keywords in (
+            {'network_authorized': True, 'archive_directory': folder},
+            {'network_authorized': False, 'archive_directory': None},
+            {'archive_directory': str(folder)},
+            {'archive_directory': 'saved'},
+        ):
+            with self.subTest(keywords), self.assertRaises(qualification.DomainError):
+                host.capture(reference, **keywords)
+        self.assertEqual(self.stored_status(reference), 'reserved')
+        self.now = BEFORE
+        host_daily = qualification.E1QualificationHost(self.bootstrap / 'state-v1', registry_path=self.root / 'daily-registry' / 'holdout-registry.sqlite3')
+        calendar, _ = minute.base.fixtures()
+        daily_reference = host_daily.freeze(
+            campaign_ref='synthetic-campaign',
+            contract_id=CONTRACT,
+            signal_spec_json=SPEC,
+            calendar=calendar,
+            config=replace(demo_config(), instrument_expiries={CONTRACT: EXPIRY}),
+        )
+        with self.assertRaises(qualification.DomainError):
+            host_daily.capture(daily_reference, archive_directory=folder)
+
+    def test_a_missing_or_relative_folder_is_a_usage_error(self):
+        reference = self.frozen('1m')
+        for argument in (str(self.root / 'nowhere'), 'relative-folder'):
+            with self.subTest(argument):
+                code, text = self.capture_local(reference, '--from-dir', argument)
+                self.assertEqual(code, 2, text)
+                self.assertIn('找不到資料夾', text)
+        code, text = self.capture_local(reference, '--from-app-cache')
+        self.assertEqual(code, 2, text)
+
+    def test_an_unreadable_folder_hands_the_claim_back(self):
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[:2])
+        self.now = AFTER
+        with patch.object(source.os, 'walk', side_effect=OSError('denied')):
+            first, second = self.offline()
+            with first, second:
+                code, text = self.run_tool('capture', '--reference', reference, '--from-dir', str(folder))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.stored_status(reference), 'reserved')
+
+    def test_the_scan_is_bounded_and_ignores_names_it_does_not_accept(self):
+        folder = self.flat_folder(only=self.days[:2])
+        (folder / 'notes.txt').write_text('x', encoding='utf-8')
+        (folder / 'Daily_2027_01_04.zip.bak').write_bytes(b'x')
+        deep = folder / 'a' / 'b' / 'c' / 'd' / 'e'
+        deep.mkdir(parents=True)
+        (deep / ('Daily_' + self.days[3].replace('-', '_') + '.zip')).write_bytes(self.archive_files()[self.days[3]])
+        found = source.local_archives(folder, set(self.days[:5]))
+        self.assertEqual(sorted(found), sorted(self.days[:2]))
+        with patch.object(source, 'MAX_LOCAL_FILES', 1), self.assertRaises(source.SourceUnavailable):
+            source.local_archives(folder, set(self.days))
+        with patch.object(source.downloads, 'MAX_DOWNLOAD', 10):
+            self.assertEqual(source.local_archives(folder, set(self.days)), {})
+        with self.assertRaises(source.SourceUnavailable):
+            source.local_archives(folder / 'notes.txt', set(self.days))
+        with self.assertRaises(source.SourceUnavailable):
+            source.local_archives(Path('relative'), set(self.days))
+
+    def test_links_and_reparse_points_are_never_followed(self):
+        plain = types.SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0)
+        self.assertFalse(source._linked(plain))
+        self.assertTrue(source._linked(types.SimpleNamespace(st_mode=stat.S_IFLNK, st_file_attributes=0)))
+        self.assertTrue(source._linked(types.SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)))
+        folder = self.flat_folder(only=self.days[:2])
+        with patch.object(source, '_linked', return_value=True):
+            with self.assertRaises(source.SourceUnavailable):
+                source.local_archives(folder, set(self.days))
+        sub = folder / 'sub'
+        sub.mkdir()
+        (sub / ('Daily_' + self.days[4].replace('-', '_') + '.zip')).write_bytes(self.archive_files()[self.days[4]])
+        calls = []
+
+        def only_folders_below_the_root_are_links(info):
+            calls.append(info)
+            return len(calls) > 1 and stat.S_ISDIR(info.st_mode)
+
+        with patch.object(source, '_linked', side_effect=only_folders_below_the_root_are_links):
+            found = source.local_archives(folder, set(self.days[:5]))
+        self.assertEqual(sorted(found), sorted(self.days[:2]))
+
+    def test_the_stored_origin_is_validated_at_replay(self):
+        reference = self.frozen('1m')
+        self.capture_local(reference, '--from-dir', str(self.flat_folder(only=self.days[:2])))
+        plan = json.loads(self.host_plan(reference))
+        session = self.host_calendar(plan).sessions[0]
+        row = self.stored(reference)[0]['row']
+        for value in ('somewhere', None, 5):
+            with self.subTest(value), self.assertRaises(qualification.DomainError):
+                source._minute_bars(plan, session, {**row, 'origin': value}, '2' * 64)
+        with self.assertRaises(qualification.DomainError):
+            source._minute_bars(plan, session, {key: value for key, value in row.items() if key != 'origin'}, '2' * 64)
+        self.assertEqual(len(source._minute_bars(plan, session, row, '2' * 64)), 300)
+
+    def host_plan(self, reference):
+        with closing(sqlite3.connect(self.registry)) as db:
+            return db.execute('SELECT plan FROM e1_plans WHERE reference=?', (reference,)).fetchone()[0]
+
+    def host_calendar(self, plan):
+        return protocol.calendar_for(plan)
+
+    # ---- QA gap tests (independent QA of PR 283)
+
+    def archive_name(self, day):
+        return 'Daily_' + day.replace('-', '_') + '.zip'
+
+    def test_a_daily_plan_is_refused_before_it_is_claimed_and_is_not_ended(self):
+        # A refusal that happens after the claim ends the plan (and its date window) for good.
+        reference = self.frozen('1d')
+        folder = self.flat_folder(only=self.days[:2])
+        code, text = self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(code, 1, text)
+        self.assertEqual(self.stored_status(reference), 'reserved')
+        with self.assertRaises(qualification.DomainError):
+            self.host().capture(reference, archive_directory=folder)
+        self.assertEqual(self.stored_status(reference), 'reserved')
+        self.assertEqual(self.official.requests, [])
+
+    def test_the_local_run_asks_again_only_while_a_call_adds_sessions(self):
+        reference = self.frozen('1m')
+        folder = self.flat_folder()
+        calls = []
+        real = qualification.E1QualificationHost.capture
+
+        def counting(host, ref, **keywords):
+            calls.append(keywords)
+            return real(host, ref, **keywords)
+
+        with patch.object(qualification.E1QualificationHost, 'capture', counting):
+            self.assertEqual(self.capture_local(reference, '--from-dir', str(folder))[0], 0)
+            # eight sessions per call, then one call that adds nothing
+            self.assertEqual(len(calls), -(-len(self.days) // 8) + 1)
+            self.assertEqual(len(self.stored(reference)), len(self.days))
+            calls.clear()
+            self.assertEqual(self.capture_local(reference, '--from-dir', str(folder))[0], 0)
+            self.assertEqual(len(calls), 2)
+        self.assertTrue(all(keywords['network_authorized'] is False and keywords['archive_directory'] == folder for keywords in calls))
+
+    def test_an_existing_relative_folder_is_still_a_usage_error(self):
+        reference = self.frozen('1m')
+        self.flat_folder('relative-folder', only=self.days[:2])
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+        code, text = self.capture_local(reference, '--from-dir', 'relative-folder')
+        self.assertEqual(code, 2, text)
+        self.assertEqual(self.stored(reference), {})
+
+    def test_the_app_cache_layout_is_matched_exactly(self):
+        reference = self.frozen('1m')
+        cache = self.root / 'layouts'
+        first, second, third = self.days[:3]
+        files = self.archive_files()
+        for day, parts in ((first, ('rpt',)), (second, ('csv', 'DIGEST')), (third, ('csv',))):
+            digest = hashlib.sha256(files[day]).hexdigest()
+            entry = cache.joinpath(day, *(digest if part == 'DIGEST' else part for part in parts), digest)
+            entry.mkdir(parents=True)
+            (entry / 'archive.zip').write_bytes(files[day])
+        self.capture_local(reference, '--from-dir', str(cache))
+        self.assertEqual(self.stored(reference).keys(), {2})
+
+    def test_the_fourth_sub_folder_is_still_scanned_and_the_file_limit_is_exact(self):
+        folder = self.root / 'bounds'
+        deep = folder / 'a' / 'b' / 'c' / 'd'
+        deep.mkdir(parents=True)
+        day = self.days[0]
+        (deep / self.archive_name(day)).write_bytes(self.archive_files()[day])
+        self.assertEqual(sorted(source.local_archives(folder, set(self.days))), [day])
+        with patch.object(source, 'MAX_LOCAL_FILES', 1):
+            self.assertEqual(sorted(source.local_archives(folder, set(self.days))), [day])
+            (folder / 'notes.txt').write_text('x', encoding='utf-8')
+            with self.assertRaises(source.SourceUnavailable):
+                source.local_archives(folder, set(self.days))
+
+    def test_folders_are_bounded_too_and_a_third_different_file_is_never_read(self):
+        folder = self.root / 'many'
+        for index in range(3):
+            (folder / f'sub{index}').mkdir(parents=True)
+        with patch.object(source, 'MAX_LOCAL_FOLDERS', 4):
+            source.local_archives(folder, set(self.days))  # the root and three folders are exactly the limit
+        with patch.object(source, 'MAX_LOCAL_FOLDERS', 3), self.assertRaises(source.SourceUnavailable):
+            source.local_archives(folder, set(self.days))
+        day = self.days[0]
+        for index in range(3):
+            (folder / f'sub{index}' / self.archive_name(day)).write_bytes(minute.zip_bytes(minute.csv_bytes(minute.day_ticks(day, base_price=5 + index))))
+        reads, real_open = [], open
+
+        def counting(path, *arguments, **keywords):
+            reads.append(str(path))
+            return real_open(path, *arguments, **keywords)
+
+        with patch('builtins.open', counting):
+            self.assertEqual(source.local_archives(folder, set(self.days)), {})
+        self.assertEqual(len([path for path in reads if path.endswith('.zip')]), 2)
+
+    def test_only_the_exact_official_names_count(self):
+        folder = self.root / 'names'
+        folder.mkdir()
+        day = self.days[0]
+        raw = self.archive_files()[day]
+        for odd in ('old-' + self.archive_name(day), self.archive_name(day) + '.bak', self.archive_name(day).lower()):
+            (folder / odd).write_bytes(raw)
+        self.assertEqual(source.local_archives(folder, set(self.days)), {})
+
+    def test_a_cache_folder_that_is_not_a_date_is_ignored_and_does_not_end_the_plan(self):
+        reference = self.frozen('1m')
+        raw = self.archive_files()[self.days[0]]
+        entry = self.root / 'oddcache' / 'latest' / 'csv' / hashlib.sha256(raw).hexdigest()
+        entry.mkdir(parents=True)
+        (entry / 'archive.zip').write_bytes(raw)
+        code, text = self.capture_local(reference, '--from-dir', str(self.root / 'oddcache'))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored_status(reference), 'captured')
+        self.assertEqual(self.stored(reference), {})
+
+    def test_a_read_error_hands_the_claim_back(self):
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[:2])
+        target, real_open = self.archive_name(self.days[0]), open
+
+        def refusing(path, *arguments, **keywords):
+            if str(path).endswith(target):
+                raise PermissionError(path)
+            return real_open(path, *arguments, **keywords)
+
+        self.now = AFTER
+        with patch('builtins.open', refusing), self.assertRaises(qualification.DomainError):
+            self.host().capture(reference, archive_directory=folder)
+        self.assertEqual(self.stored_status(reference), 'reserved')
+
+    def test_the_per_call_cap_counts_only_the_days_the_folder_holds(self):
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[20:23])
+        self.now = AFTER
+        self.host().capture(reference, archive_directory=folder)  # one call: the first eight due days are not in the folder
+        self.assertEqual(self.stored(reference).keys(), {20, 21, 22})
+
+    def test_a_linked_or_non_regular_file_is_skipped_at_the_file_level(self):
+        folder = self.flat_folder(only=self.days[:2])
+        with patch.object(source, '_linked', side_effect=lambda info: stat.S_ISREG(info.st_mode)):
+            self.assertEqual(source.local_archives(folder, set(self.days)), {})
+        target, real = str(folder / self.archive_name(self.days[0])), os.lstat
+
+        def pretend_directory(path, *arguments, **keywords):
+            info = real(path, *arguments, **keywords)
+            if str(path) == target:
+                return types.SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0, st_size=info.st_size)
+            return info
+
+        with patch.object(source.os, 'lstat', side_effect=pretend_directory):
+            self.assertEqual(sorted(source.local_archives(folder, set(self.days))), [self.days[1]])
+
+    def test_a_cache_entry_holding_a_complete_archive_under_the_wrong_digest_is_ignored(self):
+        # Since a damaged file is only an unusable day, a bad cache entry must be a *complete* archive to prove the digest check.
+        reference = self.frozen('1m')
+        files = self.archive_files()
+        first, second = self.days[:2]
+        cache = self.root / 'wrongdigest'
+        for day, digest in ((first, hashlib.sha256(files[second]).hexdigest()), (second, hashlib.sha256(files[second]).hexdigest())):
+            entry = cache / day / 'csv' / digest
+            entry.mkdir(parents=True)
+            (entry / 'archive.zip').write_bytes(files[day])
+        self.capture_local(reference, '--from-dir', str(cache))
+        self.assertEqual(self.stored(reference).keys(), {1})
+
+    def test_a_local_archive_with_a_corrupt_directory_offset_is_an_unusable_day(self):
+        # zipfile raises ValueError (not BadZipFile) when the end-of-directory record points to a negative position.
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[:2])
+        path = folder / self.archive_name(self.days[0])
+        data = bytearray(path.read_bytes())
+        struct.pack_into('<I', data, data.rfind(b'PK\x05\x06') + 16, 0xFFFFFFFF)
+        path.write_bytes(bytes(data))
+        code, text = self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored_status(reference), 'captured')
+        self.assertEqual(self.stored(reference).keys(), {1})
+
+    def test_a_local_archive_with_two_members_is_an_unusable_day(self):
+        reference = self.frozen('1m')
+        folder = self.flat_folder(only=self.days[:2])
+        day = self.days[0]
+        (folder / self.archive_name(day)).write_bytes(minute.zip_bytes(minute.csv_bytes(minute.day_ticks(day, base_price=1)), names=('a.csv', 'b.csv')))
+        code, text = self.capture_local(reference, '--from-dir', str(folder))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.stored(reference).keys(), {1})
+
+    def test_the_local_failure_message_names_the_local_causes(self):
+        reference = self.frozen('1d')
+        code, text = self.capture_local(reference, '--from-dir', str(self.flat_folder(only=self.days[:1])))
+        self.assertEqual(code, 1, text)
+        self.assertIn('資料夾太大', text)
+        self.assertNotIn('來源連不上', text)
+
+    def test_the_site_failure_message_names_the_site_causes(self):
+        self.official.zips[next(iter(self.official.zips))] = b'PK-not-really'
+        code, text = self.capture(self.frozen('1m'))
+        self.assertEqual(code, 1, text)
+        self.assertIn('來源連不上', text)
+        self.assertNotIn('資料夾太大', text)
 
 
 if __name__ == '__main__':
