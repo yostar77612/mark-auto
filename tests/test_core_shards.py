@@ -81,15 +81,25 @@ EXPECTED_PAPER_MODULES = frozenset(
 )
 EXPECTED_BALANCE_MODULES = frozenset(
     {
+        'test_chatgpt_plan',
+        'test_core_shards',
+        'test_e1_minute',
+        'test_e1_qualification',
+        'test_idea_research',
         'test_import_graph',
+        'test_live_market_service',
+        'test_m2_automatic_engine',
         'test_m2_daily_retention',
         'test_m2_daily_runtime',
         'test_m2_manual_daily_baseline',
         'test_m3_integration',
+        'test_market_terminal_ui',
+        'test_minute_research_host',
         'test_observer_symbol_pins',
         'test_official_daily_large_pump',
         'test_research_analysis',
         'test_ui_snapshot',
+        'test_update_install',
         'test_wf_wizard',
     }
 )
@@ -129,7 +139,7 @@ class CoreShardAssignmentTests(unittest.TestCase):
 
     def test_versioned_rule_and_future_modules(self):
         self.assertEqual(group.CORE_SHARDS, ('desktop', 'paper', 'remaining', 'trading'))
-        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v5')
+        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v6')
         self.assertEqual(group.PAPER_MODULES, EXPECTED_PAPER_MODULES)
         self.assertEqual(group.BALANCE_MODULES, EXPECTED_BALANCE_MODULES)
         self.assertFalse(group.PAPER_MODULES & group.BALANCE_MODULES)
@@ -664,7 +674,7 @@ class CoreShardReportTests(unittest.TestCase):
                     'platform': 'win32',
                     'group': 'core',
                     'core_shard': label,
-                    'core_shard_plan': 'core-modules-v5',
+                    'core_shard_plan': 'core-modules-v6',
                     'core_shard_assignments': copy.deepcopy(assignments),
                     'shard_context': dict(self.CONTEXT),
                     'source_sha256_after': self.CONTEXT['source_sha256'],
@@ -700,7 +710,7 @@ class CoreShardReportTests(unittest.TestCase):
         self.assertEqual(result['coverage_scope'], 'original core only; research remains a separate mandatory gate')
         self.assertEqual(result['head_sha'], self.CONTEXT['head_sha'])
         self.assertEqual(result['python_profile'], self.CONTEXT['python_profile'])
-        self.assertEqual(result['core_shard_plan'], 'core-modules-v5')
+        self.assertEqual(result['core_shard_plan'], 'core-modules-v6')
         self.assertEqual(result['shards'], 4)
         self.assertEqual(result['tests_run'], len(reports[0]['partitions']['core']))
         self.assertIs(result['successful'], True)
