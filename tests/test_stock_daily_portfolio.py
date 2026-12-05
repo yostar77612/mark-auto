@@ -1224,5 +1224,463 @@ class TestStockDailyPortfolioWarmup(unittest.TestCase):
         self.assertEqual(res_ex.trades[0].cash_dividends, Decimal('0'))
 
 
+class TestStockDailyPortfolioEventAlignment(unittest.TestCase):
+    def test_typhoon_non_trading_ex_date_stock_and_cash_dividend_3293_and_1519_style(self) -> None:
+        # 1. TPEX:3293-style: 100% stock dividend + 35 TWD cash dividend on typhoon closure 2024-07-24 (NOT in cal).
+        #    Pre-typhoon close (2024-07-23) = 1465; post-ex reference = (1465 - 35) / 2 = 715.
+        #    Next trading day 2024-07-26 trades flat at 715 (O=H=L=C=715).
+        #    Holding across 2024-07-24..2024-07-26 must double shares, accrue 35/share cash, have 0.00% daily return,
+        #    NOT false-stop or defer as locked limit-down, and keep signal history continuous on 2024-07-29!
+        pre_days = _trading_days(date(2024, 7, 15), 7)  # 2024-07-15 .. 2024-07-23 (indices 0..6)
+        self.assertEqual(pre_days[-1], date(2024, 7, 23))
+        typhoon_day1 = date(2024, 7, 24)  # market closed (absent from calendar)
+        post_days = _trading_days(date(2024, 7, 26), 7)  # 2024-07-26 .. 2024-08-05
+        cal = pre_days + post_days
+        self.assertNotIn(typhoon_day1, cal)
+
+        inst = 'TPEX:3293'
+        bars_3293 = []
+        for idx, d in enumerate(cal):
+            if idx < 5:
+                p = '1400'
+            elif idx < 7:
+                # idx=5 (07-22) jumps to 1465 -> MA_CROSS entry on idx=6 (07-23) open at 1465!
+                p = '1465'
+            else:
+                # 07-26 onward trades flat at reference price 715
+                p = '715'
+            bars_3293.append(_make_bar(inst, d, p, p, p, p))
+
+        ev_3293 = CorporateAction(
+            instrument_id=inst,
+            ex_date=typhoon_day1,
+            previous_close=Decimal('1465'),
+            reference_price=Decimal('715'),
+            source_digest=DIGEST_A,
+            source_url='https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ',
+        )
+        ent_3293 = StockEntitlementFacts(
+            instrument_id=inst,
+            ex_date=typhoon_day1,
+            cash_dividend_per_share=Decimal('35'),
+            stock_dividend_ratio=Decimal('1'),
+            payment_date=date(2024, 8, 2),
+        )
+        series_3293 = StockDailySeries(inst, tuple(bars_3293), events=(ev_3293,), entitlements=(ent_3293,))
+        fees = common_stock_fee_schedule(slippage_ticks=0)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=6, stop_fraction=Decimal('0.05'))
+        settings = StockDailyPortfolioSettings(
+            initial_cash=Decimal('10000000'),
+            risk_fraction=Decimal('0.02'),
+            max_position_fraction=Decimal('0.20'),
+            max_portfolio_heat=Decimal('0.08'),
+            min_holding_days=3,
+            max_holding_days=6,
+            protective_stop_pct=Decimal('0.05'),
+            holding_category='A',
+            respect_price_limits=True,
+        )
+
+        res_3293 = research_stock_daily_portfolio(strat, (series_3293,), fees, settings=settings, calendar_dates=cal)
+        self.assertEqual(res_3293.stock_dividend_events, 1)
+        self.assertEqual(res_3293.inferred_entitlement_events, 0)
+        self.assertEqual(res_3293.limit_deferred_exits, 0)
+        self.assertEqual(dict(res_3293.daily_returns)[date(2024, 7, 26)], Decimal('0'))
+        self.assertGreaterEqual(len(res_3293.trades), 1)
+        tr = res_3293.trades[0]
+        self.assertEqual(tr.entry_date, date(2024, 7, 23))
+        self.assertEqual(tr.exit_shares, tr.entry_shares * 2)
+        self.assertEqual(tr.cash_dividends, Decimal('35') * tr.entry_shares)
+        self.assertEqual(tr.exit_reason, 'max_days')
+        self.assertEqual(res_3293.net_pnl, sum((t.net_pnl for t in res_3293.trades), Decimal('0')))
+
+        # Verify adjusted signal history on 2024-07-29 (after 07-26) is continuous across the typhoon ex_date!
+        # Also verify limit-up on 2024-07-26 uses reference_price=715 (715 * 1.10 = 786 -> opening at 786 blocks entry!).
+        bars_lim_check = list(bars_3293)
+        bars_lim_check[5] = _make_bar(inst, cal[5], '1400', '1400', '1400', '1400')
+        bars_lim_check[6] = _make_bar(inst, cal[6], '1465', '1465', '1465', '1465')  # triggers entry for 07-26 open
+        bars_lim_check[7] = _make_bar(inst, cal[7], '786', '786', '715', '715')  # opens at limit-up vs ref=715!
+        captured_0729: list[tuple] = []
+
+        def cap_0729(_inst: str, td: date, hist: tuple) -> int:
+            if td == date(2024, 7, 29):
+                captured_0729.append(hist)
+            return 0
+
+        res_lim = research_stock_daily_portfolio(
+            strat,
+            (StockDailySeries(inst, tuple(bars_lim_check), events=(ev_3293,), entitlements=(ent_3293,)),),
+            fees,
+            settings=settings,
+            calendar_dates=cal,
+            ranking_key=cap_0729,
+        )
+        self.assertEqual(res_lim.limit_blocked_entries, 1)
+        self.assertTrue(all(t.entry_date != date(2024, 7, 26) for t in res_lim.trades))
+        self.assertEqual(len(captured_0729), 1)
+        # 07-23 close (1465) adjusted by 715/1465 == 715, strictly continuous with 07-26 close (715)!
+        self.assertEqual(captured_0729[0][-2].close, Decimal('715'))
+        self.assertEqual(captured_0729[0][-1].close, Decimal('715'))
+
+        # 2. TWSE:1519-style: cash dividend on typhoon closure 2024-07-25 (NOT in cal), next trading day 2024-07-26.
+        typhoon_day2 = date(2024, 7, 25)
+        self.assertNotIn(typhoon_day2, cal)
+        inst_1519 = 'TWSE:1519'
+        bars_1519 = tuple(
+            _make_bar(
+                inst_1519,
+                d,
+                '900' if i < 5 else ('940' if i < 7 else '900'),
+                '900' if i < 5 else ('940' if i < 7 else '900'),
+                '900' if i < 5 else ('940' if i < 7 else '900'),
+                '900' if i < 5 else ('940' if i < 7 else '900'),
+            )
+            for i, d in enumerate(cal)
+        )
+        ev_1519 = CashDividendAction(
+            instrument_id=inst_1519,
+            ex_date=typhoon_day2,
+            previous_close=Decimal('940'),
+            reference_price=Decimal('900'),
+            source_digest=DIGEST_B,
+            source_url='https://www.twse.com.tw/rwd/zh/exRight/TWT49U',
+            cash_per_share=Decimal('40'),
+            payment_date=date(2024, 8, 5),
+        )
+        res_1519 = research_stock_daily_portfolio(
+            strat,
+            (StockDailySeries(inst_1519, bars_1519, events=(ev_1519,)),),
+            fees,
+            settings=settings,
+            calendar_dates=cal,
+        )
+        self.assertEqual(dict(res_1519.daily_returns)[date(2024, 7, 26)], Decimal('0'))
+        self.assertEqual(res_1519.trades[0].cash_dividends, Decimal('40') * res_1519.trades[0].entry_shares)
+        self.assertEqual(res_1519.trades[0].exit_reason, 'max_days')
+        self.assertEqual(res_1519.net_pnl, sum((t.net_pnl for t in res_1519.trades), Decimal('0')))
+
+    def test_two_consecutive_closed_days_apply_both_events_in_order(self) -> None:
+        # Two consecutive typhoon closure days (2024-07-24 and 2024-07-25), each with its own event:
+        # - 2024-07-24: 10 TWD cash dividend (109 -> 99)
+        # - 2024-07-25: 10% stock dividend (99 -> 90, bonus 100 shares per 1,000)
+        # Both must apply sequentially on 2024-07-26:
+        # 1,000 * 109 = 109,000 == 1,100 * 90 + 1,000 * 10 = 99,000 + 10,000 -> exact 0.00% daily return!
+        pre_days = _trading_days(date(2024, 7, 15), 7)  # .. 2024-07-23
+        post_days = _trading_days(date(2024, 7, 26), 7)  # 2024-07-26 ..
+        cal = pre_days + post_days
+        closed_1, closed_2 = date(2024, 7, 24), date(2024, 7, 25)
+        self.assertNotIn(closed_1, cal)
+        self.assertNotIn(closed_2, cal)
+
+        inst = 'TWSE:2330'
+        bars = tuple(
+            _make_bar(
+                inst,
+                d,
+                '100' if i < 5 else ('109' if i < 7 else '90'),
+                '100' if i < 5 else ('109' if i < 7 else '90'),
+                '100' if i < 5 else ('109' if i < 7 else '90'),
+                '100' if i < 5 else ('109' if i < 7 else '90'),
+            )
+            for i, d in enumerate(cal)
+        )
+        ev1 = CashDividendAction(
+            instrument_id=inst,
+            ex_date=closed_1,
+            previous_close=Decimal('109'),
+            reference_price=Decimal('99'),
+            source_digest=DIGEST_A,
+            source_url='https://www.twse.com.tw/rwd/zh/exRight/TWT49U',
+            cash_per_share=Decimal('10'),
+            payment_date=date(2024, 8, 2),
+        )
+        ev2 = CorporateAction(
+            instrument_id=inst,
+            ex_date=closed_2,
+            previous_close=Decimal('99'),
+            reference_price=Decimal('90'),
+            source_digest=DIGEST_B,
+            source_url='https://www.twse.com.tw/rwd/zh/exRight/TWT49U',
+        )
+        ent2 = StockEntitlementFacts(
+            instrument_id=inst,
+            ex_date=closed_2,
+            cash_dividend_per_share=Decimal('0'),
+            stock_dividend_ratio=Decimal('0.10'),
+        )
+        series = StockDailySeries(inst, bars, events=(ev1, ev2), entitlements=(ent2,))
+        fees = common_stock_fee_schedule(slippage_ticks=0)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=6, stop_fraction=Decimal('0.05'))
+        settings = StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, protective_stop_pct=Decimal('0.05'), holding_category='A')
+
+        res = research_stock_daily_portfolio(strat, (series,), fees, settings=settings, calendar_dates=cal)
+        self.assertEqual(dict(res.daily_returns)[date(2024, 7, 26)], Decimal('0'))
+        self.assertEqual(res.stock_dividend_events, 1)
+        self.assertEqual(res.inferred_entitlement_events, 0)
+        tr = res.trades[0]
+        self.assertEqual(tr.entry_date, date(2024, 7, 23))
+        self.assertEqual(tr.exit_shares * 10, tr.entry_shares * 11)
+        self.assertEqual(tr.cash_dividends, Decimal('10') * tr.entry_shares)
+        self.assertEqual(tr.exit_reason, 'max_days')
+        self.assertEqual(res.net_pnl, sum((t.net_pnl for t in res.trades), Decimal('0')))
+
+        # Also verify combined reference price (90) governs limits_today on 2024-07-26:
+        # opening at 99 (+10% of 90) must be blocked as limit-up for a fresh entry!
+        bars_lim = list(bars)
+        bars_lim[5] = _make_bar(inst, cal[5], '100', '100', '100', '100')
+        bars_lim[6] = _make_bar(inst, cal[6], '109', '109', '109', '109')
+        bars_lim[7] = _make_bar(inst, cal[7], '99', '99', '90', '90')
+        res_lim = research_stock_daily_portfolio(
+            strat,
+            (StockDailySeries(inst, tuple(bars_lim), events=(ev1, ev2), entitlements=(ent2,)),),
+            fees,
+            settings=settings,
+            calendar_dates=cal,
+        )
+        self.assertEqual(res_lim.limit_blocked_entries, 1)
+        self.assertTrue(all(t.entry_date != date(2024, 7, 26) for t in res_lim.trades))
+
+    def test_suspension_resumption_par_value_split_5536_and_capital_reduction_5314_and_cash_return(self) -> None:
+        # Multi-day stock suspension while market calendar keeps advancing (days 7..11 halted, resumes on day 12).
+        cal = _trading_days(date(2022, 9, 1), 22)
+        halt_indices = {7, 8, 9, 10, 11}
+        resume_day = cal[12]
+        fees = common_stock_fee_schedule(slippage_ticks=0)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=15, stop_fraction=Decimal('0.10'))
+        settings = StockDailyPortfolioSettings(
+            initial_cash=Decimal('10000000'),
+            risk_fraction=Decimal('0.05'),
+            max_position_fraction=Decimal('0.20'),
+            max_portfolio_heat=Decimal('0.08'),
+            min_holding_days=3,
+            max_holding_days=15,
+            protective_stop_pct=Decimal('0.10'),
+            respect_price_limits=True,
+        )
+
+        # 1. TPEX:5536-style 1-for-2 par-value split across suspension (206 -> 103, resumes flat at 103).
+        inst_5536 = 'TPEX:5536'
+        bars_5536 = tuple(
+            _make_bar(
+                inst_5536,
+                d,
+                '200' if i < 5 else ('206' if i < 7 else '103'),
+                '200' if i < 5 else ('206' if i < 7 else '103'),
+                '200' if i < 5 else ('206' if i < 7 else '103'),
+                '200' if i < 5 else ('206' if i < 7 else '103'),
+            )
+            for i, d in enumerate(cal)
+            if i not in halt_indices
+        )
+        ev_5536 = CorporateAction(
+            instrument_id=inst_5536,
+            ex_date=resume_day,
+            previous_close=Decimal('206'),
+            reference_price=Decimal('103'),
+            source_digest=DIGEST_A,
+            source_url='https://www.tpex.org.tw/www/zh-tw/bulletin/parValueChange',
+        )
+        ent_5536 = StockEntitlementFacts(
+            instrument_id=inst_5536,
+            ex_date=resume_day,
+            cash_dividend_per_share=Decimal('0'),
+            stock_dividend_ratio=Decimal('206') / Decimal('103') - Decimal('1'),
+            source='OFFICIAL_RESUMPTION_PAR_VALUE',
+        )
+        res_5536 = research_stock_daily_portfolio(
+            strat,
+            (StockDailySeries(inst_5536, bars_5536, events=(ev_5536,), entitlements=(ent_5536,)),),
+            fees,
+            settings=settings,
+            calendar_dates=cal,
+        )
+        self.assertEqual(res_5536.stock_dividend_events, 1)
+        self.assertEqual(res_5536.inferred_entitlement_events, 0)
+        self.assertEqual(res_5536.limit_deferred_exits, 0)
+        self.assertEqual(dict(res_5536.daily_returns)[resume_day], Decimal('0'))
+        tr_5536 = res_5536.trades[0]
+        self.assertEqual(tr_5536.exit_shares, tr_5536.entry_shares * 2)
+        self.assertEqual(tr_5536.gross_price_pnl, Decimal('0'))
+        self.assertNotEqual(tr_5536.exit_reason, 'stop')
+        self.assertEqual(res_5536.net_pnl, sum((t.net_pnl for t in res_5536.trades), Decimal('0')))
+
+        # 2. TPEX:5314-style capital reduction across suspension (5.00 -> 20.00, 4:1 reverse consolidation).
+        inst_5314 = 'TPEX:5314'
+        bars_5314 = tuple(
+            _make_bar(
+                inst_5314,
+                d,
+                '4.80' if i < 5 else ('5.00' if i < 7 else '20.00'),
+                '4.80' if i < 5 else ('5.00' if i < 7 else '20.00'),
+                '4.80' if i < 5 else ('5.00' if i < 7 else '20.00'),
+                '4.80' if i < 5 else ('5.00' if i < 7 else '20.00'),
+            )
+            for i, d in enumerate(cal)
+            if i not in halt_indices
+        )
+        ev_5314 = CorporateAction(
+            instrument_id=inst_5314,
+            ex_date=resume_day,
+            previous_close=Decimal('5.00'),
+            reference_price=Decimal('20.00'),
+            source_digest=DIGEST_B,
+            source_url='https://www.tpex.org.tw/www/zh-tw/bulletin/capReduction',
+        )
+        res_5314 = research_stock_daily_portfolio(
+            strat,
+            (StockDailySeries(inst_5314, bars_5314, events=(ev_5314,)),),
+            fees,
+            settings=settings,
+            calendar_dates=cal,
+        )
+        self.assertEqual(res_5314.inferred_entitlement_events, 1)
+        self.assertEqual(res_5314.limit_deferred_exits, 0)
+        self.assertEqual(dict(res_5314.daily_returns)[resume_day], Decimal('0'))
+        tr_5314 = res_5314.trades[0]
+        self.assertEqual(tr_5314.exit_shares * 4, tr_5314.entry_shares)
+        self.assertEqual(tr_5314.gross_price_pnl, Decimal('0'))
+        self.assertNotEqual(tr_5314.exit_reason, 'stop')
+        self.assertEqual(res_5314.net_pnl, sum((t.net_pnl for t in res_5314.trades), Decimal('0')))
+
+        # 3. Cash-return capital reduction with reference_price < previous_close (e.g. below-par 8.00 -> 7.50):
+        #    Explicit StockEntitlementFacts(cash_dividend_per_share=0.50, stock_dividend_ratio=0) preserves total value!
+        inst_cash_cr = 'TWSE:2409'
+        bars_cash_cr = tuple(
+            _make_bar(
+                inst_cash_cr,
+                d,
+                '7.60' if i < 5 else ('8.00' if i < 7 else '7.50'),
+                '7.60' if i < 5 else ('8.00' if i < 7 else '7.50'),
+                '7.60' if i < 5 else ('8.00' if i < 7 else '7.50'),
+                '7.60' if i < 5 else ('8.00' if i < 7 else '7.50'),
+            )
+            for i, d in enumerate(cal)
+            if i not in halt_indices
+        )
+        ev_cash_cr = CorporateAction(
+            instrument_id=inst_cash_cr,
+            ex_date=resume_day,
+            previous_close=Decimal('8.00'),
+            reference_price=Decimal('7.50'),
+            source_digest=DIGEST_A,
+            source_url='https://www.twse.com.tw/rwd/zh/reducation/TWTAUU',
+        )
+        ent_cash_cr = StockEntitlementFacts(
+            instrument_id=inst_cash_cr,
+            ex_date=resume_day,
+            cash_dividend_per_share=Decimal('0.50'),
+            stock_dividend_ratio=Decimal('0'),
+            payment_date=resume_day,
+            source='OFFICIAL_RESUMPTION_CAPRED_CASH',
+        )
+        res_cash_cr = research_stock_daily_portfolio(
+            strat,
+            (StockDailySeries(inst_cash_cr, bars_cash_cr, events=(ev_cash_cr,), entitlements=(ent_cash_cr,)),),
+            fees,
+            settings=settings,
+            calendar_dates=cal,
+        )
+        self.assertEqual(res_cash_cr.inferred_entitlement_events, 0)
+        self.assertEqual(dict(res_cash_cr.daily_returns)[resume_day], Decimal('0'))
+        tr_cr = res_cash_cr.trades[0]
+        self.assertEqual(tr_cr.exit_shares, tr_cr.entry_shares)
+        self.assertEqual(tr_cr.cash_dividends, Decimal('0.50') * tr_cr.entry_shares)
+        # Price drop (-0.50/sh) is offset penny-for-penny by cash return (+0.50/sh) -> 0 gross + div PnL!
+        self.assertEqual(tr_cr.gross_price_pnl + tr_cr.cash_dividends, Decimal('0'))
+        self.assertNotEqual(tr_cr.exit_reason, 'stop')
+        self.assertEqual(res_cash_cr.net_pnl, sum((t.net_pnl for t in res_cash_cr.trades), Decimal('0')))
+
+    def test_warmup_boundary_with_non_trading_ex_date_between_warm_and_oos_day1(self) -> None:
+        # Warmup ends on 2024-07-23; typhoon ex_date = 2024-07-24 (NOT in warm or cal); OOS starts on 2024-07-26.
+        # 1. With warmup: OOS day 1 (2024-07-26) uses reference_price=90 for limits_today (blocks limit-up at 99,
+        #    allows normal open at 90), credits 0 dividends to warmup (no held position), and adjusts signal history
+        #    continuously on 2024-07-29.
+        warm = _trading_days(date(2024, 7, 15), 7)  # .. 2024-07-23
+        typhoon_day = date(2024, 7, 24)
+        cal = _trading_days(date(2024, 7, 26), 7)  # 2024-07-26 ..
+        inst = 'TWSE:2330'
+        ev = CashDividendAction(
+            instrument_id=inst,
+            ex_date=typhoon_day,
+            previous_close=Decimal('105'),
+            reference_price=Decimal('90'),
+            source_digest=DIGEST_A,
+            source_url='https://www.twse.com.tw/rwd/zh/exRight/TWT49U',
+            cash_per_share=Decimal('15'),
+            payment_date=date(2024, 8, 5),
+        )
+        # Warmup: 100..100 then 105 on 07-23 (triggers MA_CROSS for 07-26 open).
+        # Case A: 07-26 opens at 99 (+10% of ref=90, whereas vs unadjusted 105 it would look like -5.7%!) -> MUST block!
+        bars_blocked = tuple(
+            _make_bar(inst, d, '100' if i < 6 else '105', '100' if i < 6 else '105', '100' if i < 6 else '105', '100' if i < 6 else '105')
+            for i, d in enumerate(warm)
+        ) + (
+            _make_bar(inst, cal[0], '99', '99', '90', '90'),
+            *(_make_bar(inst, d, '90', '90', '90', '90') for d in cal[1:]),
+        )
+        fees = common_stock_fee_schedule(slippage_ticks=0)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=6, stop_fraction=Decimal('0.05'))
+        settings = StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, holding_category='A', respect_price_limits=True)
+
+        res_blocked = research_stock_daily_portfolio(
+            strat,
+            (StockDailySeries(inst, bars_blocked, events=(ev,)),),
+            fees,
+            settings=settings,
+            calendar_dates=cal,
+            warmup_dates=warm,
+        )
+        self.assertEqual(res_blocked.limit_blocked_entries, 1)
+        self.assertEqual(res_blocked.total_cash_dividends, Decimal('0'))
+        self.assertTrue(all(t.entry_date != cal[0] for t in res_blocked.trades))
+
+        # Case B: 07-26 opens normally at ref=90 -> enters cleanly on cal[0], does NOT receive 07-24 dividend!
+        bars_enter = tuple(bars_blocked[: len(warm)]) + tuple(_make_bar(inst, d, '90', '90', '90', '90') for d in cal)
+        res_enter = research_stock_daily_portfolio(
+            strat,
+            (StockDailySeries(inst, bars_enter, events=(ev,)),),
+            fees,
+            settings=settings,
+            calendar_dates=cal,
+            warmup_dates=warm,
+        )
+        self.assertEqual(res_enter.limit_blocked_entries, 0)
+        self.assertEqual(res_enter.total_cash_dividends, Decimal('0'))
+        self.assertEqual(res_enter.trades[0].entry_date, cal[0])
+        self.assertEqual(res_enter.trades[0].entry_price, Decimal('90'))
+
+        # 2. Without warmup: an event strictly before cal[0] (2024-07-24 < 2024-07-26) must NOT affect cal[0] limits!
+        #    If cal[0] opens at 99 without warmup and no prior close, it has no prior reference and is not blocked.
+        res_nowarm = research_stock_daily_portfolio(
+            strat,
+            (StockDailySeries(inst, bars_blocked[len(warm) :], events=(ev,)),),
+            fees,
+            settings=settings,
+            calendar_dates=cal,
+            warmup_dates=None,
+        )
+        self.assertEqual(res_nowarm.limit_blocked_entries, 0)
+        self.assertEqual(res_nowarm.total_cash_dividends, Decimal('0'))
+
+    def test_regression_no_events_normal_days_deterministic(self) -> None:
+        days = _trading_days(date(2025, 8, 4), 14)
+        inst = 'TWSE:2330'
+        prices = ['100', '100', '100', '100', '100', '104', '105', '106', '107', '108', '109', '110', '111', '112']
+        series = StockDailySeries(inst, tuple(_make_bar(inst, d, p, p, p, p) for d, p in zip(days, prices)))
+        fees = common_stock_fee_schedule(slippage_ticks=1)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=6, stop_fraction=Decimal('0.05'))
+        settings = StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, holding_category='A')
+
+        res1 = research_stock_daily_portfolio(strat, (series,), fees, settings=settings, calendar_dates=days)
+        res2 = research_stock_daily_portfolio(strat, (series,), fees, settings=settings, calendar_dates=days)
+        self.assertEqual(res1, res2)
+        self.assertEqual(res1.total_cash_dividends, Decimal('0'))
+        self.assertEqual(res1.stock_dividend_events, 0)
+        self.assertEqual(res1.inferred_entitlement_events, 0)
+        self.assertEqual(res1.trades[0].entry_date, days[6])
+        self.assertEqual(res1.trades[0].exit_date, days[12])
+        self.assertEqual(res1.net_pnl, sum((t.net_pnl for t in res1.trades), Decimal('0')))
+
+
 if __name__ == '__main__':
     unittest.main()

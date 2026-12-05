@@ -14,6 +14,7 @@ receivable accrual) and adjusting held share counts for stock dividends.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import date, datetime, timezone
@@ -253,6 +254,62 @@ def _apply_ex_date_entitlement(
     return cash_amount, pay_date, bonus_shares, inferred
 
 
+def _effective_events_by_day(
+    series: StockDailySeries,
+    cal: tuple[date, ...],
+    warm: tuple[date, ...],
+) -> dict[date, tuple[tuple[date, CorporateAction | None, StockEntitlementFacts | None], ...]]:
+    """Map each event/entitlement ex_date to its effective trading day in ``cal``.
+
+    An event takes effect on ``ex_date`` when ``ex_date`` is a trading day in ``cal``,
+    or otherwise on the first trading day in ``cal`` strictly after ``ex_date``
+    (``prev_trade_day < ex_date <= trade_day``, handling typhoon/holiday closures).
+    When ``warm`` is provided, events in ``(warm[-1], cal[0]]`` map to ``cal[0]``;
+    without warmup, only events with ``ex_date >= cal[0]`` map into ``cal``.
+    Multiple events landing on the same trading day are preserved in ascending ``ex_date`` order.
+    """
+    ev_by_date = {e.ex_date: e for e in series.events}
+    ent_by_date = {f.ex_date: f for f in series.entitlements}
+    all_ex_dates = sorted(set(ev_by_date) | set(ent_by_date))
+    if not all_ex_dates or not cal:
+        return {}
+
+    last_cal = cal[-1]
+    warm_end = warm[-1] if warm else None
+    grouped: dict[date, list[tuple[date, CorporateAction | None, StockEntitlementFacts | None]]] = {}
+    for ex_date in all_ex_dates:
+        if ex_date > last_cal:
+            continue
+        if warm_end is not None:
+            if ex_date <= warm_end:
+                continue
+        elif ex_date < cal[0]:
+            continue
+        eff_idx = bisect_left(cal, ex_date)
+        if eff_idx < len(cal):
+            eff_day = cal[eff_idx]
+            grouped.setdefault(eff_day, []).append((ex_date, ev_by_date.get(ex_date), ent_by_date.get(ex_date)))
+    return {day: tuple(items) for day, items in grouped.items()}
+
+
+def _effective_limit_reference(
+    corp_events: Sequence[CorporateAction],
+    prior_close: Decimal | None,
+) -> Decimal | None:
+    """Compute daily price-limit reference price from effective corporate actions on ``trade_day``."""
+    if not corp_events:
+        return prior_close
+    if len(corp_events) == 1:
+        return corp_events[0].reference_price
+    ref = prior_close if prior_close is not None else corp_events[0].previous_close
+    for ev in corp_events:
+        if ref == ev.previous_close:
+            ref = ev.reference_price
+        else:
+            ref = ref * (ev.reference_price / ev.previous_close)
+    return ref
+
+
 def _adjusted_signal_history(
     series: StockDailySeries,
     prior_bars: tuple[DailyStockBar, ...],
@@ -300,8 +357,6 @@ def research_stock_daily_portfolio(
 
     by_id: dict[str, StockDailySeries] = {s.instrument_id: s for s in universe}
     bars_by_id_day: dict[str, dict[date, DailyStockBar]] = {s.instrument_id: {b.trade_date: b for b in s.bars} for s in universe}
-    events_by_id_day: dict[str, dict[date, CorporateAction]] = {s.instrument_id: {e.ex_date: e for e in s.events} for s in universe}
-    entitlements_by_id_day: dict[str, dict[date, StockEntitlementFacts]] = {s.instrument_id: {f.ex_date: f for f in s.entitlements} for s in universe}
 
     if calendar_dates is not None:
         cal = tuple(calendar_dates)
@@ -323,6 +378,10 @@ def research_stock_daily_portfolio(
             )
     else:
         warm = ()
+
+    effective_events_by_id_day: dict[str, dict[date, tuple[tuple[date, CorporateAction | None, StockEntitlementFacts | None], ...]]] = {
+        s.instrument_id: _effective_events_by_day(s, cal, warm) for s in universe
+    }
 
     first_open, _ = _session_times(warm[0] if warm else cal[0])
     specs: dict[str, InstrumentSpec] = {inst_id: common_stock_spec(inst_id, effective_at=first_open) for inst_id in by_id}
@@ -410,13 +469,15 @@ def research_stock_daily_portfolio(
                     remaining_q.append((pay_d, amt))
             receivables_queue = remaining_q
 
-        # B. Apply ex-date entitlements to held positions opened prior to trade_day.
+        # B. Apply ex-date entitlements (aligned to first trading day >= ex_date, in ex_date order)
+        # to held positions opened prior to trade_day.
         for inst_id, pos in positions.items():
             if pos.entry_date >= trade_day:
                 continue
-            ev = events_by_id_day[inst_id].get(trade_day)
-            ex = entitlements_by_id_day[inst_id].get(trade_day)
-            if ev is not None or ex is not None:
+            eff_items = effective_events_by_id_day[inst_id].get(trade_day)
+            if not eff_items:
+                continue
+            for _ex_date, ev, ex in eff_items:
                 cash_amt, pay_date, bonus_shares, inferred = _apply_ex_date_entitlement(
                     pos,
                     specs[inst_id],
@@ -437,14 +498,15 @@ def research_stock_daily_portfolio(
                 if inferred:
                     inferred_entitlement_events += 1
 
-        # Precompute daily +/-10% price limits (ex-date uses official reference_price; regular days use prior close).
+        # Precompute daily +/-10% price limits (effective ex-date uses official reference_price; regular days use prior close).
         limits_today: dict[str, tuple[Decimal, Decimal]] = {}
         if settings.respect_price_limits:
             for inst_id in by_id:
                 if trade_day not in bars_by_id_day[inst_id]:
                     continue
-                ev_today = events_by_id_day[inst_id].get(trade_day)
-                limit_ref = ev_today.reference_price if ev_today is not None else last_close.get(inst_id)
+                eff_items = effective_events_by_id_day[inst_id].get(trade_day, ())
+                corp_today = tuple(ev for _, ev, _ in eff_items if ev is not None)
+                limit_ref = _effective_limit_reference(corp_today, last_close.get(inst_id))
                 if limit_ref is not None:
                     limits_today[inst_id] = stock_limit_prices(specs[inst_id], limit_ref)
 
@@ -585,6 +647,13 @@ def research_stock_daily_portfolio(
             if bar_today is not None:
                 seen_bars[inst_id].append(bar_today)
                 last_close[inst_id] = bar_today.close
+            elif inst_id in last_close:
+                eff_items = effective_events_by_id_day[inst_id].get(trade_day, ())
+                corp_today = tuple(ev for _, ev, _ in eff_items if ev is not None)
+                if corp_today:
+                    adj_ref = _effective_limit_reference(corp_today, last_close[inst_id])
+                    if adj_ref is not None:
+                        last_close[inst_id] = adj_ref
 
         open_mtm = sum((Decimal(p.current_shares) * last_close[p.instrument_id] for p in positions.values()), Decimal('0'))
         eod_equity = cash + pending_receivables_total() + open_mtm
