@@ -21,7 +21,7 @@ from quantlab.trading.application.market_terminal_service import MarketTerminalS
 from quantlab.trading.application.market_terminal_views import watch_view
 from quantlab.trading.domain.alerts import SCANNER_KINDS, AlertKind, AlertRule
 from quantlab.trading.domain.freshness import LiveMarketSettings
-from quantlab.trading.domain.futures_hours import in_session, minutes_since_open, trade_date_at
+from quantlab.trading.domain.futures_hours import in_session, minutes_since_open, next_trade_day, trade_date_at
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.ticks import Tick
 from quantlab.trading.domain.validation import DomainError
@@ -163,6 +163,29 @@ class FuturesHoursTests(unittest.TestCase):
         self.assertEqual((date(2026, 11, 2), 'NIGHT'), trade_date_at(taipei(2026, 10, 30, 22, 0), days))
         # Past the covered year only the next weekday is known.
         self.assertEqual((date(2027, 1, 1), 'NIGHT'), trade_date_at(taipei(2026, 12, 31, 22, 0), days))
+
+    def test_night_session_before_verified_calendar_coverage_falls_back_to_next_weekday(self):
+        days = built_in_calendar().days  # covers 2026 only (2026-01-02 .. 2026-12-31)
+        self.assertEqual(date(2026, 1, 2), days[0])
+        # 2022 night sessions must fall back to the next weekday, never collapse onto days[0] (2026-01-02).
+        self.assertEqual((date(2022, 6, 16), 'NIGHT'), trade_date_at(taipei(2022, 6, 15, 20, 0), days))
+        self.assertEqual((date(2022, 6, 16), 'NIGHT'), trade_date_at(taipei(2022, 6, 16, 2, 30), days))
+        self.assertEqual((date(2022, 6, 20), 'NIGHT'), trade_date_at(taipei(2022, 6, 17, 21, 0), days))  # Friday -> Monday
+        self.assertEqual((date(2022, 6, 20), 'NIGHT'), trade_date_at(taipei(2022, 6, 18, 3, 0), days))  # Saturday small hours -> Monday
+        # New Year's Eve 2025-12-31 evening: before 2026-only coverage -> next weekday fallback (2026-01-01),
+        # symmetric with 2026-12-31 -> 2027-01-01 after coverage.
+        self.assertEqual((date(2026, 1, 1), 'NIGHT'), trade_date_at(taipei(2025, 12, 31, 21, 0), days))
+        self.assertEqual((date(2026, 1, 1), 'NIGHT'), trade_date_at(taipei(2026, 1, 1, 2, 0), days))
+        # When verified days actually include 2025-12-31, the holiday 2026-01-01 is skipped to 2026-01-02.
+        multi_year = (date(2025, 12, 30), date(2025, 12, 31), *days)
+        self.assertEqual((date(2026, 1, 2), 'NIGHT'), trade_date_at(taipei(2025, 12, 31, 21, 0), multi_year))
+        # Inside coverage: first covered day (Friday 2026-01-02) and multi-day holidays still use verified days.
+        self.assertEqual((date(2026, 1, 5), 'NIGHT'), trade_date_at(taipei(2026, 1, 2, 20, 0), days))
+        self.assertEqual((date(2026, 10, 12), 'NIGHT'), trade_date_at(taipei(2026, 10, 8, 20, 0), days))
+        # Direct boundary checks on next_trade_day.
+        self.assertEqual(date(2022, 1, 4), next_trade_day(date(2022, 1, 3), days))
+        self.assertEqual(date(2026, 1, 5), next_trade_day(date(2026, 1, 2), (date(2026, 1, 2),)))
+        self.assertEqual(date(2027, 1, 1), next_trade_day(date(2026, 12, 31), days))
 
     def test_minutes_since_the_session_opened(self):
         self.assertEqual(5, minutes_since_open(taipei(2026, 11, 20, 8, 50)))
