@@ -273,6 +273,7 @@ def research_stock_daily_portfolio(
     *,
     settings: StockDailyPortfolioSettings = StockDailyPortfolioSettings(),
     calendar_dates: Sequence[date] | None = None,
+    warmup_dates: Sequence[date] | None = None,
     ranking_key: Callable[[str, date, tuple[CompletedBar, ...]], object] | None = None,
 ) -> StockDailyPortfolioResult:
     """Replay a typed daily strategy across a multi-stock cash portfolio.
@@ -311,12 +312,35 @@ def research_stock_daily_portfolio(
         if len(cal) < 2:
             raise DomainError('validation_failed', 'at least 2 trading dates required across universe')
 
-    first_open, _ = _session_times(cal[0])
+    if warmup_dates is not None:
+        warm = tuple(warmup_dates)
+        if any(type(d) is not date for d in warm):
+            raise DomainError('validation_failed', 'warmup_dates must contain date objects')
+        if warm and (warm != tuple(sorted(set(warm))) or warm[-1] >= cal[0]):
+            raise DomainError(
+                'validation_failed',
+                'warmup_dates must be strictly increasing unique dates strictly before calendar_dates[0]',
+            )
+    else:
+        warm = ()
+
+    first_open, _ = _session_times(warm[0] if warm else cal[0])
     specs: dict[str, InstrumentSpec] = {inst_id: common_stock_spec(inst_id, effective_at=first_open) for inst_id in by_id}
 
     # Pre-track completed raw bars per stock strictly causally as dates advance.
     seen_bars: dict[str, list[DailyStockBar]] = {inst_id: [] for inst_id in by_id}
     last_close: dict[str, Decimal] = {}
+
+    # Optional warmup pass strictly before cal[0]: advances seen_bars and last_close only.
+    # Zero trades, zero cash/position/dividend mutations, zero equity-curve entries.
+    # Ex-date and capital-reduction events on warmup dates are reflected causally when
+    # _adjusted_signal_history calls price_series() across seen_bars.
+    for warm_day in warm:
+        for inst_id in by_id:
+            bar_warm = bars_by_id_day[inst_id].get(warm_day)
+            if bar_warm is not None:
+                seen_bars[inst_id].append(bar_warm)
+                last_close[inst_id] = bar_warm.close
 
     cash = settings.initial_cash
     receivables_queue: list[tuple[date, Decimal]] = []  # (payment_date, amount)
@@ -586,7 +610,7 @@ def research_stock_daily_portfolio(
     final_equity = cash + final_receivables + open_mtm_end
     net_pnl = final_equity - settings.initial_cash
 
-    fingerprint_material = (
+    fingerprint_material: tuple[object, ...] = (
         PRODUCER,
         strategy.strategy_id,
         strategy.version,
@@ -603,6 +627,8 @@ def research_stock_daily_portfolio(
         str(net_pnl),
         len(trades),
     )
+    if warm:
+        fingerprint_material = (*fingerprint_material, warm[0].isoformat(), warm[-1].isoformat(), len(warm))
     fingerprint = _digest(fingerprint_material)
 
     return StockDailyPortfolioResult(
