@@ -32,8 +32,8 @@ def session_kind_at(moment: datetime) -> str | None:
 
 
 def next_trade_day(after: date, days: tuple[date, ...]) -> date:
-    """First verified trading day strictly after the date; the next weekday beyond coverage."""
-    if days and after < days[-1]:
+    """First verified trading day strictly after the date; the next weekday outside coverage."""
+    if days and days[0] <= after < days[-1]:
         return next(day for day in days if day > after)
     day = after + timedelta(days=1)
     while day.weekday() >= 5:
