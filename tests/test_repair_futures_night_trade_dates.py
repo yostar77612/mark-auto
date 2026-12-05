@@ -157,11 +157,14 @@ class RepairNightTradeDatesTests(unittest.TestCase):
         self.assertIn('無法判定（14 天內找不到交易日）1 根', out)
 
     def test_the_verified_calendar_settles_evenings_after_the_last_stored_day_session(self):
-        # The store's day sessions stop on 2025-12-31; the night that evening still belongs to 2026-01-02, not to 2026-01-01.
-        nights = (((2025, 12, 31, 21, 0), BUGGY, BUGGY), ((2025, 12, 30, 21, 0), BUGGY, date(2025, 12, 31)))
+        # The store's day sessions stop on 2025-12-31; the night that evening still belongs to 2026-01-02. It is stored as
+        # 2026-01-01 here (what next_trade_day answers after #292 with a 2026-only calendar): only the verified calendar
+        # can settle it, because the store itself knows no later trading date.
+        nights = (((2025, 12, 31, 21, 0), date(2026, 1, 1), BUGGY), ((2025, 12, 30, 21, 0), BUGGY, date(2025, 12, 31)))
         build_store(self.path, nights=nights, calendar=(date(2025, 12, 30), date(2025, 12, 31)))
         code, out = run(self.context, '--commit')
         self.assertEqual(0, code, out)
+        self.assertIn('無法判定 0 根', out)
         self.assertEqual({local: expected.isoformat() for local, _, expected in nights}, night_dates(self.path))
 
     def test_refuses_while_markauto_runs_even_for_a_dry_run(self):
