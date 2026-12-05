@@ -994,5 +994,235 @@ class TestReadOnlyOfficialDailySnapshot(unittest.TestCase):
             self.assertEqual(res.net_pnl, sum((t.net_pnl for t in res.trades), Decimal('0')))
 
 
+class TestStockDailyPortfolioWarmup(unittest.TestCase):
+    def test_warmup_populates_oos_day1_indicators_matching_continuous_run_with_zero_warmup_trades(self) -> None:
+        # Days 0..9: flat at 100, then Day 9 jumps to 106 (closes > SMA5 for the first time at end of Day 9).
+        # OOS starts at Day 10:
+        # - Without warmup: Day 10 has empty seen_bars -> cannot enter until Day 15+.
+        # - With warmup_dates=days[:10]: Day 10 immediately sees the exact same 10-bar history as a continuous
+        #   run from Day 0 and triggers MA_CROSS entry on Day 10 open!
+        days = _trading_days(date(2025, 4, 1), 18)
+        inst = 'TWSE:2330'
+        prices = ['100'] * 9 + ['106'] + ['106', '108', '109', '110', '111', '112', '113', '114']
+        bars = tuple(_make_bar(inst, d, p, p, p, p) for d, p in zip(days, prices))
+        series = StockDailySeries(inst, bars)
+        fees = common_stock_fee_schedule(slippage_ticks=0)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=6, stop_fraction=Decimal('0.05'))
+        settings = StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, holding_category='A', lookback_bars=10)
+
+        seen_hist_warm: dict[date, tuple] = {}
+        seen_hist_full: dict[date, tuple] = {}
+
+        def cap_warm(_inst: str, td: date, hist: tuple) -> int:
+            seen_hist_warm[td] = hist
+            return 0
+
+        def cap_full(_inst: str, td: date, hist: tuple) -> int:
+            seen_hist_full[td] = hist
+            return 0
+
+        res_cold = research_stock_daily_portfolio(strat, (series,), fees, settings=settings, calendar_dates=days[10:])
+        res_warm = research_stock_daily_portfolio(
+            strat,
+            (series,),
+            fees,
+            settings=settings,
+            calendar_dates=days[10:],
+            warmup_dates=days[:10],
+            ranking_key=cap_warm,
+        )
+        res_full = research_stock_daily_portfolio(
+            strat,
+            (series,),
+            fees,
+            settings=settings,
+            calendar_dates=days,
+            ranking_key=cap_full,
+        )
+
+        # Warmup produces zero warmup returns/trades; evaluation starts strictly on days[10].
+        self.assertEqual(res_warm.trading_days, len(days[10:]))
+        self.assertEqual(res_warm.daily_returns[0][0], days[10])
+        self.assertEqual(res_warm.daily_returns[-1][0], days[-1])
+        self.assertTrue(all(t.entry_date >= days[10] for t in res_warm.trades))
+
+        # Cold start cannot enter on Day 10 (must wait 5+ cold bars until Day 15);
+        # warm start enters immediately on Day 10 open.
+        self.assertEqual(len(res_cold.trades), 1)
+        self.assertEqual(res_cold.trades[0].entry_date, days[15])
+        self.assertGreaterEqual(len(res_warm.trades), 1)
+        self.assertEqual(res_warm.trades[0].entry_date, days[10])
+
+        # Exact match on Day 10 signal history and trades vs continuous run from Day 0 (which had no entries on days 0..9).
+        self.assertIn(days[10], seen_hist_warm)
+        self.assertEqual(seen_hist_warm[days[10]], seen_hist_full[days[10]])
+        self.assertEqual(res_warm.trades, res_full.trades)
+        self.assertEqual(res_warm.net_pnl, res_full.net_pnl)
+        self.assertNotEqual(res_warm.fingerprint, res_cold.fingerprint)
+
+    def test_warmup_dates_validation_rejects_overlap_unsorted_duplicate_and_non_date(self) -> None:
+        days = _trading_days(date(2025, 4, 1), 12)
+        series = StockDailySeries('TWSE:2330', tuple(_make_bar('TWSE:2330', d, '100', '100', '100', '100') for d in days))
+        fees = common_stock_fee_schedule(slippage_ticks=0)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=6, stop_fraction=Decimal('0.05'))
+        settings = StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, holding_category='A')
+
+        # Equal to calendar_dates[0] -> rejected.
+        with self.assertRaises(DomainError):
+            research_stock_daily_portfolio(strat, (series,), fees, settings=settings, calendar_dates=days[5:], warmup_dates=days[:6])
+        # After calendar_dates[0] -> rejected.
+        with self.assertRaises(DomainError):
+            research_stock_daily_portfolio(strat, (series,), fees, settings=settings, calendar_dates=days[5:], warmup_dates=(days[6],))
+        # Unsorted -> rejected.
+        with self.assertRaises(DomainError):
+            research_stock_daily_portfolio(strat, (series,), fees, settings=settings, calendar_dates=days[5:], warmup_dates=(days[2], days[1]))
+        # Duplicate -> rejected.
+        with self.assertRaises(DomainError):
+            research_stock_daily_portfolio(strat, (series,), fees, settings=settings, calendar_dates=days[5:], warmup_dates=(days[1], days[1]))
+        # Non-date (datetime) -> rejected.
+        with self.assertRaises(DomainError):
+            research_stock_daily_portfolio(
+                strat,
+                (series,),
+                fees,
+                settings=settings,
+                calendar_dates=days[5:],
+                warmup_dates=(datetime(2025, 4, 1, 9, 0, tzinfo=TAIPEI),),  # type: ignore[arg-type]
+            )
+        # Empty warmup_dates is accepted as a no-op identical to None.
+        res_none = research_stock_daily_portfolio(strat, (series,), fees, settings=settings, calendar_dates=days[5:], warmup_dates=None)
+        res_empty = research_stock_daily_portfolio(strat, (series,), fees, settings=settings, calendar_dates=days[5:], warmup_dates=())
+        self.assertEqual(res_none.fingerprint, res_empty.fingerprint)
+
+    def test_warmup_corporate_action_and_capital_reduction_keep_history_continuous_with_zero_cash_change(self) -> None:
+        # Warmup spans days 0..9:
+        # - Day 4 has a cash dividend (50 -> 45 reference)
+        # - Day 7 has an inferred capital reduction (45 -> 90 reference, ratio 2x)
+        # No position is held during warmup, so cash/dividends/inferred counts MUST stay 0 on warmup,
+        # while Day 10 (first OOS day) receives continuous backward-adjusted history matching a continuous run!
+        days = _trading_days(date(2025, 5, 2), 18)
+        inst = 'TWSE:2317'
+        bars: list[DailyStockBar] = []
+        for i, d in enumerate(days):
+            if i < 4:
+                p = '50'
+            elif i < 7:
+                p = '45'
+            elif i < 9:
+                p = '90'
+            elif i == 9:
+                p = '96'  # genuine +6.7% breakout above continuous adjusted 90 -> triggers MA_CROSS on Day 10!
+            else:
+                p = '96'
+            bars.append(_make_bar(inst, d, p, p, p, p))
+
+        ev_div = CashDividendAction(
+            instrument_id=inst,
+            ex_date=days[4],
+            previous_close=Decimal('50'),
+            reference_price=Decimal('45'),
+            source_digest=DIGEST_A,
+            source_url='https://www.twse.com.tw/rwd/zh/exRight/TWT49U',
+            cash_per_share=Decimal('5'),
+            payment_date=days[12],
+        )
+        ev_capred = CorporateAction(
+            instrument_id=inst,
+            ex_date=days[7],
+            previous_close=Decimal('45'),
+            reference_price=Decimal('90'),
+            source_digest=DIGEST_B,
+            source_url='https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ',
+        )
+        series = StockDailySeries(inst, tuple(bars), events=(ev_div, ev_capred))
+        fees = common_stock_fee_schedule(slippage_ticks=0)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=6, stop_fraction=Decimal('0.05'))
+        settings = StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, holding_category='A', lookback_bars=10)
+
+        captured_day10: list[tuple] = []
+
+        def capture(_inst: str, td: date, hist: tuple) -> int:
+            if td == days[10]:
+                captured_day10.append(hist)
+            return 0
+
+        res = research_stock_daily_portfolio(
+            strat,
+            (series,),
+            fees,
+            settings=settings,
+            calendar_dates=days[10:],
+            warmup_dates=days[:10],
+            ranking_key=capture,
+        )
+        # Warmup events must NOT credit dividends or increment inferred entitlement counts.
+        self.assertEqual(res.total_cash_dividends, Decimal('0'))
+        self.assertEqual(res.stock_dividend_events, 0)
+        self.assertEqual(res.inferred_entitlement_events, 0)
+        # Day 10 adjusted history: days 0..8 all adjust cleanly to 90.0 (50 * 0.9 * 2 = 90; 45 * 2 = 90; 90 = 90), day 9 = 96.
+        self.assertEqual(len(captured_day10), 1)
+        adj_closes = [b.close for b in captured_day10[0]]
+        self.assertEqual(adj_closes[:9], [Decimal('90')] * 9)
+        self.assertEqual(adj_closes[9], Decimal('96'))
+        self.assertEqual(res.trades[0].entry_date, days[10])
+
+    def test_warmup_boundary_price_limit_and_ex_date_on_oos_day1(self) -> None:
+        # 1. Price limit on OOS Day 1 uses warm[-1].close as prior close:
+        #    Day 5 closes at 105 (above SMA5=101 -> triggers MA_CROSS on Day 6).
+        #    Day 6 opens at +10% limit-up (105 * 1.10 = 115.5) -> MUST be blocked on Day 6 with warmup!
+        days = _trading_days(date(2025, 6, 2), 14)
+        inst = 'TWSE:2330'
+        prices_lim = ['100', '100', '100', '100', '100', '105'] + ['115.5'] + ['115.5'] * 7
+        series_lim = StockDailySeries(inst, tuple(_make_bar(inst, d, p, p, p, p) for d, p in zip(days, prices_lim)))
+        fees = common_stock_fee_schedule(slippage_ticks=0)
+        strat = _make_strategy(rule_kind='MA_CROSS', min_days=3, max_days=6, stop_fraction=Decimal('0.05'))
+        settings = StockDailyPortfolioSettings(min_holding_days=3, max_holding_days=6, holding_category='A', respect_price_limits=True)
+
+        res_lim = research_stock_daily_portfolio(
+            strat,
+            (series_lim,),
+            fees,
+            settings=settings,
+            calendar_dates=days[6:],
+            warmup_dates=days[:6],
+        )
+        self.assertGreaterEqual(res_lim.limit_blocked_entries, 1)
+        self.assertTrue(all(t.entry_date != days[6] for t in res_lim.trades))
+
+        # 2. Ex-dividend occurring RIGHT ON OOS Day 1 (days[6]):
+        #    Days 0..5 close at 100 -> 105 on Day 5. Day 6 goes ex-div 10 TWD (ref=95), opens/closes at 95.
+        #    Because Day 6 is ex-date, Day 6 entry uses ref=95 (not locked limit-down vs 105),
+        #    buyer on Day 6 does NOT receive Day 6 dividend (entry_date == ex_date),
+        #    and on Day 7 morning the backward-adjusted history seamlessly adjusts Days 0..5 by 95/105!
+        bars_ex = tuple(
+            _make_bar(inst, d, p, p, p, p) for d, p in zip(days, ['100', '100', '100', '100', '100', '105', '95', '95', '95', '95', '95', '95', '95', '95'])
+        )
+        ev_day6 = CashDividendAction(
+            instrument_id=inst,
+            ex_date=days[6],
+            previous_close=Decimal('105'),
+            reference_price=Decimal('95'),
+            source_digest=DIGEST_A,
+            source_url='https://www.twse.com.tw/rwd/zh/exRight/TWT49U',
+            cash_per_share=Decimal('10'),
+            payment_date=days[10],
+        )
+        series_ex = StockDailySeries(inst, bars_ex, events=(ev_day6,))
+        res_ex = research_stock_daily_portfolio(
+            strat,
+            (series_ex,),
+            fees,
+            settings=settings,
+            calendar_dates=days[6:],
+            warmup_dates=days[:6],
+        )
+        self.assertEqual(len(res_ex.trades), 1)
+        self.assertEqual(res_ex.trades[0].entry_date, days[6])
+        self.assertEqual(res_ex.trades[0].entry_price, Decimal('95'))
+        # Buyer entering on ex-date open does not receive the dividend.
+        self.assertEqual(res_ex.total_cash_dividends, Decimal('0'))
+        self.assertEqual(res_ex.trades[0].cash_dividends, Decimal('0'))
+
+
 if __name__ == '__main__':
     unittest.main()
