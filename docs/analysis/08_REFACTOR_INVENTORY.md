@@ -1038,6 +1038,7 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `quantlab/trading/domain/stock_daily_portfolio.py` | 326 | domain | `quantlab/trading/domain/stock_daily_portfolio.py` | Pure domain primitives for Taiwan cash-equity daily portfolio research (TWSE/TPEX tick bands, price limits, entitlements, whole-lot risk sizing). |
 | `quantlab/trading/application/stock_daily_portfolio.py` | 638 | application | `quantlab/trading/application/stock_daily_portfolio.py` | Multi-stock daily portfolio research engine for Categories A & B with price-limit, corporate-action entitlement, and suspension handling. |
 | `quantlab/trading/adapters/storage/readonly_official_daily.py` | 271 | infrastructure | `quantlab/trading/adapters/storage/readonly_official_daily.py` | Strictly read-only SQLite adapter for KlineStore-format official daily stock databases. |
+| `tools/repair_futures_night_trade_dates.py` | 211 | tooling | `tools/repair_futures_night_trade_dates.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 
