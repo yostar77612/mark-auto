@@ -6,15 +6,16 @@ trade_date 2026-01-02, and the daily and weekly futures charts lump years of nig
 again does not help, because ranges that are already covered are skipped. This tool rewrites those rows in place.
 
 Rule: a night minute from 15:00 Taipei on calendar day D up to 05:00 on D+1 belongs to the first trading date after D. The
-trading dates come from the store itself: every date on which any TAIFEX instrument has day-session minutes (the index futures
-trade on every trading date). If no later trading date is stored, the next weekday is used. Only evenings before the verified
+trading dates are every date on which any TAIFEX instrument in the store has day-session minutes (the index futures trade on
+every trading date), plus the app's verified calendar, so every evening in scope has a later trading date. Only evenings before the verified
 calendar starts are touched, because those are the only evenings the bug could reach. A minute whose next stored trading date
 is more than 14 days after its evening is left alone and reported. Day-session rows, prices, volumes and coverage are never
 touched.
 
-Dry run by default. With --commit the tool writes one transaction per instrument and then empties the WAL, so the next
-MarkAuto start needs no extra integrity check. It refuses while MarkAuto.exe runs, and it refuses to write while any K-line
-store still holds an open token (another tool has the file open, or MarkAuto did not close cleanly).
+Dry run by default. With --commit the tool writes one transaction per instrument; closing its connection removes the WAL,
+so the next MarkAuto start needs no extra integrity check. It refuses while MarkAuto.exe runs, and it refuses to write while
+any K-line store holds an open token (another tool has the file open, or MarkAuto did not close cleanly), checked again under
+the write lock before every instrument.
 
     .venv\\Scripts\\python.exe tools\\repair_futures_night_trade_dates.py            # dry run: counts and samples only
     .venv\\Scripts\\python.exe tools\\repair_futures_night_trade_dates.py --commit   # with MarkAuto closed
@@ -68,18 +69,11 @@ def evening_of(start_utc: str) -> date:
     return local.date() if local.time() >= NIGHT_OPEN else local.date() - timedelta(days=1)
 
 
-def next_weekday(day: date) -> date:
-    following = day + timedelta(days=1)
-    while following.weekday() >= 5:
-        following += timedelta(days=1)
-    return following
-
-
 def trade_date_for(evening: date, calendar: list[date]) -> date | None:
-    """The first stored trading date after the evening; None when it lies implausibly far away."""
+    """The first known trading date after the evening; None when it lies implausibly far away (or none is known)."""
     index = bisect_right(calendar, evening)
     if index == len(calendar):
-        return next_weekday(evening)
+        return None
     found = calendar[index]
     return found if found - evening <= MAX_GAP else None
 
@@ -88,11 +82,15 @@ def futures_ids(db: sqlite3.Connection) -> list[str]:
     return [row[0] for row in db.execute(_FUTURES_IDS)]
 
 
-def trading_calendar(db: sqlite3.Connection, instrument_ids: list[str]) -> list[date]:
-    days: set[str] = set()
+def trading_calendar(db: sqlite3.Connection, instrument_ids: list[str], verified: tuple[date, ...] = ()) -> list[date]:
+    """Stored TAIFEX day-session dates plus the verified calendar, so a store whose history ends early still finds 2026-01-02."""
+    days: set[date] = set(verified)
     for instrument_id in instrument_ids:
-        days.update(row[0] for row in db.execute("SELECT DISTINCT trade_date FROM bars_1m WHERE instrument_id=? AND session='DAY'", (instrument_id,)))
-    return sorted(date.fromisoformat(day) for day in days)
+        days.update(
+            date.fromisoformat(row[0])
+            for row in db.execute("SELECT DISTINCT trade_date FROM bars_1m WHERE instrument_id=? AND session='DAY'", (instrument_id,))
+        )
+    return sorted(days)
 
 
 def plan_instrument(db: sqlite3.Connection, instrument_id: str, calendar: list[date], boundary: date) -> InstrumentPlan:
@@ -113,34 +111,43 @@ def plan_instrument(db: sqlite3.Connection, instrument_id: str, calendar: list[d
     return plan
 
 
-def build_plan(db: sqlite3.Connection, boundary: date) -> tuple[list[date], list[InstrumentPlan]]:
+def build_plan(db: sqlite3.Connection, verified: tuple[date, ...]) -> tuple[list[date], list[InstrumentPlan]]:
     ids = futures_ids(db)
-    calendar = trading_calendar(db, ids)
-    return calendar, [plan_instrument(db, instrument_id, calendar, boundary) for instrument_id in ids]
+    calendar = trading_calendar(db, ids, verified)
+    return calendar, [plan_instrument(db, instrument_id, calendar, verified[0]) for instrument_id in ids]
+
+
+class RepairRefused(Exception):
+    """The store changed under the tool (an open token appeared, or a row no longer holds the planned value)."""
 
 
 def apply_plan(db: sqlite3.Connection, plan: InstrumentPlan) -> None:
-    """Rewrite one instrument's rows in a single transaction; the stored value is re-checked so nothing else is overwritten."""
+    """Rewrite one instrument's rows in a single transaction; the stored value is re-checked so nothing else is overwritten.
+
+    The open-token check repeats under the write lock: a store that opened while the plan was being built must not be
+    written behind its back. The WAL is left to SQLite (automatic checkpoints, removed when the last connection closes).
+    """
     db.execute('BEGIN IMMEDIATE')
     try:
+        if open_tokens(db):
+            raise RepairRefused('K 線庫在試算期間被開啟（出現開啟中的標記），已停止寫入。')
         changed = db.executemany(
             "UPDATE bars_1m SET trade_date=? WHERE instrument_id=? AND start_utc=? AND session='NIGHT' AND trade_date=?",
             ((new, plan.instrument_id, start_utc, old) for start_utc, old, new in plan.changes),
         ).rowcount
         if changed != len(plan.changes):
-            raise RuntimeError(f'{plan.instrument_id}: expected {len(plan.changes)} rows, updated {changed}')
+            raise RepairRefused(f'{plan.instrument_id}：預計改 {len(plan.changes):,} 根，實際只對得上 {changed:,} 根（資料在試算後被改動），這一檔已還原。')
         db.commit()
     except BaseException:
         db.rollback()
         raise
-    db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
 
 
 def describe(calendar: list[date], plans: list[InstrumentPlan], boundary: date) -> list[str]:
     gaps = [(later - earlier, earlier, later) for earlier, later in zip(calendar, calendar[1:]) if earlier < boundary]
     widest = max(gaps, default=None)
     lines = [
-        f'期貨商品 {len(plans)} 檔；K 線庫裡的日盤交易日 {len(calendar)} 天'
+        f'期貨商品 {len(plans)} 檔；交易日（K 線庫的日盤日期加上 App 內建的 2026 日曆）{len(calendar)} 天'
         + (f'（{calendar[0]} ～ {calendar[-1]}）' if calendar else '')
         + f'；只重算 {boundary} 以前的夜盤。',
     ]
@@ -179,7 +186,8 @@ def main(argv: list[str] | None = None) -> int:
     if not store.is_file():
         print(f'找不到 K 線庫：{store}')
         return 2
-    boundary = built_in_calendar().days[0]
+    verified = built_in_calendar().days
+    boundary = verified[0]
     db = sqlite3.connect(store, timeout=2, isolation_level=None)
     try:
         tokens = open_tokens(db)
@@ -189,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
                 '請確認沒有下載工具在跑，或把 MarkAuto 開一次再正常關閉，然後重試。'
             )
             return 2
-        calendar, plans = build_plan(db, boundary)
+        calendar, plans = build_plan(db, verified)
         for line in describe(calendar, plans, boundary):
             print(line)
         pending = [plan for plan in plans if plan.changes]
@@ -197,9 +205,13 @@ def main(argv: list[str] | None = None) -> int:
             print('這是試算（dry run），K 線庫沒有任何改動。確認無誤後加上 --commit 執行。' if pending else '沒有需要修正的夜盤 K。')
             return 0
         for plan in pending:
-            apply_plan(db, plan)
+            try:
+                apply_plan(db, plan)
+            except RepairRefused as refused:
+                print(f'{refused} 先前已修正的商品保留；確認沒有其他程式使用 K 線庫後重跑即可接續。')
+                return 2
             print(f'  已修正 {plan.instrument_id} 的 {len(plan.changes):,} 根。')
-        _, after = build_plan(db, boundary)
+        _, after = build_plan(db, verified)
         left = sum(len(plan.changes) for plan in after)
         print('完成：重新檢查後沒有剩下要改的夜盤 K。' if not left else f'重新檢查後仍有 {left:,} 根不一致，請回報。')
         return 0 if not left else 1

@@ -55,6 +55,7 @@ NIGHTS = (
 
 
 def build_store(path, *, nights=NIGHTS, calendar=CALENDAR, extra=()):
+    path.parent.mkdir(parents=True, exist_ok=True)
     with closing(KlineStore(path)) as store:
         store.upsert(day_minutes(TXF, *calendar) + tuple(minute(TXF, local, stored, 'NIGHT') for local, stored, _ in nights) + extra)
         store.mark_coverage(TXF, datetime(2022, 1, 1, tzinfo=timezone.utc), datetime(2026, 1, 6, tzinfo=timezone.utc))
@@ -63,6 +64,12 @@ def build_store(path, *, nights=NIGHTS, calendar=CALENDAR, extra=()):
 def rows(path):
     with closing(sqlite3.connect(path)) as db:
         return db.execute('SELECT instrument_id, start_utc, trade_date, session, open, high, low, close, volume, source FROM bars_1m ORDER BY 1, 2').fetchall()
+
+
+def night_dates(path):
+    with closing(sqlite3.connect(path)) as db:
+        stored = dict(db.execute("SELECT start_utc, trade_date FROM bars_1m WHERE session='NIGHT'").fetchall())
+    return {datetime.fromisoformat(key).astimezone(TAIPEI).timetuple()[:5]: value for key, value in stored.items()}
 
 
 def run(context, *argv):
@@ -78,12 +85,10 @@ class RepairNightTradeDatesTests(unittest.TestCase):
         self.addCleanup(self.folder.cleanup)
         self.context = Path(self.folder.name)
         self.path = self.context / 'market' / 'klines.sqlite3'
-        self.path.parent.mkdir(parents=True)
 
-    def night_dates(self):
-        with closing(sqlite3.connect(self.path)) as db:
-            stored = dict(db.execute("SELECT start_utc, trade_date FROM bars_1m WHERE session='NIGHT'").fetchall())
-        return {datetime.fromisoformat(key).astimezone(TAIPEI).timetuple()[:5]: value for key, value in stored.items()}
+    def other_context(self, name):
+        context = self.context / name
+        return context, context / 'market' / 'klines.sqlite3'
 
     def test_dry_run_reports_and_changes_nothing(self):
         build_store(self.path)
@@ -100,7 +105,7 @@ class RepairNightTradeDatesTests(unittest.TestCase):
         before = rows(self.path)
         code, out = run(self.context, '--commit')
         self.assertEqual(0, code, out)
-        self.assertEqual({local: expected.isoformat() for local, _, expected in NIGHTS}, self.night_dates())
+        self.assertEqual({local: expected.isoformat() for local, _, expected in NIGHTS}, night_dates(self.path))
         after = rows(self.path)
         # Only trade_date of night rows changed: day rows, prices, volumes and sources are identical.
         self.assertEqual(len(before), len(after))
@@ -111,29 +116,62 @@ class RepairNightTradeDatesTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(1, db.execute('SELECT COUNT(*) FROM coverage').fetchone()[0])
             self.assertEqual(0, db.execute("SELECT COUNT(*) FROM meta WHERE key GLOB 'open:*'").fetchone()[0])
-        wal = Path(str(self.path) + '-wal')
-        self.assertTrue(not wal.exists() or wal.stat().st_size == 0)
         code, out = run(self.context, '--commit')
         self.assertEqual(0, code)
         self.assertIn('合計要改 0 根', out)
         self.assertEqual(after, rows(self.path))
 
-    def test_repaired_store_reopens_and_groups_night_minutes_by_their_trading_date(self):
+    def test_repaired_store_reopens_without_a_full_check_and_groups_night_minutes_by_trading_date(self):
         build_store(self.path)
-        run(self.context, '--commit')
-        with closing(KlineStore(self.path)) as store:
+        code, out = run(self.context, '--commit')
+        self.assertEqual(0, code, out)
+        with mock.patch.object(KlineStore, '_full_check') as full_check, closing(KlineStore(self.path)) as store:
             daily = store.read_daily(TXF, datetime(2022, 2, 28, tzinfo=TAIPEI), datetime(2022, 3, 8, tzinfo=TAIPEI))
+        full_check.assert_not_called()  # no token and no WAL were left behind
         by_date = {bar.trade_date: bar.volume for bar in daily}
         # 2022-03-02 holds its day minute plus the two minutes of the night session that opened on 2022-03-01.
         self.assertEqual({date(2022, 3, 1): 7, date(2022, 3, 2): 21, date(2022, 3, 4): 14, date(2022, 3, 7): 21}, by_date)
 
-    def test_refuses_while_markauto_runs(self):
+    def test_session_boundaries_closing_minute_at_five_and_a_stock_future_night_open(self):
+        nights = (
+            ((2022, 3, 2, 5, 0), BUGGY, date(2022, 3, 2)),  # a closing match stamped 05:00 belongs to the evening before
+            ((2022, 3, 1, 17, 25), BUGGY, date(2022, 3, 2)),  # stock-future night sessions open at 17:25
+            ((2022, 3, 1, 15, 0), BUGGY, date(2022, 3, 2)),  # index-future night open
+        )
+        build_store(self.path, nights=nights)
+        code, out = run(self.context, '--commit')
+        self.assertEqual(0, code, out)
+        self.assertEqual({local: expected.isoformat() for local, _, expected in nights}, night_dates(self.path))
+
+    def test_fourteen_days_is_repaired_and_fifteen_is_left_alone(self):
+        night = (((2022, 3, 1, 21, 0), BUGGY, None),)
+        near_context, near = self.other_context('near')
+        far_context, far = self.other_context('far')
+        build_store(near, nights=night, calendar=(date(2022, 3, 1), date(2022, 3, 15)))
+        build_store(far, nights=night, calendar=(date(2022, 3, 1), date(2022, 3, 16)))
+        self.assertEqual(0, run(near_context, '--commit')[0])
+        code, out = run(far_context, '--commit')
+        self.assertEqual(0, code)
+        self.assertEqual({(2022, 3, 1, 21, 0): '2022-03-15'}, night_dates(near))
+        self.assertEqual({(2022, 3, 1, 21, 0): BUGGY.isoformat()}, night_dates(far))
+        self.assertIn('無法判定（14 天內找不到交易日）1 根', out)
+
+    def test_the_verified_calendar_settles_evenings_after_the_last_stored_day_session(self):
+        # The store's day sessions stop on 2025-12-31; the night that evening still belongs to 2026-01-02, not to 2026-01-01.
+        nights = (((2025, 12, 31, 21, 0), BUGGY, BUGGY), ((2025, 12, 30, 21, 0), BUGGY, date(2025, 12, 31)))
+        build_store(self.path, nights=nights, calendar=(date(2025, 12, 30), date(2025, 12, 31)))
+        code, out = run(self.context, '--commit')
+        self.assertEqual(0, code, out)
+        self.assertEqual({local: expected.isoformat() for local, _, expected in nights}, night_dates(self.path))
+
+    def test_refuses_while_markauto_runs_even_for_a_dry_run(self):
         build_store(self.path)
         before = rows(self.path)
-        out = StringIO()
-        with mock.patch.object(tool, 'markauto_running', return_value=True), redirect_stdout(out):
-            self.assertEqual(2, tool.main(['--context', str(self.context), '--commit']))
-        self.assertIn('MarkAuto 正在執行', out.getvalue())
+        for argv in ((), ('--commit',)):
+            out = StringIO()
+            with mock.patch.object(tool, 'markauto_running', return_value=True), redirect_stdout(out):
+                self.assertEqual(2, tool.main(['--context', str(self.context), *argv]))
+            self.assertIn('MarkAuto 正在執行', out.getvalue())
         self.assertEqual(before, rows(self.path))
 
     def test_refuses_to_write_while_a_store_holds_the_file_open(self):
@@ -151,20 +189,37 @@ class RepairNightTradeDatesTests(unittest.TestCase):
         self.assertIn('要改 6 根', dry_out)
         self.assertEqual(before, rows(self.path))
 
-    def test_an_evening_far_from_any_stored_trading_date_is_left_alone(self):
-        far = ((2021, 6, 1, 21, 0), BUGGY, BUGGY)  # the first stored day session is nine months later
-        build_store(self.path, nights=NIGHTS + (far,))
-        code, out = run(self.context, '--commit')
-        self.assertEqual(0, code, out)
-        self.assertIn('無法判定（14 天內找不到交易日）1 根', out)
-        self.assertEqual(BUGGY.isoformat(), self.night_dates()[(2021, 6, 1, 21, 0)])
+    def test_a_store_opened_while_planning_stops_the_write(self):
+        build_store(self.path)
+        before = rows(self.path)
+        opened = []
+        describe = tool.describe
 
-    def test_without_a_later_trading_date_the_next_weekday_is_used(self):
-        nights = (((2022, 3, 4, 22, 0), BUGGY, date(2022, 3, 7)),)  # Friday evening, nothing stored afterwards
-        build_store(self.path, nights=nights, calendar=(date(2022, 3, 3), date(2022, 3, 4)))
-        code, out = run(self.context, '--commit')
-        self.assertEqual(0, code, out)
-        self.assertEqual({(2022, 3, 4, 22, 0): '2022-03-07'}, self.night_dates())
+        def open_store_then_describe(*args):
+            opened.append(KlineStore(self.path))  # writes its open token after the first check passed
+            return describe(*args)
+
+        try:
+            with mock.patch.object(tool, 'describe', side_effect=open_store_then_describe):
+                code, out = run(self.context, '--commit')
+        finally:
+            for store in opened:
+                store.close()
+        self.assertEqual(2, code)
+        self.assertIn('試算期間被開啟', out)
+        self.assertEqual(before, rows(self.path))
+
+    def test_a_row_changed_after_planning_rolls_back_that_instrument(self):
+        build_store(self.path)
+        before = rows(self.path)
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as db:
+            _, plans = tool.build_plan(db, tool.built_in_calendar().days)
+            (plan,) = [plan for plan in plans if plan.changes]
+            start_utc, old, new = plan.changes[-1]
+            plan.changes[-1] = (start_utc, '2026-01-05', new)  # the stored value no longer matches what was planned
+            with self.assertRaises(tool.RepairRefused):
+                tool.apply_plan(db, plan)
+        self.assertEqual(before, rows(self.path))  # the rows updated before the mismatch were rolled back too
 
     def test_other_futures_count_towards_the_calendar_and_are_repaired_too(self):
         tmf = 'TAIFEX:TMFR1'
