@@ -35,17 +35,23 @@ class ExpiryDataTests(unittest.TestCase):
             ('202607', '2026-07-15'),
             ('202608', '2026-08-19'),
             ('202609', '2026-09-16'),
+            ('202610', '2026-10-21'),
+            ('202611', '2026-11-18'),
         ]
         self.assertEqual([(r['contract_month'], r['expiry_date']) for r in data['expiries']], expected)
-        self.assertEqual(data['verified_date'], '2026-10-18')
+        self.assertEqual(data['verified_date'], '2026-12-11')
         self.assertRegex(data['sources'][0]['sha256'], r'^[a-f0-9]{64}$')
         self.assertEqual(data['sources'][0]['sha256'], 'e9869a6cc927ec094201d04eee866ea0d3bc7f55fab7a7ea71c09900daa87656')
         self.assertEqual(data['sources'][0]['retrieval_date'], '2026-10-18')
+        # 2026-12-11 refresh: the official page now lists 202512..202611; 202510/202511 keep the first retrieval.
+        self.assertEqual(data['sources'][1]['sha256'], '8f4d4710ca894f563cd128ab4bccc912d98449b28b086c2922af1a26b59e55f8')
+        self.assertEqual(data['sources'][1]['retrieval_date'], '2026-12-11')
+        self.assertEqual([r['source_index'] for r in data['expiries']], [0, 0] + [1] * 12)
         self.assertEqual(data['trading_calendar']['status'], 'not_bundled')
         for product in ('TX', 'MTX', 'TMF'):
             for month, expiry in expected:
                 self.assertEqual(lookup_expiry(product, month)['expiry_date'], expiry)
-            for month in ('202509', '202610', '202609W2'):
+            for month in ('202509', '202612', '202609W2'):
                 self.assertIsNone(lookup_expiry(product, month))
         match = lookup_expiry('TMF', '202609', data=data)
         match['source']['url'] = 'changed'
@@ -74,7 +80,7 @@ class ExpiryDataTests(unittest.TestCase):
             lambda d: d.update(products=['TMF']),
             lambda d: d.update(expiries=[]),
             lambda d: d['trading_calendar'].update(status='inferred'),
-            lambda d: d['expiries'][0].update(source_index=1),
+            lambda d: d['expiries'][0].update(source_index=2),
             lambda d: d['sources'][0].update(retrieval_date='2026-1-18'),
             lambda d: d['expiries'].append(deepcopy(d['expiries'][0])),
             lambda d: d['expiries'][0].update(expiry_date='2026-02-30'),
@@ -263,7 +269,8 @@ class ExpiryInputTests(unittest.TestCase):
                         self.assert_same_request(manual.expiries.values(), selected.expiries.values())
                     picker.source_button.click()
                     self.assertFalse(picker.source.isHidden())
-                    for text in ('https://www.taifex.com.tw/cht/5/futIndxFSP', '2026-10-18', load_expiries()['data_version']):
+                    retrieved = lookup_expiry(product, month)['source']['retrieval_date']
+                    for text in ('https://www.taifex.com.tw/cht/5/futIndxFSP', retrieved, load_expiries()['data_version']):
                         self.assertIn(text, picker.source.text())
                     selected.expiries.table.item(0, 1).setText('2026-10-20')
                     picker._changed()
@@ -279,7 +286,7 @@ class ExpiryInputTests(unittest.TestCase):
 
         form = BacktestForm()
         self.addCleanup(form.close)
-        for month in ('202509', '202610'):
+        for month in ('202509', '202612'):
             form.expiry_picker.month.setEditText(month)
             self.assertEqual(form.build_payload()['config']['instrument_expiries'], {})
             self.assertIn('手動提供', form.expiry_picker.summary.text())
@@ -295,7 +302,7 @@ class ExpiryInputTests(unittest.TestCase):
         from desktop_app.features.market.history_dialog import MarketHistoryDialog
         from tests.test_market_history_ui import fill
 
-        for month in ('202509', '202610', '202609W2'):
+        for month in ('202509', '202612', '202609W2'):
             with self.subTest(month=month):
                 dialog = MarketHistoryDialog()
                 self.addCleanup(dialog.close)
