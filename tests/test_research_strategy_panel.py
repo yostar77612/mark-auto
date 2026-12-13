@@ -178,6 +178,39 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         self.panel.strategy_buttons['ES10'].click()
         self.assertEqual(self.panel.action.text(), '明日開盤：平倉多單（收盤突破前高／跌破前低或 RSI 回中）')
 
+        # Test ENTER with 0 contracts (risk exceeds 3% of 1M capital) vs >=1 contracts.
+        es10_enter_zero = ResearchStrategyRow(
+            'ES10',
+            action='ENTER',
+            side=1,
+            leg='leg1',
+            stop_points=D('4192.0'),
+            risk_per_contract=D('42007'),
+            contracts=0,
+            capital_per_contract=D('1410000'),
+        )
+        es18_enter_one = ResearchStrategyRow(
+            'ES18',
+            action='ENTER',
+            side=-1,
+            leg='leg5',
+            stop_points=D('200.5'),
+            risk_per_contract=D('3520'),
+            contracts=8,
+            capital_per_contract=D('120000'),
+        )
+        self.panel.render_view(_ready_view(es10_enter_zero, es18_enter_one))
+        self.assertEqual(
+            self.panel.action.text(),
+            '明日開盤：做多訊號，但每 100 萬資金不足 1 口（每口風險約 42,007 元，超過資金 3%；約需 141 萬元資金才做 1 口） · 停損距離約 4192.00 點 · 依據：均線＋收盤位置',
+        )
+        self.assertNotIn('0 口', self.panel.action.text())
+        self.panel.strategy_buttons['ES18'].click()
+        self.assertEqual(
+            self.panel.action.text(),
+            '明日開盤：做空 8 口（每 100 萬資金，每筆風險 3%） · 停損距離約 200.50 點 · 每口風險約 3,520 元 · 依據：爆量長黑長紅',
+        )
+
         # Verify no banned glyphs in any rendered text.
         banned = ('\u25b8', '\u25be', '\u2212')
         all_texts = [self.panel.info.text(), self.panel.action.text(), self.panel.position.text(), self.panel.summary.text(), self.panel.note.text()]

@@ -52,4 +52,10 @@ ENTRIES = (
     (78, 3509, 'research_strat.position_name', '研究策略模型部位'),
     (78, 3510, 'research_strat.summary_name', '研究策略近一年統計'),
     (78, 3511, 'research_strat.note_name', '研究策略說明'),
+    (
+        78,
+        3512,
+        'research_strat.action_enter_none',
+        '明日開盤：{0}訊號，但每 100 萬資金不足 1 口（每口風險約 {1} 元，超過資金 3%；約需 {2} 萬元資金才做 1 口） · 停損距離約 {3} 點 · 依據：{4}',
+    ),
 )

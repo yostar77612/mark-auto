@@ -41,7 +41,10 @@ def _make_day_bars(day: date, o: int, h: int, l: int, c: int, *, settlement: boo
     for i in range(n):
         start = datetime(day.year, day.month, day.day, 8, 45, tzinfo=TAIPEI).astimezone(UTC) + timedelta(minutes=i)
         price = (o_d + (c_d - o_d) * i / max(1, n - 1)).to_integral_value()
-        hi, lo = max(price, o_d if i == 0 else price), min(price, o_d if i == 0 else price)
+        bar_open = o_d if i == 0 else price
+        bar_close = c_d if i == n - 1 else price
+        hi = min(h_d, max(bar_open, bar_close) + 1)
+        lo = max(l_d, min(bar_open, bar_close) - 1)
         if i == n // 3:
             hi = h_d
         if i == 2 * n // 3:
@@ -53,10 +56,10 @@ def _make_day_bars(day: date, o: int, h: int, l: int, c: int, *, settlement: boo
                 start + timedelta(minutes=1),
                 day,
                 'DAY',
-                o_d if i == 0 else price,
-                max(hi, price),
-                min(lo, price),
-                c_d if i == n - 1 else price,
+                bar_open,
+                max(hi, bar_open, bar_close),
+                min(lo, bar_open, bar_close),
+                bar_close,
                 volume,
                 True,
             )
@@ -147,6 +150,9 @@ class ContractValidationTests(unittest.TestCase):
             {'trade_count': 2, 'win_count': 3},
             {'stop_points': D('-1')},
             {'risk_per_contract': D('-10')},
+            {'action': 'ENTER', 'capital_per_contract': D('0')},
+            {'action': 'ENTER', 'capital_per_contract': D('-10000')},
+            {'action': 'NONE', 'capital_per_contract': D('1000000')},
         ):
             base = {'strategy_id': 'ES10'}
             base.update(kwargs)
@@ -267,11 +273,12 @@ class ResearchStrategyBoardTests(unittest.TestCase):
             self.assertEqual(len(row.trades), len(direct.trades[-RECENT_TRADES:]))
             # Position entered at Monday open and forced-closed at 13:25 settlement!
             self.assertEqual(row.trades[-1].reason, 'settlement_forced_close')
-            # When not ENTER, contracts must be 0.
+            # When not ENTER, contracts must be 0 and capital_per_contract must be None.
             if row.action != 'ENTER':
                 self.assertEqual(row.contracts, 0)
+                self.assertIsNone(row.capital_per_contract)
 
-        # Verify ENTER contracts == contracts_for(capital, risk_per_contract, last_close) on pre-entry day.
+        # Verify ENTER contracts == contracts_for(capital, risk_per_contract, last_close) and capital_per_contract bounds.
         pre_now = datetime(2026, 6, 12, 6, 0, tzinfo=UTC)
         pre_bars = [b for b in bars if b.trade_date <= date(2026, 6, 12)]
         pre_view = ResearchStrategyBoard(FakeKlineStore(pre_bars), lambda: settle, lambda: pre_now).view(ResearchStrategyQuery())
@@ -280,6 +287,33 @@ class ResearchStrategyBoardTests(unittest.TestCase):
             expected_contracts = contracts_for(DEFAULT_CAPITAL, row.risk_per_contract, pre_view.last_close)
             self.assertGreater(expected_contracts, 0)
             self.assertEqual(row.contracts, expected_contracts)
+            self.assertIsNotNone(row.capital_per_contract)
+            self.assertEqual(row.capital_per_contract % D('10000'), D('0'))
+            self.assertGreaterEqual(contracts_for(row.capital_per_contract, row.risk_per_contract, pre_view.last_close), 1)
+            self.assertEqual(contracts_for(row.capital_per_contract - D('10000'), row.risk_per_contract, pre_view.last_close), 0)
+
+    def test_high_risk_enter_has_zero_contracts_and_accurate_capital_per_contract(self):
+        # Wide volatility around 41,000 points makes risk_per_contract > 30,000 TWD so 1,000,000 capital fits 0 contracts.
+        end_day = date(2026, 6, 12)
+        days = _weekdays_ending(end_day, 92)
+        bars: list[LiveBar] = []
+        base = 41000
+        for idx in range(91):
+            o = base + idx * 5
+            bars.extend(_make_day_bars(days[idx], o, o + 1800, o - 300, o + 1100, volume=10))
+        prev_close = base + 90 * 5 + 1100
+        bars.extend(_make_day_bars(days[91], prev_close + 1600, prev_close + 1800, prev_close - 400, prev_close - 200, volume=30))
+        now = datetime(2026, 6, 12, 6, 0, tzinfo=UTC)
+        view = ResearchStrategyBoard(FakeKlineStore(bars), frozenset, lambda: now).view(ResearchStrategyQuery())
+        self.assertEqual(view.state, 'READY')
+        for row in view.rows:
+            self.assertEqual(row.action, 'ENTER')
+            self.assertEqual(row.contracts, 0)
+            self.assertIsNotNone(row.capital_per_contract)
+            self.assertGreater(row.capital_per_contract, DEFAULT_CAPITAL)
+            self.assertEqual(row.capital_per_contract % D('10000'), D('0'))
+            self.assertGreaterEqual(contracts_for(row.capital_per_contract, row.risk_per_contract, view.last_close), 1)
+            self.assertEqual(contracts_for(row.capital_per_contract - D('10000'), row.risk_per_contract, view.last_close), 0)
 
     def test_store_errors_return_empty_with_reason_code(self):
         now = datetime(2026, 6, 15, 6, 0, tzinfo=UTC)
@@ -357,6 +391,51 @@ class RuntimeAttachmentTests(unittest.TestCase):
         self.assertIn(date(2027, 3, 17), days)
         self.assertIn(date(2027, 4, 21), days)
         self.assertNotIn(date(2027, 5, 19), days)  # stock future expiry excluded
+
+    def test_settlement_days_third_wednesday_fallback_respects_bundled_catalog_and_horizon(self):
+        clock_dec17 = lambda: datetime(2026, 12, 17, 10, 0, tzinfo=TAIPEI).astimezone(UTC)
+
+        # 1. No catalog, clock 2026-12-17 Taipei -> includes 2026-12-16 and 2027-01-20, not 2027-02-*,
+        #    and preserves holiday-adjusted bundled 2026-02-23 without adding 2026-02-18.
+        empty_bundle = SimpleNamespace(kline_store=FakeKlineStore(), engine=None, resources=None, research_strategies=None)
+        board = attach_research_strategies(empty_bundle, now=clock_dec17)
+        days = board.settlement_days()
+        self.assertIn(date(2026, 12, 16), days)
+        self.assertIn(date(2027, 1, 20), days)
+        self.assertIn(date(2026, 2, 23), days)
+        self.assertNotIn(date(2026, 2, 18), days)
+        self.assertFalse(any((d.year, d.month) == (2027, 2) for d in days))
+
+        # 2. Catalog supplies a different 202701 date (2027-01-21) -> catalog wins over third Wednesday 2027-01-20.
+        effective = datetime(2026, 1, 1, tzinfo=TAIPEI)
+        custom_jan = InstrumentSpec(
+            'TMF:202701',
+            Market.INDEX_FUTURE,
+            currency='TWD',
+            unit=QuantityUnit.CONTRACT,
+            lot_size=1,
+            multiplier=D('10'),
+            tick_size=D('1'),
+            underlying='TMF',
+            version='v1',
+            source='test',
+            effective_at=effective,
+            expiry=date(2027, 1, 21),
+            margin=D('35050'),
+            exchange='TAIFEX',
+            delivery_month='202701',
+        )
+        cat_bundle = SimpleNamespace(
+            kline_store=FakeKlineStore(),
+            engine=SimpleNamespace(catalog=Catalog((custom_jan,))),
+            resources=None,
+            research_strategies=None,
+        )
+        days_with_cat = attach_research_strategies(cat_bundle, now=clock_dec17).settlement_days()
+        self.assertIn(date(2026, 12, 16), days_with_cat)
+        self.assertIn(date(2027, 1, 21), days_with_cat)
+        self.assertNotIn(date(2027, 1, 20), days_with_cat)
+        self.assertFalse(any((d.year, d.month) == (2027, 2) for d in days_with_cat))
 
 
 if __name__ == '__main__':

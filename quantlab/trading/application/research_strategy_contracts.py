@@ -73,6 +73,7 @@ class ResearchStrategyRow:
     trade_count: int = 0
     win_count: int = 0
     net_points: Decimal = Decimal('0')
+    capital_per_contract: Decimal | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -87,6 +88,7 @@ class ResearchStrategyRow:
             or self.win_count > self.trade_count
             or (self.stop_points is not None and self.stop_points < 0)
             or (self.risk_per_contract is not None and self.risk_per_contract < 0)
+            or (self.capital_per_contract is not None and (self.capital_per_contract <= 0 or self.action != 'ENTER'))
         ):
             raise DomainError('validation_failed', 'research strategy row')
 

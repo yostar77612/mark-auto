@@ -48,7 +48,7 @@ Non-goals（v1 不做）：
 - 價格：`TAIFEX:TMFR1` 日盤 1 分 K（`KlineStore.read`）。**每個日曆日只讀 08:45～13:45 台北時間的區間**（約 365 次小範圍查詢，有索引，避免讀進夜盤；不新增 KlineStore 方法）。只保留 `trade_date` 等於該日的列。
 - 視窗：今天往前 `window_start(today, 260)`（約一年），足夠暖機（80 個時段）並留下約 180 個時段的模型交易。
 - **當天時段收盤前不算**（`session_closed`：結算日 13:30、平常 13:45）；不然盤中半天的資料會被當成「不足 60% 的跳過日」。
-- 結算日來源（聯集）：內建官方資料 `quantlab.taifex_expiries.load_expiries()` 的每列 `expiry_date`，加上引擎商品目錄中 TMF 合約的 `InstrumentSpec.expiry`（未來月份）。在 runtime 組裝，傳給服務一個 `settlement_days()` callable。
+- 結算日來源（聯集）：內建官方資料 `quantlab.taifex_expiries.load_expiries()` 的每列 `expiry_date`，加上引擎商品目錄中 TMF 合約的 `InstrumentSpec.expiry`（未來月份），以及第三個星期三後備（從內建資料最後一個月的下一個月到今天台北時間所在月份的下一個月，內建與目錄都沒有的月份補上 `third_wednesday(year, month)`）。在 runtime 組裝，傳給服務一個 `settlement_days()` callable。
 - 快取：key = (商品, 最後一根 K 棒的 end, 今天日期, 結算日集合)；沒變就直接回傳上一次的 view。
 
 ### B. 引擎服務（application）
@@ -161,7 +161,7 @@ Non-goals（v1 不做）：
 2. PR #297：領域模組（Claude），已與研究版逐筆一致。
 3. 本規格＋實作：agy 在 `agy/research-strategies-panel` 實作，Claude 驗收、獨立 QA、CI 全綠後合併，再打包安裝並實機檢查。
 
-已知限制：內建結算日資料需要定期用 `tools/update_taifex_expiries.py` 更新；沒有資料的月份由引擎商品目錄的 TMF 到期日補上（只有尚未到期的合約）。
+已知限制：內建結算日資料需要定期用 `tools/update_taifex_expiries.py` 更新；內建資料之後的月份，先用引擎商品目錄的 TMF 到期日（只有尚未到期的合約），沒有的月份用第三個星期三補上（遇到假日調整的月份會不準，直到內建資料更新）。
 回退：本功能獨立，可整個 revert；不影響其他分頁。
 
 Implementation: NOT IMPLEMENTED. Automated verification: NOT RUN.

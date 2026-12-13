@@ -6,11 +6,15 @@ and the rest gives the model position and its recent trades, so the owner can wa
 
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 import logging
 
 from quantlab.trading.domain.research_strategies import (
     DEFAULT_CAPITAL,
+    DEFAULT_RISK_FRACTION,
+    MARGIN_CAP,
+    MARGIN_RATE,
+    POINT_VALUE,
     STRATEGY_IDS,
     TAIPEI,
     WARMUP_SESSIONS,
@@ -29,6 +33,12 @@ logger = logging.getLogger(__name__)
 WINDOW_SESSIONS = 260
 RECENT_TRADES = 12
 _DAY_OPEN, _DAY_CLOSE = time(8, 45), time(13, 45)
+_CAPITAL_STEP = Decimal('10000')
+
+
+def _capital_per_contract(risk_per_contract: Decimal, close: Decimal) -> Decimal:
+    raw = max(risk_per_contract / DEFAULT_RISK_FRACTION, (MARGIN_RATE * close * POINT_VALUE) / MARGIN_CAP)
+    return (raw / _CAPITAL_STEP).to_integral_value(rounding=ROUND_CEILING) * _CAPITAL_STEP
 
 
 class ResearchStrategyBoard:
@@ -97,6 +107,7 @@ class ResearchStrategyBoard:
             ResearchTradeView(t.leg, t.side, t.entry_date, t.entry_fill, t.exit_date, t.exit_fill, t.points, t.reason) for t in result.trades[-RECENT_TRADES:]
         )
         contracts = contracts_for(self.capital, action.risk_per_contract, close) if action.kind == 'ENTER' else 0
+        capital_per_contract = _capital_per_contract(action.risk_per_contract, close) if action.kind == 'ENTER' else None
         return ResearchStrategyRow(
             result.strategy_id,
             action.kind,
@@ -117,6 +128,7 @@ class ResearchStrategyBoard:
             len(result.trades),
             sum(1 for t in result.trades if t.net_pnl > 0),
             sum((t.points for t in result.trades), Decimal('0')),
+            capital_per_contract,
         )
 
 

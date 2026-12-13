@@ -234,6 +234,15 @@ class ResearchStrategyPanel(QWidget):
     @staticmethod
     def _format_action(row) -> str:
         if row.action == 'ENTER':
+            if row.contracts == 0:
+                needed = ui_text('watch.unknown') if row.capital_per_contract is None else str(int(row.capital_per_contract // 10_000))
+                return ui_text('research_strat.action_enter_none').format(
+                    _side_action_text(row.side),
+                    _money_text(row.risk_per_contract),
+                    needed,
+                    number(row.stop_points),
+                    _leg_text(row.leg),
+                )
             return ui_text('research_strat.action_enter').format(
                 _side_action_text(row.side),
                 row.contracts,
