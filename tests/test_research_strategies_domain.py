@@ -30,18 +30,22 @@ def bar(day, minute, o, h, l, c, *, session='DAY', volume=10):
 
 
 def session(day, o, h, l, c, *, settlement=False, volume=10, minutes=None):
-    """A session whose first minute opens at o, one minute prints h, one prints l and the last closes at c."""
+    """A session whose first minute opens at o, one minute prints h, one prints l and the last closes at c.
+
+    Every other minute trades one point either side of a straight path from o to c, so the median one-minute range is
+    2 points, as on a real day; the session's extremes stay h and l."""
     n = minutes or (SETTLEMENT_MINUTES if settlement else NORMAL_MINUTES)
     o, h, l, c = D(o), D(h), D(l), D(c)
     rows = []
     for i in range(n):
         price = (o + (c - o) * i / (n - 1)).to_integral_value()
-        hi, lo = max(price, o if i == 0 else price), min(price, o if i == 0 else price)
+        first, last = (o if i == 0 else price), (c if i == n - 1 else price)
+        hi, lo = min(max(first, last) + 1, h), max(min(first, last) - 1, l)
         if i == n // 3:
             hi = h
         if i == 2 * n // 3:
             lo = l
-        rows.append(Minute(i, price if i else o, max(hi, price), min(lo, price), price if i < n - 1 else c, volume))
+        rows.append(Minute(i, first, max(hi, first, last), min(lo, first, last), last, volume))
     return Session(day, settlement, tuple(rows))
 
 
@@ -61,6 +65,10 @@ def rising(count, *, base=20000, step=10, width=80):
         o = base + i * step
         out.append(session(day, o, o + width, o - width // 2, o + width // 2))
     return out
+
+
+def _stop(fill, distance):
+    return (fill - distance).to_integral_value(rounding='ROUND_FLOOR')
 
 
 class SessionBuildingTests(unittest.TestCase):
@@ -242,6 +250,37 @@ class ModelTests(unittest.TestCase):
         result = run_model(SessionSet(tuple(base[:-1] + [thin] + quiet), ()), 'ES10')
         self.assertIsNone(result.position)
         self.assertEqual(result.trades, ())
+
+    def test_zero_median_range_refuses_the_entry(self):
+        base, quiet, _rest = self.held_setup()
+        weak = base[-1]
+        self.assertGreater(weak.median_range(), 0)
+        # A limit-locked close: the last hour trades at one price, so the median one-minute range is 0.
+        locked = Session(
+            weak.trade_date,
+            False,
+            tuple(m if m.index < 240 else Minute(m.index, weak.close, weak.close, weak.close, weak.close, m.volume) for m in weak.minutes),
+        )
+        self.assertEqual((locked.close, locked.high, locked.low), (weak.close, weak.high, weak.low))
+        self.assertEqual(locked.median_range(), 0)
+        self.assertIsNotNone(run_model(SessionSet(tuple(base + quiet), ()), 'ES10').position)
+        result = run_model(SessionSet(tuple(base[:-1] + [locked] + quiet), ()), 'ES10')
+        self.assertIsNone(result.position)
+        self.assertEqual(result.trades, ())
+
+    def test_run_model_neutralises_a_roll_whose_settlement_session_is_missing(self):
+        s = rising(90)
+        prev = s[-1]
+        settle, weak_day, entry_day = days(93)[-3:]
+        gap = 500  # the new contract opens 500 points above the old one; the settlement session itself is not stored
+        weak = session(weak_day, prev.close + gap + 150, prev.close + gap + 160, prev.close + gap - 20, prev.close + gap - 10)
+        quiet = session(entry_day, weak.close + 5, weak.close + 10, weak.close, weak.close + 5)
+        ss = tuple(s + [weak, quiet])
+        position = run_model(SessionSet(ss, (), frozenset({settle})), 'ES10').position
+        k = len(s)
+        adjusted, raw = 2 * _Daily(ss, frozenset({settle})).atr14(k), 2 * _Daily(ss).atr14(k)
+        self.assertNotEqual(_stop(position.entry_fill, raw), _stop(position.entry_fill, adjusted))
+        self.assertEqual(position.stop, _stop(position.entry_fill, adjusted))
 
     def test_margin_cap_limits_contracts_when_risk_would_allow_more(self):
         base, quiet, _rest = self.held_setup()
