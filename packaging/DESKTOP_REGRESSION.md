@@ -33,7 +33,7 @@ No new skip is introduced by this phase split.
 
 Both full-history checkouts retain the exact legacy compatibility baseline
 4095c3e9fdd2e91f1423d6d1bf76466834cdb417. Verified original proof/log/manifest are
-retained under `dist/validation/desktop-regression/`, with a separate consumer
+retained under `dist/validation/desktop-regression/<shard>/` (see below), with a separate consumer
 verification receipt, and travel with installer evidence. A missing or rejected
 proof stops before license collection, PyInstaller and installer compilation.
 Publication still requires the existing successful build/quality and exact-head
@@ -65,3 +65,9 @@ shards must name their shard; research must report two workers with confirmed
 cleanup. The retained evidence is `dist/validation/desktop-regression/<shard>/`.
 The local build without phase arguments still runs the complete
 `python -m unittest discover -s tests -v`.
+
+Because every proof must come from the same run attempt, "Re-run failed jobs"
+after one failed leg cannot pass verification: the legs that passed keep the
+earlier attempt's artifacts. Use "Re-run all jobs". The 7,200-second age bound
+applies to each leg's proof, so legs that waited unusually long for runners can
+also expire before the build job verifies them; rerun all jobs in that case too.

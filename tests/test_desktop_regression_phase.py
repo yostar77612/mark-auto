@@ -314,7 +314,7 @@ class ShardedEvidenceFolderTests(unittest.TestCase):
 
     def test_every_shard_of_this_run_attempt_and_head_is_validated(self):
         self.assertEqual(list(self.validate_all()), list(MODULE['SHARDS']))
-        self.assertEqual([shard for shard, _ in self.seen], list(MODULE['SHARDS']))
+        self.assertEqual(self.seen, [(shard, self.plan[shard]['selected']) for shard in MODULE['SHARDS']])
         self.assertEqual(MODULE['artifact_name'](self.ci, 'paper'), 'desktop-full-regression-12-2-' + 'a' * 40 + '-paper')
 
     def test_missing_extra_or_other_attempt_shard_folders_are_rejected(self):
@@ -346,6 +346,47 @@ class ShardedEvidenceFolderTests(unittest.TestCase):
                     self.validate_all()
                 self.plan = saved
         self.assertEqual(self.seen, [])
+
+    def test_discovery_plan_uses_core_shards_and_owned_worker_execution_order(self):
+        class Case(unittest.TestCase):
+            def test_one(self):
+                pass
+
+        names = {name: 'test_' + name for name in ('a', 'b', 'c', 'd', 'e', 'r1', 'r2')}
+        suite = unittest.TestSuite([type('Case', (Case,), {'__module__': module})('test_one') for module in names.values()])
+        ids = [case.id() for case in suite]
+        core = {shard: [ids[index]] for index, shard in enumerate(MODULE['SHARDS'][:4])}
+        core['remaining'] = [ids[2], ids[4]]
+        research = unittest.TestSuite(list(suite)[5:])
+        import tools.run_test_group as runner
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / 'packaging').mkdir()
+            (root / 'packaging/desktop_regression_skips.json').write_text('{"schema_version":1,"skips":{}}')
+            with (
+                patch.dict(GLOBALS, ROOT=root),
+                patch.object(unittest.TestLoader, 'discover', return_value=suite),
+                patch.object(runner, 'partition', return_value={'all': suite, 'core': unittest.TestSuite(), 'research': research}),
+                patch.object(runner, 'core_shard_assignments', return_value=core),
+                patch.object(runner, 'worker_assignments', return_value=[[ids[6]], [ids[5]]]),
+            ):
+                found, skips, plan = MODULE['discover']()
+        self.assertEqual(found, ids)
+        self.assertEqual(skips, [])
+        self.assertEqual(plan['research'], {'group': 'research', 'selected': ids[5:], 'executed': [ids[6], ids[5]]})
+        self.assertEqual(plan['remaining'], {'group': 'core', 'selected': [ids[2], ids[4]], 'executed': [ids[2], ids[4]]})
+
+    def test_verification_refuses_a_single_shard_and_producer_requires_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for argv in (
+                ['verify', '--directory', folder, '--output', folder + '/out.json', '--shard', 'desktop'],
+                ['run', '--directory', folder + '/fresh'],
+                ['run', '--directory', folder + '/fresh', '--shard', 'all'],
+            ):
+                with self.subTest(argv=argv), patch('sys.stderr'), self.assertRaises(SystemExit):
+                    MODULE['main'](argv)
+            self.assertFalse((Path(folder) / 'fresh').exists())
 
     def test_shards_are_exactly_the_offline_windows_core_shards_plus_research(self):
         from tools.run_test_group import CORE_SHARDS
