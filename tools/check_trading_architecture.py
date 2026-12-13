@@ -83,6 +83,7 @@ def _allowed(layer: str, target: str) -> bool:
                     'application.symbol_search',
                     'application.sector_contracts',
                     'application.screener_contracts',
+                    'application.research_strategy_contracts',
                     'domain.screener',
                     'domain.sector_alerts',
                     'application.alert_contracts',

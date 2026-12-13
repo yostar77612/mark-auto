@@ -552,6 +552,17 @@
             "symbol": "ToolTestCase.setUp"
           },
           "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_research_strategy_board.py",
+            "kind": "assignment",
+            "name": "bars",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "FakeKlineStore.__init__"
+          },
+          "count": 1
         }
       ]
     },

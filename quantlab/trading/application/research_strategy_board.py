@@ -8,7 +8,6 @@ from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 import logging
-import sqlite3
 
 from quantlab.trading.domain.research_strategies import (
     DEFAULT_CAPITAL,
@@ -49,15 +48,16 @@ class ResearchStrategyBoard:
         try:
             last = self.store.last_bar(query.instrument_id)
             settle = frozenset(self.settlement_days())
-        except (DomainError, sqlite3.Error, OSError) as error:
+        except Exception as error:  # the K-line store is a disk boundary; the panel must survive any failure of it
             return ResearchStrategyView(query.instrument_id, 'EMPTY', capital=self.capital, code=_reason(error))
         today = now.astimezone(TAIPEI).date()
-        key = (query.instrument_id, None if last is None else last.end, today, hash(settle))
+        closed_today = session_closed(today, today in settle, now)
+        key = (query.instrument_id, None if last is None else last.end, today, closed_today, settle)
         if self._cache is not None and self._cache[0] == key:
             return self._cache[1]
         try:
             view = self._build(query.instrument_id, now, today, settle)
-        except (DomainError, sqlite3.Error, OSError) as error:
+        except Exception as error:  # same boundary: report reason code instead of failing the read
             logger.error('research strategy board failed (%s)', type(error).__name__)
             return ResearchStrategyView(query.instrument_id, 'EMPTY', capital=self.capital, code=_reason(error))
         self._cache = (key, view)
@@ -121,5 +121,4 @@ class ResearchStrategyBoard:
 
 
 def _reason(error: Exception) -> str:
-    code = getattr(error, 'code', '')
-    return code if isinstance(code, str) and code else 'kline_store_unavailable'
+    return error.code if isinstance(error, DomainError) and error.code else 'kline_store_unavailable'

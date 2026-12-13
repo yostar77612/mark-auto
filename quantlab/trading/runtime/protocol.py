@@ -25,6 +25,12 @@ from quantlab.trading.application.sector_contracts import (
     SectorQuery,
 )
 from quantlab.trading.application.screener_contracts import DownloadedRowView, ScreenerQuery, ScreenerRowView, ScreenerView
+from quantlab.trading.application.research_strategy_contracts import (
+    ResearchStrategyQuery,
+    ResearchStrategyRow,
+    ResearchStrategyView,
+    ResearchTradeView,
+)
 from quantlab.trading.domain.screener import ScreenerParams
 from quantlab.trading.domain.sector import SectorStat
 from quantlab.trading.domain.sector_alerts import SectorAlert, SectorAlertParams
@@ -57,6 +63,7 @@ class Operation(str, Enum):
     SECTOR_HISTORY = 'SECTOR_HISTORY'
     SCREENER = 'SCREENER'
     SCREENER_SETTINGS = 'SCREENER_SETTINGS'
+    RESEARCH_STRATEGIES = 'RESEARCH_STRATEGIES'
 
 
 @dataclass(frozen=True)
@@ -77,6 +84,7 @@ class Request:
     sector_history: SectorHistoryQuery | None = None
     screener: ScreenerQuery | None = None
     screener_params: ScreenerParams | None = None
+    research_strategy: ResearchStrategyQuery | None = None
 
     def __post_init__(self) -> None:
         identity(self.request_id)
@@ -100,6 +108,8 @@ class Request:
             raise DomainError('validation_failed', 'missing sector history query')
         if self.operation is Operation.SCREENER and not isinstance(self.screener, ScreenerQuery):
             raise DomainError('validation_failed', 'missing screener query')
+        if self.operation is Operation.RESEARCH_STRATEGIES and not isinstance(self.research_strategy, ResearchStrategyQuery):
+            raise DomainError('validation_failed', 'missing research strategy query')
 
 
 @dataclass(frozen=True)
@@ -133,6 +143,7 @@ class Response:
     sector_history: SectorHistoryView | None = None
     screener: ScreenerView | None = None
     screener_params: ScreenerParams | None = None
+    research_strategy: ResearchStrategyView | None = None
 
 
 register(Operation, Request, Response, Metrics, QuoteBatch)
@@ -142,3 +153,4 @@ register(SectorQuery, SectorBoardView, MemberView, SectorStat)
 register(SectorGroupsCommand, SectorGroupsView, GroupEditView, SectorAlert, SectorAlertParams, MonitorCount, ShareBaseline)
 register(SectorHistoryQuery, SectorHistoryView, HistoryRow)
 register(ScreenerQuery, ScreenerView, ScreenerRowView, DownloadedRowView, ScreenerParams)
+register(ResearchStrategyQuery, ResearchStrategyView, ResearchStrategyRow, ResearchTradeView)

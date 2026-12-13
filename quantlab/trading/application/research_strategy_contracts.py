@@ -84,6 +84,9 @@ class ResearchStrategyRow:
             or self.position_leg not in LEGS
             or self.action_reason not in EXIT_REASONS
             or min(self.contracts, self.position_sessions, self.position_max_sessions, self.trade_count, self.win_count) < 0
+            or self.win_count > self.trade_count
+            or (self.stop_points is not None and self.stop_points < 0)
+            or (self.risk_per_contract is not None and self.risk_per_contract < 0)
         ):
             raise DomainError('validation_failed', 'research strategy row')
 
@@ -104,5 +107,5 @@ class ResearchStrategyView:
 
     def __post_init__(self) -> None:
         identity(self.instrument_id)
-        if self.state not in STATES or self.sessions < 0 or self.progress_needed < 0:
+        if self.state not in STATES or self.sessions < 0 or self.progress_needed < 0 or self.capital <= 0:
             raise DomainError('validation_failed', 'research strategy view')

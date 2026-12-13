@@ -109,7 +109,10 @@ from .auto_connect import ENTRIES as _part_auto_connect
 
 from .backtest_review import ENTRIES as _part_backtest_review
 
+from .research_strategies import ENTRIES as _part_research_strategies
+
 PARTS = (
+    _part_research_strategies,
     _part_backtest_review,
     _part_auto_connect,
     _part_m6_screener,

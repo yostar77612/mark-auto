@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from quantlab.runtime_support import WindowsAppMutex
 from quantlab.trading.application.contracts import UiAction, UiReceipt
+from quantlab.trading.application.research_strategy_contracts import ResearchStrategyView
 from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
 from quantlab.trading.domain.validation import DomainError
@@ -93,6 +94,10 @@ def _dispatch(bundle: RuntimeBundle, request: Request) -> Response:
         preferences = bundle.market_preferences
         params = preferences.screener if request.screener_params is None else preferences.save_screener(request.screener_params)
         return Response(request.request_id, screener_params=params)
+    if request.operation is Operation.RESEARCH_STRATEGIES:
+        board = getattr(bundle, 'research_strategies', None)
+        view = ResearchStrategyView(request.research_strategy.instrument_id, 'OFFLINE') if board is None else board.view(request.research_strategy)
+        return Response(request.request_id, research_strategy=view)
     if request.operation is Operation.SECTOR_SETTINGS:
         settings = bundle.sector_settings
         params = settings.get() if request.sector_params is None else settings.save(request.sector_params)

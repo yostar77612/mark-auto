@@ -134,6 +134,10 @@ class CompositeFacade:
         with self._lock:
             return (self._connection or self._current).screener_settings(params)
 
+    def research_strategies(self, query):
+        with self._lock:
+            return (self._connection or self._current).research_strategies(query)
+
     def market_preferences(self) -> str:
         with self._lock:
             return (self._connection or self._current).market_preferences()

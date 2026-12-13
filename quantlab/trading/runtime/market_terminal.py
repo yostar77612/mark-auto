@@ -105,3 +105,8 @@ def attach_terminal(bundle):
     from .sector_board import attach_sector
 
     attach_sector(bundle)
+
+    # Defer sibling runtime composition, matching attach_alerts and attach_sector.
+    from .research_strategies import attach_research_strategies
+
+    attach_research_strategies(bundle)

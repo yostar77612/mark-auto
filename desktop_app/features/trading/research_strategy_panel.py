@@ -1,0 +1,288 @@
+"""Read-only research-strategy tab beside the quote tabs: shows ES10/ES18 next-open suggestions only."""
+
+from types import SimpleNamespace
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QLabel, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
+
+from desktop_app.features.trading.market_terminal_rows import number, price_number
+from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
+from desktop_app.strings.catalog import ui_text
+from quantlab.trading.application.research_strategy_contracts import ResearchStrategyQuery
+
+REFRESH_MS = 60_000
+_FUTURE = SimpleNamespace(exchange='TAIFEX')  # integral index-point ticks for TMF
+_STRATEGIES = (('ES10', 'research_strategy_es10', 'research_strat.btn_es10'), ('ES18', 'research_strategy_es18', 'research_strat.btn_es18'))
+_COLUMNS = (
+    'research_strat.col_entry_date',
+    'research_strat.col_exit_date',
+    'research_strat.col_side',
+    'research_strat.col_leg',
+    'research_strat.col_points',
+    'research_strat.col_reason',
+)
+_LEG_KEYS = {
+    'leg1': 'research_strat.leg1',
+    'leg2': 'research_strat.leg2',
+    'leg3': 'research_strat.leg3',
+    'leg4': 'research_strat.leg4',
+    'leg5': 'research_strat.leg5',
+}
+_REASON_KEYS = {
+    'rule_exit': 'research_strat.reason_rule_exit',
+    'max_hold': 'research_strat.reason_max_hold',
+    'stop': 'research_strat.reason_stop',
+    'stop_gap': 'research_strat.reason_stop_gap',
+    'settlement_forced_close': 'research_strat.reason_settlement_forced_close',
+    'skipped_session_exit': 'research_strat.reason_skipped_session_exit',
+}
+
+
+def _leg_text(leg: str) -> str:
+    key = _LEG_KEYS.get(leg)
+    return ui_text(key) if key is not None else leg
+
+
+def _reason_text(reason: str) -> str:
+    key = _REASON_KEYS.get(reason)
+    return ui_text(key) if key is not None else reason
+
+
+def _side_action_text(side: int) -> str:
+    return ui_text('research_strat.dir_long' if side > 0 else 'research_strat.dir_short')
+
+
+def _side_position_text(side: int) -> str:
+    return ui_text('research_strat.pos_long' if side > 0 else 'research_strat.pos_short')
+
+
+def _money_text(value) -> str:
+    return ui_text('watch.unknown') if value is None else f'{value:,.0f}'
+
+
+def _date_text(value) -> str:
+    return ui_text('watch.unknown') if value is None else value.isoformat()
+
+
+class ResearchStrategyPanel(QWidget):
+    """Display-only panel for ES10/ES18 daily research models; never touches any order path."""
+
+    def __init__(self, host, parent=None):
+        super().__init__(parent)
+        self.host = host
+        self.strategy_id = 'ES10'
+        self.tab_label = ui_text('research_strat.tab_label')
+        self._last_view = None
+        self._requests, self._inflight, self._again, self._serial = PendingRequests(), 0, False, 0
+        self.destroyed.connect(self._requests.cancel)
+        self.setObjectName('terminal_research_strategy_panel')
+        self.setAccessibleName(ui_text('research_strat.panel_name'))
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(2, 2, 2, 2)
+        root.setSpacing(4)
+
+        controls = QHBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        self.strategy_buttons: dict[str, QPushButton] = {}
+        for sid, obj_name, text_key in _STRATEGIES:
+            btn = QPushButton(ui_text(text_key))
+            btn.setObjectName(obj_name)
+            btn.setAccessibleName(ui_text(text_key))
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda checked=False, selected=sid: self.set_strategy(selected))
+            self.strategy_buttons[sid] = btn
+            controls.addWidget(btn)
+        controls.addStretch()
+        root.addLayout(controls)
+
+        self.info = self._label('research_info', 'research_strat.info_name')
+        root.addWidget(self.info)
+
+        self.action = self._label('research_action', 'research_strat.action_name')
+        bold = self.action.font()
+        bold.setBold(True)
+        self.action.setFont(bold)
+        root.addWidget(self.action)
+
+        self.position = self._label('research_position', 'research_strat.position_name')
+        root.addWidget(self.position)
+
+        self.summary = self._label('research_summary', 'research_strat.summary_name')
+        root.addWidget(self.summary)
+
+        self.table = QTableWidget(0, len(_COLUMNS))
+        self.table.setObjectName('research_strategy_trades')
+        self.table.setAccessibleName(ui_text('research_strat.table_name'))
+        self.table.setHorizontalHeaderLabels([ui_text(key) for key in _COLUMNS])
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setMinimumSectionSize(36)
+        self.table.verticalHeader().hide()
+        self.table.setMinimumWidth(220)
+        root.addWidget(self.table, 1)
+
+        self.note = self._label('research_note', 'research_strat.note_name')
+        self.note.setText(ui_text('research_strat.note'))
+        root.addWidget(self.note)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(REFRESH_MS)
+        self.timer.timeout.connect(self.refresh)
+        self._sync_buttons()
+
+    @staticmethod
+    def _label(obj_name: str, access_key: str) -> QLabel:
+        label = QLabel()
+        label.setObjectName(obj_name)
+        label.setAccessibleName(ui_text(access_key))
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        return label
+
+    def _sync_buttons(self) -> None:
+        for sid, btn in self.strategy_buttons.items():
+            btn.setChecked(sid == self.strategy_id)
+
+    def set_strategy(self, strategy_id: str) -> None:
+        if strategy_id not in self.strategy_buttons:
+            return
+        self.strategy_id = strategy_id
+        self._sync_buttons()
+        if self._last_view is not None:
+            self.render_view(self._last_view)
+
+    def _submit(self, operation, completed) -> None:
+        def finish(value, error):
+            self._requests.discard(result)
+            completed(value, error)
+
+        result = _Result(finish)
+        self._requests.add(result)
+        start_request(operation, result)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.timer.start()
+        self.refresh()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self.timer.stop()
+
+    def refresh(self) -> None:
+        if self._inflight:
+            self._again = True
+            return
+        self._inflight += 1
+        self._serial += 1
+        serial = self._serial
+
+        def completed(value, error):
+            self._inflight -= 1
+            if error is not None:
+                self.info.setText(ui_text('research_strat.load_failed'))
+            elif serial == self._serial:
+                self.render_view(value)
+            if self._again and not self._inflight:
+                self._again = False
+                self.refresh()
+
+        self._submit(lambda: self.host.facade.research_strategies(ResearchStrategyQuery()), completed)
+
+    def _clear_detail(self) -> None:
+        self.action.clear()
+        self.position.clear()
+        self.summary.clear()
+        self.table.setRowCount(0)
+
+    def render_view(self, view) -> None:
+        self._last_view = view
+        self._render_info(view)
+        if view.state != 'READY':
+            self._clear_detail()
+            return
+        row = next((item for item in view.rows if item.strategy_id == self.strategy_id), None)
+        if row is None:
+            self._clear_detail()
+            return
+        self.action.setText(self._format_action(row))
+        self.position.setText(self._format_position(row))
+        self.summary.setText(ui_text('research_strat.summary').format(row.trade_count, row.win_count, number(row.net_points, signed=True)))
+        self._render_trades(row.trades)
+
+    def _render_info(self, view) -> None:
+        parts = []
+        if view.state == 'READY':
+            parts.append(ui_text('research_strat.info_ready').format(_date_text(view.data_date), view.sessions))
+            if view.next_settlement is not None:
+                parts.append(ui_text('research_strat.info_settlement').format(view.next_settlement.isoformat()))
+        elif view.state == 'ACCUMULATING':
+            parts.append(ui_text('research_strat.state_accumulating').format(view.sessions, view.progress_needed))
+        elif view.state == 'OFFLINE':
+            parts.append(ui_text('research_strat.state_offline'))
+        else:
+            parts.append(ui_text('research_strat.state_empty'))
+        if view.code:
+            parts.append(ui_text('research_strat.reason').format(view.code))
+        self.info.setText(' · '.join(parts))
+
+    @staticmethod
+    def _format_action(row) -> str:
+        if row.action == 'ENTER':
+            return ui_text('research_strat.action_enter').format(
+                _side_action_text(row.side),
+                row.contracts,
+                number(row.stop_points),
+                _money_text(row.risk_per_contract),
+                _leg_text(row.leg),
+            )
+        if row.action == 'EXIT':
+            return ui_text('research_strat.action_exit').format(_side_position_text(row.side), _reason_text(row.action_reason))
+        if row.action == 'HOLD':
+            return ui_text('research_strat.action_hold').format(
+                _side_position_text(row.side),
+                row.position_sessions,
+                row.position_max_sessions,
+                price_number(row.position_stop, _FUTURE),
+            )
+        return ui_text('research_strat.action_none')
+
+    @staticmethod
+    def _format_position(row) -> str:
+        if row.position_side == 0:
+            return ui_text('research_strat.position_flat')
+        return ui_text('research_strat.position_open').format(
+            _side_position_text(row.position_side),
+            _date_text(row.position_entry_date),
+            price_number(row.position_entry_price, _FUTURE),
+            price_number(row.position_stop, _FUTURE),
+        )
+
+    def _render_trades(self, trades) -> None:
+        ordered = tuple(reversed(trades))
+        self.table.setRowCount(len(ordered))
+        up, down = self.host.colours(self.host)
+        for row_idx, trade in enumerate(ordered):
+            points_text = number(trade.points, signed=True)
+            colour = up if trade.points > 0 else down if trade.points < 0 else ''
+            cells = (
+                (trade.entry_date.isoformat(), ''),
+                (trade.exit_date.isoformat(), ''),
+                (_side_action_text(trade.side), ''),
+                (_leg_text(trade.leg), ''),
+                (points_text, colour),
+                (_reason_text(trade.reason), ''),
+            )
+            for col_idx, (text, cell_colour) in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                if cell_colour:
+                    item.setForeground(QColor(cell_colour))
+                if col_idx == 4:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(row_idx, col_idx, item)

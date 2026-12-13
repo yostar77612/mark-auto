@@ -7,6 +7,7 @@ import unittest
 
 from quantlab.trading.application.contextnavigation import CompositeFacade
 from quantlab.trading.application.screener_contracts import ScreenerQuery
+from quantlab.trading.application.research_strategy_contracts import ResearchStrategyQuery
 from quantlab.trading.domain.screener import ScreenerParams
 from quantlab.trading.application.contracts import AccountView, ContextNavigationRequest, ContextOption, UiAction, UiCommand, UiReceipt, UiState
 from quantlab.trading.domain.models import Environment, Market
@@ -94,11 +95,14 @@ class ContextNavigationTests(unittest.TestCase):
         current = self.port.facades['local']
         current.screener = lambda query: seen.append(('screener', query)) or 'view'
         current.screener_settings = lambda params=None: seen.append(('settings', params)) or 'params'
+        current.research_strategies = lambda query: seen.append(('research', query)) or 'research_view'
         query, params = ScreenerQuery('SURGE', 'RED', 'TWSE:1234'), ScreenerParams(surge_ratio=Decimal(4))
+        rq = ResearchStrategyQuery('TAIFEX:TMFR1')
         self.assertEqual(self.client.screener(query), 'view')
         self.assertEqual(self.client.screener_settings(), 'params')
         self.assertEqual(self.client.screener_settings(params), 'params')
-        self.assertEqual(seen, [('screener', query), ('settings', None), ('settings', params)])
+        self.assertEqual(self.client.research_strategies(rq), 'research_view')
+        self.assertEqual(seen, [('screener', query), ('settings', None), ('settings', params), ('research', rq)])
 
     def test_lower_target_version_is_a_new_epoch_without_book_data_union(self):
         result = self.switch()

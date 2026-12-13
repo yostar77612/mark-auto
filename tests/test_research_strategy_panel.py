@@ -1,0 +1,254 @@
+"""Offscreen Qt tests for the M7 ResearchStrategyPanel and its tab in MarketTerminalWidget."""
+
+from datetime import date
+from decimal import Decimal
+import os
+import unittest
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from PySide6.QtCore import QThreadPool
+from PySide6.QtWidgets import QApplication
+import shiboken6
+
+from desktop_app.components.charts import CandlestickChart
+from desktop_app.features.market.workspace import WorkspacePanel
+from desktop_app.features.trading.market_terminal import MarketTerminalWidget
+from desktop_app.features.trading.market_terminal_layout import PANEL_IDS, terminal_preset
+from desktop_app.features.trading.research_strategy_panel import ResearchStrategyPanel
+from desktop_app.strings.catalog import ui_text
+from quantlab.research_core.adapters.market_layout import LayoutStore
+from quantlab.trading.application.research_strategy_contracts import (
+    ResearchStrategyRow,
+    ResearchStrategyView,
+    ResearchTradeView,
+)
+from tests.test_market_terminal_ui import FakeFacade
+
+D = Decimal
+
+
+def _sample_trades() -> tuple[ResearchTradeView, ...]:
+    return (
+        ResearchTradeView('leg1', 1, date(2026, 3, 2), D('20000'), date(2026, 3, 4), D('20125'), D('125'), 'rule_exit'),
+        ResearchTradeView('leg2', 1, date(2026, 3, 10), D('20100'), date(2026, 3, 12), D('20040'), D('-60'), 'max_hold'),
+        ResearchTradeView('leg3', -1, date(2026, 3, 20), D('20500'), date(2026, 3, 21), D('20620'), D('-120'), 'stop'),
+        ResearchTradeView('leg4', 1, date(2026, 4, 2), D('19800'), date(2026, 4, 7), D('19300'), D('-500'), 'stop_gap'),
+        ResearchTradeView('leg5', -1, date(2026, 4, 15), D('20400'), date(2026, 4, 15), D('20250'), D('150'), 'settlement_forced_close'),
+        ResearchTradeView('leg1', 1, date(2026, 5, 4), D('20100'), date(2026, 5, 6), D('20180'), D('80'), 'skipped_session_exit'),
+    )
+
+
+def _ready_view(es10_row: ResearchStrategyRow, es18_row: ResearchStrategyRow, *, next_settlement=date(2026, 6, 17)) -> ResearchStrategyView:
+    return ResearchStrategyView(
+        instrument_id='TAIFEX:TMFR1',
+        state='READY',
+        data_date=date(2026, 6, 12),
+        last_close=D('21500'),
+        capital=D('1000000'),
+        first_date=date(2025, 6, 12),
+        sessions=240,
+        next_settlement=next_settlement,
+        rows=(es10_row, es18_row),
+    )
+
+
+class _DummyHost:
+    def __init__(self, facade=None):
+        self.facade = facade
+        self.colours = lambda widget: ('#c62828', '#16803c')
+
+
+class ResearchStrategyPanelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.host = _DummyHost()
+        self.panel = ResearchStrategyPanel(self.host)
+
+    def tearDown(self):
+        if shiboken6.isValid(self.panel):
+            shiboken6.delete(self.panel)
+        self.app.processEvents()
+
+    def test_object_names_accessible_names_defaults_and_fixed_note(self):
+        self.assertEqual(self.panel.tab_label, '研究策略')
+        self.assertNotIn('▼', self.panel.tab_label)
+        self.assertEqual(self.panel.objectName(), 'terminal_research_strategy_panel')
+        self.assertTrue(self.panel.accessibleName())
+        for widget, expected_name in (
+            (self.panel.strategy_buttons['ES10'], 'research_strategy_es10'),
+            (self.panel.strategy_buttons['ES18'], 'research_strategy_es18'),
+            (self.panel.info, 'research_info'),
+            (self.panel.action, 'research_action'),
+            (self.panel.position, 'research_position'),
+            (self.panel.summary, 'research_summary'),
+            (self.panel.table, 'research_strategy_trades'),
+            (self.panel.note, 'research_note'),
+        ):
+            self.assertEqual(widget.objectName(), expected_name)
+            self.assertTrue(widget.accessibleName(), expected_name)
+        self.assertTrue(self.panel.strategy_buttons['ES10'].isChecked())
+        self.assertFalse(self.panel.strategy_buttons['ES18'].isChecked())
+        self.assertTrue(self.panel.action.font().bold())
+        note = self.panel.note.text()
+        self.assertIn('ES10', note)
+        self.assertIn('ES18', note)
+        self.assertIn('+2.48%', note)
+        self.assertIn('研究模型，只顯示建議動作，不會自動下單；請自行判斷。', note)
+
+    def test_strategy_switch_all_four_actions_position_summary_and_trades_table(self):
+        es10_enter = ResearchStrategyRow(
+            'ES10',
+            action='ENTER',
+            side=1,
+            leg='leg1',
+            stop_points=D('245.5'),
+            risk_per_contract=D('3520'),
+            contracts=8,
+            trades=_sample_trades(),
+            trade_count=20,
+            win_count=13,
+            net_points=D('345.5'),
+        )
+        es18_hold = ResearchStrategyRow(
+            'ES18',
+            action='HOLD',
+            side=-1,
+            leg='leg5',
+            position_side=-1,
+            position_leg='leg5',
+            position_entry_date=date(2026, 6, 11),
+            position_entry_price=D('21600'),
+            position_stop=D('21980'),
+            position_sessions=1,
+            position_max_sessions=2,
+            trades=_sample_trades(),
+            trade_count=22,
+            win_count=14,
+            net_points=D('-12.5'),
+        )
+        view = _ready_view(es10_enter, es18_hold)
+        self.panel.render_view(view)
+
+        self.assertEqual(
+            self.panel.info.text(),
+            '微台近月 TMFR1 日盤 · 資料到 2026-06-12（240 個交易日） · 下次結算 2026-06-17（當天 13:25 前平倉）',
+        )
+        self.assertEqual(
+            self.panel.action.text(),
+            '明日開盤：做多 8 口（每 100 萬資金，每筆風險 3%） · 停損距離約 245.50 點 · 每口風險約 3,520 元 · 依據：均線＋收盤位置',
+        )
+        self.assertEqual(self.panel.position.text(), '模型部位：空手')
+        self.assertEqual(self.panel.summary.text(), '近一年模型交易 20 筆，獲利 13 筆，合計每口 +345.50 點（含滑價、未含手續費稅）')
+
+        # Table headers and newest-on-top ordering + colours + ASCII minus.
+        headers = [self.panel.table.horizontalHeaderItem(i).text() for i in range(self.panel.table.columnCount())]
+        self.assertEqual(headers, ['進場日', '出場日', '方向', '依據', '點數', '出場原因'])
+        self.assertEqual(self.panel.table.rowCount(), 6)
+        # Row 0 is the newest trade (2026-05-04, +80.00, skipped_session_exit).
+        self.assertEqual(
+            [self.panel.table.item(0, c).text() for c in range(6)], ['2026-05-04', '2026-05-06', '做多', '均線＋收盤位置', '+80.00', '資料缺漏平倉']
+        )
+        self.assertEqual(self.panel.table.item(0, 4).foreground().color().name(), '#c62828')
+        # Row 1 is leg5 short +150 settlement_forced_close.
+        self.assertEqual([self.panel.table.item(1, c).text() for c in range(6)], ['2026-04-15', '2026-04-15', '做空', '爆量長黑長紅', '+150.00', '結算日平倉'])
+        # Row 2 is leg4 -500.00 stop_gap (green/down color, ASCII minus).
+        self.assertEqual([self.panel.table.item(2, c).text() for c in range(6)], ['2026-04-02', '2026-04-07', '做多', 'RSI(2) 超買超賣', '-500.00', '跳空停損'])
+        self.assertEqual(self.panel.table.item(2, 4).foreground().color().name(), '#16803c')
+        self.assertEqual(self.panel.table.item(3, 5).text(), '停損')
+        self.assertEqual(self.panel.table.item(4, 5).text(), '持有到期')
+        self.assertEqual(self.panel.table.item(5, 5).text(), '收盤突破前高／跌破前低或 RSI 回中')
+
+        # Switch to ES18 -> HOLD + open short position + negative summary with ASCII '-'.
+        self.panel.strategy_buttons['ES18'].click()
+        self.assertTrue(self.panel.strategy_buttons['ES18'].isChecked())
+        self.assertFalse(self.panel.strategy_buttons['ES10'].isChecked())
+        self.assertEqual(self.panel.action.text(), '續抱空單（第 1／2 天） · 停損 21980')
+        self.assertEqual(self.panel.position.text(), '模型部位：空單，2026-06-11 進場 21600，停損 21980')
+        self.assertEqual(self.panel.summary.text(), '近一年模型交易 22 筆，獲利 14 筆，合計每口 -12.50 點（含滑價、未含手續費稅）')
+
+        # Test EXIT and NONE actions too, and missing next_settlement.
+        es10_exit = ResearchStrategyRow('ES10', action='EXIT', side=1, leg='leg1', action_reason='rule_exit')
+        es18_none = ResearchStrategyRow('ES18', action='NONE')
+        self.panel.render_view(_ready_view(es10_exit, es18_none, next_settlement=None))
+        self.assertEqual(self.panel.action.text(), '明日開盤：不動作')
+        self.assertNotIn('下次結算', self.panel.info.text())
+        self.panel.strategy_buttons['ES10'].click()
+        self.assertEqual(self.panel.action.text(), '明日開盤：平倉多單（收盤突破前高／跌破前低或 RSI 回中）')
+
+        # Verify no banned glyphs in any rendered text.
+        banned = ('\u25b8', '\u25be', '\u2212')
+        all_texts = [self.panel.info.text(), self.panel.action.text(), self.panel.position.text(), self.panel.summary.text(), self.panel.note.text()]
+        for text in all_texts:
+            for ch in banned:
+                self.assertNotIn(ch, text)
+
+    def test_non_ready_states_clear_detail_and_ipc_error_preserves_previous_view(self):
+        es10 = ResearchStrategyRow('ES10', action='NONE', trades=_sample_trades(), trade_count=6, win_count=3, net_points=D('10'))
+        es18 = ResearchStrategyRow('ES18', action='NONE')
+        self.panel.render_view(_ready_view(es10, es18))
+        self.assertEqual(self.panel.table.rowCount(), 6)
+
+        # Simulate IPC failure via inline _submit -> info shows load_failed, previous action/table preserved!
+        self.host.facade = type('FailFacade', (), {'research_strategies': lambda _self, q: (_ for _ in ()).throw(RuntimeError('offline'))})()
+        self.panel._submit = lambda op, cb: cb(None, RuntimeError('offline'))
+        self.panel.refresh()
+        self.assertEqual(self.panel.info.text(), ui_text('research_strat.load_failed'))
+        self.assertEqual(self.panel.action.text(), '明日開盤：不動作')
+        self.assertEqual(self.panel.table.rowCount(), 6)
+
+        # Non-READY states clear detail labels and table.
+        for state_view, expected_fragment in (
+            (ResearchStrategyView('TAIFEX:TMFR1', 'OFFLINE'), 'K 線資料庫未連線'),
+            (ResearchStrategyView('TAIFEX:TMFR1', 'EMPTY', code='kline_store_unavailable'), '原因：kline_store_unavailable'),
+            (ResearchStrategyView('TAIFEX:TMFR1', 'ACCUMULATING', sessions=42, progress_needed=81), '42/81'),
+        ):
+            with self.subTest(state=state_view.state):
+                self.panel.render_view(state_view)
+                self.assertIn(expected_fragment, self.panel.info.text())
+                self.assertEqual(self.panel.action.text(), '')
+                self.assertEqual(self.panel.position.text(), '')
+                self.assertEqual(self.panel.summary.text(), '')
+                self.assertEqual(self.panel.table.rowCount(), 0)
+
+
+class MarketTerminalResearchTabTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def tearDown(self):
+        QThreadPool.globalInstance().waitForDone(3000)
+        self.app.processEvents()
+
+    def test_research_tab_is_fifth_tab_after_screener_with_plain_label(self):
+        facade = FakeFacade()
+        facade.research_strategies = lambda query: ResearchStrategyView(query.instrument_id, 'OFFLINE')
+        widget = MarketTerminalWidget(
+            facade,
+            CandlestickChart(),
+            facade.state,
+            layout_store=LayoutStore(panel_ids=PANEL_IDS, default_layout=terminal_preset()),
+            index_chart=CandlestickChart(show_volume=False),
+            panel_factory=WorkspacePanel,
+        )
+        try:
+            self.assertEqual(widget.tabs.count(), 5)
+            self.assertIs(widget.tabs.widget(3), widget.screener)
+            self.assertIs(widget.tabs.widget(4), widget.research)
+            self.assertEqual(widget.tabs.tabText(4), '研究策略')
+            # Clicking tab 4 does not open the screener drop-down menu.
+            widget.tabs.tabBar().tabBarClicked.emit(4)
+            self.assertIsNone(widget.screener._menu)
+        finally:
+            QThreadPool.globalInstance().waitForDone(3000)
+            self.app.processEvents()
+            if shiboken6.isValid(widget):
+                shiboken6.delete(widget)
+            self.app.processEvents()
+
+
+if __name__ == '__main__':
+    unittest.main()
