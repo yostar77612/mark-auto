@@ -277,11 +277,26 @@ class ResearchStrategyBoardTests(unittest.TestCase):
         # Data ends 2026-12-04, today is 2026-12-20 (> 4 calendar days) -> stale=True, and 2026-12-16 is skipped.
         _days, bars = self._build_entry_series(date(2026, 12, 4), total_days=92)
         settle = frozenset({date(2026, 12, 16), date(2027, 1, 20)})
-        # Exactly 4 calendar days later (2026-12-08) -> NOT stale, next_settlement=2026-12-16.
+        # Exactly 4 calendar days later (2026-12-08) -> NOT stale; 5 calendar days later (2026-12-09) -> stale=True.
         fresh_now = datetime(2026, 12, 8, 6, 0, tzinfo=UTC)
         fresh = ResearchStrategyBoard(FakeKlineStore(bars), lambda: settle, lambda: fresh_now).view(ResearchStrategyQuery())
         self.assertFalse(fresh.stale)
         self.assertEqual(fresh.next_settlement, date(2026, 12, 16))
+
+        boundary_stale_now = datetime(2026, 12, 9, 6, 0, tzinfo=UTC)
+        boundary_stale = ResearchStrategyBoard(FakeKlineStore(bars), lambda: settle, lambda: boundary_stale_now).view(ResearchStrategyQuery())
+        self.assertTrue(boundary_stale.stale)
+        self.assertFalse(boundary_stale.session_in_progress)
+        self.assertEqual(boundary_stale.next_settlement, date(2026, 12, 16))
+
+        # Long break (> 4 days old) but today's day session is already in progress -> session_in_progress=True, stale=False.
+        reopen_day = date(2026, 12, 14)
+        reopen_bars = bars + _make_day_bars(reopen_day, 21000, 21030, 20980, 21010, count=20)
+        reopen_now = datetime(2026, 12, 14, 10, 0, tzinfo=TAIPEI).astimezone(UTC)
+        reopen_view = ResearchStrategyBoard(FakeKlineStore(reopen_bars), lambda: settle, lambda: reopen_now).view(ResearchStrategyQuery())
+        self.assertEqual(reopen_view.data_date, date(2026, 12, 4))
+        self.assertTrue(reopen_view.session_in_progress)
+        self.assertFalse(reopen_view.stale)
 
         # 16 calendar days later (2026-12-20) -> stale=True, next_settlement skips past 2026-12-16 -> 2027-01-20.
         stale_now = datetime(2026, 12, 20, 6, 0, tzinfo=UTC)
@@ -522,7 +537,7 @@ class RuntimeAttachmentTests(unittest.TestCase):
             self.assertIs(bundle.research_strategies, board)
             view = board.view(ResearchStrategyQuery())
         self.assertEqual(view.state, 'EMPTY')
-        self.assertEqual(view.code, 'kline_store_unavailable')
+        self.assertEqual(view.code, 'settlement_days_unavailable')
 
         # Successful first load is cached across subsequent settlement_days() calls.
         real = load_expiries()

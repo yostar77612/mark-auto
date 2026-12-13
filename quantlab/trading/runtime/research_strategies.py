@@ -8,6 +8,7 @@ from quantlab.trading.application.research_strategy_board import ResearchStrateg
 from quantlab.trading.domain.models import Market
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.stock_future_research import third_wednesday
+from quantlab.trading.domain.validation import DomainError
 
 
 def _is_tmf_spec(spec) -> bool:
@@ -19,8 +20,11 @@ def _is_tmf_spec(spec) -> bool:
 
 
 def _bundled_settlement_days() -> frozenset[date]:
-    data = load_expiries()
-    return frozenset(date.fromisoformat(row['expiry_date']) for row in data['expiries'])
+    try:
+        data = load_expiries()
+        return frozenset(date.fromisoformat(row['expiry_date']) for row in data['expiries'])
+    except Exception as error:
+        raise DomainError('settlement_days_unavailable', 'bundled TAIFEX expiries unavailable') from error
 
 
 def _catalog_tmf_expiries(bundle) -> frozenset[date]:

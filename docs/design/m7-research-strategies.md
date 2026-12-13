@@ -48,7 +48,7 @@ Non-goals（v1 不做）：
 - 價格：`TAIFEX:TMFR1` 日盤 1 分 K（`KlineStore.read`）。**每個日曆日只讀 08:45～13:45 台北時間的區間**（約 365 次小範圍查詢，有索引，避免讀進夜盤；不新增 KlineStore 方法）。只保留 `trade_date` 等於該日的列。
 - 視窗：今天往前 `window_start(today, 260)`（約一年），足夠暖機（80 個時段）並留下約 180 個時段的模型交易。
 - **當天時段收盤前不算**（`session_closed`：結算日 13:30、平常 13:45）；不然盤中半天的資料會被當成「不足 60% 的跳過日」。
-- 結算日來源（聯集）：內建官方資料 `quantlab.taifex_expiries.load_expiries()` 的每列 `expiry_date`，加上引擎商品目錄中 TMF 合約的 `InstrumentSpec.expiry`（未來月份），以及第三個星期三後備（從內建資料最後一個月的下一個月到今天台北時間所在月份的下一個月，內建與目錄都沒有的月份補上 `third_wednesday(year, month)`）。在 runtime 組裝，傳給服務一個 `settlement_days()` callable。
+- 結算日來源（聯集）：內建官方資料 `quantlab.taifex_expiries.load_expiries()` 的每列 `expiry_date`（第一次用到時才載入並快取，避免壞檔影響市場終端組裝），加上引擎商品目錄中 TMF 合約的 `InstrumentSpec.expiry`（未來月份），以及第三個星期三後備（從內建資料最後一個月的下一個月到今天台北時間所在月份的下一個月，內建與目錄都沒有的月份補上 `third_wednesday(year, month)`）。在 runtime 組裝，傳給服務一個 `settlement_days()` callable。下次結算 `next_settlement` 取 `> 資料日` 且 `≥ 今天` 的最早結算日。
 - 快取：key = (商品, 最後一根 K 棒的 end, 今天日期, 結算日集合)；沒變就直接回傳上一次的 view。
 
 ### B. 引擎服務（application）
@@ -94,6 +94,7 @@ Non-goals（v1 不做）：
 ### E. 失敗行為
 
 - K 線庫讀不到：`EMPTY`＋原因碼，分頁其他區塊清空，不影響報價、選股、族群頁。
+- 內建結算日資料載入失敗：第一次用到時才載入（組裝階段不拋錯），失敗時顯示 `EMPTY`＋原因碼 `settlement_days_unavailable`。
 - 引擎沒連線或 IPC 失敗：資料列顯示「讀取失敗」，保留上一次畫面。
 - 結算日資料缺月份：模型仍照跑（沒有結算日就當一般日），資料列照常；這是已知限制，記在 Rollout。
 
@@ -140,7 +141,7 @@ Non-goals（v1 不做）：
 ## Test plan
 
 - 契約：每個 dataclass 的驗證（狀態、動作、腿名、原因、方向、非負數）。
-- 服務（假 store，合成分 K）：OFFLINE／EMPTY／ACCUMULATING／READY；只讀 08:45～13:45；**盤中呼叫時不含當天**；結算日 13:30 截斷；快取（store 沒新資料不重算）；讀取失敗回 EMPTY＋原因碼；`contracts` 只在 ENTER 有值且等於 `contracts_for`。
+- 服務（假 store，合成分 K）：OFFLINE／EMPTY／ACCUMULATING／READY；只讀 08:45～13:45；**盤中呼叫時不含當天**；G1 情境（盤中 `session_in_progress=True`、收盤後 `False`、資料過舊 `stale` 邊界與長假盤中優先於 `stale`、夜盤 K 棒不算今天已開盤、`next_settlement >= 今天`）；結算日 13:30 截斷與 13:29／13:31 跨收盤快取失效；快取（store 沒新資料不重算、今天首根分 K 進來即失效）；讀取失敗回 EMPTY＋原因碼；`contracts` 只在 ENTER 有值且等於 `contracts_for`。
 - 服務結果與 `run_model` 一致：同一組合成資料直接跑 `run_model`，比對 action、position 與交易。
 - runtime：`attach_research_strategies` 設定 `bundle.research_strategies`；結算日 = 內建資料 ∪ TMF 合約到期日。
 - IPC：真實 `ContextIpcFacade` → `_dispatch` 往返型別正確；`bundle.research_strategies` 為 None 回 OFFLINE；`contextnavigation` 轉送。
