@@ -1,12 +1,13 @@
 """Read-only research-strategy tab beside the quote tabs: shows ES10/ES18 next-open suggestions only."""
 
+from decimal import ROUND_HALF_UP, Decimal
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QLabel, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
-from desktop_app.features.trading.market_terminal_rows import number, price_number
+from desktop_app.features.trading.market_terminal_rows import price_number
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyQuery
@@ -59,6 +60,15 @@ def _side_position_text(side: int) -> str:
 
 def _money_text(value) -> str:
     return ui_text('watch.unknown') if value is None else f'{value:,.0f}'
+
+
+def _points_text(value, signed: bool = False) -> str:
+    if value is None:
+        return ui_text('watch.unknown')
+    rounded = int(Decimal(value).to_integral_value(rounding=ROUND_HALF_UP))
+    if signed and rounded > 0:
+        return f'+{rounded:,}'
+    return f'{rounded:,}'
 
 
 def _date_text(value) -> str:
@@ -212,7 +222,7 @@ class ResearchStrategyPanel(QWidget):
             return
         self.action.setText(self._format_action(row))
         self.position.setText(self._format_position(row))
-        self.summary.setText(ui_text('research_strat.summary').format(row.trade_count, row.win_count, number(row.net_points, signed=True)))
+        self.summary.setText(ui_text('research_strat.summary').format(row.trade_count, row.win_count, _points_text(row.net_points, signed=True)))
         self._render_trades(row.trades)
 
     def _render_info(self, view) -> None:
@@ -240,13 +250,13 @@ class ResearchStrategyPanel(QWidget):
                     _side_action_text(row.side),
                     _money_text(row.risk_per_contract),
                     needed,
-                    number(row.stop_points),
+                    _points_text(row.stop_points),
                     _leg_text(row.leg),
                 )
             return ui_text('research_strat.action_enter').format(
                 _side_action_text(row.side),
                 row.contracts,
-                number(row.stop_points),
+                _points_text(row.stop_points),
                 _money_text(row.risk_per_contract),
                 _leg_text(row.leg),
             )
@@ -277,7 +287,7 @@ class ResearchStrategyPanel(QWidget):
         self.table.setRowCount(len(ordered))
         up, down = self.host.colours(self.host)
         for row_idx, trade in enumerate(ordered):
-            points_text = number(trade.points, signed=True)
+            points_text = _points_text(trade.points, signed=True)
             colour = up if trade.points > 0 else down if trade.points < 0 else ''
             cells = (
                 (trade.entry_date.isoformat(), ''),

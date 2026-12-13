@@ -14,7 +14,7 @@ from desktop_app.components.charts import CandlestickChart
 from desktop_app.features.market.workspace import WorkspacePanel
 from desktop_app.features.trading.market_terminal import MarketTerminalWidget
 from desktop_app.features.trading.market_terminal_layout import PANEL_IDS, terminal_preset
-from desktop_app.features.trading.research_strategy_panel import ResearchStrategyPanel
+from desktop_app.features.trading.research_strategy_panel import ResearchStrategyPanel, _points_text
 from desktop_app.strings.catalog import ui_text
 from quantlab.research_core.adapters.market_layout import LayoutStore
 from quantlab.trading.application.research_strategy_contracts import (
@@ -32,7 +32,7 @@ def _sample_trades() -> tuple[ResearchTradeView, ...]:
         ResearchTradeView('leg1', 1, date(2026, 3, 2), D('20000'), date(2026, 3, 4), D('20125'), D('125'), 'rule_exit'),
         ResearchTradeView('leg2', 1, date(2026, 3, 10), D('20100'), date(2026, 3, 12), D('20040'), D('-60'), 'max_hold'),
         ResearchTradeView('leg3', -1, date(2026, 3, 20), D('20500'), date(2026, 3, 21), D('20620'), D('-120'), 'stop'),
-        ResearchTradeView('leg4', 1, date(2026, 4, 2), D('19800'), date(2026, 4, 7), D('19300'), D('-500'), 'stop_gap'),
+        ResearchTradeView('leg4', 1, date(2026, 4, 2), D('19800'), date(2026, 4, 7), D('19247'), D('-553'), 'stop_gap'),
         ResearchTradeView('leg5', -1, date(2026, 4, 15), D('20400'), date(2026, 4, 15), D('20250'), D('150'), 'settlement_forced_close'),
         ResearchTradeView('leg1', 1, date(2026, 5, 4), D('20100'), date(2026, 5, 6), D('20180'), D('80'), 'skipped_session_exit'),
     )
@@ -110,7 +110,7 @@ class ResearchStrategyPanelTests(unittest.TestCase):
             trades=_sample_trades(),
             trade_count=20,
             win_count=13,
-            net_points=D('345.5'),
+            net_points=D('23634'),
         )
         es18_hold = ResearchStrategyRow(
             'ES18',
@@ -127,7 +127,7 @@ class ResearchStrategyPanelTests(unittest.TestCase):
             trades=_sample_trades(),
             trade_count=22,
             win_count=14,
-            net_points=D('-12.5'),
+            net_points=D('0'),
         )
         view = _ready_view(es10_enter, es18_hold)
         self.panel.render_view(view)
@@ -138,36 +138,35 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         )
         self.assertEqual(
             self.panel.action.text(),
-            '明日開盤：做多 8 口（每 100 萬資金，每筆風險 3%） · 停損距離約 245.50 點 · 每口風險約 3,520 元 · 依據：均線＋收盤位置',
+            '明日開盤：做多 8 口（每 100 萬資金，每筆風險 3%） · 停損距離約 246 點 · 每口風險約 3,520 元 · 依據：均線＋收盤位置',
         )
         self.assertEqual(self.panel.position.text(), '模型部位：空手')
-        self.assertEqual(self.panel.summary.text(), '近一年模型交易 20 筆，獲利 13 筆，合計每口 +345.50 點（含滑價、未含手續費稅）')
+        self.assertEqual(self.panel.summary.text(), '近一年模型交易 20 筆，獲利 13 筆，合計每口 +23,634 點（含滑價、未含手續費稅）')
 
         # Table headers and newest-on-top ordering + colours + ASCII minus.
         headers = [self.panel.table.horizontalHeaderItem(i).text() for i in range(self.panel.table.columnCount())]
         self.assertEqual(headers, ['進場日', '出場日', '方向', '依據', '點數', '出場原因'])
         self.assertEqual(self.panel.table.rowCount(), 6)
-        # Row 0 is the newest trade (2026-05-04, +80.00, skipped_session_exit).
-        self.assertEqual(
-            [self.panel.table.item(0, c).text() for c in range(6)], ['2026-05-04', '2026-05-06', '做多', '均線＋收盤位置', '+80.00', '資料缺漏平倉']
-        )
+        # Row 0 is the newest trade (2026-05-04, +80, skipped_session_exit).
+        self.assertEqual([self.panel.table.item(0, c).text() for c in range(6)], ['2026-05-04', '2026-05-06', '做多', '均線＋收盤位置', '+80', '資料缺漏平倉'])
         self.assertEqual(self.panel.table.item(0, 4).foreground().color().name(), '#c62828')
         # Row 1 is leg5 short +150 settlement_forced_close.
-        self.assertEqual([self.panel.table.item(1, c).text() for c in range(6)], ['2026-04-15', '2026-04-15', '做空', '爆量長黑長紅', '+150.00', '結算日平倉'])
-        # Row 2 is leg4 -500.00 stop_gap (green/down color, ASCII minus).
-        self.assertEqual([self.panel.table.item(2, c).text() for c in range(6)], ['2026-04-02', '2026-04-07', '做多', 'RSI(2) 超買超賣', '-500.00', '跳空停損'])
+        self.assertEqual([self.panel.table.item(1, c).text() for c in range(6)], ['2026-04-15', '2026-04-15', '做空', '爆量長黑長紅', '+150', '結算日平倉'])
+        # Row 2 is leg4 -553 stop_gap (green/down color, ASCII minus, no U+2212).
+        self.assertEqual([self.panel.table.item(2, c).text() for c in range(6)], ['2026-04-02', '2026-04-07', '做多', 'RSI(2) 超買超賣', '-553', '跳空停損'])
+        self.assertNotIn('\u2212', self.panel.table.item(2, 4).text())
         self.assertEqual(self.panel.table.item(2, 4).foreground().color().name(), '#16803c')
         self.assertEqual(self.panel.table.item(3, 5).text(), '停損')
         self.assertEqual(self.panel.table.item(4, 5).text(), '持有到期')
         self.assertEqual(self.panel.table.item(5, 5).text(), '收盤突破前高／跌破前低或 RSI 回中')
 
-        # Switch to ES18 -> HOLD + open short position + negative summary with ASCII '-'.
+        # Switch to ES18 -> HOLD + open short position + zero summary shows '0'.
         self.panel.strategy_buttons['ES18'].click()
         self.assertTrue(self.panel.strategy_buttons['ES18'].isChecked())
         self.assertFalse(self.panel.strategy_buttons['ES10'].isChecked())
         self.assertEqual(self.panel.action.text(), '續抱空單（第 1／2 天） · 停損 21980')
         self.assertEqual(self.panel.position.text(), '模型部位：空單，2026-06-11 進場 21600，停損 21980')
-        self.assertEqual(self.panel.summary.text(), '近一年模型交易 22 筆，獲利 14 筆，合計每口 -12.50 點（含滑價、未含手續費稅）')
+        self.assertEqual(self.panel.summary.text(), '近一年模型交易 22 筆，獲利 14 筆，合計每口 0 點（含滑價、未含手續費稅）')
 
         # Test EXIT and NONE actions too, and missing next_settlement.
         es10_exit = ResearchStrategyRow('ES10', action='EXIT', side=1, leg='leg1', action_reason='rule_exit')
@@ -178,13 +177,13 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         self.panel.strategy_buttons['ES10'].click()
         self.assertEqual(self.panel.action.text(), '明日開盤：平倉多單（收盤突破前高／跌破前低或 RSI 回中）')
 
-        # Test ENTER with 0 contracts (risk exceeds 3% of 1M capital) vs >=1 contracts.
+        # Test ENTER with 0 contracts (risk exceeds 3% of 1M capital) vs >=1 contracts, plus integer point rounding.
         es10_enter_zero = ResearchStrategyRow(
             'ES10',
             action='ENTER',
             side=1,
             leg='leg1',
-            stop_points=D('4192.0'),
+            stop_points=D('4191.9'),
             risk_per_contract=D('42007'),
             contracts=0,
             capital_per_contract=D('1410000'),
@@ -202,19 +201,32 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         self.panel.render_view(_ready_view(es10_enter_zero, es18_enter_one))
         self.assertEqual(
             self.panel.action.text(),
-            '明日開盤：做多訊號，但每 100 萬資金不足 1 口（每口風險約 42,007 元，超過資金 3%；約需 141 萬元資金才做 1 口） · 停損距離約 4192.00 點 · 依據：均線＋收盤位置',
+            '明日開盤：做多訊號，但每 100 萬資金不足 1 口（每口風險約 42,007 元，超過資金 3%；約需 141 萬元資金才做 1 口） · 停損距離約 4,192 點 · 依據：均線＋收盤位置',
         )
         self.assertNotIn('0 口', self.panel.action.text())
         self.panel.strategy_buttons['ES18'].click()
         self.assertEqual(
             self.panel.action.text(),
-            '明日開盤：做空 8 口（每 100 萬資金，每筆風險 3%） · 停損距離約 200.50 點 · 每口風險約 3,520 元 · 依據：爆量長黑長紅',
+            '明日開盤：做空 8 口（每 100 萬資金，每筆風險 3%） · 停損距離約 201 點 · 每口風險約 3,520 元 · 依據：爆量長黑長紅',
         )
 
-        # Verify no banned glyphs in any rendered text.
+        # Verify _points_text helper edge cases, no '.00', and no banned glyphs anywhere.
+        self.assertEqual(_points_text(D('4191.9')), '4,192')
+        self.assertEqual(_points_text(D('23634'), signed=True), '+23,634')
+        self.assertEqual(_points_text(D('-553'), signed=True), '-553')
+        self.assertEqual(_points_text(D('0'), signed=True), '0')
+        self.assertEqual(_points_text(None), ui_text('watch.unknown'))
         banned = ('\u25b8', '\u25be', '\u2212')
-        all_texts = [self.panel.info.text(), self.panel.action.text(), self.panel.position.text(), self.panel.summary.text(), self.panel.note.text()]
+        all_texts = [
+            self.panel.info.text(),
+            self.panel.action.text(),
+            self.panel.position.text(),
+            self.panel.summary.text(),
+            self.panel.note.text(),
+            *[self.panel.table.item(r, c).text() for r in range(self.panel.table.rowCount()) for c in range(6)],
+        ]
         for text in all_texts:
+            self.assertNotIn('.00', text)
             for ch in banned:
                 self.assertNotIn(ch, text)
 
