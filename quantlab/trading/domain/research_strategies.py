@@ -35,7 +35,6 @@ TAX_RATE = Decimal('0.00002')
 SLIPPAGE_POINTS = Decimal('1')
 MARGIN_RATE = Decimal('0.15')
 MARGIN_CAP = Decimal('0.50')
-MAX_HOLD_SESSIONS = 20
 
 STRATEGY_IDS = ('ES10', 'ES18')
 DEFAULT_RISK_FRACTION = Decimal('0.03')
@@ -104,6 +103,7 @@ class Session:
 class SessionSet:
     sessions: tuple[Session, ...]
     skipped: tuple[date, ...]  # trade dates that had minutes but under 60% of them
+    settlement_days: frozenset[date] = frozenset()  # every known final settlement date, kept session or not
 
 
 def build_sessions(minutes: Sequence[LiveBar], settlement_days: frozenset[date]) -> SessionSet:
@@ -125,7 +125,7 @@ def build_sessions(minutes: Sequence[LiveBar], settlement_days: frozenset[date])
             kept.append(session)
         else:
             skipped.append(day)
-    return SessionSet(tuple(kept), tuple(skipped))
+    return SessionSet(tuple(kept), tuple(skipped), frozenset(settlement_days))
 
 
 @dataclass(frozen=True)
@@ -196,9 +196,12 @@ def _stop_price(entry: Decimal, distance: Decimal, side: int) -> Decimal:
 
 
 class _Daily:
-    """Day-bar view of the kept sessions with the causal roll neutralisation."""
+    """Day-bar view of the kept sessions with the causal roll neutralisation.
 
-    def __init__(self, sessions: Sequence[Session]) -> None:
+    A roll happened between two kept sessions when a settlement date falls on the earlier one or between them (the
+    settlement session itself may be missing from the store); the gap at the later session's open is removed."""
+
+    def __init__(self, sessions: Sequence[Session], settlement_days: frozenset[date] = frozenset()) -> None:
         self.s = sessions
         self.O = [x.open for x in sessions]
         self.H = [x.high for x in sessions]
@@ -207,7 +210,7 @@ class _Daily:
         self.V = [x.volume for x in sessions]
         cum, total = [], Decimal('0')
         for k in range(len(sessions)):
-            if k > 0 and sessions[k - 1].settlement:
+            if k > 0 and (sessions[k - 1].settlement or _between(sessions[k - 1].trade_date, sessions[k].trade_date, settlement_days, inclusive=True)):
                 total += self.O[k] - self.C[k - 1]
             cum.append(total)
         self.cum = cum
@@ -290,8 +293,13 @@ def _rule_exit(d: _Daily, k: int, leg: str, side: int) -> bool:
     return False
 
 
-def _crossed_skip(previous: date, current: date, skipped: tuple[date, ...]) -> bool:
-    return any(previous < day < current for day in skipped)
+def _between(previous: date, current: date, days, *, inclusive: bool = False) -> bool:
+    return any((previous <= day if inclusive else previous < day) and day < current for day in days)
+
+
+def _gap(previous: date, current: date, sessions: SessionSet) -> bool:
+    """A low-data session, or a settlement session missing from the store, lies between two kept sessions."""
+    return _between(previous, current, sessions.skipped) or _between(previous, current, sessions.settlement_days)
 
 
 def run_model(
@@ -308,14 +316,17 @@ def run_model(
     protective stop is ``2 x ATR14`` from the fill (rounded away from the entry); a minute that opens through it
     exits at that open, a minute that trades through it exits at the stop, both with one point of slippage. Exits
     decided at a close (rule exit, holding limit) fill at the next open; a settlement day flattens at the open of the
-    13:25 minute; a skipped low-data session in between flattens at the next open.
+    13:25 minute. A skipped low-data session, or a settlement session missing from the store, between two kept
+    sessions flattens a position at the next open and voids a pending entry. An entry whose signal session has no
+    median one-minute range (fewer than 10 of its last 60 minutes) or a zero one (a limit-locked session) is refused, as
+    in the research engine.
     """
     if strategy_id not in STRATEGY_IDS:
         raise DomainError('validation_failed', 'research strategy id')
     if not Decimal('0') < risk_fraction <= Decimal('0.05') or capital <= 0:
         raise DomainError('validation_failed', 'research strategy sizing')
-    ss, skipped = sessions.sessions, sessions.skipped
-    d = _Daily(ss)
+    ss = sessions.sessions
+    d = _Daily(ss, sessions.settlement_days)
     cash = Decimal(capital)
     trades: list[ModelTrade] = []
     pos: dict | None = None
@@ -325,7 +336,7 @@ def run_model(
         cross = False
         if pos is not None:
             pos['held'] += 1
-            cross = k > 0 and _crossed_skip(ss[k - 1].trade_date, session.trade_date, skipped)
+            cross = k > 0 and _gap(ss[k - 1].trade_date, session.trade_date, sessions)
         first = session.minutes[0].index
         for m in session.minutes:
             o, h, l = m.open, m.high, m.low
@@ -333,10 +344,10 @@ def run_model(
             if m.index == first and pending_entry is not None and pos is None:
                 side, distance, med, leg, max_hold = pending_entry
                 pending_entry = None
-                if not (k > 0 and _crossed_skip(ss[k - 1].trade_date, session.trade_date, skipped)):
+                if not (k > 0 and _gap(ss[k - 1].trade_date, session.trade_date, sessions)):
                     fill = o + side * SLIPPAGE_POINTS
                     stop = _stop_price(fill, distance, side)
-                    if med is None or (distance > 2 * med and abs(fill - stop) > 2 * med):
+                    if med is not None and med > 0 and distance > 2 * med and abs(fill - stop) > 2 * med:
                         cap = int((MARGIN_CAP * cash) / (MARGIN_RATE * o * POINT_VALUE))
                         quantity = 0
                         for q in range(1, cap + 1):
