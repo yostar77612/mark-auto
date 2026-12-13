@@ -9,6 +9,7 @@ from quantlab.trading.domain.models import Market
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.stock_future_research import third_wednesday
 from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.domain.watch import watch_future
 
 
 def _is_tmf_spec(spec) -> bool:
@@ -73,4 +74,7 @@ def attach_research_strategies(bundle, *, now: Callable[[], datetime] | None = N
 
     board = ResearchStrategyBoard(getattr(bundle, 'kline_store', None), settlement_days, clock)
     bundle.research_strategies = board
+    terminal = getattr(bundle, 'market_terminal', None)
+    if terminal is not None:
+        terminal.keep_synced((watch_future('TMFR1'),))
     return board

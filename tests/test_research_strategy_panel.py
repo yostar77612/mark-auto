@@ -6,8 +6,8 @@ import os
 import unittest
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-from PySide6.QtCore import QThreadPool
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt, QThreadPool
+from PySide6.QtWidgets import QApplication, QScrollArea
 import shiboken6
 
 from desktop_app.components.charts import CandlestickChart
@@ -89,6 +89,8 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         for widget, expected_name in (
             (self.panel.strategy_buttons['ES10'], 'research_strategy_es10'),
             (self.panel.strategy_buttons['ES18'], 'research_strategy_es18'),
+            (self.panel.scroll, 'research_scroll'),
+            (self.panel._content, 'research_scroll_content'),
             (self.panel.info, 'research_info'),
             (self.panel.action, 'research_action'),
             (self.panel.position, 'research_position'),
@@ -301,6 +303,67 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         self.assertEqual(self.panel.table.rowCount(), 12)
         self.assertEqual(self.panel.table.item(0, 0).text(), '2026-01-13')
         self.assertEqual(self.panel.table.item(11, 0).text(), '2026-01-02')
+
+    def test_compact_pane_uses_scroll_area_without_clipping_and_shows_six_table_rows(self):
+        trades = tuple(
+            ResearchTradeView(
+                'leg1',
+                1,
+                date(2026, 1, 2 + i),
+                D('20000'),
+                date(2026, 1, 3 + i),
+                D('20050'),
+                D(50 + i),
+                'rule_exit',
+            )
+            for i in range(12)
+        )
+        es10_row = ResearchStrategyRow(
+            'ES10',
+            action='ENTER',
+            side=1,
+            leg='leg1',
+            stop_points=D('4191.9'),
+            risk_per_contract=D('42007'),
+            contracts=0,
+            capital_per_contract=D('1410000'),
+            trades=trades,
+            trade_count=15,
+            win_count=10,
+            net_points=D('23634'),
+        )
+        view = _ready_view(es10_row, ResearchStrategyRow('ES18', action='NONE'), next_settlement=date(2026, 12, 16), stale=True)
+        self.panel.render_view(view)
+        self.panel.resize(300, 260)
+        self.panel.show()
+        self.app.processEvents()
+
+        scroll = self.panel.findChild(QScrollArea, 'research_scroll')
+        self.assertIs(scroll, self.panel.scroll)
+        self.assertTrue(scroll.widgetResizable())
+        self.assertEqual(scroll.horizontalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        content = scroll.widget()
+        children = (self.panel.info, self.panel.action, self.panel.position, self.panel.summary, self.panel.table, self.panel.note)
+        for child in children:
+            self.assertTrue(content.isAncestorOf(child), child.objectName())
+        for button in self.panel.strategy_buttons.values():
+            self.assertFalse(content.isAncestorOf(button), button.objectName())
+
+        for label in (self.panel.info, self.panel.action, self.panel.position, self.panel.summary, self.panel.note):
+            self.assertTrue(label.wordWrap(), label.objectName())
+            self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()), label.objectName())
+
+        required_sum = sum(child.heightForWidth(child.width()) if child.hasHeightForWidth() else child.minimumHeight() for child in children)
+        self.assertGreaterEqual(content.height(), required_sum)
+
+        row_height = self.panel.table.verticalHeader().defaultSectionSize()
+        header_height = max(self.panel.table.horizontalHeader().height(), self.panel.table.horizontalHeader().sizeHint().height())
+        self.assertGreater(row_height, 0)
+        self.assertGreater(header_height, 0)
+        self.assertGreaterEqual(self.panel.table.minimumHeight(), header_height + 6 * row_height + 2 * self.panel.table.frameWidth())
+        self.assertGreaterEqual(self.panel.table.height(), self.panel.table.minimumHeight())
+        self.assertGreaterEqual(self.panel.table.viewport().height(), 6 * row_height)
 
 
 class MarketTerminalResearchTabTests(unittest.TestCase):

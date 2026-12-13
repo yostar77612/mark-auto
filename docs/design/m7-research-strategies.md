@@ -157,6 +157,11 @@ Non-goals（v1 不做）：
 5. 全部測試、層次檢查、ruff 通過；CI 全綠；獨立 QA PASS。
 6. 打包安裝後，在已安裝的程式中用 UIA 確認分頁、文字與數字（不搶焦點）。
 
+## 實機驗收後修正
+
+- **H1（背景 K 線同步）**：`MarketTerminalService` 新增 `keep_synced(instruments)` 與 `self.background`（預設空 tuple），只保持 K 線同步、不訂閱即時報價、不出現在自選。第一次連線在 `history.connected(...)` 後以較低優先序（50）請求 365 天歷史；斷線重連時與 `subscriptions` 合併去重交給 `history.reconnected(...)`；收盤後在 `history.after_close(...)` 之後另外處理，條件為台北時間平日 13:50 之後、當日 `trading_day` 為真、且同一交易日只補一次，強制補抓當日 `08:45～13:46`（期貨日盤時段，`force=True`），不改動共用 `history_sync.py`。`attach_research_strategies` 在 `bundle.market_terminal` 存在時自動呼叫 `keep_synced((watch_future('TMFR1'),))`。
+- **H2（小區塊可捲動版面與交易表最小高度）**：`ResearchStrategyPanel` 保留頂部 ES10／ES18 按鈕列固定，將資料列、動作、部位、統計、交易表、固定說明放進 `QScrollArea`（`objectName='research_scroll'`、`widgetResizable=True`、關閉水平捲軸），文字標籤維持自動換行且垂直策略不壓縮，交易表依表頭與列高動態計算最小高度（至少可顯示 6 列，不寫死像素），避免在左上報價分頁區被截斷。
+
 ## Rollout/Verification status
 
 1. PR #296：結算日資料更新（Claude）。

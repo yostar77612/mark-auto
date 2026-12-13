@@ -5,7 +5,19 @@ from types import SimpleNamespace
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QLabel, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 from desktop_app.features.trading.market_terminal_rows import price_number
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
@@ -13,6 +25,7 @@ from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyQuery
 
 REFRESH_MS = 60_000
+_MIN_VISIBLE_ROWS = 6
 _FUTURE = SimpleNamespace(exchange='TAIFEX')  # integral index-point ticks for TMF
 _STRATEGIES = (('ES10', 'research_strategy_es10', 'research_strat.btn_es10'), ('ES18', 'research_strategy_es18', 'research_strat.btn_es18'))
 _COLUMNS = (
@@ -107,20 +120,34 @@ class ResearchStrategyPanel(QWidget):
         controls.addStretch()
         root.addLayout(controls)
 
+        self.scroll = QScrollArea(self)
+        self.scroll.setObjectName('research_scroll')
+        self.scroll.setAccessibleName(ui_text('research_strat.scroll_name'))
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self._content = QWidget()
+        self._content.setObjectName('research_scroll_content')
+        self._content.setAccessibleName(ui_text('research_strat.scroll_name'))
+        content = QVBoxLayout(self._content)
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(4)
+
         self.info = self._label('research_info', 'research_strat.info_name')
-        root.addWidget(self.info)
+        content.addWidget(self.info)
 
         self.action = self._label('research_action', 'research_strat.action_name')
         bold = self.action.font()
         bold.setBold(True)
         self.action.setFont(bold)
-        root.addWidget(self.action)
+        content.addWidget(self.action)
 
         self.position = self._label('research_position', 'research_strat.position_name')
-        root.addWidget(self.position)
+        content.addWidget(self.position)
 
         self.summary = self._label('research_summary', 'research_strat.summary_name')
-        root.addWidget(self.summary)
+        content.addWidget(self.summary)
 
         self.table = QTableWidget(0, len(_COLUMNS))
         self.table.setObjectName('research_strategy_trades')
@@ -134,16 +161,26 @@ class ResearchStrategyPanel(QWidget):
         self.table.horizontalHeader().setMinimumSectionSize(36)
         self.table.verticalHeader().hide()
         self.table.setMinimumWidth(220)
-        root.addWidget(self.table, 1)
+        self.table.setMinimumHeight(self._table_min_height(self.table))
+        content.addWidget(self.table, 1)
 
         self.note = self._label('research_note', 'research_strat.note_name')
         self.note.setText(ui_text('research_strat.note'))
-        root.addWidget(self.note)
+        content.addWidget(self.note)
+
+        self.scroll.setWidget(self._content)
+        root.addWidget(self.scroll, 1)
 
         self.timer = QTimer(self)
         self.timer.setInterval(REFRESH_MS)
         self.timer.timeout.connect(self.refresh)
         self._sync_buttons()
+
+    @staticmethod
+    def _table_min_height(table: QTableWidget) -> int:
+        row_height = max(table.verticalHeader().defaultSectionSize(), table.fontMetrics().height())
+        header_height = max(table.horizontalHeader().sizeHint().height(), table.horizontalHeader().minimumHeight(), row_height)
+        return header_height + _MIN_VISIBLE_ROWS * row_height + table.frameWidth() * 2
 
     @staticmethod
     def _label(obj_name: str, access_key: str) -> QLabel:
@@ -152,6 +189,7 @@ class ResearchStrategyPanel(QWidget):
         label.setAccessibleName(ui_text(access_key))
         label.setTextFormat(Qt.TextFormat.PlainText)
         label.setWordWrap(True)
+        label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         return label
 
     def _sync_buttons(self) -> None:
