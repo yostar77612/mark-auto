@@ -1,6 +1,9 @@
 """Fresh same-workflow full regression evidence; local builds still run directly.
 
 Only the regression job produces evidence and only the build job consumes it.
+The regression job runs as one matrix leg per shard of the existing CI partition
+(four whole-module core shards plus the two-worker research group); the build job
+requires every shard and that their exact selections cover the full discovery once.
 Both independently identify current source/runtime/discovery; no arbitrary
 success file, missing cases, unknown skips or stale run can authorize freezing.
 """
@@ -26,6 +29,10 @@ sys.path.insert(0, str(ROOT))
 
 FILES = ('receipt.json', 'tests.json', 'regression.log')
 MAX_BYTES = 32 * 1024 * 1024
+SCHEMA_VERSION = 2
+# The same partition the offline Windows CI shards run: whole modules, original order.
+SHARDS = ('desktop', 'paper', 'remaining', 'trading', 'research')
+ARTIFACT_PREFIX = 'desktop-full-regression-'
 
 
 def digest(path):
@@ -119,7 +126,7 @@ def context(job):
 
 
 def discover():
-    from tools.run_test_group import cases
+    from tools.run_test_group import CORE_SHARDS, cases, core_shard_assignments, partition, worker_assignments
 
     loader = unittest.TestLoader()
     suite = loader.discover(str(ROOT / 'tests'))
@@ -138,37 +145,84 @@ def discover():
     policy = document(ROOT / 'packaging/desktop_regression_skips.json')
     if policy.get('schema_version') != 1 or declared != policy.get('skips'):
         raise ValueError('Unknown, missing or changed original Windows applicability skip')
-    return ids, [{'id': name, 'reason': declared[name]} for name in ids if name in declared]
+    if tuple(CORE_SHARDS) + ('research',) != SHARDS:
+        raise ValueError('Regression shards differ from the offline CI partition')
+    groups = partition(suite)
+    core = core_shard_assignments(groups['core'])
+    workers = worker_assignments(groups['research'])
+    research = [case.id() for case in cases(groups['research'])]
+    plan = {name: {'group': 'core', 'selected': core[name], 'executed': core[name]} for name in CORE_SHARDS}
+    # Two owned workers report in worker order, then original intra-worker discovery order.
+    plan['research'] = {'group': 'research', 'selected': research, 'executed': workers[0] + workers[1]}
+    check_plan(ids, plan)
+    return ids, [{'id': name, 'reason': declared[name]} for name in ids if name in declared], plan
 
 
-def validate_manifest(manifest, ids, skips, head):
-    if not ids or len(ids) != len(set(ids)):
+def check_plan(ids, plan):
+    if tuple(plan) != SHARDS:
+        raise ValueError('Regression shard plan must name every shard in order')
+    selected = [name for entry in plan.values() for name in entry['selected']]
+    for entry in plan.values():
+        if not entry['selected'] or sorted(entry['executed']) != sorted(entry['selected']) or len(set(entry['selected'])) != len(entry['selected']):
+            raise ValueError('Empty, duplicated or inconsistent regression shard')
+    if len(selected) != len(ids) or set(selected) != set(ids):
+        raise ValueError('Regression shards must cover the full discovery exactly once')
+
+
+def shard_skips(skips, entry):
+    reasons = {item['id']: item['reason'] for item in skips}
+    return [{'id': name, 'reason': reasons[name]} for name in entry['executed'] if name in reasons]
+
+
+def artifact_name(ci, shard):
+    return ARTIFACT_PREFIX + '-'.join((ci['GITHUB_RUN_ID'], ci['GITHUB_RUN_ATTEMPT'], ci['GITHUB_SHA'], shard))
+
+
+def validate_manifest(manifest, ids, skips, head, shard, entry):
+    if not ids or len(ids) != len(set(ids)) or shard not in SHARDS:
         raise ValueError('Invalid independent inventory')
-    if manifest.get('head_sha') != head or manifest.get('python') != '3.13.16' or manifest.get('platform') != 'win32' or manifest.get('group') != 'all':
+    if (
+        manifest.get('head_sha') != head
+        or manifest.get('python') != '3.13.16'
+        or manifest.get('platform') != 'win32'
+        or manifest.get('group') != entry['group']
+    ):
         raise ValueError('Wrong regression suite/runtime/head')
+    if entry['group'] == 'core':
+        if manifest.get('core_shard') != shard or manifest.get('workers') is not None or manifest.get('shard_identity_error') is not None:
+            raise ValueError('Wrong or altered core regression shard')
+    elif (
+        type(manifest.get('workers')) is not int
+        or manifest['workers'] != 2
+        or manifest.get('core_shard') is not None
+        or manifest.get('cleanup_confirmed') is not True
+    ):
+        raise ValueError('Research regression must use the two owned workers with confirmed cleanup')
+    expected = entry['executed']
     if (
         manifest.get('run_completed') is not True
         or manifest.get('successful') is not True
         or type(manifest.get('tests_run')) is not int
-        or manifest['tests_run'] != len(ids)
+        or manifest['tests_run'] != len(expected)
     ):
         raise ValueError('Regression did not complete successfully')
-    for name in ('discovered_ids', 'selected_ids', 'started_ids', 'stopped_ids'):
-        if manifest.get(name) != ids:
+    for name, value in (('discovered_ids', ids), ('selected_ids', entry['selected']), ('started_ids', expected), ('stopped_ids', expected)):
+        if manifest.get(name) != value:
             raise ValueError('Missing, duplicated, reordered or fixture-blocked regression cases: ' + name)
     for name in ('discovery_errors', 'failures', 'errors', 'expected_failures', 'unexpected_successes'):
         if manifest.get(name) != []:
             raise ValueError('Nonpassing or incomplete regression: ' + name)
-    if manifest.get('skipped') != skips:
+    if manifest.get('skipped') != shard_skips(skips, entry):
         raise ValueError('Unknown, omitted or altered applicability skip')
 
 
-def validate(directory, current, ids, skips, *, now=None):
+def validate(directory, current, ids, skips, shard, entry, *, now=None):
     receipt = document(directory / 'receipt.json')
     if (
         type(receipt.get('schema_version')) is not int
-        or receipt['schema_version'] != 1
+        or receipt['schema_version'] != SCHEMA_VERSION
         or receipt.get('producer_job') != 'regression'
+        or receipt.get('shard') != shard
         or receipt.get('completed') is not True
         or receipt.get('successful') is not True
     ):
@@ -191,11 +245,32 @@ def validate(directory, current, ids, skips, *, now=None):
         path = directory / name
         if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES or digest(path) != receipt.get('files', {}).get(name):
             raise ValueError('Missing or changed full regression evidence bytes')
-    validate_manifest(document(directory / 'tests.json'), ids, skips, current['ci']['GITHUB_SHA'])
+    validate_manifest(document(directory / 'tests.json'), ids, skips, current['ci']['GITHUB_SHA'], shard, entry)
     return receipt
 
 
-def run(directory):
+def validate_all(directory, current, ids, skips, plan, *, now=None):
+    """Every shard's proof from this run/attempt/head, and nothing else, in the downloaded folder."""
+    check_plan(ids, plan)
+    names = {artifact_name(current['ci'], shard): shard for shard in SHARDS}
+    info = directory.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400 or not directory.is_dir():
+        raise ValueError('Missing or redirected regression evidence folder')
+    if sorted(entry.name for entry in directory.iterdir()) != sorted(names):
+        raise ValueError('Regression evidence must hold exactly one proof per shard of this run and attempt')
+    return {shard: validate(directory / name, current, ids, skips, shard, plan[shard], now=now) for name, shard in names.items()}
+
+
+def command(shard, manifest):
+    base = [sys.executable, '-X', 'utf8', 'tools/run_test_group.py']
+    if shard == 'research':
+        return base + ['--group', 'research', '--workers', '2', '--manifest', str(manifest)]
+    return base + ['--group', 'core', '--core-shard', shard, '--manifest', str(manifest)]
+
+
+def run(directory, shard):
+    if shard not in SHARDS:
+        raise ValueError('Unknown regression shard')
     if directory.exists():
         raise ValueError('Regression producer requires a fresh evidence directory')
     directory.mkdir(parents=True)
@@ -207,7 +282,7 @@ def run(directory):
         with (directory / 'regression.log').open('xb') as log:
             env = dict(os.environ, PYTHONUTF8='1')
             code = subprocess.run(
-                [sys.executable, '-X', 'utf8', 'tools/run_test_group.py', '--group', 'all', '--manifest', str(directory / 'tests.json')],
+                command(shard, directory / 'tests.json'),
                 cwd=ROOT,
                 env=env,
                 stdout=log,
@@ -215,16 +290,17 @@ def run(directory):
                 check=False,
             ).returncode
         after = context('regression')
-        ids, skips = discover()
-        validate_manifest(document(directory / 'tests.json'), ids, skips, before['ci']['GITHUB_SHA'])
+        ids, skips, plan = discover()
+        validate_manifest(document(directory / 'tests.json'), ids, skips, before['ci']['GITHUB_SHA'], shard, plan[shard])
         if code != 0 or before != after:
             raise ValueError('Original full regression failed or inputs changed during execution')
     except Exception as error:
         validation_error = type(error).__name__ + ': ' + str(error)
         after = None
     receipt = {
-        'schema_version': 1,
+        'schema_version': SCHEMA_VERSION,
         'producer_job': 'regression',
+        'shard': shard,
         'completed': True,
         'successful': validation_error is None,
         'started_at': started.isoformat(),
@@ -245,37 +321,47 @@ def main(argv=None):
     parser.add_argument('phase', choices=('run', 'verify'))
     parser.add_argument('--directory', type=Path, required=True)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--shard', choices=SHARDS)
     args = parser.parse_args(argv)
     directory = args.directory.resolve()
     if args.phase == 'run':
-        return run(directory)
+        if args.shard is None:
+            parser.error('The regression producer runs exactly one shard')
+        return run(directory, args.shard)
+    if args.shard is not None:
+        parser.error('Verification requires every shard')
     if args.output is None:
         parser.error('Verification must preserve a build evidence receipt')
     current = context('build')
-    ids, skips = discover()
-    receipt = validate(directory, current, ids, skips)
-    receipt_digest = digest(directory / 'receipt.json')
+    ids, skips, plan = discover()
+    receipts = validate_all(directory, current, ids, skips, plan)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    retained = args.output.parent / 'desktop-regression'
-    retained.mkdir()
-    for name in FILES:
-        shutil.copyfile(directory / name, retained / name)
-        expected = receipt_digest if name == 'receipt.json' else receipt['files'][name]
-        if digest(retained / name) != expected:
-            raise ValueError('Regression evidence changed while preserving build proof')
+    retained_root = args.output.parent / 'desktop-regression'
+    retained_root.mkdir()
+    shards = {}
+    for shard, receipt in receipts.items():
+        source = directory / artifact_name(current['ci'], shard)
+        receipt_digest = digest(source / 'receipt.json')
+        retained = retained_root / shard
+        retained.mkdir()
+        for name in FILES:
+            shutil.copyfile(source / name, retained / name)
+            expected = receipt_digest if name == 'receipt.json' else receipt['files'][name]
+            if digest(retained / name) != expected:
+                raise ValueError('Regression evidence changed while preserving build proof')
+        shards[shard] = {'tests_run': len(plan[shard]['executed']), 'producer_receipt_sha256': receipt_digest, 'files': receipt['files']}
     write(
         args.output,
         {
-            'schema_version': 1,
+            'schema_version': SCHEMA_VERSION,
             'verified': True,
             'context': current,
             'full_tests_run': len(ids),
             'original_applicability_skips': skips,
-            'producer_receipt_sha256': receipt_digest,
-            'files': receipt['files'],
+            'shards': shards,
         },
     )
-    print('Complete same-run same-attempt exact-source regression verified before freezing')
+    print('Complete same-run same-attempt exact-source regression verified before freezing: every shard, every case once')
     return 0
 
 

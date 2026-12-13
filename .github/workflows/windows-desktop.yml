@@ -115,10 +115,16 @@ jobs:
             dist/validation/unified-source-sqlite.json
           if-no-files-found: error
   regression:
-    name: Complete fresh desktop regression before freezing
+    # One leg per shard of the offline CI partition; the build job requires all of
+    # them and that together they ran every discovered case exactly once.
+    name: Complete fresh desktop regression before freezing (${{ matrix.shard }})
     needs: quality
     runs-on: windows-2022
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [desktop, paper, remaining, trading, research]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -134,17 +140,17 @@ jobs:
         with:
           python-version: '3.13.16'
           architecture: x64
-      - name: Run complete regression with pinned private SQLite and desktop dependencies
+      - name: Run regression shard with pinned private SQLite and desktop dependencies
         shell: pwsh
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: ./packaging/build.ps1 -Version 0.4.0 -RegressionOnly
-      - name: Preserve full regression evidence, including failures
+        run: ./packaging/build.ps1 -Version 0.4.0 -RegressionOnly -RegressionShard ${{ matrix.shard }}
+      - name: Preserve regression shard evidence, including failures
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: desktop-full-regression-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          name: desktop-full-regression-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}-${{ matrix.shard }}
           path: dist/validation/desktop-regression/
           if-no-files-found: error
           retention-days: 1
@@ -167,10 +173,11 @@ jobs:
         with:
           python-version: '3.13.16'
           architecture: x64
-      - name: Download only this run and attempt's complete regression evidence
+      - name: Download only this run and attempt's regression evidence, one folder per shard
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: desktop-full-regression-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          pattern: desktop-full-regression-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}-*
+          merge-multiple: false
           path: build/desktop-regression-proof
       - name: Verify complete same-head regression before building native runtime and installers
         shell: pwsh
