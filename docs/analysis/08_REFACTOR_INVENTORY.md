@@ -1040,6 +1040,11 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `quantlab/trading/adapters/storage/readonly_official_daily.py` | 271 | infrastructure | `quantlab/trading/adapters/storage/readonly_official_daily.py` | Strictly read-only SQLite adapter for KlineStore-format official daily stock databases. |
 | `tools/repair_futures_night_trade_dates.py` | 211 | tooling | `tools/repair_futures_night_trade_dates.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 | `quantlab/trading/domain/research_strategies.py` | 458 | domain | `quantlab/trading/domain/research_strategies.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/research_strategy_board.py` | 125 | application | `quantlab/trading/application/research_strategy_board.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/research_strategy_contracts.py` | 108 | application | `quantlab/trading/application/research_strategy_contracts.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/features/trading/research_strategy_panel.py` | 288 | presentation | `desktop_app/features/trading/research_strategy_panel.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/strings/research_strategies.py` | 55 | shared | `desktop_app/strings/research_strategies.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/runtime/research_strategies.py` | 46 | composition | `quantlab/trading/runtime/research_strategies.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 

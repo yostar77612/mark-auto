@@ -31,7 +31,7 @@ from quantlab.trading.runtime.context_client import ContextIpcFacade, RuntimeCon
 from quantlab.trading.runtime.ipc import read_session
 from test_trading_runtime_context import close_owned_test_context, close_owned_test_process, profile_fixture, serve_fixture
 from tools.owned_trading_engine import OwnedEngineProcesses
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from tempfile import TemporaryDirectory
 from quantlab.trading.adapters.storage.sector_store import SectorGroupStore
@@ -50,6 +50,12 @@ from quantlab.trading.application.sector_group_editor import SectorGroupEditor
 from quantlab.trading.application.sector_service import SectorService
 from quantlab.trading.application.screener_board import ScreenerBoard
 from quantlab.trading.application.screener_contracts import ScreenerQuery, ScreenerView
+from quantlab.trading.application.research_strategy_contracts import (
+    ResearchStrategyQuery,
+    ResearchStrategyRow,
+    ResearchStrategyView,
+    ResearchTradeView,
+)
 from quantlab.trading.application.stock_screener import StockScreener
 from quantlab.trading.domain.screener import ScreenerParams
 from quantlab.trading.domain.sector import QuoteRow
@@ -580,6 +586,62 @@ class ScreenerTransportTests(unittest.TestCase):
         self.assertEqual((saved, sent.screener_params), (changed, changed))
         self.assertEqual(MarketTerminalSettings(Path(self.temp.name) / 'settings.json').screener, changed)  # a restart keeps it
         self.assertEqual(self.preferences.screener, changed)  # and the running screener reads it on its next round
+
+
+class ResearchStrategyTransportTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.launch = RuntimeLaunch(root, Environment.BROKER_SIMULATION, account_ref='sinopac-pending', sinopac=True)
+        trade = ResearchTradeView('leg1', 1, date(2026, 5, 4), Decimal('20000'), date(2026, 5, 6), Decimal('20120'), Decimal('120'), 'rule_exit')
+        row10 = ResearchStrategyRow(
+            'ES10', 'ENTER', 1, 'leg1', '', Decimal('210.5'), Decimal('3500'), 8, trades=(trade,), trade_count=1, win_count=1, net_points=Decimal('120')
+        )
+        row18 = ResearchStrategyRow('ES18', 'NONE')
+        self.expected = ResearchStrategyView(
+            'TAIFEX:TMFR1',
+            'READY',
+            data_date=date(2026, 5, 6),
+            last_close=Decimal('20180'),
+            first_date=date(2025, 5, 6),
+            sessions=240,
+            next_settlement=date(2026, 5, 20),
+            rows=(row10, row18),
+        )
+        self.seen = []
+        board = SimpleNamespace(view=lambda query: (self.seen.append(query), self.expected)[1])
+        self.bundle = SimpleNamespace(launch=self.launch, account_refs=('sinopac-pending',), research_strategies=board)
+        self.client = ContextIpcFacade(self.launch)
+
+    def call(self, query):
+        with patch('quantlab.trading.runtime.ipc.read_session') as session, patch('quantlab.trading.runtime.ipc.Client') as connection:
+            session.return_value.key = b'test'
+            wire = connection.return_value.__enter__.return_value
+            wire.poll.return_value = True
+
+            def reply(_):
+                request = loads(wire.send_bytes.call_args.args[0].decode('utf-8'))
+                return dumps(replace(_dispatch(self.bundle, request), request_id=request.request_id)).encode('utf-8')
+
+            wire.recv_bytes.side_effect = reply
+            result = self.client.research_strategies(query)
+            return result, loads(wire.send_bytes.call_args.args[0].decode('utf-8'))
+
+    def test_query_reaches_dispatcher_and_nested_view_comes_back_typed(self):
+        query = ResearchStrategyQuery('TAIFEX:TMFR1')
+        view, sent = self.call(query)
+        self.assertEqual((sent.operation, sent.research_strategy), (Operation.RESEARCH_STRATEGIES, query))
+        self.assertEqual(self.seen, [query])
+        self.assertEqual(view, self.expected)
+        self.assertIsInstance(view.rows[0], ResearchStrategyRow)
+        self.assertIsInstance(view.rows[0].trades[0], ResearchTradeView)
+
+    def test_missing_board_on_bundle_returns_offline_view(self):
+        self.bundle.research_strategies = None
+        view, sent = self.call(ResearchStrategyQuery('TAIFEX:TXFR1'))
+        self.assertEqual(sent.operation, Operation.RESEARCH_STRATEGIES)
+        self.assertEqual((view.instrument_id, view.state, view.rows), ('TAIFEX:TXFR1', 'OFFLINE', ()))
 
 
 if __name__ == '__main__':

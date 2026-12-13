@@ -1,0 +1,442 @@
+"""M7 research-strategy contracts, board service (fake store) and runtime composition tests."""
+
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+import sqlite3
+from types import SimpleNamespace
+import unittest
+
+from quantlab.taifex_expiries import load_expiries
+from quantlab.trading.application.context import Catalog
+from quantlab.trading.application.research_strategy_board import RECENT_TRADES, ResearchStrategyBoard
+from quantlab.trading.application.research_strategy_contracts import (
+    ResearchStrategyQuery,
+    ResearchStrategyRow,
+    ResearchStrategyView,
+    ResearchTradeView,
+)
+from quantlab.trading.domain.live_bars import LiveBar
+from quantlab.trading.domain.models import InstrumentSpec, Market, QuantityUnit
+from quantlab.trading.domain.research_strategies import (
+    DEFAULT_CAPITAL,
+    NORMAL_MINUTES,
+    SETTLEMENT_MINUTES,
+    TAIPEI,
+    WARMUP_SESSIONS,
+    build_sessions,
+    contracts_for,
+    run_model,
+)
+from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.runtime.research_strategies import attach_research_strategies
+
+D = Decimal
+UTC = timezone.utc
+
+
+def _make_day_bars(day: date, o: int, h: int, l: int, c: int, *, settlement: bool = False, volume: int = 10, count: int | None = None) -> list[LiveBar]:
+    n = count if count is not None else (SETTLEMENT_MINUTES if settlement else NORMAL_MINUTES)
+    o_d, h_d, l_d, c_d = D(o), D(h), D(l), D(c)
+    bars: list[LiveBar] = []
+    for i in range(n):
+        start = datetime(day.year, day.month, day.day, 8, 45, tzinfo=TAIPEI).astimezone(UTC) + timedelta(minutes=i)
+        price = (o_d + (c_d - o_d) * i / max(1, n - 1)).to_integral_value()
+        bar_open = o_d if i == 0 else price
+        bar_close = c_d if i == n - 1 else price
+        hi = min(h_d, max(bar_open, bar_close) + 1)
+        lo = max(l_d, min(bar_open, bar_close) - 1)
+        if i == n // 3:
+            hi = h_d
+        if i == 2 * n // 3:
+            lo = l_d
+        bars.append(
+            LiveBar(
+                'TAIFEX:TMFR1',
+                start,
+                start + timedelta(minutes=1),
+                day,
+                'DAY',
+                bar_open,
+                max(hi, bar_open, bar_close),
+                min(lo, bar_open, bar_close),
+                bar_close,
+                volume,
+                True,
+            )
+        )
+    return bars
+
+
+def _weekdays_ending(end_day: date, count: int) -> list[date]:
+    out: list[date] = []
+    day = end_day
+    while len(out) < count:
+        if day.weekday() < 5:
+            out.append(day)
+        day -= timedelta(days=1)
+    out.reverse()
+    return out
+
+
+class FakeKlineStore:
+    def __init__(self, bars: list[LiveBar] | None = None) -> None:
+        self.bars: list[LiveBar] = list(bars or [])
+        self.read_calls: list[tuple[str, datetime, datetime]] = []
+        self.fail_last: Exception | None = None
+        self.fail_read: Exception | None = None
+
+    def last_bar(self, instrument_id: str) -> LiveBar | None:
+        if self.fail_last is not None:
+            raise self.fail_last
+        matching = [bar for bar in self.bars if bar.instrument_id == instrument_id]
+        return max(matching, key=lambda b: b.end) if matching else None
+
+    def read(self, instrument_id: str, start: datetime, end: datetime) -> list[LiveBar]:
+        self.read_calls.append((instrument_id, start, end))
+        if self.fail_read is not None:
+            raise self.fail_read
+        return [bar for bar in self.bars if bar.instrument_id == instrument_id and start <= bar.start < end]
+
+
+class ContractValidationTests(unittest.TestCase):
+    def test_query_validation(self):
+        self.assertEqual(ResearchStrategyQuery().instrument_id, 'TAIFEX:TMFR1')
+        self.assertEqual(ResearchStrategyQuery('TAIFEX:TXFR1').instrument_id, 'TAIFEX:TXFR1')
+        for bad in ('', 'TWSE:2330', 'TAIFEX:MXFR1'):
+            with self.subTest(bad=bad), self.assertRaises(DomainError):
+                ResearchStrategyQuery(bad)
+
+    def test_trade_view_validation(self):
+        good = ResearchTradeView('leg1', 1, date(2026, 5, 4), D('20000'), date(2026, 5, 6), D('20120'), D('120'), 'rule_exit')
+        self.assertEqual(good.points, D('120'))
+        for kwargs in (
+            {'leg': ''},
+            {'leg': 'leg9'},
+            {'side': 0},
+            {'side': 2},
+            {'reason': ''},
+            {'reason': 'unknown'},
+        ):
+            base = dict(
+                leg='leg1',
+                side=1,
+                entry_date=date(2026, 5, 4),
+                entry_price=D('20000'),
+                exit_date=date(2026, 5, 6),
+                exit_price=D('20120'),
+                points=D('120'),
+                reason='rule_exit',
+            )
+            base.update(kwargs)
+            with self.subTest(kwargs=kwargs), self.assertRaises(DomainError):
+                ResearchTradeView(**base)
+
+    def test_row_and_view_validation(self):
+        row = ResearchStrategyRow('ES10', 'ENTER', 1, 'leg1', '', D('200.5'), D('5000'), 6)
+        self.assertEqual(row.contracts, 6)
+        for kwargs in (
+            {'strategy_id': 'ES99'},
+            {'action': 'BUY'},
+            {'side': 2},
+            {'position_side': -2},
+            {'leg': 'leg6'},
+            {'position_leg': 'bad'},
+            {'action_reason': 'bogus'},
+            {'contracts': -1},
+            {'position_sessions': -1},
+            {'position_max_sessions': -1},
+            {'trade_count': -1},
+            {'win_count': -1},
+            {'trade_count': 2, 'win_count': 3},
+            {'stop_points': D('-1')},
+            {'risk_per_contract': D('-10')},
+            {'action': 'ENTER', 'capital_per_contract': D('0')},
+            {'action': 'ENTER', 'capital_per_contract': D('-10000')},
+            {'action': 'NONE', 'capital_per_contract': D('1000000')},
+        ):
+            base = {'strategy_id': 'ES10'}
+            base.update(kwargs)
+            with self.subTest(kwargs=kwargs), self.assertRaises(DomainError):
+                ResearchStrategyRow(**base)
+        for kwargs in (
+            {'state': 'LIVE'},
+            {'sessions': -1},
+            {'progress_needed': -1},
+            {'capital': D('0')},
+            {'capital': D('-1')},
+        ):
+            base = {'instrument_id': 'TAIFEX:TMFR1'}
+            base.update(kwargs)
+            with self.subTest(kwargs=kwargs), self.assertRaises(DomainError):
+                ResearchStrategyView(**base)
+
+
+class ResearchStrategyBoardTests(unittest.TestCase):
+    def _build_entry_series(self, end_day: date, *, total_days: int = 92, include_entry_next: bool = False):
+        days = _weekdays_ending(end_day, total_days)
+        bars: list[LiveBar] = []
+        base = 20000
+        # Rising trend with upper-half closes so no signals fire during warmup.
+        trend_count = total_days - (2 if include_entry_next else 1)
+        for idx in range(trend_count):
+            o = base + idx * 10
+            bars.extend(_make_day_bars(days[idx], o, o + 80, o - 40, o + 40, volume=10))
+        prev_close = base + (trend_count - 1) * 10 + 40
+        # Climax weak close on 3x volume above SMA20 -> triggers leg5 in ES18 and leg1 in ES10.
+        climax_day = days[trend_count]
+        bars.extend(_make_day_bars(climax_day, prev_close + 150, prev_close + 160, prev_close - 20, prev_close - 10, volume=30))
+        if include_entry_next:
+            nxt_day = days[trend_count + 1]
+            c_close = prev_close - 10
+            bars.extend(_make_day_bars(nxt_day, c_close + 5, c_close + 200, c_close, c_close + 190, volume=10))
+        return days, bars
+
+    def test_offline_empty_and_accumulating_states(self):
+        now = datetime(2026, 6, 15, 6, 0, tzinfo=UTC)  # 14:00 Taipei (after close)
+        offline = ResearchStrategyBoard(None, frozenset, lambda: now).view(ResearchStrategyQuery())
+        self.assertEqual((offline.state, offline.rows), ('OFFLINE', ()))
+
+        empty_store = FakeKlineStore()
+        empty = ResearchStrategyBoard(empty_store, frozenset, lambda: now).view(ResearchStrategyQuery())
+        self.assertEqual((empty.state, empty.rows), ('EMPTY', ()))
+
+        # Exactly 80 kept sessions -> still ACCUMULATING (needs 81).
+        days = _weekdays_ending(date(2026, 6, 15), WARMUP_SESSIONS)
+        bars = [bar for i, d in enumerate(days) for bar in _make_day_bars(d, 20000 + i * 5, 20080 + i * 5, 19960 + i * 5, 20040 + i * 5)]
+        acc = ResearchStrategyBoard(FakeKlineStore(bars), frozenset, lambda: now).view(ResearchStrategyQuery())
+        self.assertEqual((acc.state, acc.sessions, acc.progress_needed, acc.rows), ('ACCUMULATING', WARMUP_SESSIONS, WARMUP_SESSIONS + 1, ()))
+
+    def test_reads_day_window_only_excludes_intraday_today_and_invalidates_after_close(self):
+        days, bars = self._build_entry_series(date(2026, 6, 12), total_days=92)
+        today = date(2026, 6, 15)  # Monday after Friday 2026-06-12
+        # Add partial intraday bars for today (100 minutes < 60%) plus a NIGHT bar from previous evening.
+        bars.extend(_make_day_bars(today, 21000, 21050, 20950, 21020, count=100))
+        night_start = datetime(today.year, today.month, today.day, 15, 0, tzinfo=TAIPEI).astimezone(UTC)
+        bars.append(LiveBar('TAIFEX:TMFR1', night_start, night_start + timedelta(minutes=1), today, 'NIGHT', D(1), D(2), D(1), D(1), 5, True))
+        store = FakeKlineStore(bars)
+        clock = [datetime(2026, 6, 15, 2, 30, tzinfo=UTC)]  # 10:30 Taipei (intraday)
+        board = ResearchStrategyBoard(store, frozenset, lambda: clock[0])
+
+        intraday_view = board.view(ResearchStrategyQuery())
+        self.assertEqual(intraday_view.state, 'READY')
+        # Today is NOT closed yet, so data_date is Friday 2026-06-12 and the pending entry is NOT voided by partial today!
+        self.assertEqual(intraday_view.data_date, date(2026, 6, 12))
+        self.assertEqual(intraday_view.sessions, 92)
+        for _inst, start, end in store.read_calls:
+            self.assertEqual(start.astimezone(TAIPEI).time(), time(8, 45))
+            self.assertEqual(end.astimezone(TAIPEI).time(), time(13, 45))
+            self.assertLess(start.astimezone(TAIPEI).date(), today)
+        by_id = {row.strategy_id: row for row in intraday_view.rows}
+        self.assertEqual((by_id['ES10'].action, by_id['ES10'].leg), ('ENTER', 'leg1'))
+        self.assertEqual((by_id['ES18'].action, by_id['ES18'].leg), ('ENTER', 'leg5'))
+
+        # Cache hit while nothing changed.
+        calls_before = len(store.read_calls)
+        cached = board.view(ResearchStrategyQuery())
+        self.assertIs(cached, intraday_view)
+        self.assertEqual(len(store.read_calls), calls_before)
+
+        # Now transition past 13:45 Taipei WITHOUT changing last_bar.end (e.g. a low-data session finished early):
+        # cache must invalidate so today is evaluated as closed!
+        clock[0] = datetime(2026, 6, 15, 5, 50, tzinfo=UTC)  # 13:50 Taipei
+        after_close = board.view(ResearchStrategyQuery())
+        self.assertGreater(len(store.read_calls), calls_before)
+        self.assertEqual(after_close.data_date, date(2026, 6, 12))  # today had only 100 min -> skipped
+
+    def test_settlement_truncation_next_settlement_and_contracts_for_matches_run_model(self):
+        days, bars = self._build_entry_series(date(2026, 6, 12), total_days=92)
+        settle_day = date(2026, 6, 15)  # treat Monday as settlement day (ends 13:30)
+        future_settle = date(2026, 7, 15)
+        bars.extend(_make_day_bars(settle_day, 21000, 21050, 20950, 21020, settlement=False))  # 300 mins stored; truncated at 285
+        store = FakeKlineStore(bars)
+        # 13:35 Taipei on settlement day -> already closed!
+        now = datetime(2026, 6, 15, 5, 35, tzinfo=UTC)
+        settle = frozenset({settle_day, future_settle})
+        board = ResearchStrategyBoard(store, lambda: settle, lambda: now)
+
+        view = board.view(ResearchStrategyQuery())
+        self.assertEqual(view.state, 'READY')
+        self.assertEqual(view.data_date, settle_day)
+        self.assertEqual(view.next_settlement, future_settle)
+
+        # Direct run_model comparison on exact same sessions.
+        built = build_sessions(bars, settle)
+        self.assertEqual(len(built.sessions[-1].minutes), SETTLEMENT_MINUTES)
+        for row in view.rows:
+            direct = run_model(built, row.strategy_id, capital=DEFAULT_CAPITAL)
+            self.assertEqual(
+                (row.action, row.side, row.leg, row.action_reason), (direct.action.kind, direct.action.side, direct.action.leg, direct.action.reason)
+            )
+            self.assertEqual(row.trade_count, len(direct.trades))
+            self.assertEqual(row.win_count, sum(1 for t in direct.trades if t.net_pnl > 0))
+            self.assertEqual(row.net_points, sum((t.points for t in direct.trades), D('0')))
+            self.assertEqual(len(row.trades), len(direct.trades[-RECENT_TRADES:]))
+            # Position entered at Monday open and forced-closed at 13:25 settlement!
+            self.assertEqual(row.trades[-1].reason, 'settlement_forced_close')
+            # When not ENTER, contracts must be 0 and capital_per_contract must be None.
+            if row.action != 'ENTER':
+                self.assertEqual(row.contracts, 0)
+                self.assertIsNone(row.capital_per_contract)
+
+        # Verify ENTER contracts == contracts_for(capital, risk_per_contract, last_close) and capital_per_contract bounds.
+        pre_now = datetime(2026, 6, 12, 6, 0, tzinfo=UTC)
+        pre_bars = [b for b in bars if b.trade_date <= date(2026, 6, 12)]
+        pre_view = ResearchStrategyBoard(FakeKlineStore(pre_bars), lambda: settle, lambda: pre_now).view(ResearchStrategyQuery())
+        for row in pre_view.rows:
+            self.assertEqual(row.action, 'ENTER')
+            expected_contracts = contracts_for(DEFAULT_CAPITAL, row.risk_per_contract, pre_view.last_close)
+            self.assertGreater(expected_contracts, 0)
+            self.assertEqual(row.contracts, expected_contracts)
+            self.assertIsNotNone(row.capital_per_contract)
+            self.assertEqual(row.capital_per_contract % D('10000'), D('0'))
+            self.assertGreaterEqual(contracts_for(row.capital_per_contract, row.risk_per_contract, pre_view.last_close), 1)
+            self.assertEqual(contracts_for(row.capital_per_contract - D('10000'), row.risk_per_contract, pre_view.last_close), 0)
+
+    def test_high_risk_enter_has_zero_contracts_and_accurate_capital_per_contract(self):
+        # Wide volatility around 41,000 points makes risk_per_contract > 30,000 TWD so 1,000,000 capital fits 0 contracts.
+        end_day = date(2026, 6, 12)
+        days = _weekdays_ending(end_day, 92)
+        bars: list[LiveBar] = []
+        base = 41000
+        for idx in range(91):
+            o = base + idx * 5
+            bars.extend(_make_day_bars(days[idx], o, o + 1800, o - 300, o + 1100, volume=10))
+        prev_close = base + 90 * 5 + 1100
+        bars.extend(_make_day_bars(days[91], prev_close + 1600, prev_close + 1800, prev_close - 400, prev_close - 200, volume=30))
+        now = datetime(2026, 6, 12, 6, 0, tzinfo=UTC)
+        view = ResearchStrategyBoard(FakeKlineStore(bars), frozenset, lambda: now).view(ResearchStrategyQuery())
+        self.assertEqual(view.state, 'READY')
+        for row in view.rows:
+            self.assertEqual(row.action, 'ENTER')
+            self.assertEqual(row.contracts, 0)
+            self.assertIsNotNone(row.capital_per_contract)
+            self.assertGreater(row.capital_per_contract, DEFAULT_CAPITAL)
+            self.assertEqual(row.capital_per_contract % D('10000'), D('0'))
+            self.assertGreaterEqual(contracts_for(row.capital_per_contract, row.risk_per_contract, view.last_close), 1)
+            self.assertEqual(contracts_for(row.capital_per_contract - D('10000'), row.risk_per_contract, view.last_close), 0)
+
+    def test_store_errors_return_empty_with_reason_code(self):
+        now = datetime(2026, 6, 15, 6, 0, tzinfo=UTC)
+        store = FakeKlineStore()
+        store.fail_last = sqlite3.OperationalError('database is locked')
+        view = ResearchStrategyBoard(store, frozenset, lambda: now).view(ResearchStrategyQuery())
+        self.assertEqual((view.state, view.code, view.rows), ('EMPTY', 'kline_store_unavailable', ()))
+
+        store.fail_last = None
+        store.fail_read = DomainError('custom_store_error', 'broken')
+        view2 = ResearchStrategyBoard(store, frozenset, lambda: now).view(ResearchStrategyQuery())
+        self.assertEqual((view2.state, view2.code, view2.rows), ('EMPTY', 'custom_store_error', ()))
+
+
+class RuntimeAttachmentTests(unittest.TestCase):
+    def test_attach_research_strategies_unions_bundled_expiries_with_catalog_tmf_expiries(self):
+        effective = datetime(2026, 1, 1, tzinfo=TAIPEI)
+        common = dict(currency='TWD', version='v1', source='test', effective_at=effective)
+        stock = InstrumentSpec(
+            'TWSE:2330', Market.STOCK, unit=QuantityUnit.SHARE, lot_size=1000, multiplier=D('1'), tick_size=D('0.05'), underlying='2330', **common
+        )
+        tmf_local = InstrumentSpec(
+            'TAIFEX:TMF:202703',
+            Market.INDEX_FUTURE,
+            unit=QuantityUnit.CONTRACT,
+            lot_size=1,
+            multiplier=D('10'),
+            tick_size=D('1'),
+            underlying='TAIWAN_INDEX',
+            expiry=date(2027, 3, 17),
+            margin=D('35050'),
+            exchange='TAIFEX',
+            delivery_month='202703',
+            **common,
+        )
+        tmf_broker = InstrumentSpec(
+            'TMF:202704',
+            Market.INDEX_FUTURE,
+            unit=QuantityUnit.CONTRACT,
+            lot_size=1,
+            multiplier=D('10'),
+            tick_size=D('1'),
+            underlying='TMF',
+            expiry=date(2027, 4, 21),
+            margin=D('35050'),
+            exchange='TAIFEX',
+            delivery_month='202704',
+            **common,
+        )
+        stock_fut = InstrumentSpec(
+            'TAIFEX:2330F:202705',
+            Market.STOCK_FUTURE,
+            unit=QuantityUnit.CONTRACT,
+            lot_size=1,
+            multiplier=D('2000'),
+            tick_size=D('0.05'),
+            underlying='2330',
+            expiry=date(2027, 5, 19),
+            margin=D('20000'),
+            exchange='TAIFEX',
+            delivery_month='202705',
+            **common,
+        )
+        bundle = SimpleNamespace(
+            kline_store=FakeKlineStore(),
+            engine=SimpleNamespace(catalog=Catalog((stock, tmf_local, stock_fut))),
+            resources=SimpleNamespace(catalog=Catalog((tmf_broker,))),
+            research_strategies=None,
+        )
+        board = attach_research_strategies(bundle)
+        self.assertIs(bundle.research_strategies, board)
+        days = board.settlement_days()
+        bundled = {date.fromisoformat(row['expiry_date']) for row in load_expiries()['expiries']}
+        self.assertTrue(bundled <= days)
+        self.assertIn(date(2027, 3, 17), days)
+        self.assertIn(date(2027, 4, 21), days)
+        self.assertNotIn(date(2027, 5, 19), days)  # stock future expiry excluded
+
+    def test_settlement_days_third_wednesday_fallback_respects_bundled_catalog_and_horizon(self):
+        clock_dec17 = lambda: datetime(2026, 12, 17, 10, 0, tzinfo=TAIPEI).astimezone(UTC)
+
+        # 1. No catalog, clock 2026-12-17 Taipei -> includes 2026-12-16 and 2027-01-20, not 2027-02-*,
+        #    and preserves holiday-adjusted bundled 2026-02-23 without adding 2026-02-18.
+        empty_bundle = SimpleNamespace(kline_store=FakeKlineStore(), engine=None, resources=None, research_strategies=None)
+        board = attach_research_strategies(empty_bundle, now=clock_dec17)
+        days = board.settlement_days()
+        self.assertIn(date(2026, 12, 16), days)
+        self.assertIn(date(2027, 1, 20), days)
+        self.assertIn(date(2026, 2, 23), days)
+        self.assertNotIn(date(2026, 2, 18), days)
+        self.assertFalse(any((d.year, d.month) == (2027, 2) for d in days))
+
+        # 2. Catalog supplies a different 202701 date (2027-01-21) -> catalog wins over third Wednesday 2027-01-20.
+        effective = datetime(2026, 1, 1, tzinfo=TAIPEI)
+        custom_jan = InstrumentSpec(
+            'TMF:202701',
+            Market.INDEX_FUTURE,
+            currency='TWD',
+            unit=QuantityUnit.CONTRACT,
+            lot_size=1,
+            multiplier=D('10'),
+            tick_size=D('1'),
+            underlying='TMF',
+            version='v1',
+            source='test',
+            effective_at=effective,
+            expiry=date(2027, 1, 21),
+            margin=D('35050'),
+            exchange='TAIFEX',
+            delivery_month='202701',
+        )
+        cat_bundle = SimpleNamespace(
+            kline_store=FakeKlineStore(),
+            engine=SimpleNamespace(catalog=Catalog((custom_jan,))),
+            resources=None,
+            research_strategies=None,
+        )
+        days_with_cat = attach_research_strategies(cat_bundle, now=clock_dec17).settlement_days()
+        self.assertIn(date(2026, 12, 16), days_with_cat)
+        self.assertIn(date(2027, 1, 21), days_with_cat)
+        self.assertNotIn(date(2027, 1, 20), days_with_cat)
+        self.assertFalse(any((d.year, d.month) == (2027, 2) for d in days_with_cat))
+
+
+if __name__ == '__main__':
+    unittest.main()

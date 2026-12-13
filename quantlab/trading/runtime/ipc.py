@@ -13,6 +13,7 @@ from quantlab.trading.application.contracts import MarketSeriesPage, MarketSerie
 from quantlab.trading.application.order_book_contracts import OrderBookView
 from quantlab.trading.application.registry import initialize
 from quantlab.trading.application.screener_contracts import ScreenerQuery, ScreenerView
+from quantlab.trading.application.research_strategy_contracts import ResearchStrategyQuery, ResearchStrategyView
 from quantlab.trading.domain.screener import ScreenerParams
 from quantlab.trading.domain.sector_alerts import SectorAlertParams
 from quantlab.trading.application.sector_contracts import (
@@ -85,6 +86,7 @@ class IpcFacade:
         sector_history: SectorHistoryQuery | None = None,
         screener: ScreenerQuery | None = None,
         screener_params: ScreenerParams | None = None,
+        research_strategy: ResearchStrategyQuery | None = None,
     ) -> Response:
         session = read_session(self.root)
         envelope = Request(
@@ -102,6 +104,7 @@ class IpcFacade:
             sector_history=sector_history,
             screener=screener,
             screener_params=screener_params,
+            research_strategy=research_strategy,
             alert=alert,
         )
         with Client(session.address, family=session.family, authkey=session.key) as connection:
@@ -177,6 +180,12 @@ class IpcFacade:
         if not isinstance(response.screener_params, ScreenerParams):
             raise DomainError('validation_failed', 'missing screener settings')
         return response.screener_params
+
+    def research_strategies(self, query: ResearchStrategyQuery) -> ResearchStrategyView:
+        response = self.request(Operation.RESEARCH_STRATEGIES, research_strategy=query)
+        if not isinstance(response.research_strategy, ResearchStrategyView):
+            raise DomainError('validation_failed', 'missing research strategy view')
+        return response.research_strategy
 
     def market_preferences(self) -> str:
         return self.request(Operation.MARKET_PREFERENCES).market_selected

@@ -122,6 +122,7 @@ class RuntimeBundle:
     sector_minute_store: object | None = None
     screener: object | None = None
     screener_board: object | None = None
+    research_strategies: object | None = None
     market_daily_store: object | None = None
     market_daily_backfill: object | None = None
     market_preferences: object | None = None

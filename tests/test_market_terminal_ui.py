@@ -551,9 +551,11 @@ class ScreenerTabTests(unittest.TestCase):
 
     def test_the_fourth_quote_tab_is_the_screener_and_its_title_names_the_current_list(self):
         tabs = self.widget.tabs
-        self.assertEqual(tabs.count(), 4)
+        self.assertEqual(tabs.count(), 5)
         self.assertEqual(tabs.tabText(3), '選股：爆量 ▼')
         self.assertIs(tabs.widget(3), self.panel)
+        self.assertEqual(tabs.tabText(4), '研究策略')
+        self.assertIs(tabs.widget(4), self.widget.research)
         self.assertEqual(self.facade.screener_queries, [])  # nothing is fetched while another tab is showing
 
     def test_the_menu_lists_the_choices_in_order_and_ends_with_the_settings(self):
