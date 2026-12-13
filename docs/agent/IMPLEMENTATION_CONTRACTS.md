@@ -751,11 +751,14 @@ Final 1366x768 snapshot heights (HEAD archive / final): strategy center 956 / 79
 Evidence: `tests/test_compare_table.py` and part D in `docs/analysis/t8_snapshot_numbers.json`. The helper is automatically registered in both recursive AST guards. No existing control objectName is removed; aliases/additions are in `docs/analysis/t8_objectname_changes.json`. Existing assertions remain unchanged: only Compare PNG/metrics and the new widget-name fixture entry are refreshed. Python 3.11 compilation, class boundaries, catalog/style guards, focused T8 tests and static quality gate are required. Full-suite testing is controller-owned outside the sandbox. GitNexus refresh/diff checks fail with spawn EPERM; impact and direct source checks are recorded without a clean graph claim.
 # T9 part A — verified expiry inputs and demo overview
 
-`quantlab/data_files/taifex_expiries.json` records exactly 12 monthly final
-settlement dates, 202510–202609 inclusive, shared by TX, MTX and TMF. It does not
+`quantlab/data_files/taifex_expiries.json` records 14 monthly final
+settlement dates, 202510–202611 inclusive, shared by TX, MTX and TMF. It does not
 extrapolate. February 2026 remains **2026-02-23**. The official source is
-https://www.taifex.com.tw/cht/5/futIndxFSP; supplied retrieval and verification
-dates are 2026-10-18. Only monthly rows with a numeric TX/MTX/TMF settlement
+https://www.taifex.com.tw/cht/5/futIndxFSP, retrieved twice: 2026-10-18
+(`sources[0]`, still cited by 202510 and 202511, which the page no longer lists)
+and 2026-12-11 (`sources[1]`, 202512–202611); the file is verified 2026-12-11.
+The update tool writes a single source, so keeping months the page has dropped
+is a manual merge (#296). Only monthly rows with a numeric TX/MTX/TMF settlement
 price qualify. The PyInstaller payload and source build manifest include this
 file. `tools/update_taifex_expiries.py --data-version VERSION` is a manual online
 maintenance command; its parser is tested using saved synthetic HTML offline.
