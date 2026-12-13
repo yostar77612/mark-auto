@@ -29,6 +29,7 @@ from quantlab.trading.domain.research_strategies import (
     run_model,
 )
 from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.domain.watch import watch_future
 from quantlab.trading.runtime.research_strategies import attach_research_strategies
 
 D = Decimal
@@ -592,6 +593,20 @@ class RuntimeAttachmentTests(unittest.TestCase):
         self.assertIn(date(2027, 1, 21), days_with_cat)
         self.assertNotIn(date(2027, 1, 20), days_with_cat)
         self.assertFalse(any((d.year, d.month) == (2027, 2) for d in days_with_cat))
+
+    def test_attach_research_strategies_registers_tmfr1_background_sync_when_market_terminal_present(self):
+        recorded: list[tuple] = []
+        terminal = SimpleNamespace(keep_synced=lambda items: recorded.append(items))
+        bundle = SimpleNamespace(
+            kline_store=FakeKlineStore(),
+            engine=None,
+            resources=None,
+            research_strategies=None,
+            market_terminal=terminal,
+        )
+        board = attach_research_strategies(bundle)
+        self.assertIs(bundle.research_strategies, board)
+        self.assertEqual(recorded, [(watch_future('TMFR1'),)])
 
 
 if __name__ == '__main__':

@@ -3516,7 +3516,8 @@
       "research_strat.action_enter_none": "{0}訊號，但每 100 萬資金不足 1 口（每口風險約 {1} 元，超過資金 3%；約需 {2} 萬元資金才做 1 口） · 停損距離約 {3} 點 · 依據：{4}",
       "research_strat.when_next": "下一個開盤：",
       "research_strat.when_today": "今日開盤（已開盤）：",
-      "research_strat.info_stale": "資料可能不是最新，請確認 K 線已更新"
+      "research_strat.info_stale": "資料可能不是最新，請確認 K 線已更新",
+      "research_strat.scroll_name": "研究策略內容"
     }
   },
   "aliases": {
@@ -8361,6 +8362,7 @@
       "research_strat.when_next": "下一個開盤：",
       "research_strat.when_today": "今日開盤（已開盤）：",
       "research_strat.info_stale": "資料可能不是最新，請確認 K 線已更新",
+      "research_strat.scroll_name": "研究策略內容",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
       "ui.campaign_generator.text_1": "模型研究僅支援官方 ChatGPT 訂閱；不提供本機模型或付費 API 備援",
@@ -13201,7 +13203,8 @@
     "research_strat.action_enter_none",
     "research_strat.when_next",
     "research_strat.when_today",
-    "research_strat.info_stale"
+    "research_strat.info_stale",
+    "research_strat.scroll_name"
   ],
   "alias_order": [
     "ui.research_controls.text_1",

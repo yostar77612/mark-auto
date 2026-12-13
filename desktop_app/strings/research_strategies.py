@@ -61,4 +61,5 @@ ENTRIES = (
     (78, 3513, 'research_strat.when_next', '下一個開盤：'),
     (78, 3514, 'research_strat.when_today', '今日開盤（已開盤）：'),
     (78, 3515, 'research_strat.info_stale', '資料可能不是最新，請確認 K 線已更新'),
+    (78, 3516, 'research_strat.scroll_name', '研究策略內容'),
 )

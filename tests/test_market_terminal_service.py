@@ -19,7 +19,7 @@ from quantlab.trading.domain.freshness import LiveMarketSettings
 from quantlab.trading.domain.live_bars import DataGap, LiveBar, MinuteState, aggregate_bars
 from quantlab.trading.domain.ticks import Tick
 from quantlab.trading.domain.validation import DomainError
-from quantlab.trading.domain.watch import FIXED_INDICES, WatchInstrument, WatchKind
+from quantlab.trading.domain.watch import FIXED_INDICES, WatchInstrument, WatchKind, watch_future
 from quantlab.trading.ports.history import HistoryUsage
 from tests import series_read_simulator as simulator
 
@@ -803,6 +803,172 @@ class ReadLatestTests(unittest.TestCase):
         with self.assertRaises(DomainError) as caught:
             read_latest(Refusing(), self.KEY, '1m')
         self.assertEqual(caught.exception.code, 'capability_missing')
+
+
+class _RecordingHistory:
+    def __init__(self):
+        self.events = []
+        self.connected_calls = []
+        self.reconnected_calls = []
+        self.after_close_calls = []
+        self.requests = []
+
+    def connected(self, indices, watchlist, main=None):
+        self.events.append('connected')
+        self.connected_calls.append((indices, watchlist, main))
+
+    def reconnected(self, instruments):
+        self.events.append('reconnected')
+        self.reconnected_calls.append(instruments)
+
+    def disconnected(self):
+        self.events.append('disconnected')
+
+    def resume_if_new_day(self):
+        pass
+
+    def after_close(self, instruments, *, trading_day=True):
+        self.events.append('after_close')
+        self.after_close_calls.append((instruments, trading_day))
+
+    def request(self, instrument, start, end, priority=0, *, force=False):
+        self.events.append('request')
+        self.requests.append((instrument, start, end, priority, force))
+
+    def state(self):
+        return type('State', (), {'history_error': (), 'usage': None})()
+
+
+class BackgroundSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.store = KlineStore(Path(self.temp.name) / 'klines.sqlite3')
+        self.session = Session()
+        self.now = NOW
+        self.history = _RecordingHistory()
+        self.tmf = watch_future('TMFR1')
+        self.service = MarketTerminalService(
+            self.store,
+            self.history,
+            self.session,
+            lambda: (*FIXED_INDICES, STOCK, OTHER, self.tmf),
+            now=lambda: self.now,
+        )
+
+    def tearDown(self):
+        self.store.close()
+        self.temp.cleanup()
+
+    def _connect(self):
+        self.session.connected = True
+        self.service.connected()
+
+    def test_first_connect_requests_365_days_for_background_without_subscribing_or_watchlisting(self):
+        self.service.keep_synced((self.tmf,))
+        self._connect()
+        self.assertNotIn(self.tmf.instrument_id, self.session.subscribed)
+        self.assertNotIn(self.tmf.instrument_id, self.service.watchlist)
+        self.assertNotIn(self.tmf.instrument_id, [view.instrument_id for view in self.service.views()])
+        self.assertEqual(self.history.events, ['connected', 'request'])
+        (instrument, start, end, priority, force) = self.history.requests[0]
+        self.assertEqual(instrument, self.tmf)
+        self.assertEqual(end, self.now.astimezone(timezone.utc).replace(second=0, microsecond=0))
+        self.assertEqual(end - start, timedelta(days=365))
+        self.assertGreater(priority, 25)
+        self.assertFalse(force)
+
+    def test_reconnect_passes_background_merged_and_deduplicated_with_subscriptions(self):
+        self.service.keep_synced((self.tmf,))
+        self._connect()
+        self.service.disconnected()
+        self.service.connected()
+        self.assertEqual(len(self.history.reconnected_calls), 1)
+        reconnected = self.history.reconnected_calls[0]
+        self.assertEqual([item.instrument_id for item in reconnected], [*(item.instrument_id for item in FIXED_INDICES), self.tmf.instrument_id])
+
+        # When the background instrument is also watchlisted, it must appear only once in reconnected().
+        self.service.watchlist = (self.tmf.instrument_id,)
+        self.service.disconnected()
+        self.service.connected()
+        reconnected_dedup = self.history.reconnected_calls[1]
+        self.assertEqual([item.instrument_id for item in reconnected_dedup].count(self.tmf.instrument_id), 1)
+
+    def test_after_close_backfills_background_once_per_day_0845_to_1346_forced(self):
+        self.service.keep_synced((self.tmf,))
+        self._connect()
+        self.history.requests.clear()
+        self.history.events.clear()
+
+        # Friday 2026-10-30 13:50 Taipei with a Friday tick so trading_day is True.
+        friday = date(2026, 10, 30)
+        self.now = datetime(2026, 10, 30, 13, 50, tzinfo=TAIPEI).astimezone(timezone.utc)
+        self.session.pending = [Tick(FIXED_INDICES[0].instrument_id, Decimal('22000'), 1, self.now, self.now, friday)]
+        self.service.poll()
+        self.assertEqual(self.history.events, ['after_close', 'request'])
+        self.assertEqual(len(self.history.requests), 1)
+        instrument, start, end, priority, force = self.history.requests[0]
+        self.assertEqual(instrument, self.tmf)
+        self.assertEqual(start, datetime(2026, 10, 30, 8, 45, tzinfo=TAIPEI))
+        self.assertEqual(end, datetime(2026, 10, 30, 13, 46, tzinfo=TAIPEI))
+        self.assertGreater(priority, 25)
+        self.assertTrue(force)
+
+        # Polling again later the same trading day does not issue a second backfill.
+        self.now = datetime(2026, 10, 30, 14, 10, tzinfo=TAIPEI).astimezone(timezone.utc)
+        self.service.poll()
+        self.assertEqual(len(self.history.requests), 1)
+
+        # Next trading day (Monday 2026-11-02 13:50 Taipei) backfills once for Monday.
+        monday = date(2026, 11, 2)
+        self.now = datetime(2026, 11, 2, 13, 50, tzinfo=TAIPEI).astimezone(timezone.utc)
+        self.session.pending = [Tick(FIXED_INDICES[0].instrument_id, Decimal('22100'), 1, self.now, self.now, monday)]
+        self.service.poll()
+        self.assertEqual(len(self.history.requests), 2)
+        self.assertEqual(self.history.requests[1][1], datetime(2026, 11, 2, 8, 45, tzinfo=TAIPEI))
+        self.assertEqual(self.history.requests[1][2], datetime(2026, 11, 2, 13, 46, tzinfo=TAIPEI))
+        self.assertTrue(self.history.requests[1][4])
+
+    def test_after_close_skips_before_1350_on_weekends_and_on_non_trading_days(self):
+        self.service.keep_synced((self.tmf,))
+        self._connect()
+        self.history.requests.clear()
+
+        # Before 13:50 Taipei on a trading weekday -> no background backfill.
+        friday = date(2026, 10, 30)
+        self.now = datetime(2026, 10, 30, 13, 49, tzinfo=TAIPEI).astimezone(timezone.utc)
+        self.session.pending = [Tick(FIXED_INDICES[0].instrument_id, Decimal('22000'), 1, self.now, self.now, friday)]
+        self.service.poll()
+        self.assertEqual(self.history.requests, [])
+
+        # Weekend (Saturday & Sunday) after 13:50 -> no background backfill even if a tick carries that date.
+        for day in (date(2026, 10, 31), date(2026, 11, 1)):
+            self.now = datetime(day.year, day.month, day.day, 14, 0, tzinfo=TAIPEI).astimezone(timezone.utc)
+            self.session.pending = [Tick(FIXED_INDICES[0].instrument_id, Decimal('22000'), 1, self.now, self.now, day)]
+            self.service.poll()
+            self.assertEqual(self.history.requests, [])
+
+        # Weekday after 13:50 with trading_day=False (no ticks or stored bars for today, e.g. holiday) -> no backfill.
+        self.now = datetime(2026, 11, 3, 14, 0, tzinfo=TAIPEI).astimezone(timezone.utc)
+        self.service.poll()
+        self.assertEqual(self.history.requests, [])
+        self.assertEqual(self.history.after_close_calls[-1][1], False)
+
+    def test_without_keep_synced_behavior_is_unchanged(self):
+        self.assertEqual(self.service.background, ())
+        self._connect()
+        self.assertEqual(self.history.events, ['connected'])
+        self.assertEqual(self.history.requests, [])
+
+        self.service.disconnected()
+        self.service.connected()
+        self.assertEqual(self.history.reconnected_calls[-1], tuple(self.service.subscriptions.values()))
+
+        friday = date(2026, 10, 30)
+        self.now = datetime(2026, 10, 30, 14, 0, tzinfo=TAIPEI).astimezone(timezone.utc)
+        self.session.pending = [Tick(FIXED_INDICES[0].instrument_id, Decimal('22000'), 1, self.now, self.now, friday)]
+        self.service.poll()
+        self.assertEqual(self.history.requests, [])
+        self.assertEqual(self.history.after_close_calls[-1][1], True)
 
 
 if __name__ == '__main__':

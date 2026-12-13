@@ -28,6 +28,9 @@ TAPE_LIMIT = 200
 DAY_CHART_LOOKBACK_DAYS = 3660
 # The summed days kept for the most recently charted instruments (about a thousand small bars each).
 _DAY_CACHE_INSTRUMENTS = 4
+_BACKGROUND_LOOKBACK_DAYS = 365
+_BACKGROUND_PRIORITY = 50
+_BACKGROUND_AFTER_CLOSE = time(13, 50)
 
 
 def _week_bars(days: tuple[LiveBar, ...], now: datetime) -> tuple[LiveBar, ...]:
@@ -79,6 +82,8 @@ class MarketTerminalService:
         self.warning_code = warning_code
         self.lock = RLock()
         self.subscriptions: dict[str, WatchInstrument] = {}
+        self.background: tuple[WatchInstrument, ...] = ()
+        self._background_after_close_day: date | None = None
         self.temporary_id = ''
         self.active = False
         self._has_connected = False
@@ -128,6 +133,11 @@ class MarketTerminalService:
             raise DomainError('symbol_not_found')
         return item
 
+    def keep_synced(self, instruments: tuple[WatchInstrument, ...]) -> None:
+        """Keep K-line history synced for instruments without live quote subscriptions or watchlist entries."""
+        with self.lock:
+            self.background = tuple(dict.fromkeys(instruments))
+
     def connected(self) -> None:
         with self.lock:
             self.active = True
@@ -145,9 +155,15 @@ class MarketTerminalService:
                 self._try(self._temporary, main)
             self._sync_bidask()
             if self._has_connected:
-                self.history.reconnected(tuple(self.subscriptions.values()))
+                targets = tuple({item.instrument_id: item for item in (*self.subscriptions.values(), *self.background)}.values())
+                self.history.reconnected(targets)
             else:
                 self.history.connected(FIXED_INDICES, tuple(self.resolve(key) for key in self.watchlist), main)
+                if self.background:
+                    end = self.now().astimezone(timezone.utc).replace(second=0, microsecond=0)
+                    start = end - timedelta(days=_BACKGROUND_LOOKBACK_DAYS)
+                    for item in self.background:
+                        self.history.request(item, start, end, _BACKGROUND_PRIORITY)
             self._has_connected = self._last_connected = True
             self._revision += 1
 
@@ -304,6 +320,19 @@ class MarketTerminalService:
             if not trading_day:
                 trading_day = any((last := self.store.last_bar(item.instrument_id)) is not None and last.trade_date == today for item in instruments)
             self.history.after_close(instruments, trading_day=trading_day)
+            self._after_close_background(now, trading_day)
+
+    def _after_close_background(self, now: datetime, trading_day: bool) -> None:
+        if not self.background or not trading_day:
+            return
+        local = now.astimezone(_TAIPEI)
+        if local.weekday() >= 5 or local.time() < _BACKGROUND_AFTER_CLOSE or self._background_after_close_day == local.date():
+            return
+        self._background_after_close_day = local.date()
+        start = datetime.combine(local.date(), time(8, 45), _TAIPEI)
+        end = datetime.combine(local.date(), time(13, 46), _TAIPEI)
+        for item in self.background:
+            self.history.request(item, start, end, _BACKGROUND_PRIORITY, force=True)
 
     def _accept(self, tick: Tick, incomplete: bool) -> None:
         if tick.instrument_id not in self.subscriptions:
