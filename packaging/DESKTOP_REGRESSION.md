@@ -33,8 +33,41 @@ No new skip is introduced by this phase split.
 
 Both full-history checkouts retain the exact legacy compatibility baseline
 4095c3e9fdd2e91f1423d6d1bf76466834cdb417. Verified original proof/log/manifest are
-retained under `dist/validation/desktop-regression/`, with a separate consumer
+retained under `dist/validation/desktop-regression/<shard>/` (see below), with a separate consumer
 verification receipt, and travel with installer evidence. A missing or rejected
 proof stops before license collection, PyInstaller and installer compilation.
 Publication still requires the existing successful build/quality and exact-head
 Quantlab gates; no workflow obtains extra credentials or write permissions.
+
+## Sharded regression (2026-12)
+
+The single regression job reached 32.8 minutes of its 35-minute cap (one run was
+cancelled at the cap), with only about 30 seconds of setup: the time is the
+serial suite. The cap is unchanged. The regression job is now a matrix with one
+leg per shard of the partition the offline Windows CI already runs
+(`tools/run_test_group.py`): the four whole-module core shards `desktop`,
+`paper`, `remaining`, `trading` (`--group core --core-shard <name>`) and the
+`research` group with its two owned workers (`--group research --workers 2`).
+Each leg has its own 35-minute cap and uploads
+`desktop-full-regression-<run>-<attempt>-<sha>-<shard>`.
+
+The build job downloads every artifact of this run, attempt and head (one folder
+per artifact) and `desktop_regression.py verify` requires exactly one folder per
+shard, no other folder, and validates each receipt (schema 2, naming its shard)
+as before: same run/attempt/head/source/runtime identity, completed and
+successful, unchanged log/manifest bytes, fresh timestamps. From one fresh
+discovery it recomputes the shard plan and requires that the shards' selections
+together cover every discovered case exactly once. Each shard manifest must
+report the full discovery, its exact selection, starts/stops in the order that
+shard executes (research: worker 0 then worker 1, original order within each),
+no failures/errors, and exactly the reviewed skips that fall in that shard. Core
+shards must name their shard; research must report two workers with confirmed
+cleanup. The retained evidence is `dist/validation/desktop-regression/<shard>/`.
+The local build without phase arguments still runs the complete
+`python -m unittest discover -s tests -v`.
+
+Because every proof must come from the same run attempt, "Re-run failed jobs"
+after one failed leg cannot pass verification: the legs that passed keep the
+earlier attempt's artifacts. Use "Re-run all jobs". The 7,200-second age bound
+applies to each leg's proof, so legs that waited unusually long for runners can
+also expire before the build job verifies them; rerun all jobs in that case too.

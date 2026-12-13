@@ -24,6 +24,8 @@ class FullRegressionEvidenceTests(unittest.TestCase):
         self.now = datetime.now(timezone.utc)
         self.ids = ['test_a.First.test_one', 'test_a.First.test_two', 'test_b.Second.test_one']
         self.skips = [{'id': self.ids[1], 'reason': 'Original platform applicability'}]
+        self.shard = 'desktop'
+        self.entry = {'group': 'core', 'selected': list(self.ids), 'executed': list(self.ids)}
         self.current = {
             'ci': {
                 'GITHUB_SHA': 'a' * 40,
@@ -45,7 +47,8 @@ class FullRegressionEvidenceTests(unittest.TestCase):
             'head_sha': 'a' * 40,
             'python': '3.13.16',
             'platform': 'win32',
-            'group': 'all',
+            'group': 'core',
+            'core_shard': 'desktop',
             'run_completed': True,
             'successful': True,
             'tests_run': len(self.ids),
@@ -54,8 +57,9 @@ class FullRegressionEvidenceTests(unittest.TestCase):
             'skipped': self.skips,
         }
         self.receipt = {
-            'schema_version': 1,
+            'schema_version': 2,
             'producer_job': 'regression',
+            'shard': 'desktop',
             'completed': True,
             'successful': True,
             'returncode': 0,
@@ -75,7 +79,7 @@ class FullRegressionEvidenceTests(unittest.TestCase):
         (self.root / 'receipt.json').write_text(json.dumps(self.receipt), encoding='utf-8')
 
     def validate(self):
-        return MODULE['validate'](self.root, self.current, self.ids, self.skips, now=self.now)
+        return MODULE['validate'](self.root, self.current, self.ids, self.skips, self.shard, self.entry, now=self.now)
 
     def test_complete_real_bytes_and_full_order_are_accepted(self):
         self.assertEqual(self.validate(), self.receipt)
@@ -133,7 +137,12 @@ class FullRegressionEvidenceTests(unittest.TestCase):
             ('successful', False),
             ('tests_run', 0),
             ('tests_run', True),
-            ('group', 'core'),
+            ('group', 'all'),
+            ('group', 'research'),
+            ('core_shard', 'paper'),
+            ('core_shard', None),
+            ('workers', 2),
+            ('shard_identity_error', 'Source or local runtime identity changed during tests'),
             ('platform', 'linux'),
             ('python', '3.13.15'),
         ):
@@ -156,6 +165,9 @@ class FullRegressionEvidenceTests(unittest.TestCase):
     def test_failed_producer_or_runner_never_authorizes_freeze(self):
         for key, value in (
             ('schema_version', True),
+            ('schema_version', 1),
+            ('shard', 'paper'),
+            ('shard', None),
             ('producer_job', 'build'),
             ('successful', False),
             ('completed', False),
@@ -200,28 +212,186 @@ class FullRegressionEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.validate()
 
-    def test_producer_executes_original_all_runner_and_records_failure_honestly(self):
-        for exit_code in (0, 1):
-            with self.subTest(exit_code=exit_code):
-                folder = self.root / ('producer-' + str(exit_code))
+    def test_research_shard_accepts_owned_worker_order_and_requires_two_cleaned_workers(self):
+        self.shard = 'research'
+        self.entry = {'group': 'research', 'selected': list(self.ids), 'executed': [self.ids[2], self.ids[0], self.ids[1]]}
+        self.manifest.pop('core_shard')
+        self.manifest.update(group='research', workers=2, cleanup_confirmed=True, started_ids=self.entry['executed'], stopped_ids=self.entry['executed'])
+        self.receipt['shard'] = 'research'
+        self.store()
+        self.assertEqual(self.validate(), self.receipt)
+        for key, value in (
+            ('workers', 1),
+            ('workers', None),
+            ('workers', True),
+            ('cleanup_confirmed', False),
+            ('core_shard', 'desktop'),
+            ('started_ids', list(self.ids)),
+            ('stopped_ids', list(self.ids)),
+            ('selected_ids', self.entry['executed']),
+        ):
+            with self.subTest(key=key, value=value):
+                saved = copy.deepcopy(self.manifest)
+                self.manifest[key] = value
+                self.store()
+                with self.assertRaises(ValueError):
+                    self.validate()
+                self.manifest = saved
 
-                def execute(command, **options):
-                    self.assertEqual(command[-4:-2], ['--group', 'all'])
-                    self.assertNotIn('--core-shard', command)
-                    self.assertNotIn('--workers', command)
-                    target = Path(command[-1])
-                    target.write_text(json.dumps(self.manifest), encoding='utf-8')
-                    options['stdout'].write(b'actual injected runner output\n')
-                    return SimpleNamespace(returncode=exit_code)
+    def test_skips_are_expected_in_executed_order_of_the_shard_only(self):
+        self.entry = {'group': 'core', 'selected': [self.ids[0], self.ids[2]], 'executed': [self.ids[0], self.ids[2]]}
+        self.manifest.update(selected_ids=self.entry['selected'], started_ids=self.entry['executed'], stopped_ids=self.entry['executed'], tests_run=2)
+        for skipped, accepted in (([], True), (self.skips, False)):
+            with self.subTest(skipped=skipped):
+                self.manifest['skipped'] = skipped
+                self.store()
+                if accepted:
+                    self.assertEqual(self.validate(), self.receipt)
+                else:
+                    with self.assertRaises(ValueError):
+                        self.validate()
 
-                with (
-                    patch.dict(GLOBALS, context=lambda job: copy.deepcopy(self.current), discover=lambda: (self.ids, self.skips)),
-                    patch.object(GLOBALS['subprocess'], 'run', side_effect=execute),
-                ):
-                    self.assertEqual(MODULE['run'](folder), exit_code)
-                proof = MODULE['document'](folder / 'receipt.json')
-                self.assertEqual(proof['successful'], exit_code == 0)
-                self.assertEqual(proof['returncode'], exit_code)
+    def test_producer_executes_exact_shard_runner_and_records_failure_honestly(self):
+        expected = {
+            'desktop': ['--group', 'core', '--core-shard', 'desktop'],
+            'research': ['--group', 'research', '--workers', '2'],
+        }
+        plan = {name: dict(self.entry) for name in MODULE['SHARDS']}
+        plan['research'] = dict(self.entry, group='research')
+        for shard, arguments in expected.items():
+            for exit_code in (0, 1):
+                with self.subTest(shard=shard, exit_code=exit_code):
+                    folder = self.root / ('producer-' + shard + '-' + str(exit_code))
+
+                    def execute(command, **options):
+                        self.assertEqual(command[3:-2], ['tools/run_test_group.py'] + arguments)
+                        self.assertEqual(command[-2], '--manifest')
+                        target = Path(command[-1])
+                        target.write_text(json.dumps(self.manifest), encoding='utf-8')
+                        options['stdout'].write(b'actual injected runner output\n')
+                        return SimpleNamespace(returncode=exit_code)
+
+                    with (
+                        patch.dict(GLOBALS, context=lambda job: copy.deepcopy(self.current), discover=lambda: (self.ids, self.skips, plan)),
+                        patch.object(GLOBALS['subprocess'], 'run', side_effect=execute),
+                    ):
+                        status = MODULE['run'](folder, shard)
+                    proof = MODULE['document'](folder / 'receipt.json')
+                    self.assertEqual(proof['shard'], shard)
+                    # The injected manifest is the desktop shard's: the research producer must reject it.
+                    self.assertEqual(proof['successful'], exit_code == 0 and shard == 'desktop')
+                    self.assertEqual(status, 0 if proof['successful'] else 1)
+                    self.assertEqual(proof['returncode'], exit_code)
+        with self.assertRaises(ValueError):
+            MODULE['run'](self.root / 'unknown', 'all')
+        self.assertFalse((self.root / 'unknown').exists())
+
+
+class ShardedEvidenceFolderTests(unittest.TestCase):
+    """The build consumes exactly one proof per shard of this run/attempt/head and full coverage."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve() / 'proof'
+        self.root.mkdir()
+        self.ci = {'GITHUB_RUN_ID': '12', 'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_SHA': 'a' * 40}
+        self.current = {'ci': self.ci}
+        self.ids = ['test_' + name + '.Case.test_one' for name in MODULE['SHARDS']]
+        self.plan = {name: {'group': 'core', 'selected': [test], 'executed': [test]} for name, test in zip(MODULE['SHARDS'], self.ids)}
+        self.seen = []
+        for shard in MODULE['SHARDS']:
+            (self.root / MODULE['artifact_name'](self.ci, shard)).mkdir()
+
+    def validate_all(self):
+        def one(directory, current, ids, skips, shard, entry, *, now=None):
+            self.assertEqual(directory.name, MODULE['artifact_name'](self.ci, shard))
+            self.seen.append((shard, entry['selected']))
+            return {'shard': shard}
+
+        with patch.dict(GLOBALS, validate=one):
+            return MODULE['validate_all'](self.root, self.current, self.ids, [], self.plan)
+
+    def test_every_shard_of_this_run_attempt_and_head_is_validated(self):
+        self.assertEqual(list(self.validate_all()), list(MODULE['SHARDS']))
+        self.assertEqual(self.seen, [(shard, self.plan[shard]['selected']) for shard in MODULE['SHARDS']])
+        self.assertEqual(MODULE['artifact_name'](self.ci, 'paper'), 'desktop-full-regression-12-2-' + 'a' * 40 + '-paper')
+
+    def test_missing_extra_or_other_attempt_shard_folders_are_rejected(self):
+        name = MODULE['artifact_name'](self.ci, 'research')
+        (self.root / name).rmdir()
+        with self.assertRaises(ValueError):
+            self.validate_all()
+        (self.root / name.replace('-12-2-', '-12-1-')).mkdir()
+        with self.assertRaises(ValueError):
+            self.validate_all()
+        (self.root / name).mkdir()
+        with self.assertRaises(ValueError):
+            self.validate_all()
+        self.assertEqual(self.seen, [])
+
+    def test_plan_must_cover_full_discovery_exactly_once_in_shard_order(self):
+        for change in (
+            lambda plan: plan['paper'].update(selected=[], executed=[]),
+            lambda plan: plan['paper'].update(selected=[self.ids[0]], executed=[self.ids[0]]),
+            lambda plan: plan['paper'].update(selected=self.ids[1:3], executed=self.ids[1:3]),
+            lambda plan: plan['paper'].update(executed=[self.ids[0]]),
+            lambda plan: plan.pop('research'),
+            lambda plan: plan.update(extra=plan.pop('desktop')),
+        ):
+            with self.subTest(change=change):
+                saved = copy.deepcopy(self.plan)
+                change(self.plan)
+                with self.assertRaises(ValueError):
+                    self.validate_all()
+                self.plan = saved
+        self.assertEqual(self.seen, [])
+
+    def test_discovery_plan_uses_core_shards_and_owned_worker_execution_order(self):
+        class Case(unittest.TestCase):
+            def test_one(self):
+                pass
+
+        names = {name: 'test_' + name for name in ('a', 'b', 'c', 'd', 'e', 'r1', 'r2')}
+        suite = unittest.TestSuite([type('Case', (Case,), {'__module__': module})('test_one') for module in names.values()])
+        ids = [case.id() for case in suite]
+        core = {shard: [ids[index]] for index, shard in enumerate(MODULE['SHARDS'][:4])}
+        core['remaining'] = [ids[2], ids[4]]
+        research = unittest.TestSuite(list(suite)[5:])
+        import tools.run_test_group as runner
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / 'packaging').mkdir()
+            (root / 'packaging/desktop_regression_skips.json').write_text('{"schema_version":1,"skips":{}}')
+            with (
+                patch.dict(GLOBALS, ROOT=root),
+                patch.object(unittest.TestLoader, 'discover', return_value=suite),
+                patch.object(runner, 'partition', return_value={'all': suite, 'core': unittest.TestSuite(), 'research': research}),
+                patch.object(runner, 'core_shard_assignments', return_value=core),
+                patch.object(runner, 'worker_assignments', return_value=[[ids[6]], [ids[5]]]),
+            ):
+                found, skips, plan = MODULE['discover']()
+        self.assertEqual(found, ids)
+        self.assertEqual(skips, [])
+        self.assertEqual(plan['research'], {'group': 'research', 'selected': ids[5:], 'executed': [ids[6], ids[5]]})
+        self.assertEqual(plan['remaining'], {'group': 'core', 'selected': [ids[2], ids[4]], 'executed': [ids[2], ids[4]]})
+
+    def test_verification_refuses_a_single_shard_and_producer_requires_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for argv in (
+                ['verify', '--directory', folder, '--output', folder + '/out.json', '--shard', 'desktop'],
+                ['run', '--directory', folder + '/fresh'],
+                ['run', '--directory', folder + '/fresh', '--shard', 'all'],
+            ):
+                with self.subTest(argv=argv), patch('sys.stderr'), self.assertRaises(SystemExit):
+                    MODULE['main'](argv)
+            self.assertFalse((Path(folder) / 'fresh').exists())
+
+    def test_shards_are_exactly_the_offline_windows_core_shards_plus_research(self):
+        from tools.run_test_group import CORE_SHARDS
+
+        self.assertEqual(MODULE['SHARDS'], tuple(CORE_SHARDS) + ('research',))
 
 
 class RegressionWorkflowBoundaryTests(unittest.TestCase):
@@ -301,9 +471,15 @@ class RegressionWorkflowBoundaryTests(unittest.TestCase):
         self.assertIn('fetch-depth: 0', build)
         self.assertIn('needs: [quality, regression]', build)
         exact = 'desktop-full-regression-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}'
-        self.assertIn(exact, regression)
-        self.assertIn(exact, build)
+        self.assertIn('name: ' + exact + '-${{ matrix.shard }}\n', regression)
+        self.assertIn('pattern: ' + exact + '-*\n', build)
+        self.assertIn('merge-multiple: false', build)
+        self.assertIn('fail-fast: false', regression)
+        self.assertIn('shard: [' + ', '.join(MODULE['SHARDS']) + ']\n', regression)
+        self.assertIn('-RegressionOnly -RegressionShard ${{ matrix.shard }}\n', regression)
         script = (ROOT / 'packaging/build.ps1').read_text()
+        self.assertIn('--shard $RegressionShard', script)
+        self.assertIn("throw 'The regression producer runs exactly one named shard'", script)
         self.assertIn('& $python -m unittest discover -s tests -v', script)
         self.assertLess(script.index('desktop_regression.py verify'), script.index('-m PyInstaller'))
         self.assertIn('Regression producer and receipt consumer are separate phases', script)

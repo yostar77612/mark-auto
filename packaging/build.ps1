@@ -1,4 +1,4 @@
-param([string]$Version = '', [switch]$RegressionOnly, [string]$RegressionReceipt = '')
+param([string]$Version = '', [switch]$RegressionOnly, [string]$RegressionReceipt = '', [string]$RegressionShard = '')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 & (Join-Path $PSScriptRoot 'validate_powershell.ps1')
@@ -8,6 +8,7 @@ if (-not $Version) { $Version = $projectVersion }
 if ($Version -cne $projectVersion) { throw "Version $Version does not match quantlab.__version__ $projectVersion" }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Version must be numeric x.y.z' }
 if ($RegressionOnly -and $RegressionReceipt) { throw 'Regression producer and receipt consumer are separate phases' }
+if ([bool]$RegressionOnly -ne [bool]$RegressionShard) { throw 'The regression producer runs exactly one named shard' }
 if (-not [Environment]::Is64BitProcess) { throw 'Build requires x64 Python/PowerShell' }
 Push-Location (Split-Path $PSScriptRoot -Parent)
 try {
@@ -47,8 +48,8 @@ try {
   & $python -c "from quantlab.assistant.adapters.chatgpt.provider import implementation_provenance; print(implementation_provenance()['dependency_target'])"
   if ($LASTEXITCODE) { throw 'Native authentication dependencies or provenance unavailable' }
   if ($RegressionOnly) {
-    & $python packaging/desktop_regression.py run --directory dist/validation/desktop-regression
-    if ($LASTEXITCODE) { throw 'Complete installer regression failed; no reusable success evidence' }
+    & $python packaging/desktop_regression.py run --directory dist/validation/desktop-regression --shard $RegressionShard
+    if ($LASTEXITCODE) { throw 'Installer regression shard failed; no reusable success evidence' }
     return
   }
   if ($RegressionReceipt) {
