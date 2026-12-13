@@ -38,7 +38,14 @@ def _sample_trades() -> tuple[ResearchTradeView, ...]:
     )
 
 
-def _ready_view(es10_row: ResearchStrategyRow, es18_row: ResearchStrategyRow, *, next_settlement=date(2026, 6, 17)) -> ResearchStrategyView:
+def _ready_view(
+    es10_row: ResearchStrategyRow,
+    es18_row: ResearchStrategyRow,
+    *,
+    next_settlement=date(2026, 6, 17),
+    session_in_progress: bool = False,
+    stale: bool = False,
+) -> ResearchStrategyView:
     return ResearchStrategyView(
         instrument_id='TAIFEX:TMFR1',
         state='READY',
@@ -49,6 +56,8 @@ def _ready_view(es10_row: ResearchStrategyRow, es18_row: ResearchStrategyRow, *,
         sessions=240,
         next_settlement=next_settlement,
         rows=(es10_row, es18_row),
+        session_in_progress=session_in_progress,
+        stale=stale,
     )
 
 
@@ -138,7 +147,7 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         )
         self.assertEqual(
             self.panel.action.text(),
-            '明日開盤：做多 8 口（每 100 萬資金，每筆風險 3%） · 停損距離約 246 點 · 每口風險約 3,520 元 · 依據：均線＋收盤位置',
+            '下一個開盤：做多 8 口（每 100 萬資金，每筆風險 3%） · 停損距離約 246 點 · 每口風險約 3,520 元 · 依據：均線＋收盤位置',
         )
         self.assertEqual(self.panel.position.text(), '模型部位：空手')
         self.assertEqual(self.panel.summary.text(), '近一年模型交易 20 筆，獲利 13 筆，合計每口 +23,634 點（含滑價、未含手續費稅）')
@@ -164,18 +173,30 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         self.panel.strategy_buttons['ES18'].click()
         self.assertTrue(self.panel.strategy_buttons['ES18'].isChecked())
         self.assertFalse(self.panel.strategy_buttons['ES10'].isChecked())
-        self.assertEqual(self.panel.action.text(), '續抱空單（第 1／2 天） · 停損 21980')
+        self.assertEqual(self.panel.action.text(), '下一個開盤：續抱空單（第 1／2 天） · 停損 21980')
         self.assertEqual(self.panel.position.text(), '模型部位：空單，2026-06-11 進場 21600，停損 21980')
         self.assertEqual(self.panel.summary.text(), '近一年模型交易 22 筆，獲利 14 筆，合計每口 0 點（含滑價、未含手續費稅）')
 
-        # Test EXIT and NONE actions too, and missing next_settlement.
+        # Test session_in_progress=True uses '今日開盤（已開盤）：' prefix for HOLD and ENTER; stale appends warning.
+        self.panel.render_view(_ready_view(es10_enter, es18_hold, session_in_progress=True))
+        self.assertEqual(self.panel.action.text(), '今日開盤（已開盤）：續抱空單（第 1／2 天） · 停損 21980')
+        self.panel.strategy_buttons['ES10'].click()
+        self.assertEqual(
+            self.panel.action.text(),
+            '今日開盤（已開盤）：做多 8 口（每 100 萬資金，每筆風險 3%） · 停損距離約 246 點 · 每口風險約 3,520 元 · 依據：均線＋收盤位置',
+        )
+        self.assertNotIn('資料可能不是最新', self.panel.info.text())
+
+        # Test EXIT and NONE actions too, missing next_settlement, and stale warning.
         es10_exit = ResearchStrategyRow('ES10', action='EXIT', side=1, leg='leg1', action_reason='rule_exit')
         es18_none = ResearchStrategyRow('ES18', action='NONE')
-        self.panel.render_view(_ready_view(es10_exit, es18_none, next_settlement=None))
-        self.assertEqual(self.panel.action.text(), '明日開盤：不動作')
+        self.panel.strategy_buttons['ES18'].click()
+        self.panel.render_view(_ready_view(es10_exit, es18_none, next_settlement=None, stale=True))
+        self.assertEqual(self.panel.action.text(), '下一個開盤：不動作')
         self.assertNotIn('下次結算', self.panel.info.text())
+        self.assertIn(' · 資料可能不是最新，請確認 K 線已更新', self.panel.info.text())
         self.panel.strategy_buttons['ES10'].click()
-        self.assertEqual(self.panel.action.text(), '明日開盤：平倉多單（收盤突破前高／跌破前低或 RSI 回中）')
+        self.assertEqual(self.panel.action.text(), '下一個開盤：平倉多單（收盤突破前高／跌破前低或 RSI 回中）')
 
         # Test ENTER with 0 contracts (risk exceeds 3% of 1M capital) vs >=1 contracts, plus integer point rounding.
         es10_enter_zero = ResearchStrategyRow(
@@ -201,16 +222,16 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         self.panel.render_view(_ready_view(es10_enter_zero, es18_enter_one))
         self.assertEqual(
             self.panel.action.text(),
-            '明日開盤：做多訊號，但每 100 萬資金不足 1 口（每口風險約 42,007 元，超過資金 3%；約需 141 萬元資金才做 1 口） · 停損距離約 4,192 點 · 依據：均線＋收盤位置',
+            '下一個開盤：做多訊號，但每 100 萬資金不足 1 口（每口風險約 42,007 元，超過資金 3%；約需 141 萬元資金才做 1 口） · 停損距離約 4,192 點 · 依據：均線＋收盤位置',
         )
         self.assertNotIn('0 口', self.panel.action.text())
         self.panel.strategy_buttons['ES18'].click()
         self.assertEqual(
             self.panel.action.text(),
-            '明日開盤：做空 8 口（每 100 萬資金，每筆風險 3%） · 停損距離約 201 點 · 每口風險約 3,520 元 · 依據：爆量長黑長紅',
+            '下一個開盤：做空 8 口（每 100 萬資金，每筆風險 3%） · 停損距離約 201 點 · 每口風險約 3,520 元 · 依據：爆量長黑長紅',
         )
 
-        # Verify _points_text helper edge cases, no '.00', and no banned glyphs anywhere.
+        # Verify _points_text helper edge cases, no '.00', no '明日開盤', and no banned glyphs anywhere.
         self.assertEqual(_points_text(D('4191.9')), '4,192')
         self.assertEqual(_points_text(D('23634'), signed=True), '+23,634')
         self.assertEqual(_points_text(D('-553'), signed=True), '-553')
@@ -227,6 +248,7 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         ]
         for text in all_texts:
             self.assertNotIn('.00', text)
+            self.assertNotIn('明日開盤', text)
             for ch in banned:
                 self.assertNotIn(ch, text)
 
@@ -241,22 +263,44 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         self.panel._submit = lambda op, cb: cb(None, RuntimeError('offline'))
         self.panel.refresh()
         self.assertEqual(self.panel.info.text(), ui_text('research_strat.load_failed'))
-        self.assertEqual(self.panel.action.text(), '明日開盤：不動作')
+        self.assertEqual(self.panel.action.text(), '下一個開盤：不動作')
         self.assertEqual(self.panel.table.rowCount(), 6)
 
-        # Non-READY states clear detail labels and table.
+        # Non-READY states clear detail labels and table (ACCUMULATING with stale shows stale note too).
         for state_view, expected_fragment in (
             (ResearchStrategyView('TAIFEX:TMFR1', 'OFFLINE'), 'K 線資料庫未連線'),
             (ResearchStrategyView('TAIFEX:TMFR1', 'EMPTY', code='kline_store_unavailable'), '原因：kline_store_unavailable'),
-            (ResearchStrategyView('TAIFEX:TMFR1', 'ACCUMULATING', sessions=42, progress_needed=81), '42/81'),
+            (ResearchStrategyView('TAIFEX:TMFR1', 'ACCUMULATING', sessions=42, progress_needed=81, stale=True), '42/81'),
         ):
             with self.subTest(state=state_view.state):
                 self.panel.render_view(state_view)
                 self.assertIn(expected_fragment, self.panel.info.text())
+                if state_view.stale:
+                    self.assertIn('資料可能不是最新，請確認 K 線已更新', self.panel.info.text())
                 self.assertEqual(self.panel.action.text(), '')
                 self.assertEqual(self.panel.position.text(), '')
                 self.assertEqual(self.panel.summary.text(), '')
                 self.assertEqual(self.panel.table.rowCount(), 0)
+
+    def test_table_displays_exact_12_newest_trades_when_row_has_12(self):
+        trades = tuple(
+            ResearchTradeView(
+                'leg1',
+                1,
+                date(2026, 1, 2 + i),
+                D('20000'),
+                date(2026, 1, 3 + i),
+                D('20050'),
+                D(50 + i),
+                'rule_exit',
+            )
+            for i in range(12)
+        )
+        row = ResearchStrategyRow('ES10', action='NONE', trades=trades, trade_count=15, win_count=10, net_points=D('600'))
+        self.panel.render_view(_ready_view(row, ResearchStrategyRow('ES18', action='NONE')))
+        self.assertEqual(self.panel.table.rowCount(), 12)
+        self.assertEqual(self.panel.table.item(0, 0).text(), '2026-01-13')
+        self.assertEqual(self.panel.table.item(11, 0).text(), '2026-01-02')
 
 
 class MarketTerminalResearchTabTests(unittest.TestCase):

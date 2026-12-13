@@ -62,18 +62,27 @@ class ResearchStrategyBoard:
             return ResearchStrategyView(query.instrument_id, 'EMPTY', capital=self.capital, code=_reason(error))
         today = now.astimezone(TAIPEI).date()
         closed_today = session_closed(today, today in settle, now)
-        key = (query.instrument_id, None if last is None else last.end, today, closed_today, settle)
+        try:
+            in_progress = (not closed_today) and today.weekday() < 5 and self._has_today_day_bars(query.instrument_id, today)
+        except Exception as error:  # same boundary as last_bar above
+            return ResearchStrategyView(query.instrument_id, 'EMPTY', capital=self.capital, code=_reason(error))
+        key = (query.instrument_id, None if last is None else last.end, today, closed_today, in_progress, settle)
         if self._cache is not None and self._cache[0] == key:
             return self._cache[1]
         try:
-            view = self._build(query.instrument_id, now, today, settle)
+            view = self._build(query.instrument_id, now, today, settle, session_in_progress=in_progress)
         except Exception as error:  # same boundary: report reason code instead of failing the read
             logger.error('research strategy board failed (%s)', type(error).__name__)
             return ResearchStrategyView(query.instrument_id, 'EMPTY', capital=self.capital, code=_reason(error))
         self._cache = (key, view)
         return view
 
-    def _build(self, instrument_id: str, now: datetime, today: date, settle: frozenset[date]) -> ResearchStrategyView:
+    def _has_today_day_bars(self, instrument_id: str, today: date) -> bool:
+        start = datetime.combine(today, _DAY_OPEN, TAIPEI).astimezone(timezone.utc)
+        end = datetime.combine(today, _DAY_CLOSE, TAIPEI).astimezone(timezone.utc)
+        return any(bar.trade_date == today and bar.session.upper() == 'DAY' for bar in self.store.read(instrument_id, start, end))
+
+    def _build(self, instrument_id: str, now: datetime, today: date, settle: frozenset[date], *, session_in_progress: bool = False) -> ResearchStrategyView:
         minutes = []
         day = window_start(today, WINDOW_SESSIONS)
         while day <= today:
@@ -87,7 +96,8 @@ class ResearchStrategyBoard:
         if not kept:
             return ResearchStrategyView(instrument_id, 'EMPTY', capital=self.capital)
         first, data_date, close = kept[0].trade_date, kept[-1].trade_date, kept[-1].close
-        upcoming = sorted(d for d in settle if d > data_date)
+        upcoming = sorted(d for d in settle if d > data_date and d >= today)
+        stale = (not session_in_progress) and (today - data_date).days > 4
         common = {
             'data_date': data_date,
             'last_close': close,
@@ -95,6 +105,8 @@ class ResearchStrategyBoard:
             'first_date': first,
             'sessions': len(kept),
             'next_settlement': upcoming[0] if upcoming else None,
+            'session_in_progress': session_in_progress,
+            'stale': stale,
         }
         if len(kept) <= WARMUP_SESSIONS:
             return ResearchStrategyView(instrument_id, 'ACCUMULATING', progress_needed=WARMUP_SESSIONS + 1, **common)

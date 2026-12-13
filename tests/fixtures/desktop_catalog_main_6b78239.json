@@ -3482,10 +3482,10 @@
       "research_strat.dir_short": "做空",
       "research_strat.pos_long": "多單",
       "research_strat.pos_short": "空單",
-      "research_strat.action_enter": "明日開盤：{0} {1} 口（每 100 萬資金，每筆風險 3%） · 停損距離約 {2} 點 · 每口風險約 {3} 元 · 依據：{4}",
-      "research_strat.action_exit": "明日開盤：平倉{0}（{1}）",
+      "research_strat.action_enter": "{0} {1} 口（每 100 萬資金，每筆風險 3%） · 停損距離約 {2} 點 · 每口風險約 {3} 元 · 依據：{4}",
+      "research_strat.action_exit": "平倉{0}（{1}）",
       "research_strat.action_hold": "續抱{0}（第 {1}／{2} 天） · 停損 {3}",
-      "research_strat.action_none": "明日開盤：不動作",
+      "research_strat.action_none": "不動作",
       "research_strat.position_open": "模型部位：{0}，{1} 進場 {2}，停損 {3}",
       "research_strat.position_flat": "模型部位：空手",
       "research_strat.summary": "近一年模型交易 {0} 筆，獲利 {1} 筆，合計每口 {2} 點（含滑價、未含手續費稅）",
@@ -3513,7 +3513,10 @@
       "research_strat.position_name": "研究策略模型部位",
       "research_strat.summary_name": "研究策略近一年統計",
       "research_strat.note_name": "研究策略說明",
-      "research_strat.action_enter_none": "明日開盤：{0}訊號，但每 100 萬資金不足 1 口（每口風險約 {1} 元，超過資金 3%；約需 {2} 萬元資金才做 1 口） · 停損距離約 {3} 點 · 依據：{4}"
+      "research_strat.action_enter_none": "{0}訊號，但每 100 萬資金不足 1 口（每口風險約 {1} 元，超過資金 3%；約需 {2} 萬元資金才做 1 口） · 停損距離約 {3} 點 · 依據：{4}",
+      "research_strat.when_next": "下一個開盤：",
+      "research_strat.when_today": "今日開盤（已開盤）：",
+      "research_strat.info_stale": "資料可能不是最新，請確認 K 線已更新"
     }
   },
   "aliases": {
@@ -8323,10 +8326,10 @@
       "research_strat.dir_short": "做空",
       "research_strat.pos_long": "多單",
       "research_strat.pos_short": "空單",
-      "research_strat.action_enter": "明日開盤：{0} {1} 口（每 100 萬資金，每筆風險 3%） · 停損距離約 {2} 點 · 每口風險約 {3} 元 · 依據：{4}",
-      "research_strat.action_exit": "明日開盤：平倉{0}（{1}）",
+      "research_strat.action_enter": "{0} {1} 口（每 100 萬資金，每筆風險 3%） · 停損距離約 {2} 點 · 每口風險約 {3} 元 · 依據：{4}",
+      "research_strat.action_exit": "平倉{0}（{1}）",
       "research_strat.action_hold": "續抱{0}（第 {1}／{2} 天） · 停損 {3}",
-      "research_strat.action_none": "明日開盤：不動作",
+      "research_strat.action_none": "不動作",
       "research_strat.position_open": "模型部位：{0}，{1} 進場 {2}，停損 {3}",
       "research_strat.position_flat": "模型部位：空手",
       "research_strat.summary": "近一年模型交易 {0} 筆，獲利 {1} 筆，合計每口 {2} 點（含滑價、未含手續費稅）",
@@ -8354,7 +8357,10 @@
       "research_strat.position_name": "研究策略模型部位",
       "research_strat.summary_name": "研究策略近一年統計",
       "research_strat.note_name": "研究策略說明",
-      "research_strat.action_enter_none": "明日開盤：{0}訊號，但每 100 萬資金不足 1 口（每口風險約 {1} 元，超過資金 3%；約需 {2} 萬元資金才做 1 口） · 停損距離約 {3} 點 · 依據：{4}",
+      "research_strat.action_enter_none": "{0}訊號，但每 100 萬資金不足 1 口（每口風險約 {1} 元，超過資金 3%；約需 {2} 萬元資金才做 1 口） · 停損距離約 {3} 點 · 依據：{4}",
+      "research_strat.when_next": "下一個開盤：",
+      "research_strat.when_today": "今日開盤（已開盤）：",
+      "research_strat.info_stale": "資料可能不是最新，請確認 K 線已更新",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
       "ui.campaign_generator.text_1": "模型研究僅支援官方 ChatGPT 訂閱；不提供本機模型或付費 API 備援",
@@ -13192,7 +13198,10 @@
     "research_strat.position_name",
     "research_strat.summary_name",
     "research_strat.note_name",
-    "research_strat.action_enter_none"
+    "research_strat.action_enter_none",
+    "research_strat.when_next",
+    "research_strat.when_today",
+    "research_strat.info_stale"
   ],
   "alias_order": [
     "ui.research_controls.text_1",

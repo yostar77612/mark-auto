@@ -56,10 +56,13 @@ def _fallback_settlement_days(bundled: frozenset[date], known: frozenset[date], 
 
 def attach_research_strategies(bundle, *, now: Callable[[], datetime] | None = None) -> ResearchStrategyBoard:
     """Attach the read-only ES10/ES18 board to ``bundle``; never touches any order or download path."""
-    bundled = _bundled_settlement_days()
     clock = now or (lambda: datetime.now(timezone.utc))
+    bundled: frozenset[date] | None = None
 
     def settlement_days() -> frozenset[date]:
+        nonlocal bundled
+        if bundled is None:
+            bundled = _bundled_settlement_days()
         known = bundled | _catalog_tmf_expiries(bundle)
         today = clock().astimezone(TAIPEI).date()
         return known | _fallback_settlement_days(bundled, known, today)

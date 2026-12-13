@@ -106,8 +106,17 @@ class ResearchStrategyView:
     next_settlement: date | None = None
     rows: tuple[ResearchStrategyRow, ...] = ()
     code: str = ''  # reason code when the K-line store cannot be read
+    session_in_progress: bool = False
+    stale: bool = False
 
     def __post_init__(self) -> None:
         identity(self.instrument_id)
-        if self.state not in STATES or self.sessions < 0 or self.progress_needed < 0 or self.capital <= 0:
+        if (
+            self.state not in STATES
+            or self.sessions < 0
+            or self.progress_needed < 0
+            or self.capital <= 0
+            or type(self.session_in_progress) is not bool
+            or type(self.stale) is not bool
+        ):
             raise DomainError('validation_failed', 'research strategy view')

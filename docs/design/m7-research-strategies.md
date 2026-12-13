@@ -75,20 +75,21 @@ Non-goals（v1 不做）：
 - 新檔 `desktop_app/features/trading/research_strategy_panel.py`（future），結構比照 [screener_panel.py](../../desktop_app/features/trading/screener_panel.py)：`PendingRequests`／`_Result`／`start_request` 非同步取資料、`showEvent` 啟動計時器（60 秒）並立即刷新、`hideEvent` 停止、只畫最新一次請求的結果。
 - 版面（由上而下）：
   1. 兩個互斥按鈕「ES10 四腿」「ES18 五腿」（objectName `research_strategy_es10`／`research_strategy_es18`），預設 ES10。
-  2. 資料列（`research_info`）：`微台近月 TMFR1 日盤 · 資料到 {date}（{n} 個交易日） · 下次結算 {date}（當天 13:25 前平倉）`；OFFLINE／EMPTY／ACCUMULATING 顯示對應說明（ACCUMULATING 顯示 `{n}/{needed}`）；有 `code` 時加 `原因：{code}`。
-  3. 動作列（`research_action`，粗體）：
-     - ENTER：`明日開盤：{做多／做空} {contracts} 口（每 100 萬資金，每筆風險 3%） · 停損距離約 {stop} 點 · 每口風險約 {risk} 元 · 依據：{腿名}`
-     - EXIT：`明日開盤：平倉{多單／空單}（{原因}）`
+  2. 資料列（`research_info`）：`微台近月 TMFR1 日盤 · 資料到 {date}（{n} 個交易日） · 下次結算 {date}（當天 13:25 前平倉）`；`stale` 為真時（非盤中且今天與 `data_date` 相差超過 4 個日曆天）於尾端加上 ` · 資料可能不是最新，請確認 K 線已更新`；OFFLINE／EMPTY／ACCUMULATING 顯示對應說明（ACCUMULATING 顯示 `{n}/{needed}`）；有 `code` 時加 `原因：{code}`。
+  3. 動作列（`research_action`，粗體）：依 `session_in_progress` 加上前綴「`今日開盤（已開盤）：`」（盤中，今天 08:45～13:45 已有分 K 但未收盤）或「`下一個開盤：`」（非盤中），其後為：
+     - ENTER（≥1 口）：`{做多／做空} {contracts} 口（每 100 萬資金，每筆風險 3%） · 停損距離約 {stop} 點 · 每口風險約 {risk} 元 · 依據：{腿名}`
+     - ENTER（0 口）：`{做多／做空}訊號，但每 100 萬資金不足 1 口（每口風險約 {risk} 元，超過資金 3%；約需 {capital_wan} 萬元資金才做 1 口） · 停損距離約 {stop} 點 · 依據：{腿名}`
+     - EXIT：`平倉{多單／空單}（{原因}）`
      - HOLD：`續抱{多單／空單}（第 {held}／{max} 天） · 停損 {stop}`
-     - NONE：`明日開盤：不動作`
+     - NONE：`不動作`
   4. 部位列（`research_position`）：有部位時 `模型部位：{方向}，{進場日} 進場 {進場價}，停損 {停損價}`；沒有則 `模型部位：空手`。
   5. 近一年統計（`research_summary`）：`近一年模型交易 {trade_count} 筆，獲利 {win_count} 筆，合計每口 {net_points} 點（含滑價、未含手續費稅）`。
   6. 交易表（`research_strategy_trades`，最近 12 筆，新的在上）：進場日、出場日、方向、依據（腿名）、點數、出場原因；點數正負用既有漲跌色（`host.colours`）。
   7. 固定說明（`research_note`，自動換行）：研究回測與驗收段數字（見 Problem）＋「研究模型，只顯示建議動作，不會自動下單；請自行判斷。」
 - 腿名：leg1「均線＋收盤位置」、leg2「高波動收低」、leg3「低波動收極端」、leg4「RSI(2) 超買超賣」、leg5「爆量長黑長紅」。
 - 出場原因：rule_exit「收盤突破前高／跌破前低或 RSI 回中」、max_hold「持有到期」、stop「停損」、stop_gap「跳空停損」、settlement_forced_close「結算日平倉」、skipped_session_exit「資料缺漏平倉」。
-- 數字格式：價格與點數用既有 `market_terminal_rows.number`／`price_number`；金額千分位；**負號用 ASCII `-`**。
-- 全部字串用 `ui_text` key，新模組 `desktop_app/strings/research_strategies.py`（future），orders 從 `(78, 3466)` 開始連號，登記到 [translation_parts.py](../../desktop_app/strings/translation_parts.py) `PARTS` 最前面。
+- 數字格式：點數以千分位整數顯示（四捨五入，`ROUND_HALF_UP`；統計與交易表帶正負號，0 顯示 `0`）；價格用既有 `market_terminal_rows.price_number`；金額千分位；**負號用 ASCII `-`**。
+- 全部字串用 `ui_text` key（`research_strat.*`），新模組 `desktop_app/strings/research_strategies.py`，orders 從 `(78, 3466)` 開始連號，登記到 [translation_parts.py](../../desktop_app/strings/translation_parts.py) `PARTS` 最前面。
 
 ### E. 失敗行為
 
@@ -164,5 +165,4 @@ Non-goals（v1 不做）：
 已知限制：內建結算日資料需要定期用 `tools/update_taifex_expiries.py` 更新；內建資料之後的月份，先用引擎商品目錄的 TMF 到期日（只有尚未到期的合約），沒有的月份用第三個星期三補上（遇到假日調整的月份會不準，直到內建資料更新）。
 回退：本功能獨立，可整個 revert；不影響其他分頁。
 
-Implementation: NOT IMPLEMENTED. Automated verification: NOT RUN.
-Real-App visual check: PENDING.
+Implementation: IMPLEMENTED (PR #299 + this follow-up). Automated verification: PASS (independent QA on #299). Real-App visual check: PENDING.
