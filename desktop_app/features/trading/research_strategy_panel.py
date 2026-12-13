@@ -220,7 +220,7 @@ class ResearchStrategyPanel(QWidget):
         if row is None:
             self._clear_detail()
             return
-        self.action.setText(self._format_action(row))
+        self.action.setText(self._format_action(row, session_in_progress=view.session_in_progress))
         self.position.setText(self._format_position(row))
         self.summary.setText(ui_text('research_strat.summary').format(row.trade_count, row.win_count, _points_text(row.net_points, signed=True)))
         self._render_trades(row.trades)
@@ -237,39 +237,45 @@ class ResearchStrategyPanel(QWidget):
             parts.append(ui_text('research_strat.state_offline'))
         else:
             parts.append(ui_text('research_strat.state_empty'))
+        if view.stale:
+            parts.append(ui_text('research_strat.info_stale'))
         if view.code:
             parts.append(ui_text('research_strat.reason').format(view.code))
         self.info.setText(' · '.join(parts))
 
     @staticmethod
-    def _format_action(row) -> str:
+    def _format_action(row, *, session_in_progress: bool = False) -> str:
+        prefix = ui_text('research_strat.when_today' if session_in_progress else 'research_strat.when_next')
         if row.action == 'ENTER':
             if row.contracts == 0:
                 needed = ui_text('watch.unknown') if row.capital_per_contract is None else str(int(row.capital_per_contract // 10_000))
-                return ui_text('research_strat.action_enter_none').format(
+                body = ui_text('research_strat.action_enter_none').format(
                     _side_action_text(row.side),
                     _money_text(row.risk_per_contract),
                     needed,
                     _points_text(row.stop_points),
                     _leg_text(row.leg),
                 )
-            return ui_text('research_strat.action_enter').format(
-                _side_action_text(row.side),
-                row.contracts,
-                _points_text(row.stop_points),
-                _money_text(row.risk_per_contract),
-                _leg_text(row.leg),
-            )
-        if row.action == 'EXIT':
-            return ui_text('research_strat.action_exit').format(_side_position_text(row.side), _reason_text(row.action_reason))
-        if row.action == 'HOLD':
-            return ui_text('research_strat.action_hold').format(
+            else:
+                body = ui_text('research_strat.action_enter').format(
+                    _side_action_text(row.side),
+                    row.contracts,
+                    _points_text(row.stop_points),
+                    _money_text(row.risk_per_contract),
+                    _leg_text(row.leg),
+                )
+        elif row.action == 'EXIT':
+            body = ui_text('research_strat.action_exit').format(_side_position_text(row.side), _reason_text(row.action_reason))
+        elif row.action == 'HOLD':
+            body = ui_text('research_strat.action_hold').format(
                 _side_position_text(row.side),
                 row.position_sessions,
                 row.position_max_sessions,
                 price_number(row.position_stop, _FUTURE),
             )
-        return ui_text('research_strat.action_none')
+        else:
+            body = ui_text('research_strat.action_none')
+        return prefix + body
 
     @staticmethod
     def _format_position(row) -> str:

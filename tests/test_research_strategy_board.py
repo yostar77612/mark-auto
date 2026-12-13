@@ -5,6 +5,7 @@ from decimal import Decimal
 import sqlite3
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from quantlab.taifex_expiries import load_expiries
 from quantlab.trading.application.context import Catalog
@@ -164,6 +165,8 @@ class ContractValidationTests(unittest.TestCase):
             {'progress_needed': -1},
             {'capital': D('0')},
             {'capital': D('-1')},
+            {'session_in_progress': 1},
+            {'stale': 'yes'},
         ):
             base = {'instrument_id': 'TAIFEX:TMFR1'}
             base.update(kwargs)
@@ -209,39 +212,158 @@ class ResearchStrategyBoardTests(unittest.TestCase):
     def test_reads_day_window_only_excludes_intraday_today_and_invalidates_after_close(self):
         days, bars = self._build_entry_series(date(2026, 6, 12), total_days=92)
         today = date(2026, 6, 15)  # Monday after Friday 2026-06-12
-        # Add partial intraday bars for today (100 minutes < 60%) plus a NIGHT bar from previous evening.
-        bars.extend(_make_day_bars(today, 21000, 21050, 20950, 21020, count=100))
+        # Start before today's first day bar arrives (night bar only -> not yet in progress).
         night_start = datetime(today.year, today.month, today.day, 15, 0, tzinfo=TAIPEI).astimezone(UTC)
         bars.append(LiveBar('TAIFEX:TMFR1', night_start, night_start + timedelta(minutes=1), today, 'NIGHT', D(1), D(2), D(1), D(1), 5, True))
         store = FakeKlineStore(bars)
-        clock = [datetime(2026, 6, 15, 2, 30, tzinfo=UTC)]  # 10:30 Taipei (intraday)
+        clock = [datetime(2026, 6, 15, 0, 50, tzinfo=UTC)]  # 08:50 Taipei (intraday, before day bars)
         board = ResearchStrategyBoard(store, frozenset, lambda: clock[0])
 
+        pre_open_view = board.view(ResearchStrategyQuery())
+        self.assertEqual(pre_open_view.state, 'READY')
+        self.assertFalse(pre_open_view.session_in_progress)
+        self.assertFalse(pre_open_view.stale)
+
+        # First day-session bar for today arrives -> cache must invalidate and session_in_progress becomes True,
+        # while today's partial session is still excluded from data_date/sessions!
+        store.bars.extend(_make_day_bars(today, 21000, 21050, 20950, 21020, count=100))
+        clock[0] = datetime(2026, 6, 15, 2, 30, tzinfo=UTC)  # 10:30 Taipei
         intraday_view = board.view(ResearchStrategyQuery())
         self.assertEqual(intraday_view.state, 'READY')
-        # Today is NOT closed yet, so data_date is Friday 2026-06-12 and the pending entry is NOT voided by partial today!
+        self.assertTrue(intraday_view.session_in_progress)
+        self.assertFalse(intraday_view.stale)
         self.assertEqual(intraday_view.data_date, date(2026, 6, 12))
         self.assertEqual(intraday_view.sessions, 92)
         for _inst, start, end in store.read_calls:
             self.assertEqual(start.astimezone(TAIPEI).time(), time(8, 45))
             self.assertEqual(end.astimezone(TAIPEI).time(), time(13, 45))
-            self.assertLess(start.astimezone(TAIPEI).date(), today)
         by_id = {row.strategy_id: row for row in intraday_view.rows}
         self.assertEqual((by_id['ES10'].action, by_id['ES10'].leg), ('ENTER', 'leg1'))
         self.assertEqual((by_id['ES18'].action, by_id['ES18'].leg), ('ENTER', 'leg5'))
 
-        # Cache hit while nothing changed.
+        # Cache hit while nothing changed (only today's single intraday probe runs; historical window is not re-read).
         calls_before = len(store.read_calls)
         cached = board.view(ResearchStrategyQuery())
         self.assertIs(cached, intraday_view)
-        self.assertEqual(len(store.read_calls), calls_before)
+        self.assertEqual(len(store.read_calls), calls_before + 1)
 
-        # Now transition past 13:45 Taipei WITHOUT changing last_bar.end (e.g. a low-data session finished early):
-        # cache must invalidate so today is evaluated as closed!
+        # Transition past 13:45 Taipei WITHOUT changing last_bar.end -> cache invalidates, session_in_progress False.
         clock[0] = datetime(2026, 6, 15, 5, 50, tzinfo=UTC)  # 13:50 Taipei
         after_close = board.view(ResearchStrategyQuery())
-        self.assertGreater(len(store.read_calls), calls_before)
+        self.assertGreater(len(store.read_calls), calls_before + 100)
+        self.assertFalse(after_close.session_in_progress)
         self.assertEqual(after_close.data_date, date(2026, 6, 12))  # today had only 100 min -> skipped
+
+        # Post-close cache hit makes 0 store.read() calls.
+        calls_after_close = len(store.read_calls)
+        self.assertIs(board.view(ResearchStrategyQuery()), after_close)
+        self.assertEqual(len(store.read_calls), calls_after_close)
+
+    def test_first_day_bar_arrival_invalidates_cache_even_at_same_clock_timestamp(self):
+        _days, bars = self._build_entry_series(date(2026, 6, 12), total_days=92)
+        today = date(2026, 6, 15)
+        store = FakeKlineStore(bars)
+        now = datetime(2026, 6, 15, 0, 47, tzinfo=UTC)  # 08:47 Taipei
+        board = ResearchStrategyBoard(store, frozenset, lambda: now)
+
+        before = board.view(ResearchStrategyQuery())
+        self.assertFalse(before.session_in_progress)
+        store.bars.extend(_make_day_bars(today, 21000, 21010, 20990, 21005, count=1))
+        after = board.view(ResearchStrategyQuery())
+        self.assertTrue(after.session_in_progress)
+        self.assertEqual(after.data_date, date(2026, 6, 12))
+
+    def test_stale_flag_and_next_settlement_not_before_today(self):
+        # Data ends 2026-12-04, today is 2026-12-20 (> 4 calendar days) -> stale=True, and 2026-12-16 is skipped.
+        _days, bars = self._build_entry_series(date(2026, 12, 4), total_days=92)
+        settle = frozenset({date(2026, 12, 16), date(2027, 1, 20)})
+        # Exactly 4 calendar days later (2026-12-08) -> NOT stale; 5 calendar days later (2026-12-09) -> stale=True.
+        fresh_now = datetime(2026, 12, 8, 6, 0, tzinfo=UTC)
+        fresh = ResearchStrategyBoard(FakeKlineStore(bars), lambda: settle, lambda: fresh_now).view(ResearchStrategyQuery())
+        self.assertFalse(fresh.stale)
+        self.assertEqual(fresh.next_settlement, date(2026, 12, 16))
+
+        boundary_stale_now = datetime(2026, 12, 9, 6, 0, tzinfo=UTC)
+        boundary_stale = ResearchStrategyBoard(FakeKlineStore(bars), lambda: settle, lambda: boundary_stale_now).view(ResearchStrategyQuery())
+        self.assertTrue(boundary_stale.stale)
+        self.assertFalse(boundary_stale.session_in_progress)
+        self.assertEqual(boundary_stale.next_settlement, date(2026, 12, 16))
+
+        # Long break (> 4 days old) but today's day session is already in progress -> session_in_progress=True, stale=False.
+        reopen_day = date(2026, 12, 14)
+        reopen_bars = bars + _make_day_bars(reopen_day, 21000, 21030, 20980, 21010, count=20)
+        reopen_now = datetime(2026, 12, 14, 10, 0, tzinfo=TAIPEI).astimezone(UTC)
+        reopen_view = ResearchStrategyBoard(FakeKlineStore(reopen_bars), lambda: settle, lambda: reopen_now).view(ResearchStrategyQuery())
+        self.assertEqual(reopen_view.data_date, date(2026, 12, 4))
+        self.assertTrue(reopen_view.session_in_progress)
+        self.assertFalse(reopen_view.stale)
+
+        # 16 calendar days later (2026-12-20) -> stale=True, next_settlement skips past 2026-12-16 -> 2027-01-20.
+        stale_now = datetime(2026, 12, 20, 6, 0, tzinfo=UTC)
+        stale_view = ResearchStrategyBoard(FakeKlineStore(bars), lambda: settle, lambda: stale_now).view(ResearchStrategyQuery())
+        self.assertTrue(stale_view.stale)
+        self.assertFalse(stale_view.session_in_progress)
+        self.assertEqual(stale_view.next_settlement, date(2027, 1, 20))
+
+        # ACCUMULATING also reports stale=True when data is > 4 calendar days old.
+        short_days = _weekdays_ending(date(2026, 12, 4), 20)
+        short_bars = [b for i, d in enumerate(short_days) for b in _make_day_bars(d, 20000 + i * 5, 20080 + i * 5, 19960 + i * 5, 20040 + i * 5)]
+        acc = ResearchStrategyBoard(FakeKlineStore(short_bars), lambda: settle, lambda: stale_now).view(ResearchStrategyQuery())
+        self.assertEqual((acc.state, acc.stale, acc.session_in_progress, acc.next_settlement), ('ACCUMULATING', True, False, date(2027, 1, 20)))
+
+    def test_settlement_day_cache_invalidates_between_1329_and_1331_taipei(self):
+        # M2b: same board, same store bars; 13:29 Taipei excludes settlement day, 13:31 includes it!
+        _days, bars = self._build_entry_series(date(2026, 6, 12), total_days=92)
+        settle_day = date(2026, 6, 15)
+        bars.extend(_make_day_bars(settle_day, 21000, 21050, 20950, 21020, settlement=True))
+        store = FakeKlineStore(bars)
+        settle = frozenset({settle_day, date(2026, 7, 15)})
+        clock = [datetime(2026, 6, 15, 13, 29, tzinfo=TAIPEI).astimezone(UTC)]
+        board = ResearchStrategyBoard(store, lambda: settle, lambda: clock[0])
+
+        at_1329 = board.view(ResearchStrategyQuery())
+        self.assertEqual(at_1329.data_date, date(2026, 6, 12))
+        self.assertTrue(at_1329.session_in_progress)
+        self.assertEqual(at_1329.next_settlement, settle_day)
+
+        clock[0] = datetime(2026, 6, 15, 13, 31, tzinfo=TAIPEI).astimezone(UTC)
+        at_1331 = board.view(ResearchStrategyQuery())
+        self.assertEqual(at_1331.data_date, settle_day)
+        self.assertFalse(at_1331.session_in_progress)
+        self.assertEqual(at_1331.sessions, at_1329.sessions + 1)
+        self.assertEqual(at_1331.next_settlement, date(2026, 7, 15))
+
+    def test_recent_trades_keeps_exact_newest_12_when_model_produces_more(self):
+        # X1: produce > 12 trades so we verify RECENT_TRADES == 12 keeps newest 12 and excludes oldest.
+        days = _weekdays_ending(date(2026, 11, 20), 170)
+        bars: list[LiveBar] = []
+        base = 20000
+        for idx in range(85):
+            o = base + idx * 10
+            bars.extend(_make_day_bars(days[idx], o, o + 80, o - 40, o + 40, volume=10))
+        level = base + 84 * 10 + 40
+        # Repeated 3-day cycles: weak pullback above SMA20 -> strong rebound above prev high -> normal day (15+ trades).
+        for step, idx in enumerate(range(85, 170)):
+            mod = step % 3
+            if mod == 0:
+                bars.extend(_make_day_bars(days[idx], level + 150, level + 160, level - 20, level - 10, volume=30))
+            elif mod == 1:
+                bars.extend(_make_day_bars(days[idx], level - 5, level + 210, level - 10, level + 200, volume=10))
+                level += 60
+            else:
+                bars.extend(_make_day_bars(days[idx], level + 10, level + 90, level - 30, level + 50, volume=10))
+                level += 30
+        now = datetime(2026, 11, 20, 6, 0, tzinfo=UTC)
+        view = ResearchStrategyBoard(FakeKlineStore(bars), frozenset, lambda: now).view(ResearchStrategyQuery())
+        built = build_sessions(bars, frozenset())
+        self.assertEqual(view.state, 'READY')
+        for row in view.rows:
+            direct = run_model(built, row.strategy_id, capital=DEFAULT_CAPITAL)
+            self.assertGreater(len(direct.trades), RECENT_TRADES)
+            self.assertEqual(len(row.trades), 12)
+            self.assertEqual(row.trade_count, len(direct.trades))
+            self.assertEqual([t.entry_date for t in row.trades], [t.entry_date for t in direct.trades[-12:]])
+            self.assertNotIn(direct.trades[0].entry_date, [t.entry_date for t in row.trades])
 
     def test_settlement_truncation_next_settlement_and_contracts_for_matches_run_model(self):
         days, bars = self._build_entry_series(date(2026, 6, 12), total_days=92)
@@ -377,9 +499,23 @@ class RuntimeAttachmentTests(unittest.TestCase):
             delivery_month='202705',
             **common,
         )
+        stock_fut_tmf_underlying = InstrumentSpec(
+            'TAIFEX:TMFF:202706',
+            Market.STOCK_FUTURE,
+            unit=QuantityUnit.CONTRACT,
+            lot_size=1,
+            multiplier=D('2000'),
+            tick_size=D('0.05'),
+            underlying='TMF',
+            expiry=date(2027, 6, 16),
+            margin=D('20000'),
+            exchange='TAIFEX',
+            delivery_month='202706',
+            **common,
+        )
         bundle = SimpleNamespace(
             kline_store=FakeKlineStore(),
-            engine=SimpleNamespace(catalog=Catalog((stock, tmf_local, stock_fut))),
+            engine=SimpleNamespace(catalog=Catalog((stock, tmf_local, stock_fut, stock_fut_tmf_underlying))),
             resources=SimpleNamespace(catalog=Catalog((tmf_broker,))),
             research_strategies=None,
         )
@@ -391,6 +527,26 @@ class RuntimeAttachmentTests(unittest.TestCase):
         self.assertIn(date(2027, 3, 17), days)
         self.assertIn(date(2027, 4, 21), days)
         self.assertNotIn(date(2027, 5, 19), days)  # stock future expiry excluded
+        self.assertNotIn(date(2027, 6, 16), days)  # X3: non-INDEX_FUTURE with underlying='TMF' excluded
+
+    def test_load_expiries_is_lazy_cached_and_failure_returns_empty_without_failing_attach(self):
+        # N7: broken bundled expiries must not break attach_research_strategies; view() returns EMPTY + code.
+        bundle = SimpleNamespace(kline_store=FakeKlineStore(), engine=None, resources=None, research_strategies=None)
+        with patch('quantlab.trading.runtime.research_strategies.load_expiries', side_effect=ValueError('corrupt expiries')):
+            board = attach_research_strategies(bundle, now=lambda: datetime(2026, 12, 17, 6, 0, tzinfo=UTC))
+            self.assertIs(bundle.research_strategies, board)
+            view = board.view(ResearchStrategyQuery())
+        self.assertEqual(view.state, 'EMPTY')
+        self.assertEqual(view.code, 'settlement_days_unavailable')
+
+        # Successful first load is cached across subsequent settlement_days() calls.
+        real = load_expiries()
+        with patch('quantlab.trading.runtime.research_strategies.load_expiries', return_value=real) as loader:
+            board2 = attach_research_strategies(bundle, now=lambda: datetime(2026, 12, 17, 6, 0, tzinfo=UTC))
+            self.assertEqual(loader.call_count, 0)
+            board2.settlement_days()
+            board2.settlement_days()
+            self.assertEqual(loader.call_count, 1)
 
     def test_settlement_days_third_wednesday_fallback_respects_bundled_catalog_and_horizon(self):
         clock_dec17 = lambda: datetime(2026, 12, 17, 10, 0, tzinfo=TAIPEI).astimezone(UTC)

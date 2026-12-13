@@ -48,7 +48,7 @@ Non-goals（v1 不做）：
 - 價格：`TAIFEX:TMFR1` 日盤 1 分 K（`KlineStore.read`）。**每個日曆日只讀 08:45～13:45 台北時間的區間**（約 365 次小範圍查詢，有索引，避免讀進夜盤；不新增 KlineStore 方法）。只保留 `trade_date` 等於該日的列。
 - 視窗：今天往前 `window_start(today, 260)`（約一年），足夠暖機（80 個時段）並留下約 180 個時段的模型交易。
 - **當天時段收盤前不算**（`session_closed`：結算日 13:30、平常 13:45）；不然盤中半天的資料會被當成「不足 60% 的跳過日」。
-- 結算日來源（聯集）：內建官方資料 `quantlab.taifex_expiries.load_expiries()` 的每列 `expiry_date`，加上引擎商品目錄中 TMF 合約的 `InstrumentSpec.expiry`（未來月份），以及第三個星期三後備（從內建資料最後一個月的下一個月到今天台北時間所在月份的下一個月，內建與目錄都沒有的月份補上 `third_wednesday(year, month)`）。在 runtime 組裝，傳給服務一個 `settlement_days()` callable。
+- 結算日來源（聯集）：內建官方資料 `quantlab.taifex_expiries.load_expiries()` 的每列 `expiry_date`（第一次用到時才載入並快取，避免壞檔影響市場終端組裝），加上引擎商品目錄中 TMF 合約的 `InstrumentSpec.expiry`（未來月份），以及第三個星期三後備（從內建資料最後一個月的下一個月到今天台北時間所在月份的下一個月，內建與目錄都沒有的月份補上 `third_wednesday(year, month)`）。在 runtime 組裝，傳給服務一個 `settlement_days()` callable。下次結算 `next_settlement` 取 `> 資料日` 且 `≥ 今天` 的最早結算日。
 - 快取：key = (商品, 最後一根 K 棒的 end, 今天日期, 結算日集合)；沒變就直接回傳上一次的 view。
 
 ### B. 引擎服務（application）
@@ -75,24 +75,26 @@ Non-goals（v1 不做）：
 - 新檔 `desktop_app/features/trading/research_strategy_panel.py`（future），結構比照 [screener_panel.py](../../desktop_app/features/trading/screener_panel.py)：`PendingRequests`／`_Result`／`start_request` 非同步取資料、`showEvent` 啟動計時器（60 秒）並立即刷新、`hideEvent` 停止、只畫最新一次請求的結果。
 - 版面（由上而下）：
   1. 兩個互斥按鈕「ES10 四腿」「ES18 五腿」（objectName `research_strategy_es10`／`research_strategy_es18`），預設 ES10。
-  2. 資料列（`research_info`）：`微台近月 TMFR1 日盤 · 資料到 {date}（{n} 個交易日） · 下次結算 {date}（當天 13:25 前平倉）`；OFFLINE／EMPTY／ACCUMULATING 顯示對應說明（ACCUMULATING 顯示 `{n}/{needed}`）；有 `code` 時加 `原因：{code}`。
-  3. 動作列（`research_action`，粗體）：
-     - ENTER：`明日開盤：{做多／做空} {contracts} 口（每 100 萬資金，每筆風險 3%） · 停損距離約 {stop} 點 · 每口風險約 {risk} 元 · 依據：{腿名}`
-     - EXIT：`明日開盤：平倉{多單／空單}（{原因}）`
+  2. 資料列（`research_info`）：`微台近月 TMFR1 日盤 · 資料到 {date}（{n} 個交易日） · 下次結算 {date}（當天 13:25 前平倉）`；`stale` 為真時（非盤中且今天與 `data_date` 相差超過 4 個日曆天）於尾端加上 ` · 資料可能不是最新，請確認 K 線已更新`；OFFLINE／EMPTY／ACCUMULATING 顯示對應說明（ACCUMULATING 顯示 `{n}/{needed}`）；有 `code` 時加 `原因：{code}`。
+  3. 動作列（`research_action`，粗體）：依 `session_in_progress` 加上前綴「`今日開盤（已開盤）：`」（盤中，今天 08:45～13:45 已有分 K 但未收盤）或「`下一個開盤：`」（非盤中），其後為：
+     - ENTER（≥1 口）：`{做多／做空} {contracts} 口（每 100 萬資金，每筆風險 3%） · 停損距離約 {stop} 點 · 每口風險約 {risk} 元 · 依據：{腿名}`
+     - ENTER（0 口）：`{做多／做空}訊號，但每 100 萬資金不足 1 口（每口風險約 {risk} 元，超過資金 3%；約需 {capital_wan} 萬元資金才做 1 口） · 停損距離約 {stop} 點 · 依據：{腿名}`
+     - EXIT：`平倉{多單／空單}（{原因}）`
      - HOLD：`續抱{多單／空單}（第 {held}／{max} 天） · 停損 {stop}`
-     - NONE：`明日開盤：不動作`
+     - NONE：`不動作`
   4. 部位列（`research_position`）：有部位時 `模型部位：{方向}，{進場日} 進場 {進場價}，停損 {停損價}`；沒有則 `模型部位：空手`。
   5. 近一年統計（`research_summary`）：`近一年模型交易 {trade_count} 筆，獲利 {win_count} 筆，合計每口 {net_points} 點（含滑價、未含手續費稅）`。
   6. 交易表（`research_strategy_trades`，最近 12 筆，新的在上）：進場日、出場日、方向、依據（腿名）、點數、出場原因；點數正負用既有漲跌色（`host.colours`）。
   7. 固定說明（`research_note`，自動換行）：研究回測與驗收段數字（見 Problem）＋「研究模型，只顯示建議動作，不會自動下單；請自行判斷。」
 - 腿名：leg1「均線＋收盤位置」、leg2「高波動收低」、leg3「低波動收極端」、leg4「RSI(2) 超買超賣」、leg5「爆量長黑長紅」。
 - 出場原因：rule_exit「收盤突破前高／跌破前低或 RSI 回中」、max_hold「持有到期」、stop「停損」、stop_gap「跳空停損」、settlement_forced_close「結算日平倉」、skipped_session_exit「資料缺漏平倉」。
-- 數字格式：價格與點數用既有 `market_terminal_rows.number`／`price_number`；金額千分位；**負號用 ASCII `-`**。
-- 全部字串用 `ui_text` key，新模組 `desktop_app/strings/research_strategies.py`（future），orders 從 `(78, 3466)` 開始連號，登記到 [translation_parts.py](../../desktop_app/strings/translation_parts.py) `PARTS` 最前面。
+- 數字格式：點數以千分位整數顯示（四捨五入，`ROUND_HALF_UP`；統計與交易表帶正負號，0 顯示 `0`）；價格用既有 `market_terminal_rows.price_number`；金額千分位；**負號用 ASCII `-`**。
+- 全部字串用 `ui_text` key（`research_strat.*`），新模組 `desktop_app/strings/research_strategies.py`，orders 從 `(78, 3466)` 開始連號，登記到 [translation_parts.py](../../desktop_app/strings/translation_parts.py) `PARTS` 最前面。
 
 ### E. 失敗行為
 
 - K 線庫讀不到：`EMPTY`＋原因碼，分頁其他區塊清空，不影響報價、選股、族群頁。
+- 內建結算日資料載入失敗：第一次用到時才載入（組裝階段不拋錯），失敗時顯示 `EMPTY`＋原因碼 `settlement_days_unavailable`。
 - 引擎沒連線或 IPC 失敗：資料列顯示「讀取失敗」，保留上一次畫面。
 - 結算日資料缺月份：模型仍照跑（沒有結算日就當一般日），資料列照常；這是已知限制，記在 Rollout。
 
@@ -139,7 +141,7 @@ Non-goals（v1 不做）：
 ## Test plan
 
 - 契約：每個 dataclass 的驗證（狀態、動作、腿名、原因、方向、非負數）。
-- 服務（假 store，合成分 K）：OFFLINE／EMPTY／ACCUMULATING／READY；只讀 08:45～13:45；**盤中呼叫時不含當天**；結算日 13:30 截斷；快取（store 沒新資料不重算）；讀取失敗回 EMPTY＋原因碼；`contracts` 只在 ENTER 有值且等於 `contracts_for`。
+- 服務（假 store，合成分 K）：OFFLINE／EMPTY／ACCUMULATING／READY；只讀 08:45～13:45；**盤中呼叫時不含當天**；G1 情境（盤中 `session_in_progress=True`、收盤後 `False`、資料過舊 `stale` 邊界與長假盤中優先於 `stale`、夜盤 K 棒不算今天已開盤、`next_settlement >= 今天`）；結算日 13:30 截斷與 13:29／13:31 跨收盤快取失效；快取（store 沒新資料不重算、今天首根分 K 進來即失效）；讀取失敗回 EMPTY＋原因碼；`contracts` 只在 ENTER 有值且等於 `contracts_for`。
 - 服務結果與 `run_model` 一致：同一組合成資料直接跑 `run_model`，比對 action、position 與交易。
 - runtime：`attach_research_strategies` 設定 `bundle.research_strategies`；結算日 = 內建資料 ∪ TMF 合約到期日。
 - IPC：真實 `ContextIpcFacade` → `_dispatch` 往返型別正確；`bundle.research_strategies` 為 None 回 OFFLINE；`contextnavigation` 轉送。
@@ -164,5 +166,4 @@ Non-goals（v1 不做）：
 已知限制：內建結算日資料需要定期用 `tools/update_taifex_expiries.py` 更新；內建資料之後的月份，先用引擎商品目錄的 TMF 到期日（只有尚未到期的合約），沒有的月份用第三個星期三補上（遇到假日調整的月份會不準，直到內建資料更新）。
 回退：本功能獨立，可整個 revert；不影響其他分頁。
 
-Implementation: NOT IMPLEMENTED. Automated verification: NOT RUN.
-Real-App visual check: PENDING.
+Implementation: IMPLEMENTED (PR #299 + this follow-up). Automated verification: PASS (independent QA on #299). Real-App visual check: PENDING.
