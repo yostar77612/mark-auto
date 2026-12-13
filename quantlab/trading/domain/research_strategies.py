@@ -318,7 +318,8 @@ def run_model(
     decided at a close (rule exit, holding limit) fill at the next open; a settlement day flattens at the open of the
     13:25 minute. A skipped low-data session, or a settlement session missing from the store, between two kept
     sessions flattens a position at the next open and voids a pending entry. An entry whose signal session has no
-    median one-minute range (fewer than 10 of its last 60 minutes) is refused, as in the research engine.
+    median one-minute range (fewer than 10 of its last 60 minutes) or a zero one (a limit-locked session) is refused, as
+    in the research engine.
     """
     if strategy_id not in STRATEGY_IDS:
         raise DomainError('validation_failed', 'research strategy id')
@@ -346,7 +347,7 @@ def run_model(
                 if not (k > 0 and _gap(ss[k - 1].trade_date, session.trade_date, sessions)):
                     fill = o + side * SLIPPAGE_POINTS
                     stop = _stop_price(fill, distance, side)
-                    if med is not None and distance > 2 * med and abs(fill - stop) > 2 * med:
+                    if med is not None and med > 0 and distance > 2 * med and abs(fill - stop) > 2 * med:
                         cap = int((MARGIN_CAP * cash) / (MARGIN_RATE * o * POINT_VALUE))
                         quantity = 0
                         for q in range(1, cap + 1):
