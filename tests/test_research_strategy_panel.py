@@ -90,6 +90,7 @@ class ResearchStrategyPanelTests(unittest.TestCase):
             (self.panel.strategy_buttons['ES10'], 'research_strategy_es10'),
             (self.panel.strategy_buttons['ES18'], 'research_strategy_es18'),
             (self.panel.scroll, 'research_scroll'),
+            (self.panel._content, 'research_scroll_content'),
             (self.panel.info, 'research_info'),
             (self.panel.action, 'research_action'),
             (self.panel.position, 'research_position'),
@@ -357,9 +358,12 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         self.assertGreaterEqual(content.height(), required_sum)
 
         row_height = self.panel.table.verticalHeader().defaultSectionSize()
+        header_height = max(self.panel.table.horizontalHeader().height(), self.panel.table.horizontalHeader().sizeHint().height())
         self.assertGreater(row_height, 0)
-        self.assertGreaterEqual(self.panel.table.minimumHeight(), 6 * row_height)
+        self.assertGreater(header_height, 0)
+        self.assertGreaterEqual(self.panel.table.minimumHeight(), header_height + 6 * row_height + 2 * self.panel.table.frameWidth())
         self.assertGreaterEqual(self.panel.table.height(), self.panel.table.minimumHeight())
+        self.assertGreaterEqual(self.panel.table.viewport().height(), 6 * row_height)
 
 
 class MarketTerminalResearchTabTests(unittest.TestCase):

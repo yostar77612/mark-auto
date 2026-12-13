@@ -128,6 +128,8 @@ class ResearchStrategyPanel(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         self._content = QWidget()
+        self._content.setObjectName('research_scroll_content')
+        self._content.setAccessibleName(ui_text('research_strat.scroll_name'))
         content = QVBoxLayout(self._content)
         content.setContentsMargins(0, 0, 0, 0)
         content.setSpacing(4)

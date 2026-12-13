@@ -880,8 +880,10 @@ class BackgroundSyncTests(unittest.TestCase):
     def test_reconnect_passes_background_merged_and_deduplicated_with_subscriptions(self):
         self.service.keep_synced((self.tmf,))
         self._connect()
+        self.history.requests.clear()
         self.service.disconnected()
         self.service.connected()
+        self.assertEqual(self.history.requests, [])
         self.assertEqual(len(self.history.reconnected_calls), 1)
         reconnected = self.history.reconnected_calls[0]
         self.assertEqual([item.instrument_id for item in reconnected], [*(item.instrument_id for item in FIXED_INDICES), self.tmf.instrument_id])
@@ -890,6 +892,7 @@ class BackgroundSyncTests(unittest.TestCase):
         self.service.watchlist = (self.tmf.instrument_id,)
         self.service.disconnected()
         self.service.connected()
+        self.assertEqual(self.history.requests, [])
         reconnected_dedup = self.history.reconnected_calls[1]
         self.assertEqual([item.instrument_id for item in reconnected_dedup].count(self.tmf.instrument_id), 1)
 
