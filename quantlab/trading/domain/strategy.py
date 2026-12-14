@@ -18,6 +18,15 @@ FIELDS = frozenset(('close', 'sma5', 'sma20', 'return5', 'volume'))
 OPERATORS = frozenset(('GT', 'GE', 'LT', 'LE', 'EQ'))
 STAGES = ('RULES_VALID', 'BACKTEST', 'WALK_FORWARD', 'PAPER', 'BROKER_SIMULATION', 'ENABLEABLE')
 TMF_CONSERVATIVE_MARGIN = Decimal('50000')
+RESEARCH_MODELS = frozenset(('ES10', 'ES18'))
+RESEARCH_MODEL_MIN_ALLOCATION = Decimal('500000')
+RESEARCH_MODEL_MAX_ALLOCATION = Decimal('10000000')
+RESEARCH_MODEL_RISK_FRACTION = Decimal('0.03')
+RESEARCH_MODEL_DAILY_LOSS_FRACTION = Decimal('0.10')
+
+
+def is_research_model_parameters(parameters: 'StrategyParameters | None') -> bool:
+    return bool(getattr(parameters, 'research_model', ''))
 
 
 @dataclass(frozen=True)
@@ -31,6 +40,7 @@ class StrategyParameters:
     stock_intraday_enabled: bool = False
     stock_intraday_confirmed: bool = False
     instrument_rule: str = 'EXACT'
+    research_model: str = ''
 
     def __post_init__(self) -> None:
         decimal_value(self.stop_fraction, 'protective stop', positive=True)
@@ -41,6 +51,8 @@ class StrategyParameters:
         if self.instrument_rule not in ('EXACT', 'TMF_NEAR') or any(
             type(value) is not bool for value in (self.stock_intraday_enabled, self.stock_intraday_confirmed)
         ):
+            raise DomainError('strategy_parameters_invalid')
+        if type(self.research_model) is not str or (self.research_model and self.research_model not in RESEARCH_MODELS):
             raise DomainError('strategy_parameters_invalid')
 
 
@@ -78,7 +90,7 @@ def is_tmf(spec: InstrumentSpec) -> bool:
     return spec.market is Market.INDEX_FUTURE and spec.exchange == 'TAIFEX' and re.fullmatch(r'(?:TAIFEX:)?TMF:?[0-9]{6}', spec.instrument_id) is not None
 
 
-def validate_strategy_parameters(kind: HoldingKind, spec: InstrumentSpec, parameters: StrategyParameters) -> None:
+def validate_strategy_parameters(kind: HoldingKind, spec: InstrumentSpec, parameters: StrategyParameters, *, policy: HoldingPolicy | None = None) -> None:
     """Validate the typed strategy input once, before it enters the ledger."""
     if parameters.bar_interval not in strategy_defaults(kind).intervals:
         raise DomainError('strategy_parameters_invalid', 'interval not supported by holding type')
@@ -91,6 +103,16 @@ def validate_strategy_parameters(kind: HoldingKind, spec: InstrumentSpec, parame
             raise DomainError('strategy_daytrade_confirmation_required')
     if parameters.instrument_rule == 'TMF_NEAR' and not is_tmf(spec):
         raise DomainError('strategy_instrument_restricted', 'near-month rule requires TMF')
+    if parameters.research_model:
+        if not is_tmf(spec):
+            raise DomainError('strategy_instrument_restricted', 'research models require TMF futures')
+        if (
+            parameters.instrument_rule != 'TMF_NEAR'
+            or parameters.bar_interval != '1d'
+            or kind is not HoldingKind.CUSTOM
+            or (policy is not None and (policy.min_days != 0 or policy.max_days != 5))
+        ):
+            raise DomainError('strategy_parameters_invalid', 'research model strategy parameters invalid')
 
 
 def effective_strategy_spec(spec: InstrumentSpec) -> InstrumentSpec:

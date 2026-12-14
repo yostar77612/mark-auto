@@ -28,6 +28,7 @@ from quantlab.trading.domain.policies import holding_window
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.freshness import Freshness, classify_freshness
 from quantlab.trading.domain.quote_stats import unrealized_pnl
+from quantlab.trading.domain.strategy import is_research_model_parameters
 
 if TYPE_CHECKING:
     from .engine import TradingEngine
@@ -119,6 +120,10 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
     key = (s.strategy_id, s.version)
     track = tracks.get(key)
     instrument = resolved[key]
+    is_model = is_research_model_parameters(s.parameters)
+    block_code = blocked.get(key, '')
+    if is_model and not block_code and s.recent_signal in ('research_model_data_missing', 'strategy_settlement_day', 'research_model_size_zero'):
+        block_code = s.recent_signal
     return StrategyView(
         s.strategy_id,
         s.form.name,
@@ -131,8 +136,10 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
         s.form.account_ref,
         s.form.environment,
         ERROR_TABLE['strategy_evidence_stale'].explanation if s.evidence == 'SOURCE_PROFILE_CHANGED' else s.evidence,
-        min(s.form.allocation, state.settings.stock_allocation if s.form.market is Market.STOCK else state.settings.futures_allocation),
-        min(s.form.risk_fraction, state.settings.risk_fraction),
+        s.form.allocation
+        if is_model
+        else min(s.form.allocation, state.settings.stock_allocation if s.form.market is Market.STOCK else state.settings.futures_allocation),
+        s.form.risk_fraction if is_model else min(s.form.risk_fraction, state.settings.risk_fraction),
         s.form.expiry_action,
         s.form.roll_contract_id,
         today_order_count=None if any(order_days[o.order_id] is None for o in orders) else sum(order_days[o.order_id] == state.trading_day for o in orders),
@@ -145,7 +152,7 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
             s.state
             if s.state != 'ACTIVE'
             else 'RISK_STOPPED'
-            if state.trading_day in state.daily_locks
+            if (state.trading_day in state.automatic.research_model_daily_locks if is_model else state.trading_day in state.daily_locks)
             else 'PAUSED'
             if state.stopped
             or not state.reconciled
@@ -168,7 +175,7 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
         if s.parameters is not None and s.form.market is not Market.STOCK
         else '',
         resolved_instrument_id=instrument,
-        entry_block_code=blocked.get(key, ''),
+        entry_block_code=block_code,
     )
 
 

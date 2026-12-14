@@ -1,6 +1,6 @@
 """Scheduled daily waiting/continuation using current authenticated server facts."""
 
-from quantlab.trading.application import automatic, daily_execution
+from quantlab.trading.application import automatic, daily_execution, research_model_execution
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
 from quantlab.trading.domain.models import OrderStatus
 from quantlab.trading.domain.validation import DomainError
@@ -39,6 +39,7 @@ def route_daily(runtime, engine, batches):
                 and all(0 <= (engine.clock.now() - row.as_of).total_seconds() <= 30 for row in observations.values())
             ):
                 daily_execution.observe_daily(engine, ())
+            research_model_execution.observe_models(engine)
             daily_execution.wait_session(engine)
             return _open(engine, any_market=True) and not engine.state.automatic.auto_paused
         try:

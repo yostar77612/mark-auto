@@ -1,7 +1,7 @@
 """Durable automatic execution claims. Caller journals each returned state first."""
 
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 
 from quantlab.trading.domain.auto_cycle import EvaluationCursor, ForceExitWindow, force_exit_due, should_evaluate
 from quantlab.trading.application.codec import register
@@ -42,6 +42,7 @@ class AutomaticState:
     evaluations: tuple[EvaluationStatus, ...] = ()
     forced_attempts: tuple[ForcedAttempt, ...] = ()
     daily: DailyState = DailyState()
+    research_model_daily_locks: tuple[date, ...] = ()
 
     @property
     def cursors(self) -> tuple[EvaluationCursor, ...]:

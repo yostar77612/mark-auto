@@ -14,7 +14,7 @@ from quantlab.trading.domain.automatic_calendar import automatic_day_calendar, c
 from quantlab.trading.domain.freshness import LiveMarketSettings
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.models import Environment, Market, OrderStatus, Quote
-from quantlab.trading.domain.strategy import is_tmf
+from quantlab.trading.domain.strategy import is_research_model_parameters, is_tmf
 from quantlab.trading.domain.validation import DomainError
 
 if TYPE_CHECKING:
@@ -85,16 +85,25 @@ def _order_fingerprint(engine, order):
     return _hash((order.plan, order.filled, order.average_price, order.costs, grid))
 
 
+def _research_model_keys(engine):
+    return frozenset((row.strategy_id, row.version) for row in engine.state.strategies if is_research_model_parameters(row.parameters))
+
+
 def _financial_fingerprint(engine, reference, instrument_id=None):
+    es_keys = _research_model_keys(engine)
     lots = tuple(
         (lot.lot_id, lot.instrument_id, lot.quantity, lot.entry_price, lot.realized_pnl, lot.direction)
         for lot in engine.state.positions
-        if lot.account_ref == reference and (instrument_id is None or lot.instrument_id == instrument_id)
+        if lot.account_ref == reference
+        and (instrument_id is None or lot.instrument_id == instrument_id)
+        and (lot.strategy_id, lot.strategy_version) not in es_keys
     )
     orders = tuple(
         (order.order_id, _order_fingerprint(engine, order))
         for order in engine.state.orders
-        if order.plan.account_ref == reference and (instrument_id is None or order.plan.instrument_id == instrument_id)
+        if order.plan.account_ref == reference
+        and (instrument_id is None or order.plan.instrument_id == instrument_id)
+        and (order.plan.strategy_id, order.plan.strategy_version) not in es_keys
     )
     return _hash((lots, orders, fee_fingerprint(engine.fees)))
 
@@ -187,10 +196,12 @@ def _seal_account(engine, reference, day, calendar):
         _invalidate(engine, {(reference, day)})
         return
     quotes = {mark.quote.instrument_id: mark.quote for mark in marks}
-    lots = tuple(lot for lot in engine.state.positions if lot.account_ref == reference)
+    es_keys = _research_model_keys(engine)
+    lots = tuple(lot for lot in engine.state.positions if lot.account_ref == reference and (lot.strategy_id, lot.strategy_version) not in es_keys)
+    platform_orders = tuple(order for order in orders if (order.plan.strategy_id, order.plan.strategy_version) not in es_keys)
     if any(lot.quantity and lot.instrument_id not in quotes for lot in lots):
         return
-    pnl = sum((lot.realized_pnl for lot in lots), ZERO) - sum((order.costs for order in orders if not order.plan.reduce_only), ZERO)
+    pnl = sum((lot.realized_pnl for lot in lots), ZERO) - sum((order.costs for order in platform_orders if not order.plan.reduce_only), ZERO)
     pnl += sum(
         (liquidation_value(engine.catalog.resolve(lot.instrument_id), lot, quotes[lot.instrument_id], engine.fees) for lot in lots if lot.quantity), ZERO
     )

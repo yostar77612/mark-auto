@@ -312,6 +312,8 @@ class ManualRuntime:
             engine.daily_signal_source = OfficialDailyStockSource(self.bundle.kline_store, self.owner.clock)
             engine.daily_signal_cached_only = True
             engine.daily_signal_data_views = {}
+            if self.bundle.research_strategies is not None and configuration.environment is Environment.BROKER_SIMULATION:
+                engine.research_model_source = self.bundle.research_strategies
             _update_automatic_margin_sources(engine, resources)
             if self.bundle.automatic_runtime is not None:
                 engine.automatic_observation_validator = self.bundle.automatic_runtime.validate_observation

@@ -11,6 +11,12 @@ from hashlib import sha256
 from .events import poll_events, reconcile
 from .execution import ExecutionService
 from .research import _official_daily_inputs, research
+from .research_model_execution import (
+    RESEARCH_MODEL_EVIDENCE,
+    assert_research_model_environment,
+    is_research_model_record,
+    research_model_evidence,
+)
 from .state import ACTIVE
 from .performance import advance_tracks, unrealized_liquidation
 from .account_risk import account_net_mark, assert_account_resume, m2_account_refs, observe_account_limits
@@ -38,6 +44,41 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
     if engine.profile is None:
         raise DomainError('source_invalid_evidence', 'v2 producer profile required')
     calendar, fees, profile = engine._strategy_calendar(record, spec.instrument_id), engine.fees, engine.profile
+    if is_research_model_record(record):
+        assert_research_model_environment(record.form.environment)
+        assert_research_model_environment(engine.configuration.environment)
+        model_source = getattr(engine, 'research_model_source', None)
+        if model_source is None:
+            raise DomainError('research_model_source_unavailable', 'research model data source required')
+        with engine.lock.suspended():
+            result = research_model_evidence(record, spec, calendar, fees, profile, model_source, now)
+        current = engine.strategy(reference)
+        if (
+            current.form != record.form
+            or current.definition != record.definition
+            or current.parameters != record.parameters
+            or current.state != record.state
+            or current.evidence_hash != record.evidence_hash
+            or engine._strategy_calendar(current, spec.instrument_id) != calendar
+            or engine.fees != fees
+            or engine._strategy_spec(engine.catalog.resolve(spec.instrument_id), current) != spec
+            or engine.profile != profile
+            or engine.state.engine_closed
+            or engine.storage_failed
+            or getattr(engine, 'research_model_source', None) is not model_source
+        ):
+            raise DomainError('state_conflict', 'research inputs or lifecycle changed while computing')
+        engine.update_strategy(
+            replace(
+                record,
+                state='RESEARCHED',
+                evidence=RESEARCH_MODEL_EVIDENCE,
+                evidence_hash=result.fingerprint,
+                research_blob=dumps(result),
+            ),
+            'training_research_completed',
+        )
+        return
     official = (
         record.form.environment is Environment.BROKER_SIMULATION
         and spec.market is Market.STOCK

@@ -5,7 +5,7 @@ from datetime import date, datetime, timezone
 
 from quantlab.taifex_expiries import load_expiries
 from quantlab.trading.application.research_strategy_board import ResearchStrategyBoard
-from quantlab.trading.domain.models import Market
+from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.stock_future_research import third_wednesday
 from quantlab.trading.domain.validation import DomainError
@@ -74,6 +74,9 @@ def attach_research_strategies(bundle, *, now: Callable[[], datetime] | None = N
 
     board = ResearchStrategyBoard(getattr(bundle, 'kline_store', None), settlement_days, clock)
     bundle.research_strategies = board
+    engine = getattr(bundle, 'engine', None)
+    if engine is not None and getattr(getattr(engine, 'configuration', None), 'environment', None) is Environment.BROKER_SIMULATION:
+        engine.research_model_source = board
     terminal = getattr(bundle, 'market_terminal', None)
     if terminal is not None:
         terminal.keep_synced((watch_future('TMFR1'),))

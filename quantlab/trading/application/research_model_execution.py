@@ -1,0 +1,463 @@
+"""Research-model strategy (ES10/ES18) research evidence, close decisions and isolated risk."""
+
+from dataclasses import replace
+from datetime import date, datetime
+from decimal import Decimal
+from hashlib import sha256
+from typing import TYPE_CHECKING
+
+from quantlab.trading.domain.arithmetic import decimal_operation
+from quantlab.trading.domain.auto_cycle import EvaluationCursor
+from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
+from quantlab.trading.domain.models import Environment, InstrumentSpec, Side
+from quantlab.trading.domain.research_strategies import (
+    POINT_VALUE,
+    SLIPPAGE_POINTS,
+    TAIPEI,
+    WARMUP_SESSIONS,
+    contracts_for,
+    fee_tax,
+    session_closed,
+)
+from quantlab.trading.domain.risk import RiskPolicy
+from quantlab.trading.domain.strategy import (
+    RESEARCH_MODEL_DAILY_LOSS_FRACTION,
+    RESEARCH_MODEL_RISK_FRACTION,
+    effective_strategy_spec,
+    is_research_model_parameters,
+    resolve_tmf_near,
+)
+from quantlab.trading.domain.validation import DomainError
+
+from . import automatic_state as claims, daily_state as pending
+from .manual_book import CAPACITY_SOURCE, ManualRiskCapacity
+from .research import ResearchResult, ResearchTrade, research_fingerprint
+from .state import ACTIVE, StrategyRecord
+
+if TYPE_CHECKING:
+    from .daily_state import DailyIntent
+    from .engine import TradingEngine
+
+ZERO = Decimal('0')
+MIN_RESEARCH_SESSIONS = 120
+RESEARCH_MODEL_PRODUCER = 'markauto-research-model-1'
+RESEARCH_MODEL_EVIDENCE = 'RESEARCH_MODEL_TRAINING'
+RESEARCH_MODEL_GROUP_FRACTION = Decimal('0.04')
+
+
+def is_research_model_record(record: StrategyRecord | None) -> bool:
+    return record is not None and is_research_model_parameters(record.parameters)
+
+
+def research_model_keys(engine: 'TradingEngine') -> frozenset[tuple[str, int]]:
+    return frozenset((row.strategy_id, row.version) for row in engine.state.strategies if is_research_model_record(row))
+
+
+def assert_research_model_environment(environment: Environment) -> None:
+    if environment is Environment.LIVE:
+        raise DomainError('production_orders_disabled')
+    if environment is not Environment.BROKER_SIMULATION:
+        raise DomainError('research_model_simulation_only', 'research models are restricted to broker simulation')
+
+
+def research_model_risk_policy(record: StrategyRecord) -> RiskPolicy:
+    return RiskPolicy(
+        total_budget=record.form.allocation,
+        trade_fraction=RESEARCH_MODEL_RISK_FRACTION,
+        daily_fraction=RESEARCH_MODEL_DAILY_LOSS_FRACTION,
+        group_fraction=RESEARCH_MODEL_GROUP_FRACTION,
+    )
+
+
+def _dataset_digest(model_id: str, snapshot) -> str:
+    hasher = sha256()
+    hasher.update(f'model:{model_id}\n'.encode('utf-8'))
+    for session in snapshot.sessions.sessions:
+        hasher.update(f'S:{session.trade_date.isoformat()}:{int(session.settlement)}\n'.encode('utf-8'))
+        for minute in session.minutes:
+            hasher.update(f'{minute.index},{minute.open},{minute.high},{minute.low},{minute.close},{minute.volume}\n'.encode('utf-8'))
+    for day in sorted(snapshot.settlement_days):
+        hasher.update(f'E:{day.isoformat()}\n'.encode('utf-8'))
+    return hasher.hexdigest()
+
+
+@decimal_operation
+def research_model_evidence(record: StrategyRecord, spec: InstrumentSpec, calendar, fees, profile, source, now: datetime) -> ResearchResult:
+    """Replay the frozen ES10/ES18 model outside engine.lock to produce typed training evidence."""
+    assert_research_model_environment(record.form.environment)
+    if source is None:
+        raise DomainError('research_model_source_unavailable', 'research model data source required')
+    model_id = record.parameters.research_model
+    model_result, snapshot = source.evaluate_model(model_id, record.form.allocation, risk_fraction=record.form.risk_fraction, now=now)
+    kept = snapshot.sessions.sessions
+    if len(kept) < MIN_RESEARCH_SESSIONS:
+        raise DomainError('research_model_data_insufficient', 'at least 120 kept day sessions required')
+    day_index = {session.trade_date: idx for idx, session in enumerate(kept)}
+    trades: list[ResearchTrade] = []
+    equity = peak = drawdown = ZERO
+    for trade in model_result.trades:
+        gross = (trade.exit_fill - trade.entry_fill) * POINT_VALUE * trade.quantity * trade.side
+        costs = fee_tax(trade.entry_fill, trade.quantity) + fee_tax(trade.exit_fill, trade.quantity)
+        trades.append(ResearchTrade(day_index[trade.entry_date], day_index[trade.exit_date], trade.quantity, trade.entry_fill, trade.exit_fill, gross, costs))
+        equity += gross - costs
+        peak = max(peak, equity)
+        drawdown = max(drawdown, peak - equity)
+    dataset_id = _dataset_digest(model_id, snapshot)
+    fingerprint = research_fingerprint(record, spec, calendar, fees, dataset_id, profile)
+    return ResearchResult(
+        record.strategy_id,
+        record.version,
+        dataset_id,
+        RESEARCH_MODEL_PRODUCER,
+        'TRAINING',
+        equity,
+        sum((item.costs for item in trades), ZERO),
+        drawdown,
+        tuple(trades),
+        len(kept),
+        fingerprint,
+        profile.profile_id if profile else '',
+        profile.source_digest if profile else '',
+    )
+
+
+def _owned_lots(engine: 'TradingEngine', record: StrategyRecord):
+    return tuple(
+        sorted(
+            (
+                lot
+                for lot in engine.state.positions
+                if lot.quantity and lot.origin == 'MANAGED' and (lot.strategy_id, lot.strategy_version) == (record.strategy_id, record.version)
+            ),
+            key=lambda row: row.lot_id,
+        )
+    )
+
+
+def _candidates(engine: 'TradingEngine'):
+    rows = []
+    for record in engine.state.strategies:
+        if not is_research_model_record(record):
+            continue
+        owned = _owned_lots(engine, record)
+        if record.state == 'ACTIVE' or owned:
+            rows.append((record, owned))
+    return tuple(rows)
+
+
+def _evaluate_candidates(engine: 'TradingEngine', source, candidates, now: datetime):
+    cached_only = getattr(engine, 'daily_signal_cached_only', False) and hasattr(source, 'cached_evaluation')
+    results = {}
+    missing = []
+    for record, _owned in candidates:
+        key = (record.parameters.research_model, record.form.allocation, record.form.risk_fraction)
+        if key in results:
+            continue
+        if cached_only:
+            hit = source.cached_evaluation(key[0], key[1], risk_fraction=key[2], now=now)
+            if hit is not None:
+                results[key] = hit
+                continue
+        missing.append(key)
+    if missing:
+        with engine.lock.suspended():
+            for key in missing:
+                results[key] = source.evaluate_model(key[0], key[1], risk_fraction=key[2], now=now)
+    return results
+
+
+def _set_signal(engine: 'TradingEngine', record: StrategyRecord, signal: str) -> None:
+    if record.recent_signal != signal:
+        engine.update_strategy(replace(record, recent_signal=signal), 'strategy_signal_evaluated')
+
+
+def _plan_record_actions(engine: 'TradingEngine', record: StrategyRecord, owned, model_result, settle: frozenset[date], calendar, origin, target, now):
+    act, pos = model_result.action, model_result.position
+    if owned:
+        exits = []
+        for lot in owned:
+            if pos is None or (pos.side > 0) != (lot.direction is Side.BUY):
+                reason = 'model_flat'
+            elif act.kind == 'EXIT':
+                reason = act.reason
+            else:
+                continue
+            cursor = EvaluationCursor(record.strategy_id, record.version, lot.instrument_id, '1d', origin.closes_at)
+            intent = pending.create_intent(cursor, record.form.account_ref, 'EXIT', lot.instrument_id, lot.lot_id, record.evidence_hash, calendar, now)
+            exits.append((cursor, replace(intent, model_reason=reason)))
+        if exits:
+            return exits, f'EXIT:{exits[0][1].model_reason}'
+        cursor = EvaluationCursor(record.strategy_id, record.version, owned[0].instrument_id, '1d', origin.closes_at)
+        return [(cursor, None)], 'HOLD'
+
+    has_pending = any(o.plan.strategy_id == record.strategy_id and not o.plan.reduce_only and o.status in ACTIVE for o in engine.state.orders)
+    if act.kind == 'ENTER' and record.state == 'ACTIVE' and not has_pending:
+        try:
+            if target.trade_date in settle:
+                raise DomainError('strategy_settlement_day')
+            target_spec = resolve_tmf_near(engine.catalog.instruments, engine.calendar, target.trade_date)
+        except DomainError as error:
+            if error.code == 'strategy_settlement_day':
+                cursor = EvaluationCursor(record.strategy_id, record.version, record.form.instrument_id, '1d', origin.closes_at)
+                return [(cursor, None)], 'strategy_settlement_day'
+            raise
+        side_str = 'BUY' if act.side > 0 else 'SELL'
+        cursor = EvaluationCursor(record.strategy_id, record.version, target_spec.instrument_id, '1d', origin.closes_at)
+        intent = pending.create_intent(cursor, record.form.account_ref, 'ENTRY', target_spec.instrument_id, '', record.evidence_hash, calendar, now)
+        enriched = replace(intent, side=side_str, stop_points=act.stop_points, model_reason=act.leg)
+        return [(cursor, enriched)], f'ENTER:{side_str}'
+
+    cursor = EvaluationCursor(record.strategy_id, record.version, record.form.instrument_id, '1d', origin.closes_at)
+    return [(cursor, None)], act.kind
+
+
+def observe_models(engine: 'TradingEngine') -> None:
+    """Close-time ES10/ES18 evaluation; never submits orders and never holds engine.lock during compute."""
+    # Avoid circular import between daily_execution and research_model_execution.
+    from .daily_execution import _authorized
+
+    with engine.lock:
+        assert_research_model_environment(engine.configuration.environment)
+        engine.assert_execution_allowed()
+        if engine.state.automatic.auto_paused or not engine.state.automatic.daily.authorized_run:
+            return
+        _authorized(engine)
+        candidates = _candidates(engine)
+        if not candidates:
+            return
+        source = getattr(engine, 'research_model_source', None)
+        if source is None:
+            raise DomainError('research_model_source_unavailable', 'research model data source required')
+        today, now = engine.state.trading_day, engine.clock.now()
+        evaluations = _evaluate_candidates(engine, source, candidates, now)
+        if (
+            engine.state.engine_closed
+            or engine.storage_failed
+            or engine.state.automatic.auto_paused
+            or not engine.state.automatic.daily.authorized_run
+            or engine.state.trading_day != today
+        ):
+            return
+        for record, prior_owned in candidates:
+            current = next((s for s in engine.state.strategies if (s.strategy_id, s.version) == (record.strategy_id, record.version)), None)
+            owned = _owned_lots(engine, record)
+            if current != record or owned != prior_owned:
+                continue
+            model_result, snapshot = evaluations[(record.parameters.research_model, record.form.allocation, record.form.risk_fraction)]
+            settle = snapshot.settlement_days
+            if not session_closed(today, today in settle, now):
+                continue
+            calendar = calendar_for_instrument(engine.calendar, engine.catalog.resolve(owned[0].instrument_id if owned else record.form.instrument_id))
+            origin = calendar.day_session(today)
+            next_day = next((row for row in calendar.sessions if row.kind == 'DAY' and row.trade_date > origin.trade_date), None)
+            if next_day is None or not origin.closes_at <= now < next_day.opens_at:
+                continue
+            if len(snapshot.sessions.sessions) <= WARMUP_SESSIONS or model_result.last_date != today:
+                _set_signal(engine, current, 'research_model_data_missing')
+                continue
+            planned, signal = _plan_record_actions(engine, current, owned, model_result, settle, calendar, origin, next_day, now)
+            by_cursor: dict[EvaluationCursor, list] = {}
+            for cursor, intent in planned:
+                by_cursor.setdefault(cursor, [])
+                if intent is not None:
+                    by_cursor[cursor].append(intent)
+            any_claimed = False
+            for cursor, actions in by_cursor.items():
+                claimed = claims.claim_cursor(engine.state.automatic, cursor, now, next_day.closes_at)
+                if claimed is None:
+                    continue
+                any_claimed = True
+                engine._persist('daily_evaluation_claimed', replace(engine.state, automatic=claimed))
+                daily = pending.append_batch(engine.state.automatic.daily, tuple(actions))
+                completed = claims.complete_evaluation(engine.state.automatic, cursor)
+                engine._persist(
+                    'daily_signals_saved',
+                    replace(engine.state, automatic=replace(completed, daily=replace(daily, waiting_session=True))),
+                )
+            if any_claimed:
+                refreshed = engine.strategy(f'{record.strategy_id}:{record.version}')
+                _set_signal(engine, refreshed, signal)
+
+
+@decimal_operation
+def research_model_entry_plan(engine: 'TradingEngine', record: StrategyRecord, daily_signal: 'DailyIntent'):
+    """Resolve TMF_NEAR contract, rounded model stop price, and live risk-based contract count."""
+    assert_research_model_environment(engine.configuration.environment)
+    if daily_signal.action != 'ENTRY' or daily_signal.side not in ('BUY', 'SELL') or daily_signal.stop_points is None or daily_signal.stop_points <= 0:
+        raise DomainError('daily_signal_invalidated', 'research model entry intent missing side or stop distance')
+    spec = engine._strategy_spec(resolve_tmf_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day), record)
+    quote = engine.quotes.get(spec.instrument_id)
+    if quote is None:
+        raise DomainError('stale_quote', 'no verified decision quote')
+    side = Side.BUY if daily_signal.side == 'BUY' else Side.SELL
+    sign = 1 if side is Side.BUY else -1
+    price = quote.ask if side is Side.BUY else quote.bid
+    raw_stop = price - sign * daily_signal.stop_points
+    if raw_stop <= 0:
+        raise DomainError('risk_rejected', 'research model stop price non-positive')
+    stop = spec.round_price(raw_stop, up=sign < 0)
+    risk_per_contract = abs(price - stop) * POINT_VALUE + fee_tax(price, 1) + fee_tax(stop, 1) + 2 * SLIPPAGE_POINTS * POINT_VALUE
+    quantity = min(contracts_for(record.form.allocation, risk_per_contract, price, record.form.risk_fraction), record.parameters.contracts)
+    if quantity <= 0:
+        raise DomainError('research_model_size_zero', 'research model capital insufficient for one contract')
+    return spec, side, price, stop, quantity
+
+
+def _order_trade_day(order) -> date:
+    if order.fill_count_day is not None:
+        return order.fill_count_day
+    return order.plan.decision_at.astimezone(TAIPEI).date()
+
+
+@decimal_operation
+def _open_unrealized(engine: 'TradingEngine', lots) -> Decimal:
+    total = ZERO
+    for lot in lots:
+        if not lot.quantity:
+            continue
+        quote = engine.quotes.get(lot.instrument_id)
+        if (
+            quote is None
+            or quote.quality != 'VERIFIED'
+            or not 0 <= (engine.clock.now() - quote.source_at).total_seconds() <= 30
+            or not 0 <= (engine.clock.now() - quote.received_at).total_seconds() <= 30
+        ):
+            raise DomainError('stale_quote', 'research model position valuation is not current')
+        spec = engine.catalog.resolve(lot.instrument_id)
+        sign = 1 if lot.direction is Side.BUY else -1
+        total += (quote.last - lot.entry_price) * lot.quantity * spec.multiplier * sign
+    return total
+
+
+@decimal_operation
+def research_model_daily_pnl(engine: 'TradingEngine', account_ref: str | None = None) -> Decimal:
+    """Today's closed ES net PnL (including today's entry costs) plus open ES unrealized PnL."""
+    es_keys = research_model_keys(engine)
+    if not es_keys:
+        return ZERO
+    today = engine.state.trading_day
+    orders = tuple(
+        row
+        for row in engine.state.orders
+        if (row.plan.strategy_id, row.plan.strategy_version) in es_keys and (account_ref is None or row.plan.account_ref == account_ref)
+    )
+    lots = tuple(
+        lot for lot in engine.state.positions if (lot.strategy_id, lot.strategy_version) in es_keys and (account_ref is None or lot.account_ref == account_ref)
+    )
+    closed_today = {row.plan.exit_lot_id for row in orders if row.plan.reduce_only and row.filled > 0 and _order_trade_day(row) == today}
+    today_entry_costs = sum((row.costs for row in orders if not row.plan.reduce_only and row.costs and _order_trade_day(row) == today), ZERO)
+    realized_today = sum((lot.realized_pnl for lot in lots if lot.lot_id in closed_today), ZERO)
+    return realized_today - today_entry_costs + _open_unrealized(engine, lots)
+
+
+@decimal_operation
+def research_model_capacity(engine: 'TradingEngine', record: StrategyRecord, *, for_exit: bool = False) -> ManualRiskCapacity:
+    """Isolated virtual capacity for ES10/ES18; uses form.allocation and ES-only realized/margin."""
+    assert_research_model_environment(engine.configuration.environment)
+    account_ref = record.form.account_ref
+    books = tuple(book for book in engine.state.manual_books if book.account_ref == account_ref)
+    if len(books) != 1 or books[0].source != CAPACITY_SOURCE:
+        raise DomainError('manual_book_not_enabled', 'one confirmed virtual SIM book per account is required')
+    es_keys = research_model_keys(engine)
+    lots = tuple(lot for lot in engine.state.positions if lot.account_ref == account_ref and (lot.strategy_id, lot.strategy_version) in es_keys)
+    entry_costs = sum(
+        (
+            order.costs
+            for order in engine.state.orders
+            if order.plan.account_ref == account_ref and not order.plan.reduce_only and (order.plan.strategy_id, order.plan.strategy_version) in es_keys
+        ),
+        ZERO,
+    )
+    realized = sum((lot.realized_pnl for lot in lots), ZERO) - entry_costs
+    owned = ZERO
+    for lot in lots:
+        if for_exit or not lot.quantity:
+            continue
+        spec = engine.catalog.resolve(lot.instrument_id)
+        if spec.instrument_id in getattr(engine, 'unverified_automatic_margins', frozenset()):
+            spec = replace(spec, margin=None)
+        spec = effective_strategy_spec(spec)
+        if spec.margin is None:
+            raise DomainError('instrument_unresolved', 'unverified futures margin')
+        owned += spec.margin * lot.quantity
+    capital = record.form.allocation
+    cash = max(ZERO, capital + realized)
+    equity = cash if for_exit else max(ZERO, capital + realized + _open_unrealized(engine, lots))
+    return ManualRiskCapacity(
+        account_ref,
+        Environment.BROKER_SIMULATION,
+        equity,
+        capital,
+        cash,
+        cash,
+        ZERO,
+        owned,
+        engine.clock.now(),
+        engine.state.version,
+    )
+
+
+def _active_model_allocation(engine: 'TradingEngine') -> Decimal | None:
+    active = next((row for row in engine.state.strategies if is_research_model_record(row) and row.state == 'ACTIVE'), None)
+    if active is not None:
+        return active.form.allocation
+    es_keys = research_model_keys(engine)
+    if not es_keys:
+        return None
+    today = engine.state.trading_day
+    relevant_keys = {
+        (lot.strategy_id, lot.strategy_version) for lot in engine.state.positions if (lot.strategy_id, lot.strategy_version) in es_keys and lot.quantity
+    }
+    relevant_keys.update(
+        (order.plan.strategy_id, order.plan.strategy_version)
+        for order in engine.state.orders
+        if (order.plan.strategy_id, order.plan.strategy_version) in es_keys and order.filled > 0 and _order_trade_day(order) == today
+    )
+    if not relevant_keys:
+        return None
+    latest = next((row for row in reversed(engine.state.strategies) if (row.strategy_id, row.version) in relevant_keys), None)
+    return latest.form.allocation if latest is not None else None
+
+
+@decimal_operation
+def observe_research_model_limits(engine: 'TradingEngine') -> None:
+    """Latch research_model_daily_loss_limit and pause automatic execution if ES daily loss >= 10%."""
+    if engine.configuration.environment is not Environment.BROKER_SIMULATION:
+        return
+    allocation = _active_model_allocation(engine)
+    if allocation is None:
+        return
+    state = engine.state
+    today = state.trading_day
+    if today in state.automatic.research_model_daily_locks:
+        paused = claims.pause(state.automatic, 'research_model_daily_loss_limit')
+        proposed = replace(
+            state,
+            stopped=True,
+            automatic=paused,
+            issues=tuple(sorted(set((*state.issues, 'research_model_daily_loss_limit')))),
+        )
+        if proposed != state:
+            engine._persist('research_model_daily_loss_limit', proposed)
+        return
+    try:
+        daily_pnl = research_model_daily_pnl(engine)
+    except DomainError as exc:
+        # Closed markets during scheduled waiting should not create a false risk latch.
+        from .account_risk import account_markets_closed
+        from .daily_execution import scheduled_waiting
+
+        accounts = {row.form.account_ref for row in state.strategies if is_research_model_record(row)}
+        if exc.code == 'stale_quote' and scheduled_waiting(engine) and all(account_markets_closed(engine, ref) for ref in accounts):
+            return
+        return
+    if -daily_pnl >= allocation * RESEARCH_MODEL_DAILY_LOSS_FRACTION:
+        locks = tuple(sorted(set((*state.automatic.research_model_daily_locks, today))))
+        paused = claims.pause(replace(state.automatic, research_model_daily_locks=locks), 'research_model_daily_loss_limit')
+        proposed = replace(
+            state,
+            stopped=True,
+            automatic=paused,
+            issues=tuple(sorted(set((*state.issues, 'research_model_daily_loss_limit')))),
+        )
+        engine._persist('research_model_daily_loss_limit', proposed)

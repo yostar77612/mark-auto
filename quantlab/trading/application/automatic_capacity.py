@@ -12,6 +12,7 @@ from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation
 
 from .account_risk import account_net_mark
+from .research_model_execution import is_research_model_record, research_model_capacity, research_model_daily_pnl, research_model_keys
 
 if TYPE_CHECKING:
     from quantlab.trading.application.engine import TradingEngine
@@ -36,8 +37,16 @@ def automatic_capacity(engine: 'TradingEngine', account_ref: str, *, for_exit: b
     if len(books) != 1 or books[0].source != CAPACITY_SOURCE:
         raise DomainError('manual_book_not_enabled', 'one confirmed virtual SIM book per account is required')
     book = books[0]
-    lots = tuple(lot for lot in engine.state.positions if lot.account_ref == account_ref)
-    entry_costs = sum((order.costs for order in engine.state.orders if order.plan.account_ref == account_ref and not order.plan.reduce_only), ZERO)
+    es_keys = research_model_keys(engine)
+    lots = tuple(lot for lot in engine.state.positions if lot.account_ref == account_ref and (lot.strategy_id, lot.strategy_version) not in es_keys)
+    entry_costs = sum(
+        (
+            order.costs
+            for order in engine.state.orders
+            if order.plan.account_ref == account_ref and not order.plan.reduce_only and (order.plan.strategy_id, order.plan.strategy_version) not in es_keys
+        ),
+        ZERO,
+    )
     realized = sum((lot.realized_pnl for lot in lots), ZERO) - entry_costs
     owned = ZERO
     for lot in lots:
@@ -62,7 +71,7 @@ def automatic_capacity(engine: 'TradingEngine', account_ref: str, *, for_exit: b
     return ManualRiskCapacity(
         account_ref,
         Environment.BROKER_SIMULATION,
-        cash if for_exit else max(ZERO, book.capital + account_net_mark(engine, account_ref)),
+        cash if for_exit else max(ZERO, book.capital + account_net_mark(engine, account_ref, exclude_research_models=True)),
         book.capital,
         cash,
         cash,
@@ -91,7 +100,7 @@ def automatic_daily_pnl(engine: 'TradingEngine') -> Decimal:
         )
         if baseline is None:
             raise DomainError('account_daily_baseline_required')
-        pnl += account_net_mark(engine, book.account_ref) - baseline.previous_close_pnl
+        pnl += account_net_mark(engine, book.account_ref, exclude_research_models=True) - baseline.previous_close_pnl
     return pnl
 
 
@@ -165,6 +174,23 @@ def automatic_risk_context(engine: 'TradingEngine', plan: 'OrderPlan', record: '
     ):
         raise DomainError('capability_missing', 'matching typed automatic deployment required')
     assert_automatic_observation(engine, plan.account_ref, reduce_only=plan.reduce_only)
+    if is_research_model_record(record):
+        if plan.reduce_only:
+            _assert_exit_scope(engine, plan)
+            account = research_model_capacity(engine, record, for_exit=True)
+            allocations, pnl = (account,), ZERO
+        else:
+            entry_validator = getattr(engine, 'automatic_entry_validator', None)
+            if not callable(entry_validator):
+                raise DomainError('capability_missing', 'current automatic entry proof required')
+            entry_validator(plan.account_ref)
+            if engine.state.automatic.auto_paused:
+                raise DomainError('automatic_paused')
+            account = research_model_capacity(engine, record, for_exit=False)
+            allocations = (account,)
+            pnl = research_model_daily_pnl(engine, plan.account_ref)
+        capability = engine.gateways[plan.account_ref].inspect(plan.account_ref)
+        return account, allocations, capability, pnl
     if plan.reduce_only:
         _assert_exit_scope(engine, plan)
         account = automatic_capacity(engine, plan.account_ref, for_exit=True)

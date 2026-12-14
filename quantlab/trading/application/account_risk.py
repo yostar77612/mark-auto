@@ -12,6 +12,7 @@ from quantlab.trading.application.performance import unrealized_liquidation
 from quantlab.trading.application.state import ACTIVE
 from quantlab.trading.domain.arithmetic import decimal_operation
 from quantlab.trading.domain.models import Environment, OrderPlan, OrderStatus, Side
+from quantlab.trading.domain.strategy import is_research_model_parameters
 from quantlab.trading.domain.validation import DomainError
 
 from quantlab.trading.domain.risk import AccountDailyBaseline, AccountRiskLimits, check_account_entry
@@ -80,26 +81,52 @@ def halt_account_risk(engine: 'TradingEngine', plan: OrderPlan, code: str) -> No
     )
 
 
+def _research_model_keys(engine: 'TradingEngine') -> frozenset[tuple[str, int]]:
+    return frozenset((row.strategy_id, row.version) for row in engine.state.strategies if is_research_model_parameters(row.parameters))
+
+
+def _risk_net_mark(engine: 'TradingEngine', account_ref: str) -> Decimal:
+    if _research_model_keys(engine):
+        return account_net_mark(engine, account_ref, exclude_research_models=True)
+    return account_net_mark(engine, account_ref)
+
+
 @decimal_operation
-def account_net_mark(engine: 'TradingEngine', account_ref: str) -> Decimal:
+def account_net_mark(engine: 'TradingEngine', account_ref: str, *, exclude_research_models: bool = False) -> Decimal:
     """All account ownership, including manual, retired and realized closed lots."""
-    positions = tuple(lot for lot in engine.state.positions if lot.account_ref == account_ref)
+    excluded = _research_model_keys(engine) if exclude_research_models else frozenset()
+    positions = tuple(lot for lot in engine.state.positions if lot.account_ref == account_ref and (lot.strategy_id, lot.strategy_version) not in excluded)
     for lot in positions:
         if lot.quantity:
             quote = engine.quotes.get(lot.instrument_id)
             if quote is not None and (quote.quality != 'VERIFIED' or not 0 <= (engine.clock.now() - quote.received_at).total_seconds() <= 30):
                 raise DomainError('stale_quote', 'account position valuation is not current')
-    entry_costs = sum((order.costs for order in engine.state.orders if order.plan.account_ref == account_ref and not order.plan.reduce_only), ZERO)
+    entry_costs = sum(
+        (
+            order.costs
+            for order in engine.state.orders
+            if order.plan.account_ref == account_ref and not order.plan.reduce_only and (order.plan.strategy_id, order.plan.strategy_version) not in excluded
+        ),
+        ZERO,
+    )
     return sum((lot.realized_pnl + unrealized_liquidation(engine, lot) for lot in positions), ZERO) - entry_costs
 
 
-def account_position_scopes(engine: 'TradingEngine', account_ref: str) -> frozenset[tuple[str, Side]]:
+def account_position_scopes(engine: 'TradingEngine', account_ref: str, *, exclude_research_models: bool = False) -> frozenset[tuple[str, Side]]:
     """Pending entries own a position slot, including UNKNOWN and cancellation."""
-    positions = {(lot.instrument_id, lot.direction) for lot in engine.state.positions if lot.account_ref == account_ref and lot.quantity}
+    excluded = _research_model_keys(engine) if exclude_research_models else frozenset()
+    positions = {
+        (lot.instrument_id, lot.direction)
+        for lot in engine.state.positions
+        if lot.account_ref == account_ref and lot.quantity and (lot.strategy_id, lot.strategy_version) not in excluded
+    }
     positions.update(
         (order.plan.instrument_id, order.plan.side)
         for order in engine.state.orders
-        if order.plan.account_ref == account_ref and not order.plan.reduce_only and order.status in ACTIVE
+        if order.plan.account_ref == account_ref
+        and not order.plan.reduce_only
+        and order.status in ACTIVE
+        and (order.plan.strategy_id, order.plan.strategy_version) not in excluded
     )
     return frozenset(positions)
 
@@ -144,12 +171,12 @@ def account_entry_rejection(engine: 'TradingEngine', plan: OrderPlan, *, allocat
     if baseline is None:
         return 'account_daily_baseline_required'
     limits = _account_limits(engine, plan.account_ref)
-    scopes = account_position_scopes(engine, plan.account_ref)
+    scopes = account_position_scopes(engine, plan.account_ref, exclude_research_models=True)
     spec = engine.catalog.resolve(plan.instrument_id)
     return check_account_entry(
         limits,
         engine.account(plan.account_ref).allocated_cash if allocated_cash is None else allocated_cash,
-        account_net_mark(engine, plan.account_ref) - baseline.previous_close_pnl,
+        _risk_net_mark(engine, plan.account_ref) - baseline.previous_close_pnl,
         plan.limit_price * plan.quantity * spec.multiplier,
         len(scopes),
         (plan.instrument_id, plan.side) not in scopes,
@@ -181,14 +208,14 @@ def observe_account_limits(engine: 'TradingEngine') -> None:
             reasons.add('account_daily_loss_limit')
             continue
         allocation = _configured_allocation(engine, account_ref)
-        if allocation <= ZERO and not account_position_scopes(engine, account_ref):
+        if allocation <= ZERO and not account_position_scopes(engine, account_ref, exclude_research_models=True):
             continue  # Disabled unused accounts do not turn zero PnL into a loss.
         baseline = _account_baseline(engine, account_ref)
         if baseline is None:
             reasons.add('account_daily_baseline_required')
             continue
         try:
-            daily_pnl = account_net_mark(engine, account_ref) - baseline.previous_close_pnl
+            daily_pnl = _risk_net_mark(engine, account_ref) - baseline.previous_close_pnl
         except DomainError as exc:
             from .daily_execution import scheduled_waiting
 

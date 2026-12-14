@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime
+from decimal import Decimal
 
 from quantlab.trading.domain.auto_cycle import EvaluationCursor, evaluation_key
 from quantlab.trading.domain.calendar import TradingCalendar, TradingSession
@@ -28,6 +29,9 @@ class DailyIntent:
     code: str = ''
     data_fingerprint: str = ''
     data_policy_fingerprint: str = ''
+    side: str = ''
+    stop_points: Decimal | None = None
+    model_reason: str = ''
 
     @property
     def key(self) -> str:

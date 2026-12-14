@@ -8,6 +8,7 @@ from .daily_closes import SOURCE_ID, daily_close_evidence, observe_daily_closes
 from .daily_signal_data import assert_daily_intent_source, official_daily_cursor, stock_daily_window, uses_official_daily
 from .preflight import PreflightFacts, assert_preflight, record_preflight
 from .research import entry_signal, exit_signal
+from .research_model_execution import is_research_model_record
 from .state import ACTIVE
 from quantlab.trading.domain.auto_cycle import EvaluationCursor, complete_buckets
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
@@ -111,6 +112,8 @@ def observe_daily(engine, bars):
             return
         _authorized(engine)
         for record in records(engine):
+            if is_research_model_record(record):
+                continue  # Research models are evaluated via observe_models, never declarative entry_signal/exit_signal.
             owned_ids = {
                 lot.instrument_id
                 for lot in engine.state.positions
@@ -236,7 +239,10 @@ def assert_daily_dispatch(engine, plan, key):
     intent = next((row for row in daily.intents if row.key == key), None)
     if intent is None or intent.phase != 'CLAIMED':
         raise DomainError('daily_signal_not_authorized')
-    _matching_record(engine, intent)
+    record = _matching_record(engine, intent)
+    if is_research_model_record(record) and intent.action == 'ENTRY':
+        if intent.side not in ('BUY', 'SELL') or plan.side.value != intent.side:
+            raise DomainError('daily_signal_invalidated')
     calendar = calendar_for_instrument(engine.calendar, engine.catalog.resolve(intent.instrument_id))
     target = calendar.day_session(intent.target_trade_date)
     if (
@@ -339,5 +345,8 @@ def dispatch_daily(engine):
                 ),
             )
             if unknown or code:
+                if code == 'research_model_size_zero' and is_research_model_record(record) and not unknown:
+                    engine.update_strategy(replace(record, recent_signal='research_model_size_zero'), 'strategy_signal_evaluated')
+                    continue
                 automatic.pause_automatic(engine, code or 'order_result_unknown')
                 return
