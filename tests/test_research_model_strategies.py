@@ -1879,7 +1879,8 @@ class ResearchModelSafetyAndCodecTests(unittest.TestCase):
             self.assertEqual(fx_m.engine.strategy(ref_m).recent_signal, 'research_model_data_missing')
             snap_m = build_snapshot(fx_m.engine)
             view_m = next(s for s in snap_m.strategies if f'{s.strategy_id}:{s.version}' == ref_m)
-            self.assertEqual(view_m.entry_block_code, 'research_model_data_missing')
+            self.assertEqual(view_m.model_notice_code, 'research_model_data_missing')
+            self.assertEqual(view_m.entry_block_code, '')
 
 
 if __name__ == '__main__':

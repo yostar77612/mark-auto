@@ -283,6 +283,7 @@ class StrategyView:
     resolved_instrument_id: str = ''
     entry_block_code: str = ''
     research_summary: str = ''
+    model_notice_code: str = ''
 
 
 @dataclass(frozen=True)

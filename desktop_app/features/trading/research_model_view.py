@@ -103,7 +103,9 @@ def research_model_reason_text(code: str) -> str:
 
 def research_model_decision_text(strategy: StrategyView, state: UiState | None = None) -> str:
     """Plain-Chinese summary of the model's latest decision or non-action reason."""
-    reason = research_model_reason_text(strategy.entry_block_code)
+    if strategy.state != 'ACTIVE':
+        return ui_text('u3.no_signal')
+    reason = research_model_reason_text(strategy.model_notice_code)
     if reason:
         return reason
     intent = _latest_intent(strategy, state)

@@ -21,6 +21,7 @@ from desktop_app.features.trading.research_model_view import (
     research_model_activate_summary,
     research_model_record_text,
 )
+from desktop_app.features.trading.strategy_controls import strategy_block_reason
 from desktop_app.strings.catalog import ui_text
 from desktop_app.strings.research_model_strategies import ENTRIES as RESEARCH_MODEL_ENTRIES
 from quantlab.trading.application.codec import dumps, loads
@@ -115,6 +116,7 @@ def _model_strategy(
     recent_signal: str = '',
     entry_block_code: str = '',
     research_summary: str = '42|600000|120000|2025-01-02 ~ 2026-08-31',
+    model_notice_code: str = '',
 ) -> StrategyView:
     name = 'ES10 微台日線均值回歸' if model == 'ES10' else 'ES18 微台日線均值回歸＋爆量腿'
     return StrategyView(
@@ -148,6 +150,7 @@ def _model_strategy(
         resolved_instrument_id='TAIFEX:TMF:202612',
         entry_block_code=entry_block_code,
         research_summary=research_summary,
+        model_notice_code=model_notice_code,
     )
 
 
@@ -404,14 +407,68 @@ class ResearchModelWindowUiTests(unittest.TestCase):
                 ('做多', '450'),
             ),
         )
-        for signal, block_code, intents, price, expected_fragments in cases:
-            with self.subTest(signal=signal, block_code=block_code, price=price):
-                row = _model_strategy(strategy_id='s-case', state='ACTIVE', recent_signal=signal, entry_block_code=block_code)
+        for signal, notice_code, intents, price, expected_fragments in cases:
+            with self.subTest(signal=signal, notice_code=notice_code, price=price):
+                row = _model_strategy(strategy_id='s-case', state='ACTIVE', recent_signal=signal, model_notice_code=notice_code)
                 self._apply(_sim_state(strategies=(row,), daily_intents=intents, tmf_price=price))
                 self.window.strategies.selectRow(0)
                 details = self.window.strategy_controls.details.text()
                 for fragment in expected_fragments:
                     self.assertIn(fragment, details)
+
+    def test_r1_informational_reasons_do_not_block_activation_and_disabled_can_reactivate(self):
+        error_texts = self.window.strategy_error_texts
+        for code, expected_text in (
+            ('research_model_data_missing', '模型資料未更新，今日不動作'),
+            ('strategy_settlement_day', '結算日不進場'),
+            ('research_model_size_zero', '資金不足 1 口'),
+        ):
+            with self.subTest(code=code):
+                # ACTIVE strategy displays the informational reason without blocking deploy_button.
+                active = _model_strategy(strategy_id='s-r1', state='ACTIVE', recent_signal=code, model_notice_code=code)
+                self.assertEqual(strategy_block_reason(active, error_texts), '')
+                self.assertEqual(strategy_block_reason(replace(active, entry_block_code=code), error_texts), '')
+                self._apply(_sim_state(strategies=(active,)))
+                self.window.strategies.selectRow(0)
+                self.assertIn(expected_text, self.window.strategy_controls.details.text())
+                self.assertTrue(self.window.deploy_button.isEnabled())
+                self.assertEqual(self.window.deploy_button.toolTip(), '')
+
+                # Disabled strategy with stale recent_signal remains activatable with clean tooltip and no stale notice.
+                disabled = _model_strategy(strategy_id='s-r1', state='DISABLED', recent_signal=code, model_notice_code='')
+                self.assertEqual(strategy_block_reason(disabled, error_texts), '')
+                self._apply(_sim_state(strategies=(disabled,)))
+                self.window.strategies.selectRow(0)
+                self.assertTrue(self.window.deploy_button.isEnabled())
+                self.assertEqual(self.window.deploy_button.toolTip(), '')
+                self.assertNotIn(expected_text, self.window.strategy_controls.details.text())
+                self.assertNotIn(expected_text, self.window.deploy_button.toolTip())
+
+        # Re-activating a disabled research-model strategy with stale recent_signal dispatches DEPLOY.
+        disabled = _model_strategy(strategy_id='s-r1', state='DISABLED', recent_signal='research_model_data_missing')
+        self._apply(_sim_state(strategies=(disabled,)))
+        self.window.strategies.selectRow(0)
+        before = len(self.facade.commands)
+        with patch.object(self.window, '_confirm', return_value=True):
+            self.window.deploy_button.click()
+        self.drain()
+        self.assertEqual(len(self.facade.commands), before + 1)
+        self.assertEqual(self.facade.commands[-1].action, UiAction.DEPLOY)
+
+        # Non-research-model strategy entry_block_code and deploy_button behavior remain unchanged.
+        normal = replace(
+            support.state_fixture().strategies[0],
+            environment=Environment.BROKER_SIMULATION,
+            state='RESEARCHED',
+            evidence='OFFICIAL_DAILY_TRAINING',
+            entry_block_code='strategy_settlement_day',
+        )
+        expected_normal_block = ' '.join(error_texts['strategy_settlement_day'])
+        self.assertEqual(strategy_block_reason(normal, error_texts), expected_normal_block)
+        self._apply(_sim_state(strategies=(normal,)))
+        self.window.strategies.selectRow(0)
+        self.assertFalse(self.window.deploy_button.isEnabled())
+        self.assertEqual(self.window.deploy_button.toolTip(), expected_normal_block)
 
     def test_activation_confirmation_text_and_non_sim_guard(self):
         self.window.strategies.selectRow(0)
@@ -550,7 +607,7 @@ class ResearchModelProjectionAndStringsTests(unittest.TestCase):
         self.assertEqual(intent_view.stop_points, Decimal('420'))
         self.assertEqual(intent_view.model_reason, 'dip2')
 
-        # Size-zero intent surfaces into StrategyView.entry_block_code for UI rendering.
+        # Size-zero intent surfaces into StrategyView.model_notice_code (not entry_block_code) while ACTIVE.
         size_zero_intent = replace(fx.engine.state.automatic.daily.intents[-1], code='research_model_size_zero')
         with fx.engine.lock:
             fx.engine.state = replace(
@@ -562,7 +619,20 @@ class ResearchModelProjectionAndStringsTests(unittest.TestCase):
             )
         after_zero = loads(dumps(snapshot(fx.engine)))
         strat_zero = next(item for item in after_zero.strategies if f'{item.strategy_id}:{item.version}' == ref)
-        self.assertEqual(strat_zero.entry_block_code, 'research_model_size_zero')
+        self.assertEqual(strat_zero.model_notice_code, 'research_model_size_zero')
+        self.assertEqual(strat_zero.entry_block_code, '')
+
+        # After disabling the strategy while recent_signal still holds a stale reason, neither entry_block_code nor model_notice_code is populated.
+        stale_rec = replace(fx.engine.strategy(ref), recent_signal='research_model_data_missing')
+        with fx.engine.lock:
+            fx.engine.update_strategy(stale_rec, 'strategy_rules_validated')
+            fx.engine.disable_strategy(ref)
+        after_disable = loads(dumps(snapshot(fx.engine)))
+        strat_disabled = next(item for item in after_disable.strategies if f'{item.strategy_id}:{item.version}' == ref)
+        self.assertEqual(strat_disabled.state, 'DISABLED')
+        self.assertEqual(strat_disabled.recent_signal, 'research_model_data_missing')
+        self.assertEqual(strat_disabled.entry_block_code, '')
+        self.assertEqual(strat_disabled.model_notice_code, '')
 
     def test_all_research_model_ui_keys_come_from_dedicated_string_module(self):
         declared = {key for _phase, _order, key, _text in RESEARCH_MODEL_ENTRIES}

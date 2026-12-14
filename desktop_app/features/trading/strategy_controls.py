@@ -8,7 +8,6 @@ from desktop_app.features.trading.research_model_view import (
     is_research_model_view,
     research_model_activate_summary,
     research_model_decision_text,
-    research_model_reason_text,
     research_model_research_summary_lines,
     research_model_simulation_tooltip,
 )
@@ -24,12 +23,11 @@ def recent_signal_text(code):
     return ui_text('u3.entry_signal') if code == 'ENTRY' else ui_text('u3.no_signal') if not code else ui_text('watch.unknown')
 
 
+_MODEL_INFORMATIONAL_CODES = frozenset({'research_model_data_missing', 'strategy_settlement_day', 'research_model_size_zero'})
+
+
 def strategy_block_reason(strategy, error_texts):
-    if is_research_model_view(strategy):
-        model_reason = research_model_reason_text(strategy.entry_block_code)
-        if model_reason:
-            return model_reason
-    if strategy.entry_block_code:
+    if strategy.entry_block_code and not (is_research_model_view(strategy) and strategy.entry_block_code in _MODEL_INFORMATIONAL_CODES):
         return ' '.join(error_texts[strategy.entry_block_code]) if strategy.entry_block_code in error_texts else ui_text('u3.research_needed')
     if strategy.state not in ('RESEARCHED', 'DISABLED', 'ACTIVE') or strategy.evidence in (
         '',

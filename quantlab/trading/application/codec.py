@@ -51,7 +51,7 @@ def _encode(value: object, depth: int = 0) -> object:
             'quantlab.trading.domain.strategy.StrategyParameters': (('research_model', ''),),
             'quantlab.trading.application.daily_state.DailyIntent': (('side', ''), ('stop_points', None), ('model_reason', '')),
             'quantlab.trading.application.automatic_state.AutomaticState': (('research_model_daily_locks', ()),),
-            'quantlab.trading.application.contracts.StrategyView': (('research_summary', ''),),
+            'quantlab.trading.application.contracts.StrategyView': (('research_summary', ''), ('model_notice_code', '')),
             'quantlab.trading.application.contracts.DailyIntentView': (('side', ''), ('stop_points', None), ('model_reason', '')),
         }.get(key, ())
         return {
