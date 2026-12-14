@@ -1,7 +1,7 @@
 """Durable daily signal identities; current execution facts are never saved here."""
 
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from quantlab.trading.domain.auto_cycle import EvaluationCursor, evaluation_key
@@ -47,12 +47,21 @@ class DailyState:
     waiting_session: bool = False
 
 
-def next_session(calendar: TradingCalendar, cursor: EvaluationCursor) -> TradingSession:
+def next_session(calendar: TradingCalendar, cursor: EvaluationCursor, *, allow_settlement_close: bool = False) -> TradingSession:
     """Use supplied DAY coverage, including gaps and DAY-less night sessions."""
     if cursor.interval != '1d':
         raise DomainError('validation_failed', 'a daily completed cursor is required')
     aware(cursor.bar_end)
     origin = next((row for row in calendar.sessions if row.kind == 'DAY' and row.closes_at == cursor.bar_end), None)
+    if origin is None and allow_settlement_close:
+        origin = next(
+            (
+                row
+                for row in calendar.sessions
+                if row.kind == 'DAY' and row.opens_at < cursor.bar_end < row.closes_at and row.closes_at - cursor.bar_end == timedelta(minutes=15)
+            ),
+            None,
+        )
     if origin is None:
         raise DomainError('daily_close_unverified', 'cursor must identify an actual verified DAY close')
     target = next((row for row in calendar.sessions if row.kind == 'DAY' and row.trade_date > origin.trade_date), None)
@@ -70,9 +79,11 @@ def create_intent(
     evidence_fingerprint: str,
     calendar: TradingCalendar,
     created_at: datetime,
+    *,
+    allow_settlement_close: bool = False,
 ) -> DailyIntent:
     """Save identity only; current execution prices, quantities and cash stay live."""
-    target = next_session(calendar, cursor)
+    target = next_session(calendar, cursor, allow_settlement_close=allow_settlement_close)
     aware(created_at)
     identity(account_ref, 'daily account')
     identity(instrument_id, 'daily actual instrument')
@@ -172,7 +183,7 @@ def claim_dispatch(
         raise DomainError('daily_signal_invalidated', 'terminal actions cannot be dispatched again')
     if (calendar.calendar_id, calendar.version) != (intent.calendar_id, intent.calendar_version):
         raise DomainError('daily_signal_invalidated', 'calendar provenance changed')
-    target = next_session(calendar, intent.cursor)
+    target = next_session(calendar, intent.cursor, allow_settlement_close=bool(intent.side or intent.model_reason))
     if (target.trade_date, target.opens_at, target.closes_at) != (intent.target_trade_date, intent.not_before, intent.deadline):
         raise DomainError('daily_signal_invalidated', 'next verified DAY changed')
     if now < intent.not_before:

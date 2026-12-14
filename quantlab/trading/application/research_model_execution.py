@@ -1,7 +1,7 @@
 """Research-model strategy (ES10/ES18) research evidence, close decisions and isolated risk."""
 
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
 from typing import TYPE_CHECKING
@@ -49,6 +49,21 @@ CANONICAL_TMF_ID = 'TMF:200001'
 CANONICAL_TMF_MONTH = '200001'
 CANONICAL_TMF_EXPIRY = date(2000, 1, 1)
 CANONICAL_TMF_EFFECTIVE_AT = datetime(2000, 1, 1, tzinfo=timezone.utc)
+DECISION_SETTLE_DELAY = timedelta(minutes=10)
+
+
+def _session_close_at(day: date, settlement: bool) -> datetime:
+    return datetime.combine(day, time(13, 30) if settlement else time(13, 45), tzinfo=TAIPEI).astimezone(timezone.utc)
+
+
+def _today_session_complete(snapshot, today: date) -> bool:
+    sessions = snapshot.sessions.sessions
+    if len(sessions) <= WARMUP_SESSIONS:
+        return False
+    today_session = next((row for row in reversed(sessions) if row.trade_date == today), None)
+    if today_session is None or not today_session.minutes:
+        return False
+    return today_session.minutes[-1].index == today_session.expected - 1
 
 
 def is_research_model_record(record: StrategyRecord | None) -> bool:
@@ -219,6 +234,7 @@ def _plan_record_actions(
     settle: frozenset[date],
     cursor_instrument: str,
     today: date,
+    close_at: datetime,
     origin,
     target,
     now,
@@ -236,14 +252,25 @@ def _plan_record_actions(
             lot_calendar = calendar_for_instrument(engine.calendar, engine.catalog.resolve(lot.instrument_id))
             lot_origin = lot_calendar.day_session(today)
             lot_next = next((row for row in lot_calendar.sessions if row.kind == 'DAY' and row.trade_date > lot_origin.trade_date), None)
-            if lot_next is None or not lot_origin.closes_at <= now < lot_next.opens_at:
+            if lot_next is None or not close_at <= now < lot_next.opens_at:
                 return [], ''
-            cursor = EvaluationCursor(record.strategy_id, record.version, lot.instrument_id, '1d', lot_origin.closes_at)
-            intent = pending.create_intent(cursor, record.form.account_ref, 'EXIT', lot.instrument_id, lot.lot_id, record.evidence_hash, lot_calendar, now)
+            bar_end = close_at if close_at < lot_origin.closes_at else lot_origin.closes_at
+            cursor = EvaluationCursor(record.strategy_id, record.version, lot.instrument_id, '1d', bar_end)
+            intent = pending.create_intent(
+                cursor,
+                record.form.account_ref,
+                'EXIT',
+                lot.instrument_id,
+                lot.lot_id,
+                record.evidence_hash,
+                lot_calendar,
+                now,
+                allow_settlement_close=close_at < lot_origin.closes_at,
+            )
             exits.append((cursor, replace(intent, model_reason=reason)))
         if exits:
             return exits, f'EXIT:{exits[0][1].model_reason}'
-        cursor = EvaluationCursor(record.strategy_id, record.version, owned[0].instrument_id, '1d', origin.closes_at)
+        cursor = EvaluationCursor(record.strategy_id, record.version, owned[0].instrument_id, '1d', close_at)
         return [(cursor, None)], 'HOLD'
 
     has_pending = any(o.plan.strategy_id == record.strategy_id and not o.plan.reduce_only and o.status in ACTIVE for o in engine.state.orders)
@@ -254,21 +281,32 @@ def _plan_record_actions(
             target_spec = resolve_tmf_near(engine.catalog.instruments, engine.calendar, target.trade_date)
         except DomainError as error:
             if error.code == 'strategy_settlement_day':
-                cursor = EvaluationCursor(record.strategy_id, record.version, cursor_instrument, '1d', origin.closes_at)
+                cursor = EvaluationCursor(record.strategy_id, record.version, cursor_instrument, '1d', close_at)
                 return [(cursor, None)], 'strategy_settlement_day'
             raise
         target_calendar = calendar_for_instrument(engine.calendar, target_spec)
         target_origin = target_calendar.day_session(today)
         target_next = next((row for row in target_calendar.sessions if row.kind == 'DAY' and row.trade_date > target_origin.trade_date), None)
-        if target_next is None or not target_origin.closes_at <= now < target_next.opens_at:
+        if target_next is None or not close_at <= now < target_next.opens_at:
             return [], ''
         side_str = 'BUY' if act.side > 0 else 'SELL'
-        cursor = EvaluationCursor(record.strategy_id, record.version, target_spec.instrument_id, '1d', target_origin.closes_at)
-        intent = pending.create_intent(cursor, record.form.account_ref, 'ENTRY', target_spec.instrument_id, '', record.evidence_hash, target_calendar, now)
+        bar_end = close_at if close_at < target_origin.closes_at else target_origin.closes_at
+        cursor = EvaluationCursor(record.strategy_id, record.version, target_spec.instrument_id, '1d', bar_end)
+        intent = pending.create_intent(
+            cursor,
+            record.form.account_ref,
+            'ENTRY',
+            target_spec.instrument_id,
+            '',
+            record.evidence_hash,
+            target_calendar,
+            now,
+            allow_settlement_close=close_at < target_origin.closes_at,
+        )
         enriched = replace(intent, side=side_str, stop_points=act.stop_points, model_reason=act.leg)
         return [(cursor, enriched)], f'ENTER:{side_str}'
 
-    cursor = EvaluationCursor(record.strategy_id, record.version, cursor_instrument, '1d', origin.closes_at)
+    cursor = EvaluationCursor(record.strategy_id, record.version, cursor_instrument, '1d', close_at)
     return [(cursor, None)], act.kind
 
 
@@ -306,18 +344,24 @@ def observe_models(engine: 'TradingEngine') -> None:
                 continue
             model_result, snapshot = evaluations[(record.parameters.research_model, record.form.allocation, record.form.risk_fraction)]
             settle = snapshot.settlement_days
-            if not session_closed(today, today in settle, now):
+            is_settlement = today in settle
+            if not session_closed(today, is_settlement, now):
+                continue
+            close_at = _session_close_at(today, is_settlement)
+            if now < close_at + DECISION_SETTLE_DELAY:
                 continue
             active_spec = engine.catalog.resolve(owned[0].instrument_id) if owned else resolve_research_model_spec(engine, allow_settlement_day=True)
             calendar = calendar_for_instrument(engine.calendar, active_spec)
             origin = calendar.day_session(today)
             next_day = next((row for row in calendar.sessions if row.kind == 'DAY' and row.trade_date > origin.trade_date), None)
-            if next_day is None or not origin.closes_at <= now < next_day.opens_at:
+            if next_day is None or not close_at <= now < next_day.opens_at:
                 continue
-            if len(snapshot.sessions.sessions) <= WARMUP_SESSIONS or model_result.last_date != today:
+            if model_result.last_date != today or not _today_session_complete(snapshot, today):
                 _set_signal(engine, current, 'research_model_data_missing')
                 continue
-            planned, signal = _plan_record_actions(engine, current, owned, model_result, settle, active_spec.instrument_id, today, origin, next_day, now)
+            planned, signal = _plan_record_actions(
+                engine, current, owned, model_result, settle, active_spec.instrument_id, today, close_at, origin, next_day, now
+            )
             if not planned:
                 continue
             by_cursor: dict[EvaluationCursor, list] = {}

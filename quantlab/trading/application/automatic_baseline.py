@@ -3,7 +3,7 @@
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from .account_risk import account_net_mark
+from .account_risk import platform_account_net_mark
 from .automatic_capacity import assert_automatic_observation
 from .automatic_state import pause
 from .sessions import DailyBaselineEvidence, resolve_session, synchronize_session, validate_baseline
@@ -48,7 +48,7 @@ def automatic_baseline_rows(engine: 'TradingEngine', evidence: DailyBaselineEvid
         assert_automatic_observation(engine, evidence.account_refs[0])
         rows = engine.state.account_daily_baselines
         for reference, value in splits:
-            account_net_mark(engine, reference)  # Unknown current marks cannot validate a close.
+            platform_account_net_mark(engine, reference)  # Unknown current marks cannot validate a close.
             previous = next((row for row in rows if row.account_ref == reference and row.trade_date == context.trade_date), None)
             if previous is not None and previous.previous_close_pnl != value:
                 raise DomainError('state_conflict', 'same-day account baseline is immutable')

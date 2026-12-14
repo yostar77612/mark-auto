@@ -11,7 +11,7 @@ from quantlab.trading.domain.strategy import effective_strategy_spec
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation
 
-from .account_risk import account_net_mark
+from .account_risk import platform_account_net_mark
 from .research_model_execution import is_research_model_record, research_model_capacity, research_model_daily_pnl, research_model_keys
 
 if TYPE_CHECKING:
@@ -71,7 +71,7 @@ def automatic_capacity(engine: 'TradingEngine', account_ref: str, *, for_exit: b
     return ManualRiskCapacity(
         account_ref,
         Environment.BROKER_SIMULATION,
-        cash if for_exit else max(ZERO, book.capital + account_net_mark(engine, account_ref, exclude_research_models=True)),
+        cash if for_exit else max(ZERO, book.capital + platform_account_net_mark(engine, account_ref)),
         book.capital,
         cash,
         cash,
@@ -100,7 +100,7 @@ def automatic_daily_pnl(engine: 'TradingEngine') -> Decimal:
         )
         if baseline is None:
             raise DomainError('account_daily_baseline_required')
-        pnl += account_net_mark(engine, book.account_ref, exclude_research_models=True) - baseline.previous_close_pnl
+        pnl += platform_account_net_mark(engine, book.account_ref) - baseline.previous_close_pnl
     return pnl
 
 

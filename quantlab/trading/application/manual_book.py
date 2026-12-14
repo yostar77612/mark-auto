@@ -212,9 +212,9 @@ def manual_daily_pnl(engine: 'TradingEngine', book: ManualBook) -> Decimal:
     baseline = tuple(row for row in engine.state.account_daily_baselines if row.account_ref == book.account_ref and row.trade_date == engine.state.trading_day)
     if len(baseline) != 1:
         raise DomainError('manual_day_baseline_required')
-    from .account_risk import account_net_mark
+    from .account_risk import platform_account_net_mark
 
-    return account_net_mark(engine, book.account_ref) - baseline[0].previous_close_pnl
+    return platform_account_net_mark(engine, book.account_ref) - baseline[0].previous_close_pnl
 
 
 def release_manual_day_wait(engine: 'TradingEngine') -> None:

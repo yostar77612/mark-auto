@@ -17,10 +17,12 @@ from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.context import Catalog, ExecutionConfiguration
 from quantlab.trading.application.coordinator import _entry_decision
 from quantlab.trading.application.contracts import StrategyForm
-from quantlab.trading.application.daily_execution import dispatch_daily, observe_daily, records
+from quantlab.trading.application.daily_closes import observe_daily_closes
+from quantlab.trading.application.daily_execution import dispatch_daily, observe_daily, prepare_daily_baseline, records
 from quantlab.trading.application.daily_state import DailyIntent, claim_dispatch
 from quantlab.trading.application.engine import TradingEngine
 from quantlab.trading.application.events import cursor as event_cursor
+from quantlab.trading.application.manual_book import manual_daily_pnl
 from quantlab.trading.application.reconciliation_views import differences
 from quantlab.trading.application.research import ResearchResult
 from quantlab.trading.application.research_model_execution import (
@@ -42,8 +44,10 @@ from quantlab.trading.domain.models import Environment, HoldingKind, InstrumentS
 from quantlab.trading.domain.research_strategies import (
     NORMAL_MINUTES,
     POINT_VALUE,
+    SETTLEMENT_MINUTES,
     SLIPPAGE_POINTS,
     TAIPEI,
+    Minute,
     ModelPosition,
     ModelResult,
     NextAction,
@@ -139,8 +143,15 @@ class _ScriptedModelSource:
         if self.on_eval is not None:
             self.on_eval()
         last = self.result.last_date or date(2026, 10, 23)
-        dummy_sessions = tuple(Session(last - timedelta(days=self.kept_count - i), False, ()) for i in range(self.kept_count))
-        snap = ModelSessionSnapshot(SessionSet(dummy_sessions, (), self.settlement_days), self.settlement_days, last, True, ('scripted', last, self.calls))
+        dummy_sessions = []
+        for i in range(self.kept_count):
+            day = last - timedelta(days=self.kept_count - 1 - i)
+            is_settle = day in self.settlement_days
+            final_idx = (SETTLEMENT_MINUTES if is_settle else NORMAL_MINUTES) - 1
+            dummy_sessions.append(Session(day, is_settle, (Minute(final_idx, D('25000'), D('25010'), D('24990'), D('25000'), 10),)))
+        snap = ModelSessionSnapshot(
+            SessionSet(tuple(dummy_sessions), (), self.settlement_days), self.settlement_days, last, True, ('scripted', last, self.calls)
+        )
         return self.result, snap
 
 
@@ -505,7 +516,7 @@ class ResearchModelDecisionDispatchTests(unittest.TestCase):
 
     def test_plan3_all_decision_table_rows_missing_data_settlement_idempotency_and_skip_in_observe_daily(self):
         record = self._deploy_and_resume()
-        after_close = self.session.closes_at + timedelta(minutes=5)
+        after_close = self.session.closes_at + timedelta(minutes=11)
         self.fx.set_time(after_close)
 
         # 1. observe_daily must skip research model strategies (never call entry_signal), while records() includes them.
@@ -540,7 +551,7 @@ class ResearchModelDecisionDispatchTests(unittest.TestCase):
                 fx.install_board(bars)
                 rec = fx.deploy_model()
                 automatic.resume_automatic(fx.engine)
-                fx.set_time(sess.closes_at + timedelta(minutes=5))
+                fx.set_time(sess.closes_at + timedelta(minutes=11))
                 pos = ModelPosition('leg1', 1, 1, fx.engine.state.trading_day, D('25000'), D('24500'), 1, 4) if kind != 'NONE' else None
                 fx.engine.research_model_source = _ScriptedModelSource(
                     ModelResult(
@@ -560,7 +571,7 @@ class ResearchModelDecisionDispatchTests(unittest.TestCase):
         fx_enter.install_board(bars)
         fx_enter.deploy_model()
         automatic.resume_automatic(fx_enter.engine)
-        fx_enter.set_time(sess.closes_at + timedelta(minutes=5))
+        fx_enter.set_time(sess.closes_at + timedelta(minutes=11))
         lock_states: list[bool] = []
         enter_short = ModelResult('ES10', sess.trade_date, (), None, NextAction('ENTER', -1, 'leg3', D('350.5'), D('3600')), D('2000000'))
         fx_enter.engine.research_model_source = _ScriptedModelSource(
@@ -611,7 +622,7 @@ class ResearchModelDecisionDispatchTests(unittest.TestCase):
                 rec = fx.deploy_model()
                 automatic.resume_automatic(fx.engine)
                 self._seed_lot_on(fx, rec, sess.trade_date, Side.BUY)
-                fx.set_time(sess.closes_at + timedelta(minutes=5), adopt=False)
+                fx.set_time(sess.closes_at + timedelta(minutes=11), adopt=False)
                 fx.engine.research_model_source = _ScriptedModelSource(ModelResult('ES10', sess.trade_date, (), pos, act, D('2000000')))
                 observe_models(fx.engine)
                 intents = fx.engine.state.automatic.daily.intents
@@ -721,7 +732,7 @@ class ResearchModelDecisionDispatchTests(unittest.TestCase):
                 fx.install_board(bars)
                 fx.deploy_model(allocation=D('2000000'), contracts=2)
                 automatic.resume_automatic(fx.engine)
-                fx.set_time(sess.closes_at + timedelta(minutes=5))
+                fx.set_time(sess.closes_at + timedelta(minutes=11))
                 fx.engine.research_model_source = _ScriptedModelSource(
                     ModelResult('ES10', sess.trade_date, (), None, NextAction('ENTER', side_int, 'leg1', stop_pts, D('3600')), D('2000000'))
                 )
@@ -750,7 +761,7 @@ class ResearchModelDecisionDispatchTests(unittest.TestCase):
         fx_zero.install_board(bars)
         rec_z = fx_zero.deploy_model(allocation=D('500000'), contracts=2)
         automatic.resume_automatic(fx_zero.engine)
-        fx_zero.set_time(sess.closes_at + timedelta(minutes=5))
+        fx_zero.set_time(sess.closes_at + timedelta(minutes=11))
         # Risk = 2000 * 10 + costs > 3% of 500,000 (15,000) -> contracts_for == 0.
         fx_zero.engine.research_model_source = _ScriptedModelSource(
             ModelResult('ES10', sess.trade_date, (), None, NextAction('ENTER', 1, 'leg1', D('2000'), D('20100')), D('500000'))
@@ -775,7 +786,7 @@ class ResearchModelDecisionDispatchTests(unittest.TestCase):
         fx_g.install_board(bars)
         rec_g = fx_g.deploy_model(allocation=D('2000000'), contracts=2)
         automatic.resume_automatic(fx_g.engine)
-        fx_g.set_time(sess.closes_at + timedelta(minutes=5))
+        fx_g.set_time(sess.closes_at + timedelta(minutes=11))
         fx_g.engine.research_model_source = _ScriptedModelSource(
             ModelResult('ES10', sess.trade_date, (), None, NextAction('ENTER', 1, 'leg1', D('300'), D('3100')), D('2000000'))
         )
@@ -888,7 +899,7 @@ class ResearchModelDecisionDispatchTests(unittest.TestCase):
         automatic.resume_automatic(self.fx.engine)
 
         # Close of day: run route_daily (closed branch) -> observe_models creates ENTRY matching run_model!
-        self.fx.set_time(self.session.closes_at + timedelta(minutes=5), price=D('25000'))
+        self.fx.set_time(self.session.closes_at + timedelta(minutes=11), price=D('25000'))
         direct = run_model(build_sessions(bars, frozenset()), 'ES10', capital=D('2000000'), risk_fraction=D('0.03'))
         self.assertEqual(direct.action.kind, 'ENTER')
         route_daily(self.fx.runtime, self.fx.engine, ())
@@ -933,7 +944,7 @@ class ResearchModelDecisionDispatchTests(unittest.TestCase):
                 fx.deploy_model()
                 automatic.resume_automatic(fx.engine)
                 # Open & fill a real broker lot via native gateway so _assert_exit_scope matches broker qty!
-                fx.set_time(sess.closes_at + timedelta(minutes=5))
+                fx.set_time(sess.closes_at + timedelta(minutes=11))
                 fx.engine.research_model_source = _ScriptedModelSource(
                     ModelResult('ES10', sess.trade_date, (), None, NextAction('ENTER', 1, 'leg1', D('300'), D('3100')), D('2000000'))
                 )
@@ -942,7 +953,7 @@ class ResearchModelDecisionDispatchTests(unittest.TestCase):
                 dispatch_daily(fx.engine)
                 ord_in = fx.engine.state.orders[-1]
                 fx.case.native.fill(fx.case.native.trades[-1], ord_in.plan.quantity, ord_in.plan.limit_price)
-                fx.set_time(next_s.closes_at + timedelta(minutes=5), price=D('25050'))
+                fx.set_time(next_s.closes_at + timedelta(minutes=11), price=D('25050'))
                 pos = None if reason == 'model_flat' else ModelPosition('leg1', 1, 1, next_s.trade_date, D('25001'), D('24701'), 1, 4)
                 act = NextAction('NONE') if reason == 'model_flat' else NextAction('EXIT', 1, 'leg1', reason=reason)
                 fx.engine.research_model_source = _ScriptedModelSource(ModelResult('ES10', next_s.trade_date, (), pos, act, D('2000000')))
@@ -967,7 +978,7 @@ class ResearchModelDecisionDispatchTests(unittest.TestCase):
         fx_exp.install_board(sbars)
         fx_exp.deploy_model()
         automatic.resume_automatic(fx_exp.engine)
-        fx_exp.set_time(sess.closes_at + timedelta(minutes=5))
+        fx_exp.set_time(sess.closes_at + timedelta(minutes=11))
         fx_exp.engine.research_model_source = _ScriptedModelSource(
             ModelResult('ES10', sess.trade_date, (), None, NextAction('ENTER', 1, 'leg1', D('300'), D('3100')), D('2000000'))
         )
@@ -1598,6 +1609,277 @@ class ResearchModelSafetyAndCodecTests(unittest.TestCase):
         with self.assertRaises(DomainError) as caught:
             fx.engine.deploy(r2)
         self.assertEqual(caught.exception.code, 'state_conflict')
+
+    def test_b1_manual_adopt_cross_day_baseline_and_seal_account_exclude_es(self):
+        from quantlab.trading.application.preflight import PreflightFacts, record_preflight
+
+        fx = _ModelFixture(self.addCleanup)
+        day = fx.engine.state.trading_day
+        cal = calendar_for_instrument(fx.engine.calendar, fx.front_spec)
+        sess = cal.day_session(day)
+        next_sess = next(s for s in cal.sessions if s.kind == 'DAY' and s.trade_date > day)
+        day3_sess = next(s for s in cal.sessions if s.kind == 'DAY' and s.trade_date > next_sess.trade_date)
+
+        # Deploy ES10 (2M TWD, 2 contracts) and resume automatic.
+        fx.set_time(sess.opens_at + timedelta(minutes=10), price=D('25000'))
+        enter_res = ModelResult('ES10', day, (), None, NextAction('ENTER', 1, 'leg1', D('2500'), D('25100')), D('2000000'))
+        fx.engine.research_model_source = _ScriptedModelSource(enter_res)
+        rec = fx.deploy_model(model='ES10', allocation=D('2000000'), contracts=2)
+        automatic.resume_automatic(fx.engine)
+
+        # Generate ENTRY intent AND seal day1 close via observe_daily_closes so day2 has real automatic_daily_evidence.
+        fx.set_time(sess.closes_at + timedelta(minutes=11), price=D('25000'), adopt=True)
+        observe_models(fx.engine)
+        observe_daily_closes(fx.engine, ())
+        fx.set_time(next_sess.opens_at + timedelta(minutes=2), price=D('25000'), adopt=True)
+        prepare_daily_baseline(fx.engine)
+        with fx.engine.lock:
+            books = tuple(replace(book, halted=False, reasons=()) for book in fx.engine.state.manual_books)
+            fx.engine._persist(
+                'b1_advance_day2',
+                replace(
+                    fx.engine.state,
+                    stopped=False,
+                    issues=(),
+                    manual_books=books,
+                    automatic=replace(fx.engine.state.automatic, daily=replace(fx.engine.state.automatic.daily, waiting_session=False)),
+                ),
+            )
+            for ref in fx.engine.gateways:
+                record_preflight(fx.engine, ref, PreflightFacts(True, True, True, None, True, True, True))
+        dispatch_daily(fx.engine)
+        entry_order = fx.engine.state.orders[-1]
+        fx.case.native.fill(fx.case.native.trades[-1], entry_order.plan.quantity, entry_order.plan.limit_price)
+        fx.set_time(next_sess.opens_at + timedelta(minutes=3), price=entry_order.plan.limit_price, adopt=True)
+        es_lots = [lot for lot in fx.engine.state.positions if lot.quantity and lot.strategy_id == rec.strategy_id]
+        self.assertEqual(len(es_lots), 1)
+        self.assertEqual(es_lots[0].quantity, 2)
+
+        # (i) Drop TMF by 2,000 points (entry ~25,001, stop ~22,001, now 23,000 -> ~-40,000 ES unrealized loss, well above 10,000 platform cap).
+        # Run REAL ManualTradingService.adopt observation path!
+        fx.set_time(next_sess.opens_at + timedelta(minutes=15), price=D('23000'), adopt=True)
+        futures_book = next(book for book in fx.engine.state.manual_books if book.account_ref == 'future-alias')
+        self.assertEqual(manual_daily_pnl(fx.engine, futures_book), D('0'))
+        self.assertEqual(fx.engine.state.daily_locks, ())
+        self.assertEqual(fx.engine.state.account_daily_locks, ())
+        self.assertFalse(fx.engine.state.stopped)
+        self.assertNotIn('risk_rejected', fx.engine.state.issues)
+
+        # AccountRiskView daily_pnl excludes ES (= 0), while Trading Page positions & default account_net_mark STILL show the ES lot & -40k mark!
+        snap_day2 = build_snapshot(fx.engine)
+        fut_risk_day2 = next(r for r in snap_day2.account_risks if r.account_ref == 'future-alias')
+        self.assertEqual(fut_risk_day2.daily_pnl, D('0'))
+        self.assertEqual(len(snap_day2.positions), 1)
+        self.assertEqual(snap_day2.positions[0].quantity, 2)
+        self.assertLess(account_net_mark(fx.engine, 'future-alias'), D('-39000'))
+
+        # Non-ES entry path is unaffected by the ES loss (platform daily_locks stays clear and non-ES account entry is NOT rejected).
+        from quantlab.trading.application.account_risk import account_entry_rejection
+
+        observe_account_limits(fx.engine)
+        self.assertEqual(fx.engine.state.daily_locks, ())
+        self.assertFalse(fx.engine.state.stopped)
+        non_es_now = fx.clock.now()
+        non_es_plan = OrderPlan(
+            'non-es-check',
+            'future-alias',
+            SIM,
+            fx.next_spec.instrument_id,
+            'regular-strategy',
+            1,
+            Side.BUY,
+            1,
+            fx.next_spec.unit,
+            D('23000'),
+            D('22500'),
+            False,
+            non_es_now,
+            non_es_now + timedelta(seconds=30),
+            fx.engine.state.version,
+        )
+        self.assertEqual(account_entry_rejection(fx.engine, non_es_plan, allocated_cash=D('100000')), '')
+
+        # (ii) & (iii) Seal day2 close via observe_daily_closes (directly exercising _seal_account with overnight ES position at -40,000).
+        fx.set_time(next_sess.closes_at + timedelta(seconds=5), price=D('23000'), adopt=True)
+        closing_quote = replace(
+            fx.engine.quotes[fx.front_spec.instrument_id],
+            source_at=next_sess.closes_at,
+            received_at=next_sess.closes_at,
+        )
+        fx.engine.quotes[fx.front_spec.instrument_id] = closing_quote
+        closing_bar = LiveBar(
+            fx.front_spec.instrument_id,
+            next_sess.opens_at,
+            next_sess.closes_at,
+            next_sess.trade_date,
+            'DAY',
+            D('25000'),
+            D('25010'),
+            D('23000'),
+            D('23000'),
+            1000,
+            True,
+        )
+        observe_daily_closes(fx.engine, (closing_bar,))
+        sealed = [row for row in fx.engine.state.daily_account_closes if row.account_ref == 'future-alias' and row.trade_date == next_sess.trade_date]
+        self.assertEqual(len(sealed), 1)
+        # Direct assertion against _seal_account ES exclusion: sealed close net_pnl MUST be 0 (not ~-40,061).
+        self.assertEqual(sealed[0].net_pnl, D('0'))
+
+        # Cross-day: advance to day3, apply sealed close baseline via prepare_daily_baseline, move TMF to 22,500 (-50,000 total ES unrealized).
+        fx.set_time(day3_sess.opens_at + timedelta(minutes=2), price=D('22500'), adopt=True)
+        prepare_daily_baseline(fx.engine)
+        day3_baseline = next(b for b in fx.engine.state.account_daily_baselines if b.account_ref == 'future-alias' and b.trade_date == day3_sess.trade_date)
+        self.assertEqual(day3_baseline.previous_close_pnl, D('0'))
+        # Re-run real ManualTradingService.adopt on day3: manual_daily_pnl and AccountRiskView.daily_pnl stay 0 (only non-ES), daily_locks clear!
+        fx.set_time(day3_sess.opens_at + timedelta(minutes=5), price=D('22500'), adopt=True)
+        futures_book_day3 = next(book for book in fx.engine.state.manual_books if book.account_ref == 'future-alias')
+        self.assertEqual(manual_daily_pnl(fx.engine, futures_book_day3), D('0'))
+        self.assertEqual(fx.engine.state.daily_locks, ())
+        snap_day3 = build_snapshot(fx.engine)
+        fut_risk_day3 = next(r for r in snap_day3.account_risks if r.account_ref == 'future-alias')
+        self.assertEqual(fut_risk_day3.daily_pnl, D('0'))
+        # Trading Page total positions & default account_net_mark STILL include the overnight ES lot!
+        self.assertEqual(len(snap_day3.positions), 1)
+        self.assertEqual(snap_day3.positions[0].quantity, 2)
+        self.assertLess(account_net_mark(fx.engine, 'future-alias'), D('-49000'))
+
+    def test_b2_incomplete_session_waits_for_full_backfill_normal_settlement_and_data_missing(self):
+        # (a) Normal day: 13:46 partial (200/300) -> no intent / no claim / no pause; 13:56 complete (300/300) -> matches full-data run_model!
+        fx = _ModelFixture(self.addCleanup)
+        today = fx.engine.state.trading_day
+        cal = calendar_for_instrument(fx.engine.calendar, fx.front_spec)
+        sess = cal.day_session(today)
+        _days, full_bars = _synthetic_entry_bars(today, total_days=135)
+        prior_bars = [b for b in full_bars if b.trade_date < today]
+        today_full = [b for b in full_bars if b.trade_date == today]
+        self.assertEqual(len(today_full), NORMAL_MINUTES)
+        today_partial = today_full[:200]  # 200/300 = 66.7% >= 60%, kept by build_sessions but missing minutes 200..299!
+
+        store = _FakeKlineStore(prior_bars + today_partial)
+        fx.engine.research_model_source = ResearchStrategyBoard(store, lambda: frozenset(), fx.clock.now)
+        fx.set_time(sess.opens_at + timedelta(minutes=10), price=D('25000'))
+        fx.deploy_model(model='ES10', allocation=D('2000000'), contracts=2)
+        automatic.resume_automatic(fx.engine)
+
+        # Expected full-data model result from direct run_model call.
+        full_model = run_model(build_sessions(full_bars, frozenset()), 'ES10', capital=D('2000000'), risk_fraction=D('0.03'))
+        self.assertEqual(full_model.action.kind, 'ENTER')
+
+        # 13:46 Taipei with partial 200/300 bars -> MUST NOT create intent, claim cursor, or pause!
+        fx.set_time(datetime(today.year, today.month, today.day, 13, 46, tzinfo=TAIPEI), price=D('25000'))
+        observe_models(fx.engine)
+        self.assertEqual(fx.engine.state.automatic.daily.intents, ())
+        self.assertEqual(fx.engine.state.automatic.evaluations, ())
+        self.assertFalse(fx.engine.state.automatic.auto_paused)
+
+        # Even if full 300/300 bars arrive at 13:54 (before 13:55 = 13:45 + 10 min) -> still waits without claiming!
+        store._bars = prior_bars + today_full
+        fx.set_time(datetime(today.year, today.month, today.day, 13, 54, tzinfo=TAIPEI), price=D('25000'))
+        observe_models(fx.engine)
+        self.assertEqual(fx.engine.state.automatic.daily.intents, ())
+        self.assertEqual(fx.engine.state.automatic.evaluations, ())
+        self.assertFalse(fx.engine.state.automatic.auto_paused)
+
+        # 13:56 Taipei with complete 300/300 bars (index 299 present) -> decides with exact full-data stop_points!
+        fx.set_time(datetime(today.year, today.month, today.day, 13, 56, tzinfo=TAIPEI), price=D('25000'))
+        observe_models(fx.engine)
+        intents = [row for row in fx.engine.state.automatic.daily.intents if row.action == 'ENTRY' and row.phase == 'READY']
+        self.assertEqual(len(intents), 1)
+        self.assertEqual(intents[0].stop_points, full_model.action.stop_points)
+        self.assertEqual(intents[0].side, 'BUY' if full_model.action.side > 0 else 'SELL')
+        self.assertTrue(any(ev.phase == 'COMPLETED' for ev in fx.engine.state.automatic.evaluations))
+
+        # (b) Settlement day version (close 13:30, expected 285 minutes, index 284, ready at 13:40):
+        fx_s = _ModelFixture(self.addCleanup)
+        settle_day = fx_s.engine.state.trading_day
+        settle_front = replace(fx_s.front_spec, expiry=settle_day, delivery_month=f'{settle_day.year:04d}{settle_day.month:02d}')
+        fx_s.engine.catalog = Catalog((settle_front, fx_s.next_spec, fx_s.stock_spec))
+        fx_s.front_spec = settle_front
+        fx_s.case.adapter.bindings[settle_front.instrument_id] = replace(fx_s.case.adapter.bindings[settle_front.instrument_id], spec=settle_front)
+
+        _days_s, full_bars_s = _synthetic_entry_bars(settle_day, total_days=135)
+        prior_s = [b for b in full_bars_s if b.trade_date < settle_day]
+        prev_close_s = int(prior_s[-1].close)
+        settle_full = _make_day_bars(
+            settle_day,
+            prev_close_s + 140,
+            prev_close_s + 150,
+            prev_close_s - 20,
+            prev_close_s - 10,
+            volume=30,
+            count=SETTLEMENT_MINUTES,
+        )
+        settle_days = frozenset((settle_day,))
+        full_settle_model = run_model(build_sessions(prior_s + settle_full, settle_days), 'ES10', capital=D('2000000'), risk_fraction=D('0.03'))
+        self.assertEqual(full_settle_model.action.kind, 'ENTER')
+
+        store_s = _FakeKlineStore(prior_s + settle_full[:200])
+        fx_s.engine.research_model_source = ResearchStrategyBoard(store_s, lambda: settle_days, fx_s.clock.now)
+        fx_s.set_time(datetime(settle_day.year, settle_day.month, settle_day.day, 9, 0, tzinfo=TAIPEI), price=D('25000'))
+        rec_s = fx_s.deploy_model(model='ES10', allocation=D('2000000'), contracts=2)
+        with fx_s.engine.lock:
+            from quantlab.trading.application.automatic_state import resume as resume_auto_state
+            from quantlab.trading.application.daily_execution import authorize_run
+
+            auto_resumed = authorize_run(
+                fx_s.engine,
+                resume_auto_state(fx_s.engine.state.automatic, fx_s.clock.now(), user_confirmed=True, reconciled=True, preflight_passed=True),
+            )
+            fx_s.engine._persist('b2_settle_resume', replace(fx_s.engine.state, stopped=False, automatic=auto_resumed))
+
+        # 13:31 (partial) & 13:39 (complete but < 13:40) -> no intent, no claim, no pause.
+        fx_s.set_time(datetime(settle_day.year, settle_day.month, settle_day.day, 13, 31, tzinfo=TAIPEI), price=D('25000'), adopt=False)
+        observe_models(fx_s.engine)
+        self.assertEqual(fx_s.engine.state.automatic.daily.intents, ())
+        self.assertEqual(fx_s.engine.state.automatic.evaluations, ())
+
+        store_s._bars = prior_s + settle_full[:-1]  # Missing ONLY final minute index 284!
+        fx_s.set_time(datetime(settle_day.year, settle_day.month, settle_day.day, 13, 41, tzinfo=TAIPEI), price=D('25000'), adopt=False)
+        observe_models(fx_s.engine)
+        self.assertEqual(fx_s.engine.state.automatic.daily.intents, ())
+        self.assertEqual(fx_s.engine.state.automatic.evaluations, ())
+        self.assertEqual(fx_s.engine.strategy(f'{rec_s.strategy_id}:{rec_s.version}').recent_signal, 'research_model_data_missing')
+
+        # Now minute 284 arrives at 13:42 -> decides immediately on next-month contract with exact full-data stop_points!
+        store_s._bars = prior_s + settle_full
+        fx_s.set_time(datetime(settle_day.year, settle_day.month, settle_day.day, 13, 42, tzinfo=TAIPEI), price=D('25000'), adopt=False)
+        observe_models(fx_s.engine)
+        settle_intents = [row for row in fx_s.engine.state.automatic.daily.intents if row.action == 'ENTRY' and row.phase == 'READY']
+        self.assertEqual(len(settle_intents), 1)
+        self.assertEqual(settle_intents[0].instrument_id, fx_s.next_spec.instrument_id)
+        self.assertEqual(settle_intents[0].stop_points, full_settle_model.action.stop_points)
+
+        # (c) Normal day with final minute (index 299) missing all the way until next morning before open -> research_model_data_missing!
+        fx_m = _ModelFixture(self.addCleanup)
+        m_day = fx_m.engine.state.trading_day
+        m_cal = calendar_for_instrument(fx_m.engine.calendar, fx_m.front_spec)
+        m_sess = m_cal.day_session(m_day)
+        m_next = next(s for s in m_cal.sessions if s.kind == 'DAY' and s.trade_date > m_day)
+        _days_m, full_bars_m = _synthetic_entry_bars(m_day, total_days=135)
+        prior_m = [b for b in full_bars_m if b.trade_date < m_day]
+        today_missing_last = [b for b in full_bars_m if b.trade_date == m_day][:-1]  # 299/300, missing index 299!
+        store_m = _FakeKlineStore(prior_m + today_missing_last)
+        fx_m.engine.research_model_source = ResearchStrategyBoard(store_m, lambda: frozenset(), fx_m.clock.now)
+        fx_m.set_time(m_sess.opens_at + timedelta(minutes=10), price=D('25000'))
+        rec_m = fx_m.deploy_model(model='ES10', allocation=D('2000000'), contracts=2)
+        automatic.resume_automatic(fx_m.engine)
+
+        # At 13:56 and again next morning at 08:40 (before 08:45 open) -> no intent, no claim, no pause, data_missing!
+        for moment in (
+            datetime(m_day.year, m_day.month, m_day.day, 13, 56, tzinfo=TAIPEI),
+            m_next.opens_at - timedelta(minutes=5),
+        ):
+            fx_m.set_time(moment, price=D('25000'), adopt=False)
+            observe_models(fx_m.engine)
+            self.assertEqual(fx_m.engine.state.automatic.daily.intents, ())
+            self.assertEqual(fx_m.engine.state.automatic.evaluations, ())
+            self.assertFalse(fx_m.engine.state.automatic.auto_paused)
+            ref_m = f'{rec_m.strategy_id}:{rec_m.version}'
+            self.assertEqual(fx_m.engine.strategy(ref_m).recent_signal, 'research_model_data_missing')
+            snap_m = build_snapshot(fx_m.engine)
+            view_m = next(s for s in snap_m.strategies if f'{s.strategy_id}:{s.version}' == ref_m)
+            self.assertEqual(view_m.entry_block_code, 'research_model_data_missing')
 
 
 if __name__ == '__main__':

@@ -36,7 +36,14 @@ DEFAULT_INSTRUMENT = 'TAIFEX:TMFR1'
 WINDOW_SESSIONS = 260
 RECENT_TRADES = 12
 _DAY_OPEN, _DAY_CLOSE = time(8, 45), time(13, 45)
+_SETTLEMENT_CLOSE = time(13, 30)
+_SETTLE_DELAY = timedelta(minutes=10)
 _CAPITAL_STEP = Decimal('10000')
+
+
+def _post_settle_delay(today: date, settle: frozenset[date], current: datetime) -> bool:
+    close_at = datetime.combine(today, _SETTLEMENT_CLOSE if today in settle else _DAY_CLOSE, TAIPEI).astimezone(timezone.utc)
+    return current >= close_at + _SETTLE_DELAY
 
 
 @dataclass(frozen=True)
@@ -88,7 +95,8 @@ class ResearchStrategyBoard:
             raise DomainError(_reason(error), 'research model data unavailable') from error
         today = current.astimezone(TAIPEI).date()
         closed_today = session_closed(today, today in settle, current)
-        key = (instrument_id, None if last is None else last.end, today, closed_today, settle)
+        post_delay = closed_today and _post_settle_delay(today, settle, current)
+        key = (instrument_id, None if last is None else last.end, today, closed_today, post_delay, settle)
         if self._session_cache is not None and self._session_cache[0] == key:
             return self._session_cache[1]
         try:
@@ -136,7 +144,8 @@ class ResearchStrategyBoard:
         current = now or self.now()
         today = current.astimezone(TAIPEI).date()
         closed_today = session_closed(today, today in snapshot.settlement_days, current)
-        if snapshot.cache_key[0] != instrument_id or snapshot.today != today or snapshot.closed_today != closed_today:
+        post_delay = closed_today and _post_settle_delay(today, snapshot.settlement_days, current)
+        if snapshot.cache_key[0] != instrument_id or snapshot.today != today or snapshot.closed_today != closed_today or snapshot.cache_key[4] != post_delay:
             return None
         return self._model_cache.get((snapshot.cache_key, model_id, capital, risk_fraction))
 

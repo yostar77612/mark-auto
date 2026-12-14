@@ -327,7 +327,7 @@ def _performance_views(engine: 'TradingEngine', state, tracks, gross_marks, orde
 
 def _account_risk_views(engine: 'TradingEngine', state) -> list:
     from quantlab.trading.domain.risk import AccountRiskLimits
-    from .account_risk import account_net_mark, account_position_count, m2_account_refs
+    from .account_risk import account_position_count, m2_account_refs, platform_account_net_mark
 
     account_risks = []
     for reference in sorted(m2_account_refs(engine)):
@@ -347,7 +347,7 @@ def _account_risk_views(engine: 'TradingEngine', state) -> list:
             reasons.append('account_daily_baseline_required')
         else:
             try:
-                pnl = account_net_mark(engine, reference) - baseline.previous_close_pnl
+                pnl = platform_account_net_mark(engine, reference) - baseline.previous_close_pnl
             except DomainError as error:
                 reasons.append(error.code)
         if (reference, state.trading_day) in state.account_daily_locks:

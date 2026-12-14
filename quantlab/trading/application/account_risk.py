@@ -85,7 +85,8 @@ def _research_model_keys(engine: 'TradingEngine') -> frozenset[tuple[str, int]]:
     return frozenset((row.strategy_id, row.version) for row in engine.state.strategies if is_research_model_parameters(row.parameters))
 
 
-def _risk_net_mark(engine: 'TradingEngine', account_ref: str) -> Decimal:
+def platform_account_net_mark(engine: 'TradingEngine', account_ref: str) -> Decimal:
+    """Platform/account risk net mark: excludes research models while keeping 2-arg call path when none exist."""
     if _research_model_keys(engine):
         return account_net_mark(engine, account_ref, exclude_research_models=True)
     return account_net_mark(engine, account_ref)
@@ -176,7 +177,7 @@ def account_entry_rejection(engine: 'TradingEngine', plan: OrderPlan, *, allocat
     return check_account_entry(
         limits,
         engine.account(plan.account_ref).allocated_cash if allocated_cash is None else allocated_cash,
-        _risk_net_mark(engine, plan.account_ref) - baseline.previous_close_pnl,
+        platform_account_net_mark(engine, plan.account_ref) - baseline.previous_close_pnl,
         plan.limit_price * plan.quantity * spec.multiplier,
         len(scopes),
         (plan.instrument_id, plan.side) not in scopes,
@@ -215,7 +216,7 @@ def observe_account_limits(engine: 'TradingEngine') -> None:
             reasons.add('account_daily_baseline_required')
             continue
         try:
-            daily_pnl = _risk_net_mark(engine, account_ref) - baseline.previous_close_pnl
+            daily_pnl = platform_account_net_mark(engine, account_ref) - baseline.previous_close_pnl
         except DomainError as exc:
             from .daily_execution import scheduled_waiting
 
