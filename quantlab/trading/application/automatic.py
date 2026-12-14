@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import timedelta
+import re
 from typing import TYPE_CHECKING
 
 from . import automatic_state as claims
@@ -10,6 +11,7 @@ from .automatic_capacity import assert_automatic_observation, automatic_daily_pn
 from .coordinator import _entry_decision, _exit_decision
 from .execution import ExecutionService
 from .preflight import assert_preflight
+from .research_model_execution import is_research_model_record, observe_research_model_limits
 from .sessions import resolve_session
 from .state import ACTIVE
 from quantlab.trading.domain.auto_cycle import (
@@ -115,6 +117,11 @@ def resume_automatic(engine: 'TradingEngine') -> None:
 
         if records(engine):
             prepare_daily_baseline(engine)
+        observe_research_model_limits(engine)
+        if engine.state.trading_day in engine.state.automatic.research_model_daily_locks and any(
+            is_research_model_record(row) and row.state == 'ACTIVE' for row in engine.state.strategies
+        ):
+            raise DomainError('research_model_daily_loss_limit')
         _entry_proofs(engine)
         automatic = claims.resume(engine.state.automatic, engine.clock.now(), user_confirmed=True, reconciled=True, preflight_passed=True)
         if automatic is None:
@@ -205,9 +212,16 @@ def _owned_automatic_order(engine, order, force_keys) -> bool:
     prefix = f'auto:{plan.strategy_id}:{plan.strategy_version}:{plan.instrument_id}:{record.parameters.bar_interval}:'
     if not (order.key.startswith(prefix) or order.key in force_keys):
         return False
-    return plan.instrument_id == record.form.instrument_id or (
-        record.parameters.instrument_rule == 'TMF_NEAR' and is_tmf(engine.catalog.resolve(plan.instrument_id))
-    )
+    if plan.instrument_id == record.form.instrument_id:
+        return True
+    if record.parameters.instrument_rule != 'TMF_NEAR':
+        return False
+    try:
+        return is_tmf(engine.catalog.resolve(plan.instrument_id))
+    except DomainError as error:
+        if error.code == 'instrument_unresolved' and is_research_model_record(record):
+            return re.fullmatch(r'(?:TAIFEX:)?TMF:?[0-9]{6}', plan.instrument_id) is not None
+        raise
 
 
 def reconcile_automatic(engine: 'TradingEngine') -> None:
@@ -412,6 +426,7 @@ def pump_automatic(engine: 'TradingEngine') -> None:
         from .daily_execution import scheduled_waiting
 
         observe_account_limits(engine)
+        observe_research_model_limits(engine)
         waiting = scheduled_waiting(engine)
         if engine.state.stopped and not engine.state.automatic.auto_paused and not waiting:
             pause_automatic(engine, next((code for code in engine.state.issues if code != 'daily_baseline_required'), 'automatic_paused'))

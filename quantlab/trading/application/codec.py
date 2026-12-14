@@ -44,17 +44,20 @@ def _encode(value: object, depth: int = 0) -> object:
         key = type(value).__module__ + '.' + type(value).__qualname__
         if key not in _TYPES:
             raise DomainError('validation_failed', 'unregistered DTO')
-        # Preserve legacy research/receipt bytes when the new daily basis is absent.
-        legacy_research = key in (
-            'quantlab.trading.application.research.ResearchResult',
-            'quantlab.trading.application.minute_research.MinuteResearchResult',
-        )
+        # Preserve legacy research/receipt/journal bytes when new optional fields stay at defaults.
+        omitted = {
+            'quantlab.trading.application.research.ResearchResult': (('daily_basis', None),),
+            'quantlab.trading.application.minute_research.MinuteResearchResult': (('daily_basis', None),),
+            'quantlab.trading.domain.strategy.StrategyParameters': (('research_model', ''),),
+            'quantlab.trading.application.daily_state.DailyIntent': (('side', ''), ('stop_points', None), ('model_reason', '')),
+            'quantlab.trading.application.automatic_state.AutomaticState': (('research_model_daily_locks', ()),),
+        }.get(key, ())
         return {
             '@': key,
             'fields': {
                 f.name: _encode(getattr(value, f.name), depth + 1)
                 for f in fields(value)
-                if f.init and not (legacy_research and f.name == 'daily_basis' and getattr(value, f.name) is None)
+                if f.init and not any(f.name == name and getattr(value, f.name) == default for name, default in omitted)
             },
         }
     raise DomainError('validation_failed', 'unsupported wire value')

@@ -120,6 +120,34 @@ def _entry_decision(
     # tick must not silently retry it with a different request hash.
     if any(o.key == key or (o.status in ACTIVE and not o.plan.reduce_only and o.plan.strategy_id == record.strategy_id) for o in engine.state.orders):
         return
+    # Avoid circular import between coordinator and research_model_execution.
+    from .research_model_execution import is_research_model_record, research_model_entry_plan
+
+    if is_research_model_record(record):
+        if daily_signal is None:
+            return
+        spec, side, price, stop, quantity = research_model_entry_plan(engine, record, daily_signal)
+        engine.update_strategy(replace(record, recent_signal='ENTRY'), 'strategy_signal_evaluated')
+        now = engine.clock.now()
+        plan = OrderPlan(
+            f'decision:{record.strategy_id}:{engine.state.trading_day}',
+            record.form.account_ref,
+            engine.configuration.environment,
+            spec.instrument_id,
+            record.strategy_id,
+            record.version,
+            side,
+            quantity,
+            spec.unit,
+            price,
+            stop,
+            False,
+            now,
+            now + timedelta(seconds=30),
+            engine.state.version,
+        )
+        engine.submit(plan, record.policy, key)
+        return
     spec = engine.catalog.resolve(record.form.instrument_id)
     if record.parameters is not None and record.parameters.instrument_rule == 'TMF_NEAR':
         from quantlab.trading.domain.strategy import resolve_tmf_near

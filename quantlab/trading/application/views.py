@@ -28,6 +28,7 @@ from quantlab.trading.domain.policies import holding_window
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.freshness import Freshness, classify_freshness
 from quantlab.trading.domain.quote_stats import unrealized_pnl
+from quantlab.trading.domain.strategy import is_research_model_parameters
 
 if TYPE_CHECKING:
     from .engine import TradingEngine
@@ -86,7 +87,14 @@ def _order_trading_days(engine: 'TradingEngine') -> dict:
         record = records.get((order.plan.strategy_id, order.plan.strategy_version))
         calendar = engine.calendar
         if record is not None and record.parameters is not None and engine.configuration.environment is Environment.BROKER_SIMULATION:
-            calendar = engine._strategy_calendar(record, order.plan.instrument_id)
+            try:
+                calendar = engine._strategy_calendar(record, order.plan.instrument_id)
+            except DomainError as error:
+                if error.code != 'instrument_unresolved' or not is_research_model_parameters(record.parameters):
+                    raise
+                from .research_model_execution import research_model_evidence_materials
+
+                _, calendar = research_model_evidence_materials(engine)
         days[order.order_id] = _session_day(calendar, order.plan.decision_at, starts)
     return days
 
@@ -119,6 +127,10 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
     key = (s.strategy_id, s.version)
     track = tracks.get(key)
     instrument = resolved[key]
+    is_model = is_research_model_parameters(s.parameters)
+    block_code = blocked.get(key, '')
+    if is_model and not block_code and s.recent_signal in ('research_model_data_missing', 'strategy_settlement_day', 'research_model_size_zero'):
+        block_code = s.recent_signal
     return StrategyView(
         s.strategy_id,
         s.form.name,
@@ -131,8 +143,10 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
         s.form.account_ref,
         s.form.environment,
         ERROR_TABLE['strategy_evidence_stale'].explanation if s.evidence == 'SOURCE_PROFILE_CHANGED' else s.evidence,
-        min(s.form.allocation, state.settings.stock_allocation if s.form.market is Market.STOCK else state.settings.futures_allocation),
-        min(s.form.risk_fraction, state.settings.risk_fraction),
+        s.form.allocation
+        if is_model
+        else min(s.form.allocation, state.settings.stock_allocation if s.form.market is Market.STOCK else state.settings.futures_allocation),
+        s.form.risk_fraction if is_model else min(s.form.risk_fraction, state.settings.risk_fraction),
         s.form.expiry_action,
         s.form.roll_contract_id,
         today_order_count=None if any(order_days[o.order_id] is None for o in orders) else sum(order_days[o.order_id] == state.trading_day for o in orders),
@@ -145,7 +159,7 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
             s.state
             if s.state != 'ACTIVE'
             else 'RISK_STOPPED'
-            if state.trading_day in state.daily_locks
+            if (state.trading_day in state.automatic.research_model_daily_locks if is_model else state.trading_day in state.daily_locks)
             else 'PAUSED'
             if state.stopped
             or not state.reconciled
@@ -168,7 +182,7 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
         if s.parameters is not None and s.form.market is not Market.STOCK
         else '',
         resolved_instrument_id=instrument,
-        entry_block_code=blocked.get(key, ''),
+        entry_block_code=block_code,
     )
 
 
@@ -313,7 +327,7 @@ def _performance_views(engine: 'TradingEngine', state, tracks, gross_marks, orde
 
 def _account_risk_views(engine: 'TradingEngine', state) -> list:
     from quantlab.trading.domain.risk import AccountRiskLimits
-    from .account_risk import account_net_mark, account_position_count, m2_account_refs
+    from .account_risk import account_position_count, m2_account_refs, platform_account_net_mark
 
     account_risks = []
     for reference in sorted(m2_account_refs(engine)):
@@ -333,7 +347,7 @@ def _account_risk_views(engine: 'TradingEngine', state) -> list:
             reasons.append('account_daily_baseline_required')
         else:
             try:
-                pnl = account_net_mark(engine, reference) - baseline.previous_close_pnl
+                pnl = platform_account_net_mark(engine, reference) - baseline.previous_close_pnl
             except DomainError as error:
                 reasons.append(error.code)
         if (reference, state.trading_day) in state.account_daily_locks:

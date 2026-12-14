@@ -1,6 +1,6 @@
 """Scheduled daily waiting/continuation using current authenticated server facts."""
 
-from quantlab.trading.application import automatic, daily_execution
+from quantlab.trading.application import automatic, daily_execution, research_model_execution
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
 from quantlab.trading.domain.models import OrderStatus
 from quantlab.trading.domain.validation import DomainError
@@ -8,7 +8,14 @@ from .preflight import sinopac_preflight_facts
 
 
 def _open(engine, *, any_market=False):
-    instruments = {row.form.instrument_id for row in engine.state.strategies if row.parameters is not None and row.state == 'ACTIVE'}
+    instruments = set()
+    for row in engine.state.strategies:
+        if row.parameters is None or row.state != 'ACTIVE':
+            continue
+        if research_model_execution.is_research_model_record(row):
+            instruments.add(research_model_execution.resolve_research_model_spec(engine, allow_settlement_day=True).instrument_id)
+        else:
+            instruments.add(row.form.instrument_id)
     instruments.update(lot.instrument_id for lot in engine.state.positions if lot.quantity)
     open_markets = []
     for instrument in instruments:
@@ -39,6 +46,7 @@ def route_daily(runtime, engine, batches):
                 and all(0 <= (engine.clock.now() - row.as_of).total_seconds() <= 30 for row in observations.values())
             ):
                 daily_execution.observe_daily(engine, ())
+            research_model_execution.observe_models(engine)
             daily_execution.wait_session(engine)
             return _open(engine, any_market=True) and not engine.state.automatic.auto_paused
         try:

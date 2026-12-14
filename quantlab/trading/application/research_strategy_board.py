@@ -5,6 +5,7 @@ and the rest gives the model position and its recent trades, so the owner can wa
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal
 import logging
@@ -19,6 +20,7 @@ from quantlab.trading.domain.research_strategies import (
     TAIPEI,
     WARMUP_SESSIONS,
     ModelResult,
+    SessionSet,
     build_sessions,
     contracts_for,
     run_model,
@@ -30,10 +32,27 @@ from quantlab.trading.domain.validation import DomainError
 from .research_strategy_contracts import ResearchStrategyQuery, ResearchStrategyRow, ResearchStrategyView, ResearchTradeView
 
 logger = logging.getLogger(__name__)
+DEFAULT_INSTRUMENT = 'TAIFEX:TMFR1'
 WINDOW_SESSIONS = 260
 RECENT_TRADES = 12
 _DAY_OPEN, _DAY_CLOSE = time(8, 45), time(13, 45)
+_SETTLEMENT_CLOSE = time(13, 30)
+_SETTLE_DELAY = timedelta(minutes=10)
 _CAPITAL_STEP = Decimal('10000')
+
+
+def _post_settle_delay(today: date, settle: frozenset[date], current: datetime) -> bool:
+    close_at = datetime.combine(today, _SETTLEMENT_CLOSE if today in settle else _DAY_CLOSE, TAIPEI).astimezone(timezone.utc)
+    return current >= close_at + _SETTLE_DELAY
+
+
+@dataclass(frozen=True)
+class ModelSessionSnapshot:
+    sessions: SessionSet
+    settlement_days: frozenset[date]
+    today: date
+    closed_today: bool
+    cache_key: tuple
 
 
 def _capital_per_contract(risk_per_contract: Decimal, close: Decimal) -> Decimal:
@@ -50,6 +69,85 @@ class ResearchStrategyBoard:
     def __init__(self, store, settlement_days: Callable[[], frozenset[date]], now: Callable[[], datetime], capital: Decimal = DEFAULT_CAPITAL) -> None:
         self.store, self.settlement_days, self.now, self.capital = store, settlement_days, now, capital
         self._cache: tuple[tuple, ResearchStrategyView] | None = None
+        self._session_cache: tuple[tuple, ModelSessionSnapshot] | None = None
+        self._model_cache: dict[tuple, tuple[ModelResult, ModelSessionSnapshot]] = {}
+
+    def _read_sessions(self, instrument_id: str, now: datetime, today: date, settle: frozenset[date]) -> SessionSet:
+        minutes = []
+        day = window_start(today, WINDOW_SESSIONS)
+        while day <= today:
+            if day.weekday() < 5 and (day < today or session_closed(day, day in settle, now)):
+                start = datetime.combine(day, _DAY_OPEN, TAIPEI).astimezone(timezone.utc)
+                end = datetime.combine(day, _DAY_CLOSE, TAIPEI).astimezone(timezone.utc)
+                minutes.extend(bar for bar in self.store.read(instrument_id, start, end) if bar.trade_date == day)
+            day += timedelta(days=1)
+        return build_sessions(minutes, settle)
+
+    def load_sessions(self, instrument_id: str = DEFAULT_INSTRUMENT, *, now: datetime | None = None) -> ModelSessionSnapshot:
+        """Load the closed day sessions for ``instrument_id`` using the shared M7 window and cache."""
+        if self.store is None:
+            raise DomainError('research_model_source_unavailable', 'K-line store unavailable')
+        current = now or self.now()
+        try:
+            last = self.store.last_bar(instrument_id)
+            settle = frozenset(self.settlement_days())
+        except Exception as error:
+            raise DomainError(_reason(error), 'research model data unavailable') from error
+        today = current.astimezone(TAIPEI).date()
+        closed_today = session_closed(today, today in settle, current)
+        post_delay = closed_today and _post_settle_delay(today, settle, current)
+        key = (instrument_id, None if last is None else last.end, today, closed_today, post_delay, settle)
+        if self._session_cache is not None and self._session_cache[0] == key:
+            return self._session_cache[1]
+        try:
+            sessions = self._read_sessions(instrument_id, current, today, settle)
+        except Exception as error:
+            raise DomainError(_reason(error), 'research model sessions unavailable') from error
+        snapshot = ModelSessionSnapshot(sessions, settle, today, closed_today, key)
+        self._session_cache = (key, snapshot)
+        self._model_cache.clear()
+        return snapshot
+
+    def evaluate_model(
+        self,
+        model_id: str,
+        capital: Decimal,
+        *,
+        instrument_id: str = DEFAULT_INSTRUMENT,
+        risk_fraction: Decimal = DEFAULT_RISK_FRACTION,
+        now: datetime | None = None,
+    ) -> tuple[ModelResult, ModelSessionSnapshot]:
+        """Run ``model_id`` over the cached closed sessions for ``capital`` and ``risk_fraction``."""
+        snapshot = self.load_sessions(instrument_id, now=now)
+        cache_key = (snapshot.cache_key, model_id, capital, risk_fraction)
+        cached = self._model_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        result = run_model(snapshot.sessions, model_id, capital=capital, risk_fraction=risk_fraction)
+        pair = (result, snapshot)
+        self._model_cache[cache_key] = pair
+        return pair
+
+    def cached_evaluation(
+        self,
+        model_id: str,
+        capital: Decimal,
+        *,
+        instrument_id: str = DEFAULT_INSTRUMENT,
+        risk_fraction: Decimal = DEFAULT_RISK_FRACTION,
+        now: datetime | None = None,
+    ) -> tuple[ModelResult, ModelSessionSnapshot] | None:
+        """Return an already-prepared evaluation for today without disk I/O or model compute."""
+        if self._session_cache is None:
+            return None
+        snapshot = self._session_cache[1]
+        current = now or self.now()
+        today = current.astimezone(TAIPEI).date()
+        closed_today = session_closed(today, today in snapshot.settlement_days, current)
+        post_delay = closed_today and _post_settle_delay(today, snapshot.settlement_days, current)
+        if snapshot.cache_key[0] != instrument_id or snapshot.today != today or snapshot.closed_today != closed_today or snapshot.cache_key[4] != post_delay:
+            return None
+        return self._model_cache.get((snapshot.cache_key, model_id, capital, risk_fraction))
 
     def view(self, query: ResearchStrategyQuery) -> ResearchStrategyView:
         if self.store is None:
@@ -83,15 +181,7 @@ class ResearchStrategyBoard:
         return any(bar.trade_date == today and bar.session.upper() == 'DAY' for bar in self.store.read(instrument_id, start, end))
 
     def _build(self, instrument_id: str, now: datetime, today: date, settle: frozenset[date], *, session_in_progress: bool = False) -> ResearchStrategyView:
-        minutes = []
-        day = window_start(today, WINDOW_SESSIONS)
-        while day <= today:
-            if day.weekday() < 5 and (day < today or session_closed(day, day in settle, now)):
-                start = datetime.combine(day, _DAY_OPEN, TAIPEI).astimezone(timezone.utc)
-                end = datetime.combine(day, _DAY_CLOSE, TAIPEI).astimezone(timezone.utc)
-                minutes.extend(bar for bar in self.store.read(instrument_id, start, end) if bar.trade_date == day)
-            day += timedelta(days=1)
-        sessions = build_sessions(minutes, settle)
+        sessions = self._read_sessions(instrument_id, now, today, settle)
         kept = sessions.sessions
         if not kept:
             return ResearchStrategyView(instrument_id, 'EMPTY', capital=self.capital)

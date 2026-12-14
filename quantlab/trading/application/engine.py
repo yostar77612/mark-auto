@@ -28,7 +28,14 @@ from quantlab.trading.domain.policies import ExitCoordinator, check_entry_eligib
 from quantlab.trading.domain.risk import RiskPolicy, RiskService
 from quantlab.trading.domain.validation import DomainError, decimal_value
 from quantlab.trading.domain.execution_policy import orders_enabled
-from quantlab.trading.domain.strategy import CompletedBar, StrategyParameters
+from quantlab.trading.domain.strategy import (
+    RESEARCH_MODEL_MAX_ALLOCATION,
+    RESEARCH_MODEL_MIN_ALLOCATION,
+    RESEARCH_MODEL_RISK_FRACTION,
+    CompletedBar,
+    StrategyParameters,
+    is_research_model_parameters,
+)
 from quantlab.trading.ports.interfaces import Clock
 from quantlab.trading.ports.contracts import RemoteSnapshot
 from quantlab.trading.ports.storage import Journal
@@ -66,6 +73,7 @@ class TradingEngine:
         self.automatic_entry_check = automatic_entry_check
         self.daily_signal_source = daily_signal_source
         self.daily_signal_cached_only = False
+        self.research_model_source = None
         self.auto_runtime = None
         if historical_bars is not None and (type(historical_bars) is not dict or len(historical_bars) > len(catalog.instruments)):
             raise DomainError('validation_failed', 'bounded typed market history mapping required')
@@ -272,22 +280,33 @@ class TradingEngine:
         decimal_value(form.allocation, 'strategy allocation', positive=True)
         decimal_value(form.risk_fraction, 'strategy risk', positive=True)
         spec = self.catalog.resolve(form.instrument_id)
+        is_model = form.rule_kind == 'RESEARCH_MODEL' or is_research_model_parameters(parameters)
+        if is_model:
+            if form.environment is not Environment.BROKER_SIMULATION or self.configuration.environment is not Environment.BROKER_SIMULATION:
+                raise DomainError('research_model_simulation_only', 'research models are restricted to broker simulation')
+            if form.rule_kind != 'RESEARCH_MODEL' or not is_research_model_parameters(parameters):
+                raise DomainError('strategy_parameters_invalid', 'research model form and parameters must match')
+            if form.direction is not Side.BUY or form.expiry_action != 'EXIT':
+                raise DomainError('strategy_parameters_invalid', 'research model direction/expiry policy invalid')
         if form.market is not spec.market or form.environment is not self.configuration.environment or form.account_ref not in self.gateways:
             raise DomainError('capability_missing', 'local context required')
         if (
             not form.name.strip()
             or len(form.name) > 100
-            or form.rule_kind not in ('MA_CROSS', 'BREAKOUT', 'BUY_AND_HOLD', 'STRUCTURED_JSON')
+            or form.rule_kind not in ('MA_CROSS', 'BREAKOUT', 'BUY_AND_HOLD', 'STRUCTURED_JSON', 'RESEARCH_MODEL')
             or not form.new_entries_only
         ):
             raise DomainError('validation_failed', 'strategy form')
-        if form.risk_fraction not in (Decimal('0.02'), Decimal('0.03')) or not ZERO < form.allocation <= Decimal('100000'):
+        if is_model:
+            if form.risk_fraction != RESEARCH_MODEL_RISK_FRACTION or not RESEARCH_MODEL_MIN_ALLOCATION <= form.allocation <= RESEARCH_MODEL_MAX_ALLOCATION:
+                raise DomainError('risk_rejected', 'research model allocation/risk')
+        elif form.risk_fraction not in (Decimal('0.02'), Decimal('0.03')) or not ZERO < form.allocation <= Decimal('100000'):
             raise DomainError('risk_rejected', 'strategy allocation/risk')
         policy = HoldingPolicy(form.holding_kind, form.min_days, form.max_days, expiry_action=form.expiry_action)
         if parameters is not None:
             from quantlab.trading.domain.strategy import validate_strategy_parameters
 
-            validate_strategy_parameters(policy.kind, spec, parameters)
+            validate_strategy_parameters(policy.kind, spec, parameters, policy=policy)
         if spec.market is Market.STOCK and form.expiry_action != 'EXIT':
             raise DomainError('validation_failed', 'cash stocks do not roll expiry contracts')
         if form.expiry_action == 'ROLL':
@@ -363,7 +382,12 @@ class TradingEngine:
 
     def validate_strategy(self, reference: str) -> None:
         strategy = self.strategy(reference)
-        spec = self.catalog.resolve(strategy.form.instrument_id)
+        if is_research_model_parameters(strategy.parameters):
+            from .research_model_execution import resolve_research_model_spec
+
+            spec = resolve_research_model_spec(self, allow_settlement_day=True)
+        else:
+            spec = self.catalog.resolve(strategy.form.instrument_id)
         capability = self._strategy_capability(strategy)
         if spec.market is Market.STOCK and strategy.policy.kind is HoldingKind.INTRADAY and not capability.day_trade:
             raise DomainError('intraday_eligibility_missing')
@@ -406,18 +430,17 @@ class TradingEngine:
         from .research import ResearchResult, research_fingerprint
 
         evidence = loads(strategy.research_blob) if strategy.research_blob else None
-        expected = (
-            research_fingerprint(
-                strategy,
-                self._strategy_spec(self.catalog.resolve(strategy.form.instrument_id), strategy),
-                self._strategy_calendar(strategy, strategy.form.instrument_id),
-                self.fees,
-                evidence.dataset_id,
-                self.profile,
-            )
-            if isinstance(evidence, ResearchResult)
-            else ''
-        )
+        if isinstance(evidence, ResearchResult):
+            if is_research_model_parameters(strategy.parameters):
+                from .research_model_execution import research_model_evidence_materials
+
+                evidence_spec, evidence_calendar = research_model_evidence_materials(self)
+            else:
+                evidence_spec = self._strategy_spec(self.catalog.resolve(strategy.form.instrument_id), strategy)
+                evidence_calendar = self._strategy_calendar(strategy, strategy.form.instrument_id)
+            expected = research_fingerprint(strategy, evidence_spec, evidence_calendar, self.fees, evidence.dataset_id, self.profile)
+        else:
+            expected = ''
         if (
             not isinstance(evidence, ResearchResult)
             or self.profile is None
@@ -431,30 +454,45 @@ class TradingEngine:
 
     def deploy(self, reference: str) -> None:
         strategy = self.strategy(reference)
+        is_model = is_research_model_parameters(strategy.parameters)
+        if is_model and (strategy.form.environment is not Environment.BROKER_SIMULATION or self.configuration.environment is not Environment.BROKER_SIMULATION):
+            raise DomainError('research_model_simulation_only', 'research models are restricted to broker simulation')
         if strategy.state not in ('RESEARCHED', 'DISABLED') or not strategy.evidence_hash:
             raise DomainError('risk_rejected', 'research evidence required for local deployment')
         self._assert_strategy_evidence(strategy)
         if strategy.parameters is not None:
             from quantlab.trading.domain.strategy import validate_strategy_parameters
 
-            validate_strategy_parameters(strategy.policy.kind, self.catalog.resolve(strategy.form.instrument_id), strategy.parameters)
+            if is_model:
+                from .research_model_execution import resolve_research_model_spec
+
+                deploy_spec = resolve_research_model_spec(self, allow_settlement_day=True)
+            else:
+                deploy_spec = self.catalog.resolve(strategy.form.instrument_id)
+            validate_strategy_parameters(strategy.policy.kind, deploy_spec, strategy.parameters, policy=strategy.policy)
         active_cash = sum(
             (
                 s.form.allocation
                 for s in self.state.strategies
-                if s.state == 'ACTIVE' and s.form.account_ref == strategy.form.account_ref and s.strategy_id != strategy.strategy_id
+                if s.state == 'ACTIVE'
+                and s.form.account_ref == strategy.form.account_ref
+                and s.strategy_id != strategy.strategy_id
+                and not is_research_model_parameters(s.parameters)
             ),
             ZERO,
         )
         m2_account = any(s.parameters is not None and s.form.account_ref == strategy.form.account_ref for s in self.state.strategies)
-        if m2_account and active_cash + strategy.form.allocation > self.account(strategy.form.account_ref).allocated_cash:
+        if not is_model and m2_account and active_cash + strategy.form.allocation > self.account(strategy.form.account_ref).allocated_cash:
             raise DomainError('strategy_allocation_exceeded')
         self.validate_strategy(reference)
+        tmf_near = strategy.parameters is not None and strategy.parameters.instrument_rule == 'TMF_NEAR'
         for existing in self.state.strategies:
+            existing_near = existing.parameters is not None and existing.parameters.instrument_rule == 'TMF_NEAR'
+            model_near_conflict = tmf_near and existing_near and (is_model or is_research_model_parameters(existing.parameters))
             if (
                 existing.state == 'ACTIVE'
                 and existing.form.account_ref == strategy.form.account_ref
-                and existing.form.instrument_id == strategy.form.instrument_id
+                and (existing.form.instrument_id == strategy.form.instrument_id or model_near_conflict)
             ):
                 if existing.strategy_id != strategy.strategy_id:
                     raise DomainError('state_conflict', 'one active strategy per account and instrument')
@@ -502,6 +540,10 @@ class TradingEngine:
                     }
                 ),
             )
+        if form is None and is_research_model_parameters(record.parameters):
+            from .research_model_execution import resolve_research_model_spec
+
+            source = replace(source, instrument_id=resolve_research_model_spec(self, allow_settlement_day=True).instrument_id)
         return self.create_strategy(replace(source, parent_strategy_id=record.strategy_id), parameters if form else record.parameters)
 
     def delete_strategy(self, reference: str) -> None:
@@ -528,6 +570,9 @@ class TradingEngine:
             if gateway is None or plan.environment is not self.configuration.environment:
                 raise DomainError('capability_missing', 'execution environment not enabled')
             strategy = next((s for s in self.state.strategies if (s.strategy_id, s.version) == (plan.strategy_id, plan.strategy_version)), None)
+            is_model = strategy is not None and is_research_model_parameters(strategy.parameters)
+            if is_model and self.configuration.environment is not Environment.BROKER_SIMULATION:
+                raise DomainError('production_orders_disabled' if self.configuration.environment is Environment.LIVE else 'research_model_simulation_only')
             automatic = self.configuration.environment is Environment.BROKER_SIMULATION and strategy is not None and strategy.parameters is not None
             session = self._strategy_calendar(strategy, plan.instrument_id).session_at(self.clock.now(), allow_night=policy.night_enabled)
             if quote.trade_date != session.trade_date or quote.session != session.kind:
@@ -583,8 +628,18 @@ class TradingEngine:
                 if spec.market is Market.STOCK:
                     if plan.quantity % 1000 or self.fees.entry_cash(spec, plan.limit_price, plan.quantity, plan.side) > parameters.entry_amount:
                         raise DomainError('strategy_size_insufficient', 'whole stock lots within the per-entry amount required')
+                elif is_model:
+                    if not 1 <= plan.quantity <= parameters.contracts:
+                        raise DomainError('strategy_size_insufficient', 'research model contract count exceeds configured limit')
                 elif plan.quantity != parameters.contracts:
                     raise DomainError('strategy_size_insufficient', 'frozen contract count required')
+            direction_ok = True
+            if not plan.reduce_only and manual_request is None:
+                if is_model:
+                    claimed_intent = next((row for row in self.state.automatic.daily.intents if row.key == key and row.phase == 'CLAIMED'), None)
+                    direction_ok = claimed_intent is not None and claimed_intent.action == 'ENTRY' and claimed_intent.side == plan.side.value
+                else:
+                    direction_ok = strategy is not None and strategy.form.direction is plan.side
             if (
                 not plan.reduce_only
                 and manual_request is None
@@ -592,7 +647,7 @@ class TradingEngine:
                     strategy is None
                     or strategy.state != 'ACTIVE'
                     or strategy_instrument != plan.instrument_id
-                    or strategy.form.direction is not plan.side
+                    or not direction_ok
                     or strategy.form.account_ref != plan.account_ref
                 )
             ):
@@ -623,11 +678,20 @@ class TradingEngine:
                 from .account_risk import account_entry_rejection, halt_account_risk, m2_account_refs, observe_account_limits
                 from .preflight import assert_preflight
 
-                observe_account_limits(self)
-                code = account_entry_rejection(self, plan, allocated_cash=account.allocated_cash)
-                if code:
-                    halt_account_risk(self, plan, code)
-                    raise DomainError(code)
+                if is_model:
+                    # Research model risk unit has its own 10% daily loss lock; keep platform limits isolated.
+                    from .research_model_execution import observe_research_model_limits, research_model_daily_pnl
+
+                    observe_research_model_limits(self)
+                    if self.state.trading_day in self.state.automatic.research_model_daily_locks:
+                        raise DomainError('research_model_daily_loss_limit')
+                    research_model_daily_pnl(self)  # Commitment admission never accepts unverified ES marks.
+                else:
+                    observe_account_limits(self)
+                    code = account_entry_rejection(self, plan, allocated_cash=account.allocated_cash)
+                    if code:
+                        halt_account_risk(self, plan, code)
+                        raise DomainError(code)
                 if manual_request is None and plan.account_ref in m2_account_refs(self):
                     try:
                         assert_preflight(self, plan.account_ref)
@@ -637,7 +701,13 @@ class TradingEngine:
             risk = self.risk()
             strategy_cash_limit = None
             if strategy is not None:
-                risk = RiskService(replace(risk.policy, trade_fraction=min(risk.policy.trade_fraction, strategy.form.risk_fraction)), self.fees)
+                if is_model:
+                    # ES10/ES18 use an isolated RiskPolicy scaled to their simulation research capital.
+                    from .research_model_execution import research_model_risk_policy
+
+                    risk = RiskService(research_model_risk_policy(strategy), self.fees)
+                else:
+                    risk = RiskService(replace(risk.policy, trade_fraction=min(risk.policy.trade_fraction, strategy.form.risk_fraction)), self.fees)
                 pending_cash = sum(
                     (
                         r.cash
@@ -670,6 +740,16 @@ class TradingEngine:
                         > strategy.form.allocation * strategy.form.risk_fraction
                     ):
                         raise DomainError('risk_rejected', 'isolated strategy risk budget exceeded')
+            all_reservations = self.reservations()
+            es_order_ids = {
+                o.order_id
+                for o in self.state.orders
+                if any(
+                    is_research_model_parameters(s.parameters) and (s.strategy_id, s.version) == (o.plan.strategy_id, o.plan.strategy_version)
+                    for s in self.state.strategies
+                )
+            }
+            scoped_reservations = tuple(r for r in all_reservations if (r.reservation_id in es_order_ids) == is_model)
             decision = risk.preview(
                 plan,
                 spec,
@@ -677,9 +757,11 @@ class TradingEngine:
                 account,
                 capability,
                 now=self.clock.now(),
-                reservations=self.reservations(),
+                reservations=scoped_reservations,
                 daily_pnl=manual_pnl if manual_request or automatic else self.state.daily_pnl,
-                daily_locked=self.state.trading_day in self.state.daily_locks,
+                daily_locked=(
+                    self.state.trading_day in self.state.automatic.research_model_daily_locks if is_model else self.state.trading_day in self.state.daily_locks
+                ),
                 allocations=manual_allocations
                 if manual_request or automatic
                 else (account,)
