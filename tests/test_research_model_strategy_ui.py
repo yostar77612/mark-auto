@@ -748,6 +748,7 @@ class ResearchModelWindowUiTests(unittest.TestCase):
             ('DS18:EXITED', '', '已平倉'),
             ('research_model_size_zero', 'research_model_size_zero', '資金不足 1 口'),
             ('strategy_settlement_day', 'strategy_settlement_day', '結算日不交易'),
+            ('research_model_session_incomplete', 'research_model_session_incomplete', '今日資料不完整（例如中途啟動），今日不進場'),
         ):
             with self.subTest(signal=signal, notice_code=notice_code):
                 row = _model_strategy(strategy_id='s-ds18', model='DS18', state='ACTIVE', recent_signal=signal, model_notice_code=notice_code)

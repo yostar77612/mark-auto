@@ -702,7 +702,8 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
                     )
                     if decision is not None and decision.max_hold_bars is not None:
                         bars_held = sum(1 for b, _ in pairs if decision.bar_end < b.end <= bar.end)
-                        if bars_held >= decision.max_hold_bars:
+                        time_due = bar.end >= decision.bar_end + timedelta(minutes=decision.max_hold_bars)
+                        if bars_held >= decision.max_hold_bars or time_due:
                             engine.exit_lot(lot.lot_id, protective=False, key=key + ':exit:' + lot.lot_id)
                             _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'DS18:EXITED')
 
@@ -712,62 +713,71 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
                     window = force_exit_window(HoldingKind.INTRADAY, spec.market, session)
                     if window is not None and engine.clock.now() >= window.due_at:
                         raise DomainError('intraday_force_exit')
-                    m_rem = expected - ib.minute_idx
-                    if m_rem - 1 > NO_NEW_ENTRY_MINS_TO_CLOSE:
-                        sig = ds18_signal(intraday_session, t)
-                        if sig is not None and sig.leg == 'ds18_aft_S':
-                            aft_tag = (record.strategy_id, record.version, engine.state.trading_day)
-                            if aft_tag in engine.state.automatic.intraday_afternoon_days:
-                                sig = None
-                            else:
-                                updated_auto = replace(
-                                    engine.state.automatic,
-                                    intraday_afternoon_days=(*engine.state.automatic.intraday_afternoon_days, aft_tag),
+                    if pairs[0][1].minute_idx != 0:
+                        code = 'research_model_session_incomplete'
+                        _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'research_model_session_incomplete')
+                    else:
+                        m_rem = expected - ib.minute_idx
+                        if m_rem - 1 > NO_NEW_ENTRY_MINS_TO_CLOSE:
+                            sig = ds18_signal(intraday_session, t)
+                            cal_days = tuple(row.trade_date for row in engine.calendar.sessions if row.kind == 'DAY')
+                            if sig is not None and sig.leg == 'ds18_aft_S':
+                                aft_tag = (record.strategy_id, record.version, engine.state.trading_day)
+                                if aft_tag in engine.state.automatic.intraday_afternoon_days:
+                                    sig = None
+                                else:
+                                    updated_auto = claims.record_intraday_afternoon(
+                                        engine.state.automatic,
+                                        aft_tag,
+                                        engine.state.trading_day,
+                                        cal_days,
+                                    )
+                                    engine._persist('intraday_afternoon_triggered', replace(engine.state, automatic=updated_auto))
+                            if sig is not None:
+                                live_spec = engine._strategy_spec(spec, record)
+                                quote = engine.quotes.get(live_spec.instrument_id)
+                                if quote is None:
+                                    raise DomainError('stale_quote', 'no verified decision quote')
+                                side = Side.BUY if sig.side > 0 else Side.SELL
+                                price = quote.ask if side is Side.BUY else quote.bid
+                                stop = ds18_stop_price(price, sig.stop_distance, sig.side)
+                                if stop <= ZERO:
+                                    raise DomainError('risk_rejected', 'research model stop price non-positive')
+                                qty = min(
+                                    ds18_contracts_for(record.form.allocation, price, stop, sig.side, risk_fraction=DS18_RISK_FRACTION),
+                                    record.parameters.contracts,
                                 )
-                                engine._persist('intraday_afternoon_triggered', replace(engine.state, automatic=updated_auto))
-                        if sig is not None:
-                            live_spec = engine._strategy_spec(spec, record)
-                            quote = engine.quotes.get(live_spec.instrument_id)
-                            if quote is None:
-                                raise DomainError('stale_quote', 'no verified decision quote')
-                            side = Side.BUY if sig.side > 0 else Side.SELL
-                            price = quote.ask if side is Side.BUY else quote.bid
-                            stop = ds18_stop_price(price, sig.stop_distance, sig.side)
-                            if stop <= ZERO:
-                                raise DomainError('risk_rejected', 'research model stop price non-positive')
-                            qty = min(
-                                ds18_contracts_for(record.form.allocation, price, stop, sig.side, risk_fraction=DS18_RISK_FRACTION),
-                                record.parameters.contracts,
-                            )
-                            if qty < 1:
-                                code = 'research_model_size_zero'
-                                _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'research_model_size_zero')
-                            else:
-                                decision = claims.IntradayModelDecision(
-                                    key=key,
-                                    strategy_id=record.strategy_id,
-                                    version=record.version,
-                                    instrument_id=live_spec.instrument_id,
-                                    trade_date=engine.state.trading_day,
-                                    bar_end=bar.end,
-                                    side=side.value,
-                                    leg=sig.leg,
-                                    stop_price=stop,
-                                    max_hold_bars=sig.max_hold_bars,
-                                )
-                                updated_auto = replace(
-                                    engine.state.automatic,
-                                    intraday_decisions=(*engine.state.automatic.intraday_decisions, decision),
-                                )
-                                engine._persist('intraday_model_decision_saved', replace(engine.state, automatic=updated_auto))
-                                _entry_decision(
-                                    engine,
-                                    engine.strategy(f'{record.strategy_id}:{record.version}'),
-                                    {},
-                                    decision_key=key,
-                                    as_of=bar.end,
-                                    intraday_signal=decision,
-                                )
+                                if qty < 1:
+                                    code = 'research_model_size_zero'
+                                    _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'research_model_size_zero')
+                                else:
+                                    decision = claims.IntradayModelDecision(
+                                        key=key,
+                                        strategy_id=record.strategy_id,
+                                        version=record.version,
+                                        instrument_id=live_spec.instrument_id,
+                                        trade_date=engine.state.trading_day,
+                                        bar_end=bar.end,
+                                        side=side.value,
+                                        leg=sig.leg,
+                                        stop_price=stop,
+                                        max_hold_bars=sig.max_hold_bars,
+                                    )
+                                    updated_auto = claims.record_intraday_decision(
+                                        engine.state.automatic,
+                                        decision,
+                                        engine.state.trading_day,
+                                        cal_days,
+                                    )
+                                    engine._persist('intraday_model_decision_saved', replace(engine.state, automatic=updated_auto))
+                                    _entry_decision(
+                                        engine,
+                                        engine.strategy(f'{record.strategy_id}:{record.version}'),
+                                        {},
+                                        decision_key=key,
+                                        as_of=bar.end,
+                                        intraday_signal=decision,
+                                    )
             except DomainError as error:
                 if engine.storage_failed:
                     raise
@@ -777,7 +787,7 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
             completed = claims.complete_evaluation(engine.state.automatic, cursor, result, order_id=order_id, code=code)
             if completed is not None and completed != engine.state.automatic:
                 engine._persist('automatic_evaluation_completed', replace(engine.state, automatic=completed))
-            if result in UNCERTAIN or (code and code != 'research_model_size_zero'):
+            if result in UNCERTAIN or (code and code not in ('research_model_size_zero', 'research_model_session_incomplete')):
                 pause_automatic(engine, code or 'order_result_unknown')
                 return True
     return False

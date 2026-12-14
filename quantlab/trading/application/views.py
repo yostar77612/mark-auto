@@ -150,12 +150,12 @@ def _intraday_model_projection(state, key, raw_block, order_days, orders) -> tup
         (d for d in reversed(state.automatic.intraday_decisions) if (d.strategy_id, d.version) == key and d.trade_date == today),
         None,
     )
-    today_size_zero = next(
+    today_notice = next(
         (
             ev
             for ev in reversed(state.automatic.evaluations)
             if (ev.cursor.strategy_id, ev.cursor.version) == key
-            and ev.code == 'research_model_size_zero'
+            and ev.code in ('research_model_size_zero', 'research_model_session_incomplete')
             and ev.cursor.bar_end.astimezone(_TAIPEI).date() == today
         ),
         None,
@@ -163,11 +163,11 @@ def _intraday_model_projection(state, key, raw_block, order_days, orders) -> tup
     if (has_open or has_pending) and today_decision is not None:
         return '', f'DS18:{today_decision.leg}:{today_decision.stop_price}'
     if not has_open and has_today_exit:
-        if today_size_zero is not None and (today_decision is None or today_size_zero.evaluated_at > today_decision.bar_end):
-            return 'research_model_size_zero', 'research_model_size_zero'
+        if today_notice is not None and (today_decision is None or today_notice.evaluated_at > today_decision.bar_end):
+            return today_notice.code, today_notice.code
         return '', 'DS18:EXITED'
-    if today_size_zero is not None and (today_decision is None or today_size_zero.evaluated_at >= today_decision.bar_end):
-        return 'research_model_size_zero', 'research_model_size_zero'
+    if today_notice is not None and (today_decision is None or today_notice.evaluated_at >= today_decision.bar_end):
+        return today_notice.code, today_notice.code
     if today_decision is not None:
         return '', f'DS18:{today_decision.leg}:{today_decision.stop_price}'
     return '', ''

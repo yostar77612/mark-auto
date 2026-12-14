@@ -15,6 +15,9 @@ V2_ERROR_TEXT = {
     'research_model_source_unavailable': ErrorText('尚未接上研究模型資料來源。', '確認本機 K 線庫與研究模型來源可用後重試。'),
     'research_model_data_missing': ErrorText('模型資料未更新，今日不動作。', '確認微台近月日盤分 K 已同步至今天收盤。'),
     'research_model_size_zero': ErrorText('目前研究模型資金不足以承作 1 口。', '維持不進場，不影響自動交易；需要時可調整新版本的資金配置。'),
+    'research_model_session_incomplete': ErrorText(
+        '今日資料不完整（例如中途啟動），今日不進場。', '維持不進場，不影響自動交易；既有部位仍受停損與強制平倉保護。'
+    ),
     'research_model_daily_loss_limit': ErrorText('研究模型已達單日虧損上限（10%），自動新倉已暫停。', '當日不可恢復研究模型新倉，保護性出場仍照常運作。'),
     'candidate_not_passed': ErrorText('這個候選尚未通過驗證。', '回研究頁完成回測與樣本外驗證後再建成。'),
     'candidate_unavailable': ErrorText('找不到可驗證的候選研究紀錄。', '確認研究工作區與可信候選來源可用後重試。'),

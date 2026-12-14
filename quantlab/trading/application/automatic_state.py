@@ -49,6 +49,7 @@ class IntradayModelDecision:
     leg: str
     stop_price: Decimal
     max_hold_bars: int | None = None
+    # Retained for wire/journal backward compatibility; unused by runtime logic.
     order_id: str = ''
 
 
@@ -67,6 +68,76 @@ class AutomaticState:
     @property
     def cursors(self) -> tuple[EvaluationCursor, ...]:
         return tuple(row.cursor for row in self.evaluations)
+
+
+INTRADAY_RETENTION_DAYS = 10
+
+
+def _intraday_retention_cutoff(
+    trading_day: date,
+    calendar_days: tuple[date, ...],
+    decisions: tuple[IntradayModelDecision, ...],
+    afternoon_days: tuple[tuple[str, int, date], ...],
+) -> date | None:
+    """Earliest trading day kept so intraday histories stay bounded to the last 10 trading days."""
+    cal_elapsed = sorted({d for d in calendar_days if d <= trading_day})
+    if len(cal_elapsed) >= INTRADAY_RETENTION_DAYS:
+        return cal_elapsed[-INTRADAY_RETENTION_DAYS]
+    known = sorted(
+        {
+            *cal_elapsed,
+            *(row.trade_date for row in decisions if row.trade_date <= trading_day),
+            *(tag[2] for tag in afternoon_days if tag[2] <= trading_day),
+        }
+    )
+    if len(known) > INTRADAY_RETENTION_DAYS:
+        return known[-INTRADAY_RETENTION_DAYS]
+    return None
+
+
+def _prune_intraday_history(
+    decisions: tuple[IntradayModelDecision, ...],
+    afternoon_days: tuple[tuple[str, int, date], ...],
+    trading_day: date,
+    calendar_days: tuple[date, ...],
+) -> tuple[tuple[IntradayModelDecision, ...], tuple[tuple[str, int, date], ...]]:
+    cutoff = _intraday_retention_cutoff(trading_day, calendar_days, decisions, afternoon_days)
+    if cutoff is None:
+        return decisions, afternoon_days
+    return (
+        tuple(row for row in decisions if row.trade_date >= cutoff),
+        tuple(tag for tag in afternoon_days if tag[2] >= cutoff),
+    )
+
+
+def record_intraday_decision(
+    state: AutomaticState,
+    decision: IntradayModelDecision,
+    trading_day: date,
+    calendar_days: tuple[date, ...] = (),
+) -> AutomaticState:
+    decisions, afternoon_days = _prune_intraday_history(
+        (*state.intraday_decisions, decision),
+        state.intraday_afternoon_days,
+        trading_day,
+        calendar_days,
+    )
+    return replace(state, intraday_decisions=decisions, intraday_afternoon_days=afternoon_days)
+
+
+def record_intraday_afternoon(
+    state: AutomaticState,
+    tag: tuple[str, int, date],
+    trading_day: date,
+    calendar_days: tuple[date, ...] = (),
+) -> AutomaticState:
+    decisions, afternoon_days = _prune_intraday_history(
+        state.intraday_decisions,
+        (*state.intraday_afternoon_days, tag),
+        trading_day,
+        calendar_days,
+    )
+    return replace(state, intraday_decisions=decisions, intraday_afternoon_days=afternoon_days)
 
 
 def pause(state: AutomaticState, reason: str) -> AutomaticState:
