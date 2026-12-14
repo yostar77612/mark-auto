@@ -28,13 +28,16 @@ class DailyCloseArchive:
 
 def order_digest(engine, account_ref: str, as_of: datetime) -> tuple[str, int]:
     """Financial order identity through one close, independent of tuple ordering."""
-    from .daily_closes import _hash, _order_fingerprint
+    from .daily_closes import _hash, _order_fingerprint, _research_model_keys
 
+    es_keys = _research_model_keys(engine)
     rows = tuple(
         sorted(
             (order.order_id, _order_fingerprint(engine, order))
             for order in engine.state.orders
-            if order.plan.account_ref == account_ref and order.plan.decision_at <= as_of
+            if order.plan.account_ref == account_ref
+            and order.plan.decision_at <= as_of
+            and (order.plan.strategy_id, order.plan.strategy_version) not in es_keys
         )
     )
     return _hash(rows), len(rows)

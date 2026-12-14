@@ -87,7 +87,14 @@ def _order_trading_days(engine: 'TradingEngine') -> dict:
         record = records.get((order.plan.strategy_id, order.plan.strategy_version))
         calendar = engine.calendar
         if record is not None and record.parameters is not None and engine.configuration.environment is Environment.BROKER_SIMULATION:
-            calendar = engine._strategy_calendar(record, order.plan.instrument_id)
+            try:
+                calendar = engine._strategy_calendar(record, order.plan.instrument_id)
+            except DomainError as error:
+                if error.code != 'instrument_unresolved' or not is_research_model_parameters(record.parameters):
+                    raise
+                from .research_model_execution import research_model_evidence_materials
+
+                _, calendar = research_model_evidence_materials(engine)
         days[order.order_id] = _session_day(calendar, order.plan.decision_at, starts)
     return days
 

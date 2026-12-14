@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import timedelta
+import re
 from typing import TYPE_CHECKING
 
 from . import automatic_state as claims
@@ -211,9 +212,16 @@ def _owned_automatic_order(engine, order, force_keys) -> bool:
     prefix = f'auto:{plan.strategy_id}:{plan.strategy_version}:{plan.instrument_id}:{record.parameters.bar_interval}:'
     if not (order.key.startswith(prefix) or order.key in force_keys):
         return False
-    return plan.instrument_id == record.form.instrument_id or (
-        record.parameters.instrument_rule == 'TMF_NEAR' and is_tmf(engine.catalog.resolve(plan.instrument_id))
-    )
+    if plan.instrument_id == record.form.instrument_id:
+        return True
+    if record.parameters.instrument_rule != 'TMF_NEAR':
+        return False
+    try:
+        return is_tmf(engine.catalog.resolve(plan.instrument_id))
+    except DomainError as error:
+        if error.code == 'instrument_unresolved' and is_research_model_record(record):
+            return re.fullmatch(r'(?:TAIFEX:)?TMF:?[0-9]{6}', plan.instrument_id) is not None
+        raise
 
 
 def reconcile_automatic(engine: 'TradingEngine') -> None:

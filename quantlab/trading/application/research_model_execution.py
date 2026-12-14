@@ -1,7 +1,7 @@
 """Research-model strategy (ES10/ES18) research evidence, close decisions and isolated risk."""
 
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
 from typing import TYPE_CHECKING
@@ -23,8 +23,10 @@ from quantlab.trading.domain.risk import RiskPolicy
 from quantlab.trading.domain.strategy import (
     RESEARCH_MODEL_DAILY_LOSS_FRACTION,
     RESEARCH_MODEL_RISK_FRACTION,
+    TMF_CONSERVATIVE_MARGIN,
     effective_strategy_spec,
     is_research_model_parameters,
+    is_tmf,
     resolve_tmf_near,
 )
 from quantlab.trading.domain.validation import DomainError
@@ -43,10 +45,48 @@ MIN_RESEARCH_SESSIONS = 120
 RESEARCH_MODEL_PRODUCER = 'markauto-research-model-1'
 RESEARCH_MODEL_EVIDENCE = 'RESEARCH_MODEL_TRAINING'
 RESEARCH_MODEL_GROUP_FRACTION = Decimal('0.04')
+CANONICAL_TMF_ID = 'TMF:200001'
+CANONICAL_TMF_MONTH = '200001'
+CANONICAL_TMF_EXPIRY = date(2000, 1, 1)
+CANONICAL_TMF_EFFECTIVE_AT = datetime(2000, 1, 1, tzinfo=timezone.utc)
 
 
 def is_research_model_record(record: StrategyRecord | None) -> bool:
     return record is not None and is_research_model_parameters(record.parameters)
+
+
+def resolve_research_model_spec(engine: 'TradingEngine', *, allow_settlement_day: bool = False) -> InstrumentSpec:
+    """Resolve the live near-month TMF contract without relying on stored form.instrument_id."""
+    try:
+        return resolve_tmf_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day)
+    except DomainError as error:
+        if not allow_settlement_day or error.code != 'strategy_settlement_day':
+            raise
+        day = engine.state.trading_day
+        contracts = sorted((spec for spec in engine.catalog.instruments if is_tmf(spec) and spec.expiry >= day), key=lambda spec: spec.expiry)
+        if not contracts:
+            raise DomainError('instrument_unresolved', 'TMF near-month contract unavailable') from None
+        return contracts[0]
+
+
+def canonical_research_model_spec(spec: InstrumentSpec) -> InstrumentSpec:
+    """Normalize month- and login-varying TMF fields so research fingerprints survive rolls and restarts."""
+    if not is_tmf(spec):
+        raise DomainError('strategy_instrument_restricted', 'research models require TMF futures')
+    return replace(
+        spec,
+        instrument_id=CANONICAL_TMF_ID,
+        effective_at=CANONICAL_TMF_EFFECTIVE_AT,
+        expiry=CANONICAL_TMF_EXPIRY,
+        delivery_month=CANONICAL_TMF_MONTH,
+        margin=TMF_CONSERVATIVE_MARGIN,
+    )
+
+
+def research_model_evidence_materials(engine: 'TradingEngine'):
+    """Return canonical TMF spec and projected calendar for stable research_fingerprint verification."""
+    spec = canonical_research_model_spec(resolve_research_model_spec(engine, allow_settlement_day=True))
+    return spec, calendar_for_instrument(engine.calendar, spec)
 
 
 def research_model_keys(engine: 'TradingEngine') -> frozenset[tuple[str, int]]:
@@ -171,7 +211,18 @@ def _set_signal(engine: 'TradingEngine', record: StrategyRecord, signal: str) ->
         engine.update_strategy(replace(record, recent_signal=signal), 'strategy_signal_evaluated')
 
 
-def _plan_record_actions(engine: 'TradingEngine', record: StrategyRecord, owned, model_result, settle: frozenset[date], calendar, origin, target, now):
+def _plan_record_actions(
+    engine: 'TradingEngine',
+    record: StrategyRecord,
+    owned,
+    model_result,
+    settle: frozenset[date],
+    cursor_instrument: str,
+    today: date,
+    origin,
+    target,
+    now,
+):
     act, pos = model_result.action, model_result.position
     if owned:
         exits = []
@@ -182,8 +233,13 @@ def _plan_record_actions(engine: 'TradingEngine', record: StrategyRecord, owned,
                 reason = act.reason
             else:
                 continue
-            cursor = EvaluationCursor(record.strategy_id, record.version, lot.instrument_id, '1d', origin.closes_at)
-            intent = pending.create_intent(cursor, record.form.account_ref, 'EXIT', lot.instrument_id, lot.lot_id, record.evidence_hash, calendar, now)
+            lot_calendar = calendar_for_instrument(engine.calendar, engine.catalog.resolve(lot.instrument_id))
+            lot_origin = lot_calendar.day_session(today)
+            lot_next = next((row for row in lot_calendar.sessions if row.kind == 'DAY' and row.trade_date > lot_origin.trade_date), None)
+            if lot_next is None or not lot_origin.closes_at <= now < lot_next.opens_at:
+                return [], ''
+            cursor = EvaluationCursor(record.strategy_id, record.version, lot.instrument_id, '1d', lot_origin.closes_at)
+            intent = pending.create_intent(cursor, record.form.account_ref, 'EXIT', lot.instrument_id, lot.lot_id, record.evidence_hash, lot_calendar, now)
             exits.append((cursor, replace(intent, model_reason=reason)))
         if exits:
             return exits, f'EXIT:{exits[0][1].model_reason}'
@@ -198,16 +254,21 @@ def _plan_record_actions(engine: 'TradingEngine', record: StrategyRecord, owned,
             target_spec = resolve_tmf_near(engine.catalog.instruments, engine.calendar, target.trade_date)
         except DomainError as error:
             if error.code == 'strategy_settlement_day':
-                cursor = EvaluationCursor(record.strategy_id, record.version, record.form.instrument_id, '1d', origin.closes_at)
+                cursor = EvaluationCursor(record.strategy_id, record.version, cursor_instrument, '1d', origin.closes_at)
                 return [(cursor, None)], 'strategy_settlement_day'
             raise
+        target_calendar = calendar_for_instrument(engine.calendar, target_spec)
+        target_origin = target_calendar.day_session(today)
+        target_next = next((row for row in target_calendar.sessions if row.kind == 'DAY' and row.trade_date > target_origin.trade_date), None)
+        if target_next is None or not target_origin.closes_at <= now < target_next.opens_at:
+            return [], ''
         side_str = 'BUY' if act.side > 0 else 'SELL'
-        cursor = EvaluationCursor(record.strategy_id, record.version, target_spec.instrument_id, '1d', origin.closes_at)
-        intent = pending.create_intent(cursor, record.form.account_ref, 'ENTRY', target_spec.instrument_id, '', record.evidence_hash, calendar, now)
+        cursor = EvaluationCursor(record.strategy_id, record.version, target_spec.instrument_id, '1d', target_origin.closes_at)
+        intent = pending.create_intent(cursor, record.form.account_ref, 'ENTRY', target_spec.instrument_id, '', record.evidence_hash, target_calendar, now)
         enriched = replace(intent, side=side_str, stop_points=act.stop_points, model_reason=act.leg)
         return [(cursor, enriched)], f'ENTER:{side_str}'
 
-    cursor = EvaluationCursor(record.strategy_id, record.version, record.form.instrument_id, '1d', origin.closes_at)
+    cursor = EvaluationCursor(record.strategy_id, record.version, cursor_instrument, '1d', origin.closes_at)
     return [(cursor, None)], act.kind
 
 
@@ -247,7 +308,8 @@ def observe_models(engine: 'TradingEngine') -> None:
             settle = snapshot.settlement_days
             if not session_closed(today, today in settle, now):
                 continue
-            calendar = calendar_for_instrument(engine.calendar, engine.catalog.resolve(owned[0].instrument_id if owned else record.form.instrument_id))
+            active_spec = engine.catalog.resolve(owned[0].instrument_id) if owned else resolve_research_model_spec(engine, allow_settlement_day=True)
+            calendar = calendar_for_instrument(engine.calendar, active_spec)
             origin = calendar.day_session(today)
             next_day = next((row for row in calendar.sessions if row.kind == 'DAY' and row.trade_date > origin.trade_date), None)
             if next_day is None or not origin.closes_at <= now < next_day.opens_at:
@@ -255,7 +317,9 @@ def observe_models(engine: 'TradingEngine') -> None:
             if len(snapshot.sessions.sessions) <= WARMUP_SESSIONS or model_result.last_date != today:
                 _set_signal(engine, current, 'research_model_data_missing')
                 continue
-            planned, signal = _plan_record_actions(engine, current, owned, model_result, settle, calendar, origin, next_day, now)
+            planned, signal = _plan_record_actions(engine, current, owned, model_result, settle, active_spec.instrument_id, today, origin, next_day, now)
+            if not planned:
+                continue
             by_cursor: dict[EvaluationCursor, list] = {}
             for cursor, intent in planned:
                 by_cursor.setdefault(cursor, [])
@@ -443,13 +507,17 @@ def observe_research_model_limits(engine: 'TradingEngine') -> None:
     try:
         daily_pnl = research_model_daily_pnl(engine)
     except DomainError as exc:
-        # Closed markets during scheduled waiting should not create a false risk latch.
+        # Mirror observe_account_limits: only closed-market scheduled waiting may defer stale_quote.
         from .account_risk import account_markets_closed
         from .daily_execution import scheduled_waiting
 
-        accounts = {row.form.account_ref for row in state.strategies if is_research_model_record(row)}
-        if exc.code == 'stale_quote' and scheduled_waiting(engine) and all(account_markets_closed(engine, ref) for ref in accounts):
+        es_keys = research_model_keys(engine)
+        accounts = {lot.account_ref for lot in state.positions if lot.quantity and (lot.strategy_id, lot.strategy_version) in es_keys}
+        if exc.code == 'stale_quote' and scheduled_waiting(engine) and accounts and all(account_markets_closed(engine, ref) for ref in accounts):
             return
+        proposed = replace(state, stopped=True, issues=tuple(sorted(set((*state.issues, exc.code)))))
+        if proposed != state:
+            engine._persist('research_model_risk_observed', proposed)
         return
     if -daily_pnl >= allocation * RESEARCH_MODEL_DAILY_LOSS_FRACTION:
         locks = tuple(sorted(set((*state.automatic.research_model_daily_locks, today))))

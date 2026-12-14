@@ -19,6 +19,7 @@ from quantlab.trading.application.coordinator import _entry_decision
 from quantlab.trading.application.contracts import StrategyForm
 from quantlab.trading.application.daily_execution import dispatch_daily, observe_daily, records
 from quantlab.trading.application.daily_state import DailyIntent, claim_dispatch
+from quantlab.trading.application.engine import TradingEngine
 from quantlab.trading.application.events import cursor as event_cursor
 from quantlab.trading.application.reconciliation_views import differences
 from quantlab.trading.application.research import ResearchResult
@@ -30,6 +31,8 @@ from quantlab.trading.application.research_model_execution import (
     research_model_daily_pnl,
 )
 from quantlab.trading.application.research_strategy_board import ModelSessionSnapshot, ResearchStrategyBoard
+from quantlab.trading.application.views import snapshot as build_snapshot
+from quantlab.trading.application.watchlist import strategy_instruments
 from quantlab.trading.application.workflows import run_research
 from quantlab.trading.domain.auto_cycle import EvaluationCursor
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
@@ -54,7 +57,7 @@ from quantlab.trading.domain.research_strategies import (
 from quantlab.trading.domain.strategy import StrategyParameters, resolve_tmf_near
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.contracts import RemoteSnapshot
-from quantlab.trading.runtime.daily_automatic import route_daily
+from quantlab.trading.runtime.daily_automatic import _open as daily_markets_open, route_daily
 from quantlab.trading.runtime.research_strategies import attach_research_strategies
 
 D = Decimal
@@ -1145,6 +1148,456 @@ class ResearchModelSafetyAndCodecTests(unittest.TestCase):
         self.assertEqual(loads(dumps(default_auto)).research_model_daily_locks, ())
         locked_auto = replace(default_auto, research_model_daily_locks=(date(2026, 10, 23),))
         self.assertEqual(loads(dumps(locked_auto)).research_model_daily_locks, (date(2026, 10, 23),))
+
+    def test_a1_contract_roll_and_restart_keep_evidence_valid_and_runtime_operational(self):
+        from quantlab.trading.application.preflight import PreflightFacts, record_preflight
+        from quantlab.trading.domain.risk import AccountDailyBaseline
+
+        fx = _ModelFixture(self.addCleanup)
+        # Build calendar covering Dec 2026 through Feb 2027 with real TMF:YYYYMM contracts like _future_binding.
+        sessions = list(fx.engine.calendar.sessions)
+        existing_days = set(fx.engine.calendar.days)
+        probe = date(2026, 12, 1)
+        while probe <= date(2027, 2, 26):
+            if probe.weekday() < 5 and probe not in existing_days:
+                sessions.append(
+                    TradingSession(
+                        probe,
+                        datetime(probe.year, probe.month, probe.day, 8, 45, tzinfo=TAIPEI).astimezone(UTC),
+                        datetime(probe.year, probe.month, probe.day, 13, 45, tzinfo=TAIPEI).astimezone(UTC),
+                        'DAY',
+                    )
+                )
+            probe += timedelta(days=1)
+        fx.engine.calendar = replace(fx.engine.calendar, sessions=tuple(sorted(sessions, key=lambda s: (s.trade_date, s.opens_at))))
+
+        login1 = datetime(2026, 12, 14, 0, 30, tzinfo=UTC)
+        tmf_202612 = replace(
+            fx.front_spec,
+            instrument_id='TMF:202612',
+            delivery_month='202612',
+            expiry=date(2026, 12, 16),
+            effective_at=login1,
+            margin=D('35050'),
+        )
+        tmf_202701_a = replace(
+            fx.front_spec,
+            instrument_id='TMF:202701',
+            delivery_month='202701',
+            expiry=date(2027, 1, 20),
+            effective_at=login1,
+            margin=D('35050'),
+        )
+        fx.engine.catalog = Catalog((tmf_202612, tmf_202701_a, fx.stock_spec))
+        fx.case.adapter.bindings['TMF:202612'] = replace(fx.case.adapter.bindings[fx.front_spec.instrument_id], spec=tmf_202612, sdk_code='TMFL6')
+        fx.case.adapter.bindings['TMF:202701'] = replace(fx.case.adapter.bindings[fx.front_spec.instrument_id], spec=tmf_202701_a, sdk_code='TMFA7')
+        fx.front_spec = tmf_202612
+        fx.next_spec = tmf_202701_a
+
+        # Rebind the fixture's pre-existing diagnostic order to TMF:202701 (unexpired) so diagnostic_passed stays True after TMF:202612 rolls off.
+        rebound_orders = tuple(replace(o, plan=replace(o.plan, instrument_id='TMF:202701')) for o in fx.engine.state.orders)
+        for oid, broker_order in list(fx.case.adapter.orders.items()):
+            fx.case.adapter.orders[oid] = replace(broker_order, plan=replace(broker_order.plan, instrument_id='TMF:202701'))
+        for trade in fx.case.adapter.client._client.trades:
+            if hasattr(trade, 'contract') and getattr(trade.contract, 'code', '').startswith('TMF'):
+                trade.contract.code = 'TMFA7'
+        fx.set_time(datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI), price=D('25000'), adopt=False)
+        with fx.engine.lock:
+            baselines = tuple(AccountDailyBaseline(ref, date(2026, 12, 14), D('0'), 'TEST_DAY') for ref in fx.engine.gateways)
+            fx.engine._persist('seed_dec14', replace(fx.engine.state, trading_day=date(2026, 12, 14), orders=rebound_orders, account_daily_baselines=baselines))
+            for ref in fx.engine.gateways:
+                record_preflight(fx.engine, ref, PreflightFacts(True, True, True, None, True, True, True))
+        fx.set_time(datetime(2026, 12, 14, 9, 1, tzinfo=TAIPEI), price=D('25000'))
+
+        # Create -> validate -> research -> deploy ES10 (ACTIVE) and ES18 (RESEARCHED) while form.instrument_id = TMF:202612.
+        stub_res = ModelResult('ES10', date(2026, 12, 14), (), None, NextAction('NONE'), D('2000000'))
+        fx.engine.research_model_source = _ScriptedModelSource(stub_res, settlement_days=frozenset((date(2026, 12, 16),)))
+
+        ref_active = fx.engine.create_strategy(fx.make_form(name='ES10 Roll', instrument_id='TMF:202612'), fx.make_params(model='ES10', contracts=2))
+        fx.engine.validate_strategy(ref_active)
+        run_research(fx.engine, ref_active, ())
+        fx.engine.deploy(ref_active)
+
+        # Seed a historical closed ES10 order on TMF:202612 to verify expired ES orders never break roll/restart.
+        from quantlab.trading.application.state import LocalOrder
+        from quantlab.trading.domain.models import Reservation
+
+        active_rec = fx.engine.strategy(ref_active)
+        dec14_now = fx.clock.now()
+        old_plan = OrderPlan(
+            'es-dec14-hist',
+            'future-alias',
+            SIM,
+            'TMF:202612',
+            active_rec.strategy_id,
+            active_rec.version,
+            Side.BUY,
+            1,
+            tmf_202612.unit,
+            D('25000'),
+            D('24700'),
+            False,
+            dec14_now,
+            dec14_now + timedelta(seconds=30),
+            fx.engine.state.version,
+        )
+        old_order = LocalOrder(
+            'es-dec14-hist',
+            'key-es-dec14-hist',
+            'h-es-dec14-hist',
+            old_plan,
+            active_rec.policy,
+            Reservation('es-dec14-hist', 'future-alias', 'TMF:202612', 'TMF', D('0'), D('3000'), 1, OrderStatus.FILLED),
+            OrderStatus.FILLED,
+            filled=1,
+            average_price=D('25000'),
+            costs=D('30'),
+            fill_count_day=date(2026, 12, 14),
+            daily_fill_count=1,
+        )
+        with fx.engine.lock:
+            fx.engine._persist('seed_dec14_closed_es_order', replace(fx.engine.state, orders=(*fx.engine.state.orders, old_order)))
+
+        ref_researched = fx.engine.create_strategy(fx.make_form(name='ES18 Restart', instrument_id='TMF:202612'), fx.make_params(model='ES18', contracts=2))
+        fx.engine.validate_strategy(ref_researched)
+        run_research(fx.engine, ref_researched, ())
+
+        # (i) Roll past 2026-12-16: replace catalog with {TMF:202701, TMF:202702} and a brand-new login effective_at/margin.
+        login2 = datetime(2026, 12, 17, 0, 15, tzinfo=UTC)
+        tmf_202701_b = replace(tmf_202701_a, effective_at=login2, margin=D('36000'))
+        tmf_202702 = replace(
+            tmf_202701_b,
+            instrument_id='TMF:202702',
+            delivery_month='202702',
+            expiry=date(2027, 2, 17),
+        )
+        rolled_catalog = Catalog((tmf_202701_b, tmf_202702, fx.stock_spec))
+        fx.engine.catalog = rolled_catalog
+        fx.case.adapter.bindings['TMF:202701'] = replace(fx.case.adapter.bindings['TMF:202701'], spec=tmf_202701_b)
+        fx.case.adapter.bindings['TMF:202702'] = replace(fx.case.adapter.bindings['TMF:202701'], spec=tmf_202702, sdk_code='TMFB7')
+        fx.front_spec = tmf_202701_b
+        fx.next_spec = tmf_202702
+        fx.engine.quotes.pop('TMF:202612', None)
+
+        fx.set_time(datetime(2026, 12, 17, 10, 0, tzinfo=TAIPEI), price=D('25100'))
+        with fx.engine.lock:
+            baselines = tuple(AccountDailyBaseline(ref, date(2026, 12, 17), D('0'), 'TEST_DAY') for ref in fx.engine.gateways)
+            books = tuple(replace(book, halted=False, reasons=()) for book in fx.engine.state.manual_books)
+            fx.engine._persist(
+                'seed_dec17',
+                replace(fx.engine.state, trading_day=date(2026, 12, 17), stopped=False, issues=(), manual_books=books, account_daily_baselines=baselines),
+            )
+            for ref in fx.engine.gateways:
+                record_preflight(fx.engine, ref, PreflightFacts(True, True, True, None, True, True, True))
+
+        # Evidence remains valid across contract roll and new effective_at; disable -> re-deploy and clone succeed.
+        fx.engine._assert_strategy_evidence(fx.engine.strategy(ref_active))
+        fx.engine.disable_strategy(ref_active)
+        fx.engine.deploy(ref_active)
+        self.assertEqual(fx.engine.strategy(ref_active).state, 'ACTIVE')
+        self.assertEqual(strategy_instruments(fx.engine), ('TMF:202701',))
+        snap = build_snapshot(fx.engine)
+        active_view = next(s for s in snap.strategies if f'{s.strategy_id}:{s.version}' == ref_active)
+        self.assertEqual(active_view.resolved_instrument_id, 'TMF:202701')
+        cloned_ref = fx.engine.clone_strategy(ref_active)
+        self.assertEqual(fx.engine.strategy(cloned_ref).form.instrument_id, 'TMF:202701')
+
+        # Resume automatic during DAY session, then advance to close (13:55) and verify route_daily / _open / observe_models.
+        automatic.resume_automatic(fx.engine)
+        fx.set_time(datetime(2026, 12, 17, 13, 55, tzinfo=TAIPEI), price=D('25100'))
+        enter_res = ModelResult('ES10', date(2026, 12, 17), (), None, NextAction('ENTER', 1, 'leg1', D('300'), D('3200')), D('2000000'))
+        fx.engine.research_model_source = _ScriptedModelSource(enter_res, settlement_days=frozenset((date(2027, 1, 20),)))
+        self.assertFalse(daily_markets_open(fx.engine))
+        runtime_stub = SimpleNamespace(owner_stamp=lambda: fx.engine.automatic_owner_stamp(), bundle=fx.bundle, _health_reason=lambda _e: '')
+        route_daily(runtime_stub, fx.engine, ())
+        self.assertFalse(fx.engine.state.automatic.auto_paused, fx.engine.state.automatic.reasons)
+        intents = [row for row in fx.engine.state.automatic.daily.intents if row.action == 'ENTRY' and row.phase == 'READY']
+        self.assertEqual(len(intents), 1)
+        self.assertEqual(intents[0].instrument_id, 'TMF:202701')
+        self.assertEqual(intents[0].target_trade_date, date(2026, 12, 18))
+
+        # Next morning _open returns True without error on expired form.instrument_id.
+        fx.set_time(datetime(2026, 12, 18, 8, 50, tzinfo=TAIPEI), price=D('25120'))
+        self.assertTrue(daily_markets_open(fx.engine))
+
+        # (ii) Simulated restart: rebuild a fresh TradingEngine against the same journal with a new login effective_at.
+        login3 = datetime(2026, 12, 18, 0, 55, tzinfo=UTC)
+        restarted_catalog = Catalog(
+            (
+                replace(tmf_202701_b, effective_at=login3, margin=D('37000')),
+                replace(tmf_202702, effective_at=login3, margin=D('37000')),
+                replace(fx.stock_spec, effective_at=login3),
+            )
+        )
+        restarted = TradingEngine(
+            fx.engine.journal,
+            fx.clock,
+            fx.engine.calendar,
+            restarted_catalog,
+            fx.engine.gateways,
+            configuration=fx.engine.configuration,
+            fees=fx.engine.fees,
+            source_profile=fx.engine.profile,
+        )
+        self.assertEqual(restarted.strategy(ref_active).state, 'ACTIVE')
+        self.assertEqual(restarted.strategy(ref_researched).state, 'RESEARCHED')
+        restarted._assert_strategy_evidence(restarted.strategy(ref_active))
+        restarted._assert_strategy_evidence(restarted.strategy(ref_researched))
+        # Disable active ES10, then deploy researched ES18 on the restarted engine -> evidence remains valid.
+        restarted.disable_strategy(ref_active)
+        restarted.deploy(ref_researched)
+        self.assertEqual(restarted.strategy(ref_researched).state, 'ACTIVE')
+
+    def test_a2_observe_research_model_limits_and_submit_fail_closed_on_valuation_errors(self):
+        from quantlab.trading.application.preflight import PreflightFacts, record_preflight
+        from quantlab.trading.domain.risk import AccountDailyBaseline
+
+        fx = _ModelFixture(self.addCleanup)
+        day = fx.engine.state.trading_day
+        fx.set_time(datetime(day.year, day.month, day.day, 10, 0, tzinfo=TAIPEI), price=D('25000'))
+
+        stub = ModelResult('ES10', day, (), None, NextAction('NONE'), D('2000000'))
+        fx.engine.research_model_source = _ScriptedModelSource(stub)
+        ref = fx.engine.create_strategy(fx.make_form(allocation=D('2000000')), fx.make_params(model='ES10', contracts=2))
+        fx.engine.validate_strategy(ref)
+        run_research(fx.engine, ref, ())
+        fx.engine.deploy(ref)
+        rec = fx.engine.strategy(ref)
+
+        # Open an ES10 lot (with its matching filled entry order) on front contract.
+        from quantlab.trading.application.state import LocalOrder
+        from quantlab.trading.domain.models import Reservation
+
+        now_seed = fx.clock.now()
+        entry_plan = OrderPlan(
+            'es-open-lot',
+            'future-alias',
+            SIM,
+            fx.front_spec.instrument_id,
+            rec.strategy_id,
+            rec.version,
+            Side.BUY,
+            1,
+            fx.front_spec.unit,
+            D('25000'),
+            D('24500'),
+            False,
+            now_seed,
+            now_seed + timedelta(seconds=30),
+            fx.engine.state.version,
+        )
+        entry_order = LocalOrder(
+            'es-open-lot',
+            'key-es-open-lot',
+            'h-es-open-lot',
+            entry_plan,
+            rec.policy,
+            Reservation('es-open-lot', 'future-alias', fx.front_spec.instrument_id, 'TMF', D('0'), D('5000'), 1, OrderStatus.FILLED),
+            OrderStatus.FILLED,
+            filled=1,
+            average_price=D('25000'),
+            costs=D('30'),
+            fill_count_day=day,
+            daily_fill_count=1,
+        )
+        lot = PositionLot(
+            'es-open-lot',
+            'future-alias',
+            fx.front_spec.instrument_id,
+            rec.strategy_id,
+            rec.version,
+            rec.policy,
+            1,
+            D('25000'),
+            day,
+            1,
+            direction=Side.BUY,
+        )
+        with fx.engine.lock:
+            fx.engine._persist(
+                'seed_es_open_lot',
+                replace(fx.engine.state, orders=(*fx.engine.state.orders, entry_order), positions=(lot,), stopped=False, issues=()),
+            )
+
+        # Make the front-contract quote stale during open market hours.
+        stale_at = fx.clock.now() - timedelta(seconds=60)
+        fx.engine.quotes[fx.front_spec.instrument_id] = replace(fx.engine.quotes[fx.front_spec.instrument_id], source_at=stale_at, received_at=stale_at)
+
+        # 1. Open market stale quote -> observe_research_model_limits MUST stop engine and record stale_quote.
+        observe_research_model_limits(fx.engine)
+        self.assertTrue(fx.engine.state.stopped)
+        self.assertIn('stale_quote', fx.engine.state.issues)
+
+        # 2. Closed market during scheduled_waiting -> stale_quote is deferred cleanly (no stop/issue).
+        fx.set_time(datetime(day.year, day.month, day.day, 10, 5, tzinfo=TAIPEI), price=D('25000'), adopt=False)
+        fx.engine.manual_observations = {ref: replace(obs, as_of=fx.clock.now()) for ref, obs in fx.engine.manual_observations.items()}
+        with fx.engine.lock:
+            fx.engine._persist('clear_for_resume', replace(fx.engine.state, stopped=False, issues=(), reconciled=True))
+        automatic.resume_automatic(fx.engine)
+        fx.clock.value = datetime(day.year, day.month, day.day, 14, 0, tzinfo=TAIPEI).astimezone(UTC)
+        with fx.engine.lock:
+            daily_wait = replace(fx.engine.state.automatic.daily, waiting_session=True)
+            fx.engine._persist(
+                'enter_scheduled_wait',
+                replace(fx.engine.state, stopped=False, issues=(), automatic=replace(fx.engine.state.automatic, daily=daily_wait)),
+            )
+        observe_research_model_limits(fx.engine)
+        self.assertFalse(fx.engine.state.stopped)
+        self.assertNotIn('stale_quote', fx.engine.state.issues)
+
+        # 3. Non-stale_quote valuation DomainError is NEVER deferred, even in closed-market scheduled_waiting.
+        with patch('quantlab.trading.application.research_model_execution.research_model_daily_pnl', side_effect=DomainError('risk_rejected')):
+            observe_research_model_limits(fx.engine)
+        self.assertTrue(fx.engine.state.stopped)
+        self.assertIn('risk_rejected', fx.engine.state.issues)
+
+        # 4. submit() for a research-model entry MUST reject when ES valuation fails (even if entry contract quote is fresh).
+        next_day = fx.engine.calendar.advance(day, 1)
+        fx.set_time(datetime(next_day.year, next_day.month, next_day.day, 9, 0, tzinfo=TAIPEI), price=D('25100'), adopt=False)
+        fx.engine.manual_observations = {ref: replace(obs, as_of=fx.clock.now()) for ref, obs in fx.engine.manual_observations.items()}
+        with fx.engine.lock:
+            baselines = tuple(AccountDailyBaseline(ref, next_day, D('0'), 'TEST_NEXT') for ref in fx.engine.gateways)
+            books = tuple(replace(book, halted=False, reasons=()) for book in fx.engine.state.manual_books)
+            fx.engine._persist(
+                'clear_issues_for_submit',
+                replace(
+                    fx.engine.state,
+                    trading_day=next_day,
+                    stopped=False,
+                    issues=(),
+                    reconciled=True,
+                    manual_books=books,
+                    account_daily_baselines=baselines,
+                ),
+            )
+            for ref_name in fx.engine.gateways:
+                record_preflight(fx.engine, ref_name, PreflightFacts(True, True, True, None, True, True, True))
+        automatic.resume_automatic(fx.engine)
+        # Now make the open lot's front_spec quote stale while next_spec quote stays fresh.
+        stale_now = fx.clock.now() - timedelta(seconds=60)
+        fx.engine.quotes[fx.front_spec.instrument_id] = replace(fx.engine.quotes[fx.front_spec.instrument_id], source_at=stale_now, received_at=stale_now)
+        # Inject a CLAIMED ENTRY intent on next_spec so submit reaches risk checks.
+        target_cal = calendar_for_instrument(fx.engine.calendar, fx.next_spec)
+        origin_session = target_cal.day_session(day)
+        target_session = target_cal.day_session(next_day)
+        cursor = EvaluationCursor(rec.strategy_id, rec.version, fx.next_spec.instrument_id, '1d', origin_session.closes_at)
+        intent = DailyIntent(
+            cursor,
+            'future-alias',
+            'ENTRY',
+            fx.next_spec.instrument_id,
+            '',
+            rec.evidence_hash,
+            target_cal.calendar_id,
+            target_cal.version,
+            next_day,
+            target_session.opens_at,
+            target_session.closes_at,
+            origin_session.closes_at,
+            phase='CLAIMED',
+            side='BUY',
+            stop_points=D('300'),
+            model_reason='leg1',
+        )
+        with fx.engine.lock:
+            daily_with_intent = replace(fx.engine.state.automatic.daily, intents=(intent,), waiting_session=False)
+            fx.engine._persist('seed_claimed_entry', replace(fx.engine.state, automatic=replace(fx.engine.state.automatic, daily=daily_with_intent)))
+        now = fx.clock.now()
+        plan = OrderPlan(
+            'es-stale-submit',
+            'future-alias',
+            SIM,
+            fx.next_spec.instrument_id,
+            rec.strategy_id,
+            rec.version,
+            Side.BUY,
+            1,
+            fx.next_spec.unit,
+            D('25100'),
+            D('24800'),
+            False,
+            now,
+            now + timedelta(seconds=30),
+            fx.engine.state.version,
+        )
+        # 4a. With stale open-lot quote, submit() rejects before any order can be placed.
+        with patch('quantlab.trading.domain.strategy.resolve_tmf_near', return_value=fx.next_spec):
+            with self.assertRaises(DomainError) as caught:
+                fx.engine.submit(plan, rec.policy, intent.key)
+        self.assertIn(caught.exception.code, ('stale_quote', 'preflight_market'))
+        self.assertEqual(len([o for o in fx.engine.state.orders if o.plan.plan_id == 'es-stale-submit']), 0)
+
+        # 4b. Even when quotes pass preflight, a valuation failure in research_model_daily_pnl inside submit() MUST reject with stale_quote.
+        fx.set_time(datetime(next_day.year, next_day.month, next_day.day, 9, 1, tzinfo=TAIPEI), price=D('25100'), adopt=False)
+        fx.engine.manual_observations = {ref: replace(obs, as_of=fx.clock.now()) for ref, obs in fx.engine.manual_observations.items()}
+        now2 = fx.clock.now()
+        plan2 = replace(plan, decision_at=now2, deadline=now2 + timedelta(seconds=30), state_version=fx.engine.state.version)
+        with (
+            patch('quantlab.trading.domain.strategy.resolve_tmf_near', return_value=fx.next_spec),
+            patch('quantlab.trading.application.research_model_execution.research_model_daily_pnl', side_effect=DomainError('stale_quote')),
+            patch('quantlab.trading.application.automatic_capacity.research_model_daily_pnl', side_effect=DomainError('stale_quote')),
+        ):
+            with self.assertRaises(DomainError) as caught:
+                fx.engine.submit(plan2, rec.policy, intent.key)
+        self.assertEqual(caught.exception.code, 'stale_quote')
+        self.assertEqual(len([o for o in fx.engine.state.orders if o.plan.plan_id == 'es-stale-submit']), 0)
+
+    def test_a3_tmf_near_mutual_exclusion_scoped_to_research_models_only(self):
+        fx = _ModelFixture(self.addCleanup)
+        day = fx.engine.state.trading_day
+        fx.set_time(datetime(day.year, day.month, day.day, 10, 0, tzinfo=TAIPEI), price=D('25000'))
+
+        # Reuse existing verified training bars from the fixture engine.
+        bars = fx.engine.history[fx.front_spec.instrument_id]
+        reg_params = StrategyParameters('5m', D('0.02'), D('20000'), contracts=1, instrument_rule='TMF_NEAR')
+        reg_form_1 = StrategyForm(
+            'Regular Near 1',
+            Market.INDEX_FUTURE,
+            HoldingKind.CUSTOM,
+            0,
+            5,
+            Side.BUY,
+            fx.front_spec.instrument_id,
+            'future-alias',
+            SIM,
+            D('20000'),
+            D('0.02'),
+            'BUY_AND_HOLD',
+        )
+        reg_form_2 = replace(reg_form_1, name='Regular Near 2', instrument_id=fx.next_spec.instrument_id)
+
+        # 1. Two non-research-model TMF_NEAR strategies with different form.instrument_id: BOTH deploy ACTIVE (main behavior preserved).
+        r1 = fx.engine.create_strategy(reg_form_1, reg_params)
+        fx.engine.validate_strategy(r1)
+        run_research(fx.engine, r1, bars)
+        fx.engine.deploy(r1)
+
+        r2 = fx.engine.create_strategy(reg_form_2, reg_params)
+        fx.engine.validate_strategy(r2)
+        run_research(fx.engine, r2, bars)
+        fx.engine.deploy(r2)
+        self.assertEqual(fx.engine.strategy(r1).state, 'ACTIVE')
+        self.assertEqual(fx.engine.strategy(r2).state, 'ACTIVE')
+
+        # 2. Deploying a research model TMF_NEAR while a regular TMF_NEAR is ACTIVE on a different contract month -> rejected (state_conflict).
+        stub = ModelResult('ES10', day, (), None, NextAction('NONE'), D('2000000'))
+        fx.engine.research_model_source = _ScriptedModelSource(stub)
+        m1 = fx.engine.create_strategy(fx.make_form(name='ES10 Conflict', instrument_id=fx.front_spec.instrument_id), fx.make_params(model='ES10'))
+        fx.engine.validate_strategy(m1)
+        run_research(fx.engine, m1, ())
+        fx.engine.disable_strategy(r1)  # r2 remains ACTIVE on next_spec (different form.instrument_id from m1's front_spec).
+        with self.assertRaises(DomainError) as caught:
+            fx.engine.deploy(m1)
+        self.assertEqual(caught.exception.code, 'state_conflict')
+
+        # 3. Reverse direction: research model ACTIVE on front_spec -> deploying regular TMF_NEAR on next_spec -> rejected (state_conflict).
+        fx.engine.disable_strategy(r2)
+        run_research(fx.engine, m1, ())
+        fx.engine.deploy(m1)
+        self.assertEqual(fx.engine.strategy(m1).state, 'ACTIVE')
+        with self.assertRaises(DomainError) as caught:
+            fx.engine.deploy(r2)
+        self.assertEqual(caught.exception.code, 'state_conflict')
 
 
 if __name__ == '__main__':

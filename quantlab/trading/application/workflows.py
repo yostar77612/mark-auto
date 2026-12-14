@@ -16,6 +16,7 @@ from .research_model_execution import (
     assert_research_model_environment,
     is_research_model_record,
     research_model_evidence,
+    research_model_evidence_materials,
 )
 from .state import ACTIVE
 from .performance import advance_tracks, unrealized_liquidation
@@ -38,30 +39,30 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
     record = engine.strategy(reference)
     if record.state not in ('RULE_VALID', 'RESEARCHED'):
         raise DomainError('risk_rejected', 'validate rules before research')
-    spec = engine._strategy_spec(engine.catalog.resolve(record.form.instrument_id), record)
     now = engine.clock.now()
-    training = tuple(bar for bar in bars if spec.effective_at <= bar.opened_at and bar.available_at < now)
     if engine.profile is None:
         raise DomainError('source_invalid_evidence', 'v2 producer profile required')
-    calendar, fees, profile = engine._strategy_calendar(record, spec.instrument_id), engine.fees, engine.profile
     if is_research_model_record(record):
         assert_research_model_environment(record.form.environment)
         assert_research_model_environment(engine.configuration.environment)
+        spec, calendar = research_model_evidence_materials(engine)
+        fees, profile = engine.fees, engine.profile
         model_source = getattr(engine, 'research_model_source', None)
         if model_source is None:
             raise DomainError('research_model_source_unavailable', 'research model data source required')
         with engine.lock.suspended():
             result = research_model_evidence(record, spec, calendar, fees, profile, model_source, now)
         current = engine.strategy(reference)
+        current_spec, current_calendar = research_model_evidence_materials(engine)
         if (
             current.form != record.form
             or current.definition != record.definition
             or current.parameters != record.parameters
             or current.state != record.state
             or current.evidence_hash != record.evidence_hash
-            or engine._strategy_calendar(current, spec.instrument_id) != calendar
+            or current_calendar != calendar
             or engine.fees != fees
-            or engine._strategy_spec(engine.catalog.resolve(spec.instrument_id), current) != spec
+            or current_spec != spec
             or engine.profile != profile
             or engine.state.engine_closed
             or engine.storage_failed
@@ -79,6 +80,9 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
             'training_research_completed',
         )
         return
+    spec = engine._strategy_spec(engine.catalog.resolve(record.form.instrument_id), record)
+    training = tuple(bar for bar in bars if spec.effective_at <= bar.opened_at and bar.available_at < now)
+    calendar, fees, profile = engine._strategy_calendar(record, spec.instrument_id), engine.fees, engine.profile
     official = (
         record.form.environment is Environment.BROKER_SIMULATION
         and spec.market is Market.STOCK
