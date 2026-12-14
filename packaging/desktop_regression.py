@@ -261,6 +261,27 @@ def validate_all(directory, current, ids, skips, plan, *, now=None):
     return {shard: validate(directory / name, current, ids, skips, shard, plan[shard], now=now) for name, shard in names.items()}
 
 
+def retain(directory, current, receipts, plan, retained_root):
+    """Copy each verified proof into one flat folder with shard-prefixed names.
+
+    The release step uploads every candidate file as a GitHub release asset under its base
+    name, so names must be unique across shards (receipt.json, tests.json, regression.log).
+    """
+    retained_root.mkdir()
+    shards = {}
+    for shard, receipt in receipts.items():
+        source = directory / artifact_name(current['ci'], shard)
+        receipt_digest = digest(source / 'receipt.json')
+        for name in FILES:
+            target = retained_root / (shard + '-' + name)
+            shutil.copyfile(source / name, target)
+            expected = receipt_digest if name == 'receipt.json' else receipt['files'][name]
+            if digest(target) != expected:
+                raise ValueError('Regression evidence changed while preserving build proof')
+        shards[shard] = {'tests_run': len(plan[shard]['executed']), 'producer_receipt_sha256': receipt_digest, 'files': receipt['files']}
+    return shards
+
+
 def command(shard, manifest):
     base = [sys.executable, '-X', 'utf8', 'tools/run_test_group.py']
     if shard == 'research':
@@ -336,20 +357,7 @@ def main(argv=None):
     ids, skips, plan = discover()
     receipts = validate_all(directory, current, ids, skips, plan)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    retained_root = args.output.parent / 'desktop-regression'
-    retained_root.mkdir()
-    shards = {}
-    for shard, receipt in receipts.items():
-        source = directory / artifact_name(current['ci'], shard)
-        receipt_digest = digest(source / 'receipt.json')
-        retained = retained_root / shard
-        retained.mkdir()
-        for name in FILES:
-            shutil.copyfile(source / name, retained / name)
-            expected = receipt_digest if name == 'receipt.json' else receipt['files'][name]
-            if digest(retained / name) != expected:
-                raise ValueError('Regression evidence changed while preserving build proof')
-        shards[shard] = {'tests_run': len(plan[shard]['executed']), 'producer_receipt_sha256': receipt_digest, 'files': receipt['files']}
+    shards = retain(directory, current, receipts, plan, args.output.parent / 'desktop-regression')
     write(
         args.output,
         {
