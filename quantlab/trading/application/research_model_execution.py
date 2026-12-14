@@ -702,7 +702,7 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
                     )
                     if decision is not None and decision.max_hold_bars is not None:
                         bars_held = sum(1 for b, _ in pairs if decision.bar_end < b.end <= bar.end)
-                        time_due = bar.end >= decision.bar_end + timedelta(minutes=decision.max_hold_bars)
+                        time_due = pairs[0][1].minute_idx != 0 and bar.end >= decision.bar_end + timedelta(minutes=decision.max_hold_bars)
                         if bars_held >= decision.max_hold_bars or time_due:
                             engine.exit_lot(lot.lot_id, protective=False, key=key + ':exit:' + lot.lot_id)
                             _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'DS18:EXITED')

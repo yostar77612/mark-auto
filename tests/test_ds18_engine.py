@@ -876,6 +876,73 @@ class Ds18QaFollowupTests(unittest.TestCase):
             fx.engine.submit(entry_plan, es_rec.policy, 'es-settle-entry-key')
         self.assertEqual(ctx_submit.exception.code, 'strategy_settlement_day')
 
+    def test_b1_mid_session_gap_counts_actual_completed_bars_matching_run_ds18(self):
+        # Full session starting at minute_idx 0 with a 5-minute mid-session gap (minutes 60..64 missing):
+        # 95-bar hold must count actual completed bars (decision at minute 145), NOT wall-clock +95m (minute 140),
+        # matching run_ds18 exactly.
+        fx, rec, today = self._setup_active_ds18(allocation=D('1000000'), contracts=5)
+        inst = fx.front_spec.instrument_id
+        missing = {60, 61, 62, 63, 64}
+        all_bars = [
+            b
+            for b in _ds18_day_bars(inst, today, up_to_min=146, morning_long=True)
+            if ((b.start.astimezone(TAIPEI).hour * 60 + b.start.astimezone(TAIPEI).minute) - (8 * 60 + 45)) not in missing
+        ]
+
+        # 1. Ground truth from run_ds18 on the exact same session bars (minutes 0..146 excluding 60..64).
+        open_mins = 8 * 60 + 45
+        intraday_bars = tuple(
+            IntradayBar(
+                (b.start.astimezone(TAIPEI).hour * 60 + b.start.astimezone(TAIPEI).minute) - open_mins,
+                b.open,
+                b.high,
+                b.low,
+                b.close,
+            )
+            for b in all_bars
+        )
+        direct = run_ds18((IntradaySession(today, False, NORMAL_MINUTES, intraday_bars),), capital=D('1000000'))
+        self.assertEqual(len(direct.trades), 1)
+        self.assertEqual(direct.trades[0].reason, 'time_exit')
+        # Signal bar 45 -> entry bar 46; 95 completed bars after bar 45 (excluding 60..64) ends at bar 145 -> fill on bar 146.
+        self.assertEqual(direct.trades[0].exit_minute, 146)
+
+        # 2. App engine on the exact same bars.
+        def _min_idx(b: LiveBar) -> int:
+            local = b.start.astimezone(TAIPEI)
+            return (local.hour * 60 + local.minute) - open_mins
+
+        bars_to_45 = [b for b in all_bars if _min_idx(b) <= 45]
+        t_45 = datetime(today.year, today.month, today.day, 9, 31, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(t_45, price=D('20120'), spread=D('1'))
+        automatic.on_completed_bars(fx.engine, tuple(bars_to_45))
+        entries = _ds18_orders(fx, rec, reduce_only=False)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        _fill_order(fx, entry.order_id, entry.plan.quantity, D('20121'))
+        fx.set_time(t_45 + timedelta(seconds=5), price=D('20130'))
+
+        # Deliver bars 46..140 (excluding 60..64 -> 90 completed bars, even though wall-clock elapsed == 95 min at bar 140!).
+        bars_46_140 = [b for b in all_bars if 46 <= _min_idx(b) <= 140]
+        self.assertEqual(len(bars_46_140), 90)
+        fx.set_time(datetime(today.year, today.month, today.day, 11, 6, tzinfo=TAIPEI).astimezone(UTC), price=D('20140'))
+        automatic.on_completed_bars(fx.engine, tuple(bars_46_140))
+        self.assertEqual(_ds18_orders(fx, rec, reduce_only=True), [])
+
+        # Deliver bars 141..144 (94 completed bars total) -> still open!
+        bars_141_144 = [b for b in all_bars if 141 <= _min_idx(b) <= 144]
+        fx.set_time(datetime(today.year, today.month, today.day, 11, 10, tzinfo=TAIPEI).astimezone(UTC), price=D('20140'))
+        automatic.on_completed_bars(fx.engine, tuple(bars_141_144))
+        self.assertEqual(_ds18_orders(fx, rec, reduce_only=True), [])
+
+        # Deliver bar 145 (95th completed bar!) -> triggers max_hold exit at the exact same bar as run_ds18!
+        bar_145 = next(b for b in all_bars if _min_idx(b) == 145)
+        fx.set_time(datetime(today.year, today.month, today.day, 11, 11, tzinfo=TAIPEI).astimezone(UTC), price=D('20145'))
+        automatic.on_completed_bars(fx.engine, (bar_145,))
+        exits = [o for o in _ds18_orders(fx, rec, reduce_only=True) if o.plan.exit_lot_id == entry.order_id]
+        self.assertEqual(len(exits), 1)
+        self.assertEqual(exits[0].plan.side, Side.SELL)
+
 
 if __name__ == '__main__':
     unittest.main()
