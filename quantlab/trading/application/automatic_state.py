@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime
+from decimal import Decimal
 
 from quantlab.trading.domain.auto_cycle import EvaluationCursor, ForceExitWindow, force_exit_due, should_evaluate
 from quantlab.trading.application.codec import register
@@ -35,6 +36,23 @@ class ForcedAttempt:
 
 
 @dataclass(frozen=True)
+class IntradayModelDecision:
+    """Durable verified entry decision for intraday research-model strategies (DS18)."""
+
+    key: str
+    strategy_id: str
+    version: int
+    instrument_id: str
+    trade_date: date
+    bar_end: datetime
+    side: str
+    leg: str
+    stop_price: Decimal
+    max_hold_bars: int | None = None
+    order_id: str = ''
+
+
+@dataclass(frozen=True)
 class AutomaticState:
     auto_paused: bool = True
     reasons: tuple[str, ...] = ('program_restarted',)
@@ -43,6 +61,8 @@ class AutomaticState:
     forced_attempts: tuple[ForcedAttempt, ...] = ()
     daily: DailyState = DailyState()
     research_model_daily_locks: tuple[date, ...] = ()
+    intraday_decisions: tuple[IntradayModelDecision, ...] = ()
+    intraday_afternoon_days: tuple[tuple[str, int, date], ...] = ()
 
     @property
     def cursors(self) -> tuple[EvaluationCursor, ...]:
@@ -150,4 +170,4 @@ def transition_force_attempt(
     return pause(updated, 'order_result_unknown') if status is OrderStatus.UNKNOWN else updated
 
 
-register(OrderStatus, EvaluationCursor, DailyIntent, DailyState, EvaluationStatus, ForcedAttempt, AutomaticState)
+register(OrderStatus, EvaluationCursor, DailyIntent, DailyState, EvaluationStatus, ForcedAttempt, IntradayModelDecision, AutomaticState)

@@ -23,15 +23,21 @@ def is_research_model_view(strategy: StrategyView | None) -> bool:
 
 
 def research_model_record_text(model_id: str) -> str:
+    if model_id == 'DS18':
+        return ui_text('research_model.record_ds18')
     return ui_text('research_model.record_es18' if model_id == 'ES18' else 'research_model.record_es10')
 
 
 def research_model_description(model_id: str) -> str:
-    desc = ui_text('research_model.model_es18_desc' if model_id == 'ES18' else 'research_model.model_es10_desc')
-    return ui_text('research_model.model_desc_with_record').format(desc, research_model_record_text(model_id))
+    desc_key = (
+        'research_model.model_ds18_desc' if model_id == 'DS18' else 'research_model.model_es18_desc' if model_id == 'ES18' else 'research_model.model_es10_desc'
+    )
+    return ui_text('research_model.model_desc_with_record').format(ui_text(desc_key), research_model_record_text(model_id))
 
 
 def research_model_default_name(model_id: str) -> str:
+    if model_id == 'DS18':
+        return ui_text('research_model.default_name_ds18')
     return ui_text('research_model.default_name_es18' if model_id == 'ES18' else 'research_model.default_name_es10')
 
 
@@ -40,7 +46,10 @@ def research_model_instrument_label() -> str:
 
 
 def research_model_policy_label(strategy: StrategyView) -> str:
-    return ui_text('research_model.policy_label').format(research_model_id(strategy))
+    model_id = research_model_id(strategy)
+    if model_id == 'DS18':
+        return ui_text('research_model.policy_label_ds18')
+    return ui_text('research_model.policy_label').format(model_id)
 
 
 def research_model_simulation_tooltip(error_texts: dict | None = None) -> str:
@@ -101,10 +110,37 @@ def research_model_reason_text(code: str) -> str:
     return ''
 
 
+def _ds18_decision_text(strategy: StrategyView) -> str:
+    code = strategy.model_notice_code or (
+        strategy.recent_signal if strategy.recent_signal in ('strategy_settlement_day', 'research_model_size_zero', 'research_model_data_missing') else ''
+    )
+    if code == 'strategy_settlement_day':
+        return ui_text('research_model.ds18_settlement_day')
+    if code:
+        return research_model_reason_text(code)
+    signal = strategy.recent_signal or ''
+    if signal == 'DS18:EXITED':
+        return ui_text('research_model.ds18_exited')
+    if signal.startswith('DS18:'):
+        parts = signal.split(':', 2)
+        if len(parts) == 3:
+            _prefix, leg, stop_str = parts
+            stop_label = _format_unsigned_money(stop_str)
+            if leg == 'ds18_morn_L':
+                return ui_text('research_model.ds18_morning_entry').format(ui_text('research_model.dir_long'), stop_label)
+            if leg == 'ds18_morn_S':
+                return ui_text('research_model.ds18_morning_entry').format(ui_text('research_model.dir_short'), stop_label)
+            if leg == 'ds18_aft_S':
+                return ui_text('research_model.ds18_afternoon_entry').format(stop_label)
+    return ui_text('research_model.ds18_waiting')
+
+
 def research_model_decision_text(strategy: StrategyView, state: UiState | None = None) -> str:
     """Plain-Chinese summary of the model's latest decision or non-action reason."""
     if strategy.state != 'ACTIVE':
         return ui_text('u3.no_signal')
+    if research_model_id(strategy) == 'DS18':
+        return _ds18_decision_text(strategy)
     reason = research_model_reason_text(strategy.model_notice_code)
     if reason:
         return reason
@@ -139,6 +175,15 @@ def research_model_decision_text(strategy: StrategyView, state: UiState | None =
 def research_model_activate_summary(strategy: StrategyView) -> str:
     model_id = research_model_id(strategy)
     contracts = strategy.parameters.contracts if strategy.parameters is not None else 1
+    if model_id == 'DS18':
+        return ui_text('research_model.activate_confirm_ds18').format(
+            strategy.name,
+            strategy.version,
+            strategy.account_ref,
+            _format_int(strategy.allocation),
+            contracts,
+            research_model_record_text(model_id),
+        )
     return ui_text('research_model.activate_confirm').format(
         model_id,
         strategy.name,

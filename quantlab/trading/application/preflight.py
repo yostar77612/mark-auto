@@ -119,9 +119,14 @@ def engine_preflight_facts(engine: 'TradingEngine', account_ref: str, *, quote_s
         if row.parameters is not None:
             typed = True
             if row.parameters.instrument_rule == 'TMF_NEAR':
-                from quantlab.trading.domain.strategy import resolve_tmf_near
+                from quantlab.trading.domain.strategy import is_research_model_parameters, resolve_tmf_near
 
-                instrument = resolve_tmf_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day).instrument_id
+                if is_research_model_parameters(row.parameters):
+                    from quantlab.trading.application.research_model_execution import resolve_research_model_spec
+
+                    instrument = resolve_research_model_spec(engine, allow_settlement_day=True).instrument_id
+                else:
+                    instrument = resolve_tmf_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day).instrument_id
         instruments.add(instrument)
     if not instruments:
         first = next(

@@ -50,7 +50,11 @@ def _encode(value: object, depth: int = 0) -> object:
             'quantlab.trading.application.minute_research.MinuteResearchResult': (('daily_basis', None), ('data_period', '')),
             'quantlab.trading.domain.strategy.StrategyParameters': (('research_model', ''),),
             'quantlab.trading.application.daily_state.DailyIntent': (('side', ''), ('stop_points', None), ('model_reason', '')),
-            'quantlab.trading.application.automatic_state.AutomaticState': (('research_model_daily_locks', ()),),
+            'quantlab.trading.application.automatic_state.AutomaticState': (
+                ('research_model_daily_locks', ()),
+                ('intraday_decisions', ()),
+                ('intraday_afternoon_days', ()),
+            ),
             'quantlab.trading.application.contracts.StrategyView': (('research_summary', ''), ('model_notice_code', '')),
             'quantlab.trading.application.contracts.DailyIntentView': (('side', ''), ('stop_points', None), ('model_reason', '')),
         }.get(key, ())

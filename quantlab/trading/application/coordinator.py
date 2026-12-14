@@ -18,6 +18,7 @@ from quantlab.trading.domain.arithmetic import decimal_operation
 from quantlab.trading.domain.validation import DomainError
 
 if TYPE_CHECKING:
+    from .automatic_state import IntradayModelDecision
     from .daily_state import DailyIntent
     from .engine import TradingEngine
     from .state import StrategyRecord
@@ -112,6 +113,7 @@ def _entry_decision(
     decision_key: str = '',
     as_of: datetime | None = None,
     daily_signal: 'DailyIntent | None' = None,
+    intraday_signal: 'IntradayModelDecision | None' = None,
 ) -> None:
     if record.state != 'ACTIVE' or any(p.quantity and p.strategy_id == record.strategy_id for p in engine.state.positions):
         return
@@ -121,16 +123,22 @@ def _entry_decision(
     if any(o.key == key or (o.status in ACTIVE and not o.plan.reduce_only and o.plan.strategy_id == record.strategy_id) for o in engine.state.orders):
         return
     # Avoid circular import between coordinator and research_model_execution.
-    from .research_model_execution import is_research_model_record, research_model_entry_plan
+    from .research_model_execution import is_research_model_record, research_model_entry_plan, research_model_intraday_entry_plan
 
     if is_research_model_record(record):
-        if daily_signal is None:
+        if intraday_signal is not None:
+            spec, side, price, stop, quantity = research_model_intraday_entry_plan(engine, record, intraday_signal)
+            engine.update_strategy(replace(record, recent_signal=f'DS18:{intraday_signal.leg}:{stop}'), 'strategy_signal_evaluated')
+            plan_id = f'decision:{record.strategy_id}:{engine.state.trading_day}:{intraday_signal.bar_end.strftime("%H%M")}'
+        elif daily_signal is not None:
+            spec, side, price, stop, quantity = research_model_entry_plan(engine, record, daily_signal)
+            engine.update_strategy(replace(record, recent_signal='ENTRY'), 'strategy_signal_evaluated')
+            plan_id = f'decision:{record.strategy_id}:{engine.state.trading_day}'
+        else:
             return
-        spec, side, price, stop, quantity = research_model_entry_plan(engine, record, daily_signal)
-        engine.update_strategy(replace(record, recent_signal='ENTRY'), 'strategy_signal_evaluated')
         now = engine.clock.now()
         plan = OrderPlan(
-            f'decision:{record.strategy_id}:{engine.state.trading_day}',
+            plan_id,
             record.form.account_ref,
             engine.configuration.environment,
             spec.instrument_id,

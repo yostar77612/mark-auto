@@ -29,11 +29,15 @@ from quantlab.trading.domain.validation import DomainError
 MIN_ALLOCATION = Decimal('500000')
 MAX_ALLOCATION = Decimal('10000000')
 DEFAULT_ALLOCATION = Decimal('2000000')
+DS18_DEFAULT_ALLOCATION = Decimal('1000000')
 MIN_CONTRACTS = 1
 MAX_CONTRACTS = 5
 DEFAULT_CONTRACTS = 2
+DS18_DEFAULT_CONTRACTS = 5
 RISK_FRACTION = Decimal('0.03')
+DS18_RISK_FRACTION = Decimal('0.02')
 FIXED_STOP_FRACTION = Decimal('0.02')
+DS18_FIXED_STOP_FRACTION = Decimal('0.01')
 
 
 def _parse_iso_date(text: str) -> date | None:
@@ -105,6 +109,7 @@ class ResearchModelDialog(QDialog):
         self.revision = revision
         self.accepted_form: StrategyForm | None = None
         self.accepted_parameters: StrategyParameters | None = None
+        self._last_default_contracts = DEFAULT_CONTRACTS
         self.setObjectName('research_model_dialog')
         self.setWindowTitle(ui_text('research_model.revise_title' if revision is not None else 'research_model.dialog_title'))
         self.setMinimumWidth(460)
@@ -128,6 +133,7 @@ class ResearchModelDialog(QDialog):
         self.model.setAccessibleName(ui_text('research_model.field_model'))
         self.model.addItem(ui_text('research_model.model_es10_label'), 'ES10')
         self.model.addItem(ui_text('research_model.model_es18_label'), 'ES18')
+        self.model.addItem(ui_text('research_model.model_ds18_label'), 'DS18')
 
         self.description = QLabel()
         self.description.setObjectName('research_model_description')
@@ -220,14 +226,29 @@ class ResearchModelDialog(QDialog):
     def _refresh_model_copy(self) -> None:
         model_id = self.model.currentData() or 'ES10'
         self.description.setText(research_model_description(model_id))
+        self.allocation_hint.setText(ui_text('research_model.allocation_hint_ds18' if model_id == 'DS18' else 'research_model.allocation_hint'))
+        self.contracts_hint.setText(ui_text('research_model.contracts_hint_ds18' if model_id == 'DS18' else 'research_model.contracts_hint'))
 
     def _on_model_changed(self) -> None:
         model_id = self.model.currentData() or 'ES10'
         self._refresh_model_copy()
         if self.revision is None:
-            defaults = {research_model_default_name('ES10'), research_model_default_name('ES18'), ''}
+            defaults = {
+                research_model_default_name('ES10'),
+                research_model_default_name('ES18'),
+                research_model_default_name('DS18'),
+                '',
+            }
             if self.name.text().strip() in defaults:
                 self.name.setText(research_model_default_name(model_id))
+            default_allocs = {f'{DEFAULT_ALLOCATION:,.0f}', f'{DS18_DEFAULT_ALLOCATION:,.0f}', str(DEFAULT_ALLOCATION), str(DS18_DEFAULT_ALLOCATION)}
+            if self.allocation.text().strip() in default_allocs:
+                target_alloc = DS18_DEFAULT_ALLOCATION if model_id == 'DS18' else DEFAULT_ALLOCATION
+                self.allocation.setText(f'{target_alloc:,.0f}')
+            target_contracts = DS18_DEFAULT_CONTRACTS if model_id == 'DS18' else DEFAULT_CONTRACTS
+            if self.contracts.value() == self._last_default_contracts:
+                self.contracts.setValue(target_contracts)
+            self._last_default_contracts = target_contracts
 
     def _format_allocation(self) -> None:
         try:
@@ -256,26 +277,27 @@ class ResearchModelDialog(QDialog):
         if not name:
             raise ValueError(ui_text('research_model.invalid_name'))
         model_id = self.model.currentData() or 'ES10'
+        is_ds18 = model_id == 'DS18'
         form = StrategyForm(
             name,
             Market.INDEX_FUTURE,
-            HoldingKind.CUSTOM,
+            HoldingKind.INTRADAY if is_ds18 else HoldingKind.CUSTOM,
             0,
-            5,
+            0 if is_ds18 else 5,
             Side.BUY,
             instrument_id,
             account_ref,
             self.state.environment,
             allocation,
-            RISK_FRACTION,
+            DS18_RISK_FRACTION if is_ds18 else RISK_FRACTION,
             'RESEARCH_MODEL',
             self.revision.strategy_id if self.revision is not None else '',
             expiry_action='EXIT',
             roll_contract_id='',
         )
         parameters = StrategyParameters(
-            '1d',
-            FIXED_STOP_FRACTION,
+            '1m' if is_ds18 else '1d',
+            DS18_FIXED_STOP_FRACTION if is_ds18 else FIXED_STOP_FRACTION,
             allocation,
             contracts=contracts,
             stock_intraday_enabled=False,

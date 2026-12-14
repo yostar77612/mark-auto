@@ -31,10 +31,10 @@ from quantlab.trading.domain.execution_policy import orders_enabled
 from quantlab.trading.domain.strategy import (
     RESEARCH_MODEL_MAX_ALLOCATION,
     RESEARCH_MODEL_MIN_ALLOCATION,
-    RESEARCH_MODEL_RISK_FRACTION,
     CompletedBar,
     StrategyParameters,
     is_research_model_parameters,
+    research_model_spec,
 )
 from quantlab.trading.ports.interfaces import Clock
 from quantlab.trading.ports.contracts import RemoteSnapshot
@@ -298,7 +298,8 @@ class TradingEngine:
         ):
             raise DomainError('validation_failed', 'strategy form')
         if is_model:
-            if form.risk_fraction != RESEARCH_MODEL_RISK_FRACTION or not RESEARCH_MODEL_MIN_ALLOCATION <= form.allocation <= RESEARCH_MODEL_MAX_ALLOCATION:
+            model_spec = research_model_spec(parameters.research_model)
+            if form.risk_fraction != model_spec.risk_fraction or not RESEARCH_MODEL_MIN_ALLOCATION <= form.allocation <= RESEARCH_MODEL_MAX_ALLOCATION:
                 raise DomainError('risk_rejected', 'research model allocation/risk')
         elif form.risk_fraction not in (Decimal('0.02'), Decimal('0.03')) or not ZERO < form.allocation <= Decimal('100000'):
             raise DomainError('risk_rejected', 'strategy allocation/risk')
@@ -636,8 +637,22 @@ class TradingEngine:
             direction_ok = True
             if not plan.reduce_only and manual_request is None:
                 if is_model:
-                    claimed_intent = next((row for row in self.state.automatic.daily.intents if row.key == key and row.phase == 'CLAIMED'), None)
-                    direction_ok = claimed_intent is not None and claimed_intent.action == 'ENTRY' and claimed_intent.side == plan.side.value
+                    if strategy.parameters.bar_interval == '1m':
+                        intraday_decision = next(
+                            (
+                                row
+                                for row in self.state.automatic.intraday_decisions
+                                if row.key == key
+                                and (row.strategy_id, row.version) == (plan.strategy_id, plan.strategy_version)
+                                and row.instrument_id == plan.instrument_id
+                                and row.trade_date == self.state.trading_day
+                            ),
+                            None,
+                        )
+                        direction_ok = intraday_decision is not None and intraday_decision.side == plan.side.value
+                    else:
+                        claimed_intent = next((row for row in self.state.automatic.daily.intents if row.key == key and row.phase == 'CLAIMED'), None)
+                        direction_ok = claimed_intent is not None and claimed_intent.action == 'ENTRY' and claimed_intent.side == plan.side.value
                 else:
                     direction_ok = strategy is not None and strategy.form.direction is plan.side
             if (

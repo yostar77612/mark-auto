@@ -7,6 +7,8 @@ import hashlib
 import json
 import re
 
+from types import MappingProxyType
+
 from .arithmetic import decimal_operation
 from .calendar import TradingCalendar
 from .costs import FeeSchedule
@@ -18,15 +20,49 @@ FIELDS = frozenset(('close', 'sma5', 'sma20', 'return5', 'volume'))
 OPERATORS = frozenset(('GT', 'GE', 'LT', 'LE', 'EQ'))
 STAGES = ('RULES_VALID', 'BACKTEST', 'WALK_FORWARD', 'PAPER', 'BROKER_SIMULATION', 'ENABLEABLE')
 TMF_CONSERVATIVE_MARGIN = Decimal('50000')
-RESEARCH_MODELS = frozenset(('ES10', 'ES18'))
+
+
+@dataclass(frozen=True)
+class ResearchModelSpec:
+    """Authoritative fixed strategy combination for each built-in research model."""
+
+    model_id: str
+    holding_kind: HoldingKind
+    min_days: int
+    max_days: int
+    bar_interval: str
+    risk_fraction: Decimal
+    instrument_rule: str = 'TMF_NEAR'
+
+
+RESEARCH_MODEL_SPECS = MappingProxyType(
+    {
+        'ES10': ResearchModelSpec('ES10', HoldingKind.CUSTOM, 0, 5, '1d', Decimal('0.03')),
+        'ES18': ResearchModelSpec('ES18', HoldingKind.CUSTOM, 0, 5, '1d', Decimal('0.03')),
+        'DS18': ResearchModelSpec('DS18', HoldingKind.INTRADAY, 0, 0, '1m', Decimal('0.02')),
+    }
+)
+RESEARCH_MODELS = frozenset(RESEARCH_MODEL_SPECS)
 RESEARCH_MODEL_MIN_ALLOCATION = Decimal('500000')
 RESEARCH_MODEL_MAX_ALLOCATION = Decimal('10000000')
 RESEARCH_MODEL_RISK_FRACTION = Decimal('0.03')
 RESEARCH_MODEL_DAILY_LOSS_FRACTION = Decimal('0.10')
 
 
+def research_model_spec(model_id: str) -> ResearchModelSpec:
+    spec = RESEARCH_MODEL_SPECS.get(model_id)
+    if spec is None:
+        raise DomainError('strategy_parameters_invalid', 'unknown research model')
+    return spec
+
+
 def is_research_model_parameters(parameters: 'StrategyParameters | None') -> bool:
     return bool(getattr(parameters, 'research_model', ''))
+
+
+def is_intraday_research_model(parameters: 'StrategyParameters | None') -> bool:
+    model_id = getattr(parameters, 'research_model', '')
+    return bool(model_id and model_id in RESEARCH_MODEL_SPECS and RESEARCH_MODEL_SPECS[model_id].holding_kind is HoldingKind.INTRADAY)
 
 
 @dataclass(frozen=True)
@@ -98,21 +134,23 @@ def validate_strategy_parameters(kind: HoldingKind, spec: InstrumentSpec, parame
         raise DomainError('strategy_instrument_restricted', 'swing and position strategies require stocks')
     if spec.market is not Market.STOCK and not is_tmf(spec):
         raise DomainError('strategy_instrument_restricted', 'only TMF futures are supported')
+    if parameters.research_model:
+        if not is_tmf(spec):
+            raise DomainError('strategy_instrument_restricted', 'research models require TMF futures')
+        model_spec = research_model_spec(parameters.research_model)
+        if (
+            parameters.instrument_rule != model_spec.instrument_rule
+            or parameters.bar_interval != model_spec.bar_interval
+            or kind is not model_spec.holding_kind
+            or (policy is not None and (policy.min_days != model_spec.min_days or policy.max_days != model_spec.max_days))
+        ):
+            raise DomainError('strategy_parameters_invalid', 'research model strategy parameters invalid')
+        return
     if kind is HoldingKind.INTRADAY and spec.market is Market.STOCK:
         if not parameters.stock_intraday_enabled or not parameters.stock_intraday_confirmed:
             raise DomainError('strategy_daytrade_confirmation_required')
     if parameters.instrument_rule == 'TMF_NEAR' and not is_tmf(spec):
         raise DomainError('strategy_instrument_restricted', 'near-month rule requires TMF')
-    if parameters.research_model:
-        if not is_tmf(spec):
-            raise DomainError('strategy_instrument_restricted', 'research models require TMF futures')
-        if (
-            parameters.instrument_rule != 'TMF_NEAR'
-            or parameters.bar_interval != '1d'
-            or kind is not HoldingKind.CUSTOM
-            or (policy is not None and (policy.min_days != 0 or policy.max_days != 5))
-        ):
-            raise DomainError('strategy_parameters_invalid', 'research model strategy parameters invalid')
 
 
 def effective_strategy_spec(spec: InstrumentSpec) -> InstrumentSpec:

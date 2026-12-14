@@ -2,6 +2,7 @@
 
 from bisect import bisect_right
 from dataclasses import replace
+from datetime import timedelta, timezone
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,7 @@ from .contracts import (
 )
 from .errors import ERROR_TABLE
 from .daily_signal_data import daily_signal_views
+from .state import ACTIVE
 from quantlab.trading.domain.models import Environment, HoldingKind, Market, Side
 from quantlab.trading.domain.arithmetic import decimal_operation
 from quantlab.trading.domain.calendar import TradingCalendar
@@ -28,12 +30,13 @@ from quantlab.trading.domain.policies import holding_window
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.freshness import Freshness, classify_freshness
 from quantlab.trading.domain.quote_stats import unrealized_pnl
-from quantlab.trading.domain.strategy import is_research_model_parameters
+from quantlab.trading.domain.strategy import is_intraday_research_model, is_research_model_parameters
 
 if TYPE_CHECKING:
     from .engine import TradingEngine
 
 ZERO = Decimal('0')
+_TAIPEI = timezone(timedelta(hours=8))
 
 
 def _financial_facts_current(engine: 'TradingEngine') -> bool:
@@ -135,16 +138,55 @@ def _model_research_summary(record) -> str:
     return f'{len(result.trades)}|{result.net_pnl:.0f}|{result.drawdown:.0f}|{result.data_period}'
 
 
+def _intraday_model_projection(state, key, raw_block, order_days, orders) -> tuple[str, str]:
+    """Derive today's DS18 notice/signal solely from current-day state so prior-day states never bleed over."""
+    if raw_block == 'strategy_settlement_day':
+        return 'strategy_settlement_day', 'strategy_settlement_day'
+    today = state.trading_day
+    has_open = any(lot.quantity and (lot.strategy_id, lot.strategy_version) == key for lot in state.positions)
+    has_pending = any(not o.plan.reduce_only and o.status in ACTIVE and order_days[o.order_id] == today for o in orders)
+    has_today_exit = any(o.plan.reduce_only and o.filled > 0 and order_days[o.order_id] == today for o in orders)
+    today_decision = next(
+        (d for d in reversed(state.automatic.intraday_decisions) if (d.strategy_id, d.version) == key and d.trade_date == today),
+        None,
+    )
+    today_size_zero = next(
+        (
+            ev
+            for ev in reversed(state.automatic.evaluations)
+            if (ev.cursor.strategy_id, ev.cursor.version) == key
+            and ev.code == 'research_model_size_zero'
+            and ev.cursor.bar_end.astimezone(_TAIPEI).date() == today
+        ),
+        None,
+    )
+    if (has_open or has_pending) and today_decision is not None:
+        return '', f'DS18:{today_decision.leg}:{today_decision.stop_price}'
+    if not has_open and has_today_exit:
+        if today_size_zero is not None and (today_decision is None or today_size_zero.evaluated_at > today_decision.bar_end):
+            return 'research_model_size_zero', 'research_model_size_zero'
+        return '', 'DS18:EXITED'
+    if today_size_zero is not None and (today_decision is None or today_size_zero.evaluated_at >= today_decision.bar_end):
+        return 'research_model_size_zero', 'research_model_size_zero'
+    if today_decision is not None:
+        return '', f'DS18:{today_decision.leg}:{today_decision.stop_price}'
+    return '', ''
+
+
 def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_days, orders, resolved, blocked) -> StrategyView:
     key = (s.strategy_id, s.version)
     track = tracks.get(key)
     instrument = resolved[key]
     is_model = is_research_model_parameters(s.parameters)
+    is_intraday_model = is_intraday_research_model(s.parameters)
     raw_block = blocked.get(key, '')
     block_code = '' if (is_model and raw_block == 'strategy_settlement_day') else raw_block
     model_notice_code = ''
+    recent_signal = s.recent_signal
     if is_model and s.state == 'ACTIVE':
-        if raw_block == 'strategy_settlement_day':
+        if is_intraday_model:
+            model_notice_code, recent_signal = _intraday_model_projection(state, key, raw_block, order_days, orders)
+        elif raw_block == 'strategy_settlement_day':
             model_notice_code = 'strategy_settlement_day'
         elif s.recent_signal in ('research_model_data_missing', 'strategy_settlement_day', 'research_model_size_zero'):
             model_notice_code = s.recent_signal
@@ -193,7 +235,7 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
             else 'RUNNING'
         ),
         parameters=s.parameters,
-        recent_signal=s.recent_signal,
+        recent_signal=recent_signal,
         margin_source=(
             (
                 'BROKER'
