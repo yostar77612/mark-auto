@@ -107,12 +107,16 @@ def research_model_reason_text(code: str) -> str:
         return ui_text('research_model.reason_settlement_day')
     if code == 'research_model_size_zero':
         return ui_text('research_model.reason_size_zero')
+    if code == 'research_model_session_incomplete':
+        return ui_text('research_model.ds18_session_incomplete')
     return ''
 
 
 def _ds18_decision_text(strategy: StrategyView) -> str:
     code = strategy.model_notice_code or (
-        strategy.recent_signal if strategy.recent_signal in ('strategy_settlement_day', 'research_model_size_zero', 'research_model_data_missing') else ''
+        strategy.recent_signal
+        if strategy.recent_signal in ('strategy_settlement_day', 'research_model_size_zero', 'research_model_data_missing', 'research_model_session_incomplete')
+        else ''
     )
     if code == 'strategy_settlement_day':
         return ui_text('research_model.ds18_settlement_day')

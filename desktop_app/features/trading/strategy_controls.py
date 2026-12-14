@@ -23,7 +23,9 @@ def recent_signal_text(code):
     return ui_text('u3.entry_signal') if code == 'ENTRY' else ui_text('u3.no_signal') if not code else ui_text('watch.unknown')
 
 
-_MODEL_INFORMATIONAL_CODES = frozenset({'research_model_data_missing', 'strategy_settlement_day', 'research_model_size_zero'})
+_MODEL_INFORMATIONAL_CODES = frozenset(
+    {'research_model_data_missing', 'strategy_settlement_day', 'research_model_size_zero', 'research_model_session_incomplete'}
+)
 
 
 def strategy_block_reason(strategy, error_texts):

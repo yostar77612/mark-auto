@@ -10,10 +10,17 @@ import unittest
 import test_research_model_strategies as m8a
 from quantlab.trading.application import automatic, daily_execution
 from quantlab.trading.application.account_risk import observe_account_limits
-from quantlab.trading.application.automatic_state import AutomaticState, IntradayModelDecision
+from quantlab.trading.application.automatic_state import (
+    INTRADAY_RETENTION_DAYS,
+    AutomaticState,
+    IntradayModelDecision,
+    record_intraday_afternoon,
+    record_intraday_decision,
+)
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.manual_book import manual_daily_pnl
+from quantlab.trading.application.preflight import engine_preflight_facts
 from quantlab.trading.application.reconciliation_views import differences
 from quantlab.trading.application.research import ResearchResult
 from quantlab.trading.application.research_model_execution import (
@@ -29,6 +36,7 @@ from quantlab.trading.domain.intraday_models import (
     IntradayBar,
     IntradaySession,
     ds18_contracts_for,
+    ds18_signal,
     ds18_stop_price,
     run_ds18,
 )
@@ -533,6 +541,407 @@ class Ds18RiskIsolationSafetyAndCodecTests(unittest.TestCase):
         )
         pop_auto = AutomaticState(intraday_decisions=(dec,), intraday_afternoon_days=(('s', 1, today),))
         self.assertEqual(loads(dumps(pop_auto)), pop_auto)
+
+
+class Ds18QaFollowupTests(unittest.TestCase):
+    """M9-C follow-up tests covering QA items N1, N2, N3, N4, and N6."""
+
+    def _setup_active_ds18(self, *, allocation: Decimal = D('1000000'), contracts: int = 5):
+        fx = m8a._ModelFixture(self.addCleanup)
+        today = fx.engine.state.trading_day
+        t0 = datetime(today.year, today.month, today.day, 9, 25, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(t0, price=D('20120'))
+        rec = _deploy_ds18(fx, allocation=allocation, contracts=contracts)
+        automatic.resume_automatic(fx.engine)
+        return fx, rec, today
+
+    def test_n1_mid_session_start_blocks_entry_full_session_enters_and_95m_fallback_exits_after_restart(self):
+        # 1. Mid-session start at 10:00 (cache missing minute_idx 0): no entry even if bars from 10:00 would look like afternoon short.
+        fx, rec, today = self._setup_active_ds18()
+        inst = fx.front_spec.instrument_id
+        mid_bars = [_live_bar(inst, today, m, 20000, 20010, 19990, 20000) for m in range(75, 150)]
+        mid_bars.append(_live_bar(inst, today, 150, 19955, 19965, 19945, 19955))
+        t_150 = datetime(today.year, today.month, today.day, 11, 16, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(t_150, price=D('19955'))
+        automatic.on_completed_bars(fx.engine, tuple(mid_bars))
+
+        self.assertEqual(_ds18_orders(fx, rec), [])
+        self.assertFalse(fx.engine.state.automatic.auto_paused)
+        self.assertFalse(fx.engine.state.stopped)
+        self.assertEqual(fx.engine.strategy(f'{rec.strategy_id}:{rec.version}').recent_signal, 'research_model_session_incomplete')
+        snap = build_snapshot(fx.engine)
+        view = next(s for s in snap.strategies if (s.strategy_id, s.version) == (rec.strategy_id, rec.version))
+        self.assertEqual(view.model_notice_code, 'research_model_session_incomplete')
+        self.assertEqual(view.entry_block_code, '')
+
+        # 2. Full session starting from minute_idx 0 enters normally, and after mid-session restart while holding,
+        #    95-minute time fallback exits the open position at 11:06 even though post-restart cache has < 95 bars.
+        fx2, rec2, today2 = self._setup_active_ds18()
+        inst2 = fx2.front_spec.instrument_id
+        bars_45 = _ds18_day_bars(inst2, today2, up_to_min=45, morning_long=True)
+        t_entry = datetime(today2.year, today2.month, today2.day, 9, 31, tzinfo=TAIPEI).astimezone(UTC)
+        fx2.set_time(t_entry, price=D('20120'), spread=D('1'))
+        automatic.on_completed_bars(fx2.engine, tuple(bars_45))
+        entries = _ds18_orders(fx2, rec2, reduce_only=False)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        _fill_order(fx2, entry.order_id, entry.plan.quantity, D('20121'))
+        fx2.set_time(t_entry + timedelta(seconds=5), price=D('20130'))
+
+        # Simulate mid-session restart at 10:00: clear in-memory minute bar cache + restart AutomaticState + resume.
+        from quantlab.trading.application import automatic_state as claims
+
+        fx2.engine.automatic_minute_bars.clear()
+        restarted = loads(dumps(claims.restart(fx2.engine.state.automatic)))
+        with fx2.engine.lock:
+            fx2.engine._persist('n1_sim_restart', replace(fx2.engine.state, automatic=restarted))
+        t_1000 = datetime(today2.year, today2.month, today2.day, 10, 0, tzinfo=TAIPEI).astimezone(UTC)
+        fx2.set_time(t_1000, price=D('20140'))
+        automatic.resume_automatic(fx2.engine)
+
+        # Deliver post-restart bars 75..139 (65 bars < 95; 94 minutes after 09:31 -> still open).
+        post_bars_139 = [_live_bar(inst2, today2, m, 20140, 20150, 20130, 20140) for m in range(75, 140)]
+        t_139 = datetime(today2.year, today2.month, today2.day, 11, 5, tzinfo=TAIPEI).astimezone(UTC)
+        fx2.set_time(t_139, price=D('20140'))
+        automatic.on_completed_bars(fx2.engine, tuple(post_bars_139))
+        self.assertEqual(_ds18_orders(fx2, rec2, reduce_only=True), [])
+
+        # Deliver bar 140 (bar.end = 11:06 == decision.bar_end 09:31 + 95 min; only 66 bars in cache!) -> exits via time fallback!
+        bar_140 = _live_bar(inst2, today2, 140, 20140, 20150, 20130, 20145)
+        t_140 = datetime(today2.year, today2.month, today2.day, 11, 6, tzinfo=TAIPEI).astimezone(UTC)
+        fx2.set_time(t_140, price=D('20145'))
+        automatic.on_completed_bars(fx2.engine, (bar_140,))
+        exits = [o for o in _ds18_orders(fx2, rec2, reduce_only=True) if o.plan.exit_lot_id == entry.order_id]
+        self.assertEqual(len(exits), 1)
+        self.assertEqual(exits[0].plan.side, Side.SELL)
+
+        # After closing, subsequent bars on the incomplete post-restart cache must NOT open a new afternoon position.
+        _fill_order(fx2, exits[0].order_id, entry.plan.quantity, D('20145'))
+        fx2.set_time(t_140 + timedelta(seconds=5), price=D('20145'))
+        bar_150 = _live_bar(inst2, today2, 150, 19955, 19965, 19945, 19955)
+        t_150_2 = datetime(today2.year, today2.month, today2.day, 11, 16, tzinfo=TAIPEI).astimezone(UTC)
+        fx2.set_time(t_150_2, price=D('19955'))
+        automatic.on_completed_bars(fx2.engine, (bar_150,))
+        self.assertEqual(len(_ds18_orders(fx2, rec2, reduce_only=False)), 1)
+        self.assertFalse(fx2.engine.state.automatic.auto_paused)
+
+    def test_n2_afternoon_once_per_day_blocked_solely_by_persisted_tag_after_empty_cache_restart(self):
+        fx, rec, today = self._setup_active_ds18()
+        inst = fx.front_spec.instrument_id
+        # Trigger first afternoon short at minute 150, fill, and exit.
+        bars_150 = _ds18_day_bars(inst, today, up_to_min=150, morning_long=False, afternoon_short=True)
+        t_150 = datetime(today.year, today.month, today.day, 11, 16, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(t_150, price=D('19955'))
+        automatic.on_completed_bars(fx.engine, tuple(bars_150))
+        first_entries = _ds18_orders(fx, rec, reduce_only=False)
+        self.assertEqual(len(first_entries), 1)
+        entry = first_entries[0]
+        _fill_order(fx, entry.order_id, entry.plan.quantity, D('19955'))
+        fx.set_time(t_150 + timedelta(seconds=5), price=D('19955'))
+        exit_id = fx.engine.exit_lot(entry.order_id, protective=True, key='n2-manual-exit')
+        _fill_order(fx, exit_id, entry.plan.quantity, D('19950'))
+        fx.set_time(t_150 + timedelta(seconds=10), price=D('19950'))
+
+        # Restart with completely empty minute-bar cache; preserve AutomaticState via codec + restart.
+        from quantlab.trading.application import automatic_state as claims
+
+        fx.engine.automatic_minute_bars.clear()
+        reloaded = loads(dumps(claims.restart(fx.engine.state.automatic)))
+        aft_tag = (rec.strategy_id, rec.version, today)
+        self.assertIn(aft_tag, reloaded.intraday_afternoon_days)
+        with fx.engine.lock:
+            fx.engine._persist('n2_restart', replace(fx.engine.state, automatic=reloaded))
+        t_resume = datetime(today.year, today.month, today.day, 11, 17, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(t_resume, price=D('19945'))
+        automatic.resume_automatic(fx.engine)
+
+        # Deliver 10 morning anchor bars (0..9, starting at minute_idx=0 so N1 anchor passes and t=10 >= 10 passes warmup)
+        # plus the FIRST qualifying afternoon bar in the post-restart cache at minute 152 (index t=10).
+        anchor_bars = [_live_bar(inst, today, m, 20000, 20010, 19990, 20000) for m in range(10)]
+        bar_152 = _live_bar(inst, today, 152, 19945, 19955, 19935, 19945)
+        post_bars = (*anchor_bars, bar_152)
+        post_session = IntradaySession(
+            today,
+            False,
+            NORMAL_MINUTES,
+            tuple(IntradayBar(idx if idx < 10 else 152, b.open, b.high, b.low, b.close) for idx, b in enumerate(post_bars)),
+        )
+        # Verify ds18_signal alone WOULD trigger ds18_aft_S at index t=10 -> ONLY intraday_afternoon_days blocks it!
+        raw_sig = ds18_signal(post_session, 10)
+        self.assertIsNotNone(raw_sig)
+        self.assertEqual(raw_sig.leg, 'ds18_aft_S')
+
+        t_153 = datetime(today.year, today.month, today.day, 11, 18, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(t_153, price=D('19945'))
+        automatic.on_completed_bars(fx.engine, post_bars)
+        self.assertEqual(len(_ds18_orders(fx, rec, reduce_only=False)), 1)
+        self.assertNotEqual(fx.engine.strategy(f'{rec.strategy_id}:{rec.version}').recent_signal, 'research_model_session_incomplete')
+
+        # Control proof (mutation killer): removing aft_tag from intraday_afternoon_days on the same setup WOULD submit a second entry!
+        stripped = replace(
+            fx.engine.state.automatic,
+            intraday_afternoon_days=tuple(tag for tag in fx.engine.state.automatic.intraday_afternoon_days if tag != aft_tag),
+        )
+        with fx.engine.lock:
+            fx.engine._persist('n2_strip_tag', replace(fx.engine.state, automatic=stripped))
+        fx.engine.automatic_minute_bars.clear()
+        bar_153 = _live_bar(inst, today, 153, 19940, 19950, 19930, 19940)
+        t_154 = datetime(today.year, today.month, today.day, 11, 19, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(t_154, price=D('19940'))
+        automatic.on_completed_bars(fx.engine, (*anchor_bars, bar_153))
+        self.assertEqual(len(_ds18_orders(fx, rec, reduce_only=False)), 2)
+
+    def test_n3_submit_ds18_decision_matching_rejects_wrong_side_date_version_and_accepts_exact(self):
+        fx, rec, today = self._setup_active_ds18()
+        inst = fx.front_spec.instrument_id
+        t_now = datetime(today.year, today.month, today.day, 9, 31, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(t_now, price=D('20120'), spread=D('1'))
+        key = f'auto:{rec.strategy_id}:{rec.version}:{inst}:1m:n3'
+
+        def _make_plan(*, side: Side = Side.BUY, price: Decimal = D('20121'), stop: Decimal = D('19921')) -> OrderPlan:
+            now = fx.clock.now()
+            return OrderPlan(
+                f'n3-{side.value}-{fx.engine.state.version}',
+                rec.form.account_ref,
+                SIM,
+                inst,
+                rec.strategy_id,
+                rec.version,
+                side,
+                1,
+                fx.front_spec.unit,
+                price,
+                stop,
+                False,
+                now,
+                now + timedelta(seconds=30),
+                fx.engine.state.version,
+            )
+
+        def _set_decision(*, side: str = 'BUY', trade_date: date = today, version: int = rec.version):
+            dec = IntradayModelDecision(key, rec.strategy_id, version, inst, trade_date, t_now, side, 'ds18_morn_L', D('19921'), 95)
+            with fx.engine.lock:
+                fx.engine._persist(
+                    'n3_decision',
+                    replace(fx.engine.state, automatic=replace(fx.engine.state.automatic, intraday_decisions=(dec,))),
+                )
+
+        # 1. Same key, opposite direction -> rejected.
+        _set_decision(side='BUY', trade_date=today, version=rec.version)
+        with self.assertRaises(DomainError) as ctx_side:
+            fx.engine.submit(_make_plan(side=Side.SELL, price=D('20120'), stop=D('20320')), rec.policy, key)
+        self.assertEqual(ctx_side.exception.code, 'risk_rejected')
+
+        # 2. Same key, different trade_date -> rejected.
+        _set_decision(side='BUY', trade_date=today - timedelta(days=1), version=rec.version)
+        with self.assertRaises(DomainError) as ctx_date:
+            fx.engine.submit(_make_plan(side=Side.BUY), rec.policy, key)
+        self.assertEqual(ctx_date.exception.code, 'risk_rejected')
+
+        # 3. Same key, different strategy version -> rejected.
+        _set_decision(side='BUY', trade_date=today, version=rec.version + 1)
+        with self.assertRaises(DomainError) as ctx_ver:
+            fx.engine.submit(_make_plan(side=Side.BUY), rec.policy, key)
+        self.assertEqual(ctx_ver.exception.code, 'risk_rejected')
+
+        # 4. Exact matching decision (key, strategy_id, version, instrument_id, trade_date, side) -> accepted!
+        _set_decision(side='BUY', trade_date=today, version=rec.version)
+        order_id = fx.engine.submit(_make_plan(side=Side.BUY), rec.policy, key)
+        self.assertTrue(order_id)
+        self.assertEqual(len(_ds18_orders(fx, rec, reduce_only=False)), 1)
+
+    def test_n4_intraday_history_pruned_to_last_10_trading_days_and_order_id_wire_compat(self):
+        # 1. Pure retention helper keeps exactly the last 10 trading days ending on trading_day.
+        days = m8a._weekdays_ending(date(2026, 11, 20), 15)
+        today = days[-1]
+        old_decisions = tuple(
+            IntradayModelDecision(
+                f'k-{i}',
+                's1',
+                1,
+                'TAIFEX:TMF:202612',
+                d,
+                datetime(d.year, d.month, d.day, 9, 31, tzinfo=TAIPEI).astimezone(UTC),
+                'BUY',
+                'ds18_morn_L',
+                D('20000'),
+                95,
+            )
+            for i, d in enumerate(days[:-1])
+        )
+        old_tags = tuple(('s1', 1, d) for d in days[:-1])
+        auto = AutomaticState(intraday_decisions=old_decisions, intraday_afternoon_days=old_tags)
+
+        new_dec = IntradayModelDecision(
+            'k-new',
+            's1',
+            1,
+            'TAIFEX:TMF:202612',
+            today,
+            datetime(today.year, today.month, today.day, 9, 31, tzinfo=TAIPEI).astimezone(UTC),
+            'BUY',
+            'ds18_morn_L',
+            D('20000'),
+            95,
+        )
+        after_dec = record_intraday_decision(auto, new_dec, today, days)
+        expected_days = set(days[-INTRADAY_RETENTION_DAYS:])
+        self.assertEqual({row.trade_date for row in after_dec.intraday_decisions}, expected_days)
+        self.assertEqual({tag[2] for tag in after_dec.intraday_afternoon_days}, expected_days - {today})
+
+        after_aft = record_intraday_afternoon(after_dec, ('s1', 1, today), today, days)
+        self.assertEqual({row.trade_date for row in after_aft.intraday_decisions}, expected_days)
+        self.assertEqual({tag[2] for tag in after_aft.intraday_afternoon_days}, expected_days)
+
+        # 2. End-to-end pruning during evaluate_intraday_research_model removes >10-day-old history when writing today's decision.
+        fx, rec, eng_today = self._setup_active_ds18()
+        inst = fx.front_spec.instrument_id
+        stale_days = m8a._weekdays_ending(eng_today - timedelta(days=1), 13)
+        seeded_decisions = tuple(
+            IntradayModelDecision(
+                f'old-{i}',
+                rec.strategy_id,
+                rec.version,
+                inst,
+                d,
+                datetime(d.year, d.month, d.day, 9, 31, tzinfo=TAIPEI).astimezone(UTC),
+                'BUY',
+                'ds18_morn_L',
+                D('20000'),
+                95,
+            )
+            for i, d in enumerate(stale_days)
+        )
+        seeded_tags = tuple((rec.strategy_id, rec.version, d) for d in stale_days)
+        with fx.engine.lock:
+            fx.engine._persist(
+                'seed_old_intraday',
+                replace(
+                    fx.engine.state,
+                    automatic=replace(fx.engine.state.automatic, intraday_decisions=seeded_decisions, intraday_afternoon_days=seeded_tags),
+                ),
+            )
+        bars_45 = _ds18_day_bars(inst, eng_today, up_to_min=45, morning_long=True)
+        fx.set_time(datetime(eng_today.year, eng_today.month, eng_today.day, 9, 31, tzinfo=TAIPEI).astimezone(UTC), price=D('20120'))
+        automatic.on_completed_bars(fx.engine, tuple(bars_45))
+        kept_dec_days = {row.trade_date for row in fx.engine.state.automatic.intraday_decisions}
+        kept_tag_days = {tag[2] for tag in fx.engine.state.automatic.intraday_afternoon_days}
+        self.assertLessEqual(len(kept_dec_days), INTRADAY_RETENTION_DAYS)
+        self.assertLessEqual(len(kept_tag_days), INTRADAY_RETENTION_DAYS)
+        self.assertIn(eng_today, kept_dec_days)
+        self.assertNotIn(stale_days[0], kept_dec_days)
+        self.assertNotIn(stale_days[0], kept_tag_days)
+
+        # 3. Wire compatibility: legacy serialized IntradayModelDecision containing order_id decodes losslessly.
+        wire = dumps(new_dec)
+        self.assertIn('"order_id"', wire)
+        self.assertEqual(loads(wire), new_dec)
+
+    def test_n6_es_settlement_day_preflight_succeeds_while_submit_still_rejects_new_entry(self):
+        fx = m8a._ModelFixture(self.addCleanup)
+        settle_day = fx.engine.state.trading_day
+        expiring_front = replace(fx.front_spec, expiry=settle_day, delivery_month=f'{settle_day.year:04d}{settle_day.month:02d}')
+        fx.engine.catalog = Catalog((expiring_front, fx.next_spec, fx.stock_spec))
+        t_settle = datetime(settle_day.year, settle_day.month, settle_day.day, 9, 25, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(t_settle, price=D('25000'))
+        _days, bars = m8a._synthetic_entry_bars(settle_day, total_days=135)
+        fx.install_board(bars)
+        es_rec = fx.deploy_model(model='ES10', instrument_id=expiring_front.instrument_id)
+
+        # 1. engine_preflight_facts does NOT raise strategy_settlement_day for ACTIVE ES10 on settlement day.
+        facts = engine_preflight_facts(fx.engine, 'future-alias', quote_source='SHIOAJI')
+        self.assertTrue(facts.realtime)
+        self.assertTrue(facts.account_ready)
+
+        # 2. New entry submission on settlement day is STILL rejected with strategy_settlement_day.
+        now = fx.clock.now()
+        entry_plan = OrderPlan(
+            'es-settle-entry',
+            'future-alias',
+            SIM,
+            expiring_front.instrument_id,
+            es_rec.strategy_id,
+            es_rec.version,
+            Side.BUY,
+            1,
+            expiring_front.unit,
+            D('25001'),
+            D('24501'),
+            False,
+            now,
+            now + timedelta(seconds=30),
+            fx.engine.state.version,
+        )
+        with self.assertRaises(DomainError) as ctx_submit:
+            fx.engine.submit(entry_plan, es_rec.policy, 'es-settle-entry-key')
+        self.assertEqual(ctx_submit.exception.code, 'strategy_settlement_day')
+
+    def test_b1_mid_session_gap_counts_actual_completed_bars_matching_run_ds18(self):
+        # Full session starting at minute_idx 0 with a 5-minute mid-session gap (minutes 60..64 missing):
+        # 95-bar hold must count actual completed bars (decision at minute 145), NOT wall-clock +95m (minute 140),
+        # matching run_ds18 exactly.
+        fx, rec, today = self._setup_active_ds18(allocation=D('1000000'), contracts=5)
+        inst = fx.front_spec.instrument_id
+        missing = {60, 61, 62, 63, 64}
+        all_bars = [
+            b
+            for b in _ds18_day_bars(inst, today, up_to_min=146, morning_long=True)
+            if ((b.start.astimezone(TAIPEI).hour * 60 + b.start.astimezone(TAIPEI).minute) - (8 * 60 + 45)) not in missing
+        ]
+
+        # 1. Ground truth from run_ds18 on the exact same session bars (minutes 0..146 excluding 60..64).
+        open_mins = 8 * 60 + 45
+        intraday_bars = tuple(
+            IntradayBar(
+                (b.start.astimezone(TAIPEI).hour * 60 + b.start.astimezone(TAIPEI).minute) - open_mins,
+                b.open,
+                b.high,
+                b.low,
+                b.close,
+            )
+            for b in all_bars
+        )
+        direct = run_ds18((IntradaySession(today, False, NORMAL_MINUTES, intraday_bars),), capital=D('1000000'))
+        self.assertEqual(len(direct.trades), 1)
+        self.assertEqual(direct.trades[0].reason, 'time_exit')
+        # Signal bar 45 -> entry bar 46; 95 completed bars after bar 45 (excluding 60..64) ends at bar 145 -> fill on bar 146.
+        self.assertEqual(direct.trades[0].exit_minute, 146)
+
+        # 2. App engine on the exact same bars.
+        def _min_idx(b: LiveBar) -> int:
+            local = b.start.astimezone(TAIPEI)
+            return (local.hour * 60 + local.minute) - open_mins
+
+        bars_to_45 = [b for b in all_bars if _min_idx(b) <= 45]
+        t_45 = datetime(today.year, today.month, today.day, 9, 31, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(t_45, price=D('20120'), spread=D('1'))
+        automatic.on_completed_bars(fx.engine, tuple(bars_to_45))
+        entries = _ds18_orders(fx, rec, reduce_only=False)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        _fill_order(fx, entry.order_id, entry.plan.quantity, D('20121'))
+        fx.set_time(t_45 + timedelta(seconds=5), price=D('20130'))
+
+        # Deliver bars 46..140 (excluding 60..64 -> 90 completed bars, even though wall-clock elapsed == 95 min at bar 140!).
+        bars_46_140 = [b for b in all_bars if 46 <= _min_idx(b) <= 140]
+        self.assertEqual(len(bars_46_140), 90)
+        fx.set_time(datetime(today.year, today.month, today.day, 11, 6, tzinfo=TAIPEI).astimezone(UTC), price=D('20140'))
+        automatic.on_completed_bars(fx.engine, tuple(bars_46_140))
+        self.assertEqual(_ds18_orders(fx, rec, reduce_only=True), [])
+
+        # Deliver bars 141..144 (94 completed bars total) -> still open!
+        bars_141_144 = [b for b in all_bars if 141 <= _min_idx(b) <= 144]
+        fx.set_time(datetime(today.year, today.month, today.day, 11, 10, tzinfo=TAIPEI).astimezone(UTC), price=D('20140'))
+        automatic.on_completed_bars(fx.engine, tuple(bars_141_144))
+        self.assertEqual(_ds18_orders(fx, rec, reduce_only=True), [])
+
+        # Deliver bar 145 (95th completed bar!) -> triggers max_hold exit at the exact same bar as run_ds18!
+        bar_145 = next(b for b in all_bars if _min_idx(b) == 145)
+        fx.set_time(datetime(today.year, today.month, today.day, 11, 11, tzinfo=TAIPEI).astimezone(UTC), price=D('20145'))
+        automatic.on_completed_bars(fx.engine, (bar_145,))
+        exits = [o for o in _ds18_orders(fx, rec, reduce_only=True) if o.plan.exit_lot_id == entry.order_id]
+        self.assertEqual(len(exits), 1)
+        self.assertEqual(exits[0].plan.side, Side.SELL)
 
 
 if __name__ == '__main__':
