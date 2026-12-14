@@ -33,7 +33,7 @@ No new skip is introduced by this phase split.
 
 Both full-history checkouts retain the exact legacy compatibility baseline
 4095c3e9fdd2e91f1423d6d1bf76466834cdb417. Verified original proof/log/manifest are
-retained under `dist/validation/desktop-regression/<shard>/` (see below), with a separate consumer
+retained under `dist/validation/desktop-regression/` as `<shard>-<file>` (see below), with a separate consumer
 verification receipt, and travel with installer evidence. A missing or rejected
 proof stops before license collection, PyInstaller and installer compilation.
 Publication still requires the existing successful build/quality and exact-head
@@ -62,7 +62,9 @@ report the full discovery, its exact selection, starts/stops in the order that
 shard executes (research: worker 0 then worker 1, original order within each),
 no failures/errors, and exactly the reviewed skips that fall in that shard. Core
 shards must name their shard; research must report two workers with confirmed
-cleanup. The retained evidence is `dist/validation/desktop-regression/<shard>/`.
+cleanup. The retained evidence is `dist/validation/desktop-regression/<shard>-receipt.json`,
+`<shard>-tests.json` and `<shard>-regression.log`: the release step uploads every candidate file
+as a release asset under its base name, so names must be unique across shards.
 The local build without phase arguments still runs the complete
 `python -m unittest discover -s tests -v`.
 

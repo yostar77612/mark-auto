@@ -388,6 +388,37 @@ class ShardedEvidenceFolderTests(unittest.TestCase):
                     MODULE['main'](argv)
             self.assertFalse((Path(folder) / 'fresh').exists())
 
+    def write_proofs(self):
+        receipts = {}
+        for shard in MODULE['SHARDS']:
+            folder = self.root / MODULE['artifact_name'](self.ci, shard)
+            (folder / 'tests.json').write_text('{"shard": "' + shard + '"}', encoding='utf-8')
+            (folder / 'regression.log').write_bytes(b'log ' + shard.encode())
+            (folder / 'receipt.json').write_text('{"receipt": "' + shard + '"}', encoding='utf-8')
+            receipts[shard] = {'files': {name: sha256((folder / name).read_bytes()).hexdigest() for name in ('tests.json', 'regression.log')}}
+        return receipts
+
+    def test_retained_evidence_has_unique_release_asset_names_and_exact_bytes(self):
+        receipts = self.write_proofs()
+        retained = self.root.parent / 'retained'
+        shards = MODULE['retain'](self.root, self.current, receipts, self.plan, retained)
+        names = sorted(path.name for path in retained.rglob('*') if path.is_file())
+        self.assertEqual(names, sorted(shard + '-' + name for shard in MODULE['SHARDS'] for name in MODULE['FILES']))
+        self.assertEqual(len(names), len(set(names)))
+        self.assertFalse(any(path.is_dir() for path in retained.iterdir()))
+        for shard in MODULE['SHARDS']:
+            source = self.root / MODULE['artifact_name'](self.ci, shard)
+            for name in MODULE['FILES']:
+                self.assertEqual((retained / (shard + '-' + name)).read_bytes(), (source / name).read_bytes())
+            self.assertEqual(shards[shard]['producer_receipt_sha256'], sha256((source / 'receipt.json').read_bytes()).hexdigest())
+            self.assertEqual(shards[shard]['tests_run'], 1)
+
+    def test_retention_refuses_bytes_that_differ_from_the_verified_receipt(self):
+        receipts = self.write_proofs()
+        receipts['paper']['files']['regression.log'] = '0' * 64
+        with self.assertRaises(ValueError):
+            MODULE['retain'](self.root, self.current, receipts, self.plan, self.root.parent / 'retained')
+
     def test_shards_are_exactly_the_offline_windows_core_shards_plus_research(self):
         from tools.run_test_group import CORE_SHARDS
 
