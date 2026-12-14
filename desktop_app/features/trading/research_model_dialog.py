@@ -1,5 +1,6 @@
 """Create or revise an ES10/ES18 research-model strategy (broker simulation only)."""
 
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
 from PySide6.QtCore import Qt
@@ -35,21 +36,53 @@ RISK_FRACTION = Decimal('0.03')
 FIXED_STOP_FRACTION = Decimal('0.02')
 
 
+def _parse_iso_date(text: str) -> date | None:
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _previous_weekday(day: date) -> date:
+    previous = day - timedelta(days=1)
+    while previous.weekday() >= 5:
+        previous -= timedelta(days=1)
+    return previous
+
+
 def _near_tmf_instrument(state: UiState, revision: StrategyView | None) -> str:
-    """Resolve an available unexpired near-month TMF contract from UiState without inventing IDs."""
-    candidates = [
-        (m.expiry_day or '9999-99-99', m.delivery_month or '999999', m.instrument_id)
-        for m in state.markets
-        if m.market is Market.INDEX_FUTURE and (m.underlying == 'TMF' or 'TMF' in m.instrument_id)
-    ]
-    if candidates:
+    """Resolve an unexpired near-month TMF contract from UiState without inventing IDs.
+
+    UiState does not carry a TradingCalendar, so create mode filters out contracts with
+    expiry_day <= trading_day and applies weekday T-1 roll matching domain resolve_tmf_near;
+    the engine re-resolves authoritatively with resolve_tmf_near during validation, research,
+    and execution. Revision mode prefers revision.resolved_instrument_id first.
+    """
+    if revision is not None and revision.resolved_instrument_id:
+        return revision.resolved_instrument_id
+    today = _parse_iso_date(state.trading_day)
+    tmf_markets = [m for m in state.markets if m.market is Market.INDEX_FUTURE and (m.underlying == 'TMF' or 'TMF' in m.instrument_id)]
+    if tmf_markets:
+        candidates: list[tuple[str, str, str, date | None]] = []
+        for market in tmf_markets:
+            expiry = _parse_iso_date(market.expiry_day)
+            if today is not None and expiry is not None and expiry <= today:
+                continue
+            candidates.append((market.expiry_day or '9999-99-99', market.delivery_month or '999999', market.instrument_id, expiry))
+        if not candidates:
+            return ''
         candidates.sort()
+        front_expiry = candidates[0][3]
+        if today is not None and front_expiry is not None and today >= _previous_weekday(front_expiry):
+            return candidates[1][2] if len(candidates) >= 2 else ''
         return candidates[0][2]
     products = sorted(p.instrument_id for p in state.strategy_products if p.market is Market.INDEX_FUTURE and 'TMF' in p.instrument_id)
     if products:
         return products[0]
     if revision is not None:
-        return revision.resolved_instrument_id or revision.instrument_id
+        return revision.instrument_id
     return ''
 
 

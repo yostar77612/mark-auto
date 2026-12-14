@@ -16,9 +16,10 @@ import shiboken6
 
 from desktop_app.components.async_status import AsyncStatus
 from desktop_app.features.trading import TradingWindow
-from desktop_app.features.trading.research_model_dialog import ResearchModelDialog
+from desktop_app.features.trading.research_model_dialog import ResearchModelDialog, _near_tmf_instrument
 from desktop_app.features.trading.research_model_view import (
     research_model_activate_summary,
+    research_model_decision_text,
     research_model_record_text,
 )
 from desktop_app.features.trading.strategy_controls import strategy_block_reason
@@ -258,6 +259,70 @@ class ResearchModelDialogTests(unittest.TestCase):
         self.assertEqual(params.research_model, 'ES18')
         self.assertEqual(form.name, existing.name)
 
+    def test_near_tmf_instrument_roll_expiry_and_revision_priority(self):
+        base = _sim_state()
+        nov = MarketView(
+            'TAIFEX:TMF:202611',
+            Market.INDEX_FUTURE,
+            QuantityUnit.CONTRACT,
+            Decimal('22500'),
+            '2026-11-16T13:45:00+08:00',
+            'FRESH',
+            'BROKER',
+            'TMF',
+            '202611',
+            '2026-11-18',
+        )
+        dec = MarketView(
+            'TAIFEX:TMF:202612',
+            Market.INDEX_FUTURE,
+            QuantityUnit.CONTRACT,
+            Decimal('22520'),
+            '2026-11-16T13:45:00+08:00',
+            'FRESH',
+            'BROKER',
+            'TMF',
+            '202612',
+            '2026-12-16',
+        )
+        markets = (nov, dec)
+
+        # Normal day before T-1 roll: chooses front month (202611).
+        normal_state = replace(base, trading_day='2026-11-16', markets=markets)
+        self.assertEqual(_near_tmf_instrument(normal_state, None), 'TAIFEX:TMF:202611')
+
+        # Day before expiry (T-1 roll): rolls to next month (202612), matching resolve_tmf_near.
+        roll_state = replace(base, trading_day='2026-11-17', markets=markets)
+        self.assertEqual(_near_tmf_instrument(roll_state, None), 'TAIFEX:TMF:202612')
+        form, _params = self._dialog(roll_state).build_payload()
+        self.assertEqual(form.instrument_id, 'TAIFEX:TMF:202612')
+
+        # Expiry day (settlement day): excludes expiring contract, picks next month (202612); empty if none left.
+        expiry_state = replace(base, trading_day='2026-11-18', markets=markets)
+        self.assertEqual(_near_tmf_instrument(expiry_state, None), 'TAIFEX:TMF:202612')
+        expiry_only_front = replace(base, trading_day='2026-11-18', markets=(nov,))
+        self.assertEqual(_near_tmf_instrument(expiry_only_front, None), '')
+
+        # After expiry: excludes expired contract, picks next month (202612); rejects when only expired exists.
+        after_expiry_state = replace(base, trading_day='2026-11-19', markets=markets)
+        self.assertEqual(_near_tmf_instrument(after_expiry_state, None), 'TAIFEX:TMF:202612')
+        expired_only = replace(
+            base,
+            trading_day='2026-11-19',
+            markets=(nov,),
+            strategy_products=(StrategyProductView('TAIFEX:TMF:202611', Market.INDEX_FUTURE, QuantityUnit.CONTRACT, 'SIM-FUT-1'),),
+        )
+        self.assertEqual(_near_tmf_instrument(expired_only, None), '')
+        expired_dialog = self._dialog(expired_only)
+        with self.assertRaises(ValueError):
+            expired_dialog.build_payload()
+
+        # Revision mode prefers revision.resolved_instrument_id first even when markets list an earlier contract.
+        rev = replace(_model_strategy(), instrument_id='TAIFEX:TMF:202611', resolved_instrument_id='TAIFEX:TMF:202612')
+        self.assertEqual(_near_tmf_instrument(normal_state, rev), 'TAIFEX:TMF:202612')
+        rev_form, _rev_params = self._dialog(normal_state, revision=rev).build_payload()
+        self.assertEqual(rev_form.instrument_id, 'TAIFEX:TMF:202612')
+
 
 class ResearchModelWindowUiTests(unittest.TestCase):
     setUpClass = classmethod(support.TradingUiTests.setUpClass.__func__)
@@ -287,12 +352,24 @@ class ResearchModelWindowUiTests(unittest.TestCase):
         for env in (Environment.LOCAL, Environment.LIVE):
             with self.subTest(env=env):
                 self._apply(_sim_state(environment=env, strategies=(_model_strategy(environment=env),)))
+                self.window.strategies.selectRow(0)
                 self.assertFalse(button.isEnabled())
                 self.assertEqual(button.toolTip(), expected_tip)
+                # M14: version_button is also disabled with tooltip for research-model strategies outside BROKER_SIMULATION.
+                self.assertFalse(self.window.version_button.isEnabled())
+                self.assertEqual(self.window.version_button.toolTip(), expected_tip)
                 before = len(self.facade.commands)
-                self.window.new_research_model_strategy()
+                with patch.object(QDialog, 'exec', side_effect=AssertionError('modal dialog must not open outside BROKER_SIMULATION')):
+                    self.window.new_research_model_strategy()
+                    self.window.new_version()
                 self.assertEqual(len(self.facade.commands), before)
                 self.assertIn('永豐模擬', self.window._last_feedback)
+                # Switching to a non-research-model strategy in LOCAL/LIVE restores version_button.
+                normal = replace(support.state_fixture().strategies[0], environment=env)
+                self._apply(_sim_state(environment=env, strategies=(normal,)))
+                self.window.strategies.selectRow(0)
+                self.assertTrue(self.window.version_button.isEnabled())
+                self.assertEqual(self.window.version_button.toolTip(), '')
 
     def test_create_dialog_dispatches_existing_create_typed_strategy_command(self):
         def accept_dialog(dialog):
@@ -416,6 +493,36 @@ class ResearchModelWindowUiTests(unittest.TestCase):
                 for fragment in expected_fragments:
                     self.assertIn(fragment, details)
 
+        # QA Blocker 1: stale historical size_zero intent must NOT override current recent_signal when model_notice_code == ''.
+        stale_zero_intent = DailyIntentView(
+            's-stale',
+            1,
+            'TAIFEX:TMF:202612',
+            'ENTRY',
+            '',
+            t0,
+            t0,
+            '2026-10-26',
+            t1,
+            t2,
+            'READY',
+            code='research_model_size_zero',
+        )
+        for next_signal, expected_text in (
+            ('NONE', '不追單'),
+            ('HOLD', '續抱'),
+            ('EXIT:rule_exit', '平倉'),
+        ):
+            with self.subTest(stale_intent_override=next_signal):
+                row = _model_strategy(strategy_id='s-stale', state='ACTIVE', recent_signal=next_signal, model_notice_code='')
+                stale_state = replace(_sim_state(strategies=(row,), daily_intents=(stale_zero_intent,)), trading_day='2026-10-28')
+                self._apply(stale_state)
+                self.window.strategies.selectRow(0)
+                self.assertIn(expected_text, research_model_decision_text(row, stale_state))
+                self.assertNotIn('資金不足 1 口', self.window.strategies.item(0, 10).text())
+                self.assertNotIn('資金不足 1 口', self.window.strategy_controls.details.text())
+                self.assertIn(expected_text, self.window.strategy_controls.details.text())
+
     def test_r1_informational_reasons_do_not_block_activation_and_disabled_can_reactivate(self):
         error_texts = self.window.strategy_error_texts
         for code, expected_text in (
@@ -501,14 +608,15 @@ class ResearchModelWindowUiTests(unittest.TestCase):
         self.assertIn('ES18', es18_text)
         self.assertIn(research_model_record_text('ES18'), es18_text)
 
-        # LOCAL and LIVE block activation.
+        # LOCAL and LIVE block activation (patch _confirm so any missing guard fails immediately instead of hanging).
         for env in (Environment.LOCAL, Environment.LIVE):
             with self.subTest(env=env):
                 self._apply(_sim_state(environment=env, strategies=(_model_strategy(environment=env),)))
                 self.window.strategies.selectRow(0)
                 self.assertFalse(self.window.deploy_button.isEnabled())
                 before = len(self.facade.commands)
-                self.window.deploy_selected()
+                with patch.object(self.window, '_confirm', side_effect=AssertionError('confirm dialog must not open outside BROKER_SIMULATION')):
+                    self.window.deploy_selected()
                 self.assertEqual(len(self.facade.commands), before)
 
     @contextmanager
@@ -607,20 +715,63 @@ class ResearchModelProjectionAndStringsTests(unittest.TestCase):
         self.assertEqual(intent_view.stop_points, Decimal('420'))
         self.assertEqual(intent_view.model_reason, 'dip2')
 
-        # Size-zero intent surfaces into StrategyView.model_notice_code (not entry_block_code) while ACTIVE.
-        size_zero_intent = replace(fx.engine.state.automatic.daily.intents[-1], code='research_model_size_zero')
+        # Size-zero intent surfaces into StrategyView.model_notice_code (not entry_block_code) while ACTIVE
+        # when target_trade_date >= trading_day (M17: both == and < boundary checked).
+        size_zero_today = replace(fx.engine.state.automatic.daily.intents[-1], code='research_model_size_zero', target_trade_date=today)
         with fx.engine.lock:
             fx.engine.state = replace(
                 fx.engine.state,
                 automatic=replace(
                     fx.engine.state.automatic,
-                    daily=replace(fx.engine.state.automatic.daily, intents=(size_zero_intent,)),
+                    daily=replace(fx.engine.state.automatic.daily, intents=(size_zero_today,)),
                 ),
             )
         after_zero = loads(dumps(snapshot(fx.engine)))
         strat_zero = next(item for item in after_zero.strategies if f'{item.strategy_id}:{item.version}' == ref)
         self.assertEqual(strat_zero.model_notice_code, 'research_model_size_zero')
         self.assertEqual(strat_zero.entry_block_code, '')
+
+        # Past-dated size_zero intent (target_trade_date < trading_day) with recent_signal='NONE' must clear notice (QA Blocker 1 + M17).
+        stale_zero = replace(size_zero_today, target_trade_date=today - timedelta(days=2))
+        none_rec = replace(fx.engine.strategy(ref), recent_signal='NONE')
+        with fx.engine.lock:
+            fx.engine.update_strategy(none_rec, 'strategy_rules_validated')
+            fx.engine.state = replace(
+                fx.engine.state,
+                automatic=replace(
+                    fx.engine.state.automatic,
+                    daily=replace(fx.engine.state.automatic.daily, intents=(stale_zero,)),
+                ),
+            )
+        after_stale = loads(dumps(snapshot(fx.engine)))
+        strat_stale = next(item for item in after_stale.strategies if f'{item.strategy_id}:{item.version}' == ref)
+        self.assertEqual(strat_stale.model_notice_code, '')
+        self.assertEqual(strat_stale.entry_block_code, '')
+        self.assertIn('不追單', research_model_decision_text(strat_stale, after_stale))
+        self.assertNotIn('資金不足 1 口', research_model_decision_text(strat_stale, after_stale))
+
+        # M6: on settlement day (trading_day == front_spec.expiry), research-model raw_block does NOT become entry_block_code;
+        # while ACTIVE it projects into model_notice_code, whereas a non-model TMF_NEAR strategy still gets entry_block_code.
+        normal_tmf_form = replace(
+            fx.make_form(name='Normal TMF', rule_kind='MA_CROSS', allocation=Decimal('30000')),
+            holding_kind=HoldingKind.INTRADAY,
+            min_days=0,
+            max_days=0,
+            risk_fraction=Decimal('0.02'),
+        )
+        normal_tmf_params = StrategyParameters('5m', Decimal('0.01'), Decimal('30000'), contracts=1, instrument_rule='TMF_NEAR')
+        normal_ref = fx.engine.create_strategy(normal_tmf_form, normal_tmf_params)
+        settle_day = fx.front_spec.expiry
+        with fx.engine.lock:
+            fx.engine.state = replace(fx.engine.state, trading_day=settle_day)
+        settle_snap = snapshot(fx.engine)
+        model_on_settle = next(item for item in settle_snap.strategies if f'{item.strategy_id}:{item.version}' == ref)
+        normal_on_settle = next(item for item in settle_snap.strategies if f'{item.strategy_id}:{item.version}' == normal_ref)
+        self.assertEqual(model_on_settle.entry_block_code, '')
+        self.assertEqual(model_on_settle.model_notice_code, 'strategy_settlement_day')
+        self.assertEqual(normal_on_settle.entry_block_code, 'strategy_settlement_day')
+        with fx.engine.lock:
+            fx.engine.state = replace(fx.engine.state, trading_day=today)
 
         # After disabling the strategy while recent_signal still holds a stale reason, neither entry_block_code nor model_notice_code is populated.
         stale_rec = replace(fx.engine.strategy(ref), recent_signal='research_model_data_missing')
@@ -633,6 +784,19 @@ class ResearchModelProjectionAndStringsTests(unittest.TestCase):
         self.assertEqual(strat_disabled.recent_signal, 'research_model_data_missing')
         self.assertEqual(strat_disabled.entry_block_code, '')
         self.assertEqual(strat_disabled.model_notice_code, '')
+
+    def test_m12_strategy_view_new_fields_omitted_from_wire_bytes_when_default(self):
+        default_view = _model_strategy(research_summary='', model_notice_code='')
+        wire = dumps(default_view)
+        self.assertNotIn('"research_summary"', wire)
+        self.assertNotIn('"model_notice_code"', wire)
+        self.assertEqual(loads(wire), default_view)
+
+        populated = replace(default_view, research_summary='12|50000|10000|2025-01-02 ~ 2026-08-31', model_notice_code='research_model_size_zero')
+        wire_populated = dumps(populated)
+        self.assertIn('"research_summary"', wire_populated)
+        self.assertIn('"model_notice_code"', wire_populated)
+        self.assertEqual(loads(wire_populated), populated)
 
     def test_all_research_model_ui_keys_come_from_dedicated_string_module(self):
         declared = {key for _phase, _order, key, _text in RESEARCH_MODEL_ENTRIES}

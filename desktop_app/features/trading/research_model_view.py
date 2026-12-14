@@ -108,9 +108,6 @@ def research_model_decision_text(strategy: StrategyView, state: UiState | None =
     reason = research_model_reason_text(strategy.model_notice_code)
     if reason:
         return reason
-    intent = _latest_intent(strategy, state)
-    if intent is not None and intent.code == 'research_model_size_zero':
-        return ui_text('research_model.reason_size_zero')
     signal = strategy.recent_signal or ''
     reason = research_model_reason_text(signal)
     if reason:
@@ -118,6 +115,7 @@ def research_model_decision_text(strategy: StrategyView, state: UiState | None =
     if signal in ('ENTER:BUY', 'ENTER:SELL'):
         is_buy = signal == 'ENTER:BUY'
         direction = ui_text('research_model.dir_long' if is_buy else 'research_model.dir_short')
+        intent = _latest_intent(strategy, state)
         stop_pts = intent.stop_points if intent is not None and intent.action == 'ENTRY' and intent.stop_points is not None else None
         if stop_pts is not None:
             ref_price = _reference_price(strategy, state)
