@@ -111,7 +111,10 @@ from .backtest_review import ENTRIES as _part_backtest_review
 
 from .research_strategies import ENTRIES as _part_research_strategies
 
+from .research_model_strategies import ENTRIES as _part_research_model_strategies
+
 PARTS = (
+    _part_research_model_strategies,
     _part_research_strategies,
     _part_backtest_review,
     _part_auto_connect,

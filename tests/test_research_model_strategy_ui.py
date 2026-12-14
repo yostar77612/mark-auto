@@ -1,0 +1,587 @@
+"""Offscreen UI and contract projection tests for M8-B research-model strategies (ES10/ES18)."""
+
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from functools import partial
+from pathlib import Path
+import re
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtWidgets import QApplication, QDialog, QPushButton
+import shiboken6
+
+from desktop_app.components.async_status import AsyncStatus
+from desktop_app.features.trading import TradingWindow
+from desktop_app.features.trading.research_model_dialog import ResearchModelDialog
+from desktop_app.features.trading.research_model_view import (
+    research_model_activate_summary,
+    research_model_record_text,
+)
+from desktop_app.strings.catalog import ui_text
+from desktop_app.strings.research_model_strategies import ENTRIES as RESEARCH_MODEL_ENTRIES
+from quantlab.trading.application.codec import dumps, loads
+from quantlab.trading.application.contracts import (
+    AccountView,
+    AutomaticView,
+    DailyIntentView,
+    MarketView,
+    StrategyParameters,
+    StrategyProductView,
+    StrategyView,
+    UiAction,
+    UiReceipt,
+)
+from quantlab.trading.application.errors import ERROR_TABLE
+from quantlab.trading.application.views import snapshot
+from quantlab.trading.domain.models import Environment, HoldingKind, Market, QuantityUnit, Side
+from tests import test_research_model_strategies as m8a_support
+from tests import test_trading_ui as support
+
+
+def _sim_state(
+    *,
+    environment: Environment = Environment.BROKER_SIMULATION,
+    strategies: tuple[StrategyView, ...] = (),
+    daily_intents: tuple[DailyIntentView, ...] = (),
+    tmf_price: Decimal | None = Decimal('22500'),
+):
+    base = support.state_fixture()
+    accounts = (
+        AccountView('SIM-FUT-1', environment, Market.INDEX_FUTURE, Decimal('2000000'), 'READY'),
+        AccountView('SIM-FUT-2', environment, Market.INDEX_FUTURE, Decimal('3000000'), 'READY'),
+        AccountView('SIM-STK-1', environment, Market.STOCK, Decimal('1000000'), 'READY'),
+        AccountView(
+            'OTHER-FUT', Environment.LOCAL if environment is not Environment.LOCAL else Environment.LIVE, Market.INDEX_FUTURE, Decimal('2000000'), 'READY'
+        ),
+    )
+    markets = (
+        MarketView(
+            'TAIFEX:TMF:202612',
+            Market.INDEX_FUTURE,
+            QuantityUnit.CONTRACT,
+            tmf_price,
+            '2026-11-18T13:45:00+08:00',
+            'FRESH',
+            'BROKER',
+            'TMF',
+            '202612',
+            '2026-12-16',
+        ),
+        MarketView(
+            'TAIFEX:TMF:202701',
+            Market.INDEX_FUTURE,
+            QuantityUnit.CONTRACT,
+            tmf_price,
+            '2026-11-18T13:45:00+08:00',
+            'FRESH',
+            'BROKER',
+            'TMF',
+            '202701',
+            '2027-01-20',
+        ),
+        MarketView('TWSE:2330', Market.STOCK, QuantityUnit.SHARE, Decimal('1000'), '2026-11-18T13:30:00+08:00', 'FRESH', 'BROKER', '2330', '', ''),
+    )
+    products = (
+        StrategyProductView('TAIFEX:TMF:202612', Market.INDEX_FUTURE, QuantityUnit.CONTRACT, 'SIM-FUT-1'),
+        StrategyProductView('TWSE:2330', Market.STOCK, QuantityUnit.SHARE, 'SIM-STK-1'),
+    )
+    return replace(
+        base,
+        environment=environment,
+        account_ref='SIM-FUT-1',
+        accounts=accounts,
+        markets=markets,
+        strategy_products=products,
+        strategies=strategies,
+        positions=(),
+        automatic=AutomaticView(daily_intents=daily_intents),
+    )
+
+
+def _model_strategy(
+    *,
+    strategy_id: str = 'strat-es10',
+    model: str = 'ES10',
+    version: int = 1,
+    state: str = 'RESEARCHED',
+    evidence: str = 'RESEARCH_MODEL_TRAINING',
+    allocation: Decimal = Decimal('2000000'),
+    contracts: int = 2,
+    environment: Environment = Environment.BROKER_SIMULATION,
+    recent_signal: str = '',
+    entry_block_code: str = '',
+    research_summary: str = '42|600000|120000|2025-01-02 ~ 2026-08-31',
+) -> StrategyView:
+    name = 'ES10 微台日線均值回歸' if model == 'ES10' else 'ES18 微台日線均值回歸＋爆量腿'
+    return StrategyView(
+        strategy_id,
+        name,
+        version,
+        Market.INDEX_FUTURE,
+        'TAIFEX:TMF:202612',
+        HoldingKind.CUSTOM,
+        'CUSTOM:0-5',
+        state,
+        'SIM-FUT-1',
+        environment,
+        evidence,
+        allocation,
+        Decimal('0.03'),
+        'EXIT',
+        '',
+        today_order_count=0,
+        today_pnl=Decimal('0'),
+        activity_state='RUNNING' if state == 'ACTIVE' else state,
+        recent_signal=recent_signal,
+        parameters=StrategyParameters(
+            '1d',
+            Decimal('0.02'),
+            allocation,
+            contracts=contracts,
+            instrument_rule='TMF_NEAR',
+            research_model=model,
+        ),
+        resolved_instrument_id='TAIFEX:TMF:202612',
+        entry_block_code=entry_block_code,
+        research_summary=research_summary,
+    )
+
+
+class ResearchModelDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _dialog(self, state=None, *, revision=None):
+        dialog = ResearchModelDialog(state or _sim_state(), revision=revision)
+        self.addCleanup(lambda d=dialog: shiboken6.delete(d) if shiboken6.isValid(d) else None)
+        return dialog
+
+    def test_defaults_model_switching_and_futures_only_accounts(self):
+        dialog = self._dialog()
+        self.assertEqual(dialog.model.currentData(), 'ES10')
+        self.assertIn('2022-06～2026-08 扣成本 +60%', dialog.description.text())
+        self.assertIn('2026-09～11 只跑一次 +2.48%', dialog.description.text())
+        self.assertEqual(dialog.allocation.text(), '2,000,000')
+        self.assertEqual(dialog.contracts.value(), 2)
+        self.assertEqual((dialog.contracts.minimum(), dialog.contracts.maximum()), (1, 5))
+        self.assertEqual(dialog.name.text(), 'ES10 微台日線均值回歸')
+
+        accounts = [dialog.account.itemData(i) for i in range(dialog.account.count())]
+        self.assertEqual(accounts, ['SIM-FUT-1', 'SIM-FUT-2'])
+        self.assertNotIn('SIM-STK-1', accounts)
+        self.assertNotIn('OTHER-FUT', accounts)
+
+        # Switching model updates description and default name.
+        dialog.model.setCurrentIndex(dialog.model.findData('ES18'))
+        self.assertIn('研究回測 +78%，沒有驗收段', dialog.description.text())
+        self.assertEqual(dialog.name.text(), 'ES18 微台日線均值回歸＋爆量腿')
+
+        # Custom name is preserved when switching back.
+        dialog.name.setText('我的 ES18 模擬')
+        dialog.model.setCurrentIndex(dialog.model.findData('ES10'))
+        self.assertEqual(dialog.name.text(), '我的 ES18 模擬')
+
+    def test_allocation_range_validation_and_thousands_formatting(self):
+        dialog = self._dialog()
+        for bad in ('499999', '10000001', 'abc', ''):
+            dialog.allocation.setText(bad)
+            dialog.accept()
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected, bad)
+            self.assertEqual(dialog.error.text(), ui_text('research_model.invalid_allocation'), bad)
+
+        dialog.allocation.setText('500000')
+        dialog._format_allocation()
+        self.assertEqual(dialog.allocation.text(), '500,000')
+        form, params = dialog.build_payload()
+        self.assertEqual(form.allocation, Decimal('500000'))
+        self.assertEqual(params.entry_amount, Decimal('500000'))
+
+        dialog.allocation.setText('10,000,000')
+        form, params = dialog.build_payload()
+        self.assertEqual(form.allocation, Decimal('10000000'))
+
+    def test_build_payload_matches_spec_strategy_form_and_parameters(self):
+        dialog = self._dialog()
+        dialog.model.setCurrentIndex(dialog.model.findData('ES18'))
+        dialog.allocation.setText('3,500,000')
+        dialog.contracts.setValue(4)
+        dialog.accept()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        form, params = dialog.accepted_form, dialog.accepted_parameters
+        self.assertIsNotNone(form)
+        self.assertIsNotNone(params)
+        self.assertEqual(form.rule_kind, 'RESEARCH_MODEL')
+        self.assertEqual(form.market, Market.INDEX_FUTURE)
+        self.assertEqual(form.holding_kind, HoldingKind.CUSTOM)
+        self.assertEqual((form.min_days, form.max_days), (0, 5))
+        self.assertEqual(form.direction, Side.BUY)
+        self.assertEqual(form.expiry_action, 'EXIT')
+        self.assertEqual(form.risk_fraction, Decimal('0.03'))
+        self.assertEqual(form.instrument_id, 'TAIFEX:TMF:202612')
+        self.assertEqual(form.account_ref, 'SIM-FUT-1')
+        self.assertEqual(form.environment, Environment.BROKER_SIMULATION)
+        self.assertEqual(form.allocation, Decimal('3500000'))
+        self.assertEqual(params.bar_interval, '1d')
+        self.assertEqual(params.instrument_rule, 'TMF_NEAR')
+        self.assertEqual(params.research_model, 'ES18')
+        self.assertEqual(params.contracts, 4)
+        self.assertEqual(params.stop_fraction, Decimal('0.02'))
+        self.assertEqual(params.entry_amount, Decimal('3500000'))
+
+    def test_revision_mode_opens_only_allocation_and_contracts(self):
+        existing = _model_strategy(model='ES18', allocation=Decimal('2500000'), contracts=3)
+        dialog = self._dialog(revision=existing)
+        self.assertFalse(dialog.model.isEnabled())
+        self.assertFalse(dialog.account.isEnabled())
+        self.assertFalse(dialog.name.isEnabled())
+        self.assertTrue(dialog.allocation.isEnabled())
+        self.assertTrue(dialog.contracts.isEnabled())
+        self.assertEqual(dialog.model.currentData(), 'ES18')
+        self.assertEqual(dialog.allocation.text(), '2,500,000')
+        self.assertEqual(dialog.contracts.value(), 3)
+        self.assertEqual(dialog.name.text(), existing.name)
+
+        dialog.allocation.setText('4,000,000')
+        dialog.contracts.setValue(5)
+        form, params = dialog.build_payload()
+        self.assertEqual(form.parent_strategy_id, existing.strategy_id)
+        self.assertEqual(form.allocation, Decimal('4000000'))
+        self.assertEqual(params.contracts, 5)
+        self.assertEqual(params.research_model, 'ES18')
+        self.assertEqual(form.name, existing.name)
+
+
+class ResearchModelWindowUiTests(unittest.TestCase):
+    setUpClass = classmethod(support.TradingUiTests.setUpClass.__func__)
+    tearDown = support.TradingUiTests.tearDown
+    drain = support.TradingUiTests.drain
+
+    def setUp(self):
+        with patch.object(support, 'TradingWindow', partial(TradingWindow, research_status_factory=AsyncStatus)):
+            support.TradingUiTests.setUp(self)
+        self.window.strategy_error_texts = {code: (entry.explanation, entry.action) for code, entry in ERROR_TABLE.items()}
+        self.facade.state = _sim_state(strategies=(_model_strategy(),))
+        self.window.apply_state(self.facade.state)
+        self.window.navigation.setCurrentRow(1)
+
+    def _apply(self, state):
+        self.facade.state = replace(state, version=self.facade.state.version + 1)
+        self.window.apply_state(self.facade.state)
+
+    def test_create_button_enabled_only_in_broker_simulation_with_tooltip(self):
+        button = self.window.findChild(QPushButton, 'research_model_create')
+        self.assertIsNotNone(button)
+        self.assertEqual(button.text(), ui_text('research_model.create_button'))
+        self.assertTrue(button.isEnabled())
+        self.assertEqual(button.toolTip(), '')
+
+        expected_tip = ' '.join(self.window.strategy_error_texts['research_model_simulation_only'])
+        for env in (Environment.LOCAL, Environment.LIVE):
+            with self.subTest(env=env):
+                self._apply(_sim_state(environment=env, strategies=(_model_strategy(environment=env),)))
+                self.assertFalse(button.isEnabled())
+                self.assertEqual(button.toolTip(), expected_tip)
+                before = len(self.facade.commands)
+                self.window.new_research_model_strategy()
+                self.assertEqual(len(self.facade.commands), before)
+                self.assertIn('永豐模擬', self.window._last_feedback)
+
+    def test_create_dialog_dispatches_existing_create_typed_strategy_command(self):
+        def accept_dialog(dialog):
+            dialog.allocation.setText('2,500,000')
+            dialog.contracts.setValue(3)
+            dialog.accept()
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(ResearchModelDialog, 'exec', accept_dialog):
+            self.window.research_model_create.click()
+        self.drain()
+        self.assertEqual([cmd.action for cmd in self.facade.commands], [UiAction.CREATE_TYPED_STRATEGY])
+        cmd = self.facade.commands[0]
+        self.assertEqual(cmd.strategy.rule_kind, 'RESEARCH_MODEL')
+        self.assertEqual(cmd.strategy.allocation, Decimal('2500000'))
+        self.assertEqual(cmd.strategy_parameters.research_model, 'ES10')
+        self.assertEqual(cmd.strategy_parameters.contracts, 3)
+
+    def test_revise_button_opens_research_model_dialog_and_dispatches_revise_strategy(self):
+        self.window.strategies.selectRow(0)
+        seen = {}
+
+        def accept_revision(dialog):
+            seen['model_enabled'] = dialog.model.isEnabled()
+            seen['account_enabled'] = dialog.account.isEnabled()
+            seen['name_enabled'] = dialog.name.isEnabled()
+            seen['allocation_enabled'] = dialog.allocation.isEnabled()
+            seen['contracts_enabled'] = dialog.contracts.isEnabled()
+            dialog.allocation.setText('3,000,000')
+            dialog.contracts.setValue(4)
+            dialog.accept()
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(ResearchModelDialog, 'exec', accept_revision):
+            self.window.version_button.click()
+        self.drain()
+        self.assertEqual(seen, {'model_enabled': False, 'account_enabled': False, 'name_enabled': False, 'allocation_enabled': True, 'contracts_enabled': True})
+        self.assertEqual([cmd.action for cmd in self.facade.commands], [UiAction.REVISE_STRATEGY])
+        cmd = self.facade.commands[0]
+        self.assertEqual(cmd.target_id, 'strat-es10:1')
+        self.assertEqual(cmd.strategy.allocation, Decimal('3000000'))
+        self.assertEqual(cmd.strategy_parameters.contracts, 4)
+
+        # Revising a non-research-model strategy still opens StrategyWizard (no behavioral spill).
+        normal = replace(support.state_fixture().strategies[0], environment=Environment.BROKER_SIMULATION)
+        self._apply(_sim_state(strategies=(normal,)))
+        self.window.strategies.selectRow(0)
+        with (
+            patch.object(ResearchModelDialog, 'exec', side_effect=AssertionError('should not open ResearchModelDialog')),
+            patch.object(self.window, '_wizard') as wizard_mock,
+        ):
+            self.window.version_button.click()
+        wizard_mock.assert_called_once()
+
+    def test_strategy_list_display_and_all_decision_and_reason_texts(self):
+        es10 = _model_strategy(strategy_id='s-es10', model='ES10', state='ACTIVE', recent_signal='ENTER:BUY')
+        es18 = _model_strategy(strategy_id='s-es18', model='ES18', state='ACTIVE', recent_signal='HOLD')
+        normal = replace(support.state_fixture().strategies[0], environment=Environment.BROKER_SIMULATION)
+        t0 = datetime(2026, 11, 18, 5, 45, tzinfo=timezone.utc)
+        t1 = datetime(2026, 11, 19, 0, 45, tzinfo=timezone.utc)
+        t2 = datetime(2026, 11, 19, 1, 0, tzinfo=timezone.utc)
+        intent = DailyIntentView(
+            's-es10',
+            1,
+            'TAIFEX:TMF:202612',
+            'ENTRY',
+            '',
+            t0,
+            t0,
+            '2026-11-19',
+            t1,
+            t2,
+            'READY',
+            side='BUY',
+            stop_points=Decimal('400'),
+            model_reason='dip2',
+        )
+        self._apply(_sim_state(strategies=(es10, es18, normal), daily_intents=(intent,)))
+
+        self.assertEqual(self.window.strategies.item(0, 3).text(), '微台近月')
+        self.assertEqual(self.window.strategies.item(0, 4).text(), '研究模型 ES10（1～4 天）')
+        self.assertEqual(self.window.strategies.item(0, 7).text(), '研究模型回測證據')
+        self.assertIn('做多', self.window.strategies.item(0, 10).text())
+        self.assertIn('22,100', self.window.strategies.item(0, 10).text())
+
+        self.assertEqual(self.window.strategies.item(1, 3).text(), '微台近月')
+        self.assertEqual(self.window.strategies.item(1, 4).text(), '研究模型 ES18（1～4 天）')
+        self.assertIn('續抱', self.window.strategies.item(1, 10).text())
+
+        # Non-research-model row keeps its own instrument and policy label untouched.
+        self.assertEqual(self.window.strategies.item(2, 3).text(), normal.instrument_id)
+        self.assertNotIn('研究模型', self.window.strategies.item(2, 4).text())
+
+        cases = (
+            ('ENTER:SELL', '', (), Decimal('22500'), ('做空',)),
+            ('EXIT:rule_exit', '', (), Decimal('22500'), ('平倉', '收盤突破前高／跌破前低或 RSI 回中')),
+            ('EXIT:max_hold', '', (), Decimal('22500'), ('平倉', '持有到期')),
+            ('EXIT:model_flat', '', (), Decimal('22500'), ('平倉', '模型已空手或反向')),
+            ('NONE', '', (), Decimal('22500'), ('不追單',)),
+            ('', 'research_model_data_missing', (), Decimal('22500'), ('模型資料未更新，今日不動作',)),
+            ('', 'strategy_settlement_day', (), Decimal('22500'), ('結算日不進場',)),
+            ('', 'research_model_size_zero', (), Decimal('22500'), ('資金不足 1 口',)),
+            (
+                'ENTER:BUY',
+                '',
+                (
+                    DailyIntentView(
+                        's-case', 1, 'TAIFEX:TMF:202612', 'ENTRY', '', t0, t0, '2026-11-19', t1, t2, 'READY', side='BUY', stop_points=Decimal('450')
+                    ),
+                ),
+                None,
+                ('做多', '450'),
+            ),
+        )
+        for signal, block_code, intents, price, expected_fragments in cases:
+            with self.subTest(signal=signal, block_code=block_code, price=price):
+                row = _model_strategy(strategy_id='s-case', state='ACTIVE', recent_signal=signal, entry_block_code=block_code)
+                self._apply(_sim_state(strategies=(row,), daily_intents=intents, tmf_price=price))
+                self.window.strategies.selectRow(0)
+                details = self.window.strategy_controls.details.text()
+                for fragment in expected_fragments:
+                    self.assertIn(fragment, details)
+
+    def test_activation_confirmation_text_and_non_sim_guard(self):
+        self.window.strategies.selectRow(0)
+        captured = []
+
+        def capture_confirm(text):
+            captured.append(text)
+            return True
+
+        with patch.object(self.window, '_confirm', side_effect=capture_confirm):
+            self.window.deploy_button.click()
+        self.drain()
+        self.assertEqual(len(captured), 1)
+        summary = captured[0]
+        for expected in (
+            'ES10',
+            '2,000,000',
+            '3%',
+            '2×ATR14',
+            '2',
+            '只在永豐模擬下單',
+            research_model_record_text('ES10'),
+            'ES10 與 ES18 不能在同一帳戶同時啟用',
+        ):
+            self.assertIn(expected, summary)
+        self.assertEqual([cmd.action for cmd in self.facade.commands], [UiAction.DEPLOY])
+
+        # ES18 confirmation uses ES18 record sentence.
+        es18_text = research_model_activate_summary(_model_strategy(model='ES18'))
+        self.assertIn('ES18', es18_text)
+        self.assertIn(research_model_record_text('ES18'), es18_text)
+
+        # LOCAL and LIVE block activation.
+        for env in (Environment.LOCAL, Environment.LIVE):
+            with self.subTest(env=env):
+                self._apply(_sim_state(environment=env, strategies=(_model_strategy(environment=env),)))
+                self.window.strategies.selectRow(0)
+                self.assertFalse(self.window.deploy_button.isEnabled())
+                before = len(self.facade.commands)
+                self.window.deploy_selected()
+                self.assertEqual(len(self.facade.commands), before)
+
+    @contextmanager
+    def _held_research(self, summary='55|780000|145000|2025-01-02 ~ 2026-08-31'):
+        entered, release = Event(), Event()
+        original = self.facade.state
+        updated = replace(original.strategies[0], state='RESEARCHED', evidence='RESEARCH_MODEL_TRAINING', research_summary=summary)
+        result_state = replace(original, version=original.version + 1, strategies=(updated,))
+
+        def execute(command):
+            self.facade.commands.append(command)
+            entered.set()
+            if not release.wait(3):
+                raise TimeoutError('test release missing')
+            self.facade.state = result_state
+            return UiReceipt(True, 'completed', '', command.target_id)
+
+        with patch.object(self.facade, 'execute', side_effect=execute):
+            self.window.research_button.click()
+            try:
+                self.assertTrue(entered.wait(1))
+                yield
+            finally:
+                release.set()
+                self.drain()
+
+    def test_research_tab_dispatches_research_and_renders_stats_and_record(self):
+        draft = _model_strategy(model='ES18', state='RULE_VALID', evidence='NONE', research_summary='')
+        self._apply(_sim_state(strategies=(draft,)))
+        self.window.strategies.selectRow(0)
+        self.window.strategy_tabs.setCurrentIndex(1)
+
+        with self._held_research():
+            pass
+
+        self.assertEqual([cmd.action for cmd in self.facade.commands], [UiAction.RESEARCH])
+        feedback = self.window.strategy_controls.research_feedback.status.label.text()
+        self.assertIn(ui_text('research.feedback.passed'), feedback)
+        self.assertIn(ui_text('research_model.research_source'), feedback)
+        self.assertIn('55', feedback)
+        self.assertIn('+780,000', feedback)
+        self.assertIn('145,000', feedback)
+        self.assertIn('2025-01-02 ~ 2026-08-31', feedback)
+        self.assertIn(research_model_record_text('ES18'), feedback)
+
+        details = self.window.strategy_controls.research_details.text()
+        self.assertIn('55', details)
+        self.assertIn('+780,000', details)
+        self.assertIn('2025-01-02 ~ 2026-08-31', details)
+        self.assertIn(research_model_record_text('ES18'), details)
+
+
+class ResearchModelProjectionAndStringsTests(unittest.TestCase):
+    def test_engine_research_snapshot_and_codec_round_trip(self):
+        fx = m8a_support._ModelFixture(self.addCleanup)
+        today = fx.engine.state.trading_day
+        _days, bars = m8a_support._synthetic_entry_bars(today, total_days=135)
+        fx.install_board(bars)
+        ref = fx.engine.create_strategy(fx.make_form(), fx.make_params(model='ES10'))
+        with fx.engine.lock:
+            fx.engine.validate_strategy(ref)
+            m8a_support.run_research(fx.engine, ref, ())
+        result = loads(fx.engine.strategy(ref).research_blob)
+        self.assertTrue(result.data_period)
+        self.assertIn(' ~ ', result.data_period)
+
+        view = snapshot(fx.engine)
+        restored = loads(dumps(view))
+        self.assertEqual(restored, view)
+        strat_view = next(item for item in restored.strategies if f'{item.strategy_id}:{item.version}' == ref)
+        self.assertEqual(strat_view.evidence, 'RESEARCH_MODEL_TRAINING')
+        parts = strat_view.research_summary.split('|')
+        self.assertEqual(len(parts), 4)
+        self.assertEqual(parts[0], str(len(result.trades)))
+        self.assertEqual(parts[3], result.data_period)
+
+        # Also verify DailyIntent projection (side, stop_points, model_reason) and size_zero entry_block_code.
+        with fx.engine.lock:
+            fx.engine.deploy(ref)
+        m8a_support.automatic.resume_automatic(fx.engine)
+        tpe = timezone(timedelta(hours=8))
+        fx.set_time(datetime(today.year, today.month, today.day, 14, 0, tzinfo=tpe))
+        scripted_entry = m8a_support.ModelResult(
+            'ES10',
+            today,
+            (),
+            None,
+            m8a_support.NextAction('ENTER', 1, 'dip2', Decimal('420'), Decimal('4200')),
+            Decimal('2000000'),
+        )
+        fx.engine.research_model_source = m8a_support._ScriptedModelSource(scripted_entry)
+        m8a_support.observe_models(fx.engine)
+        after_entry = loads(dumps(snapshot(fx.engine)))
+        intent_view = next(item for item in after_entry.automatic.daily_intents if f'{item.strategy_id}:{item.version}' == ref)
+        self.assertEqual(intent_view.side, 'BUY')
+        self.assertEqual(intent_view.stop_points, Decimal('420'))
+        self.assertEqual(intent_view.model_reason, 'dip2')
+
+        # Size-zero intent surfaces into StrategyView.entry_block_code for UI rendering.
+        size_zero_intent = replace(fx.engine.state.automatic.daily.intents[-1], code='research_model_size_zero')
+        with fx.engine.lock:
+            fx.engine.state = replace(
+                fx.engine.state,
+                automatic=replace(
+                    fx.engine.state.automatic,
+                    daily=replace(fx.engine.state.automatic.daily, intents=(size_zero_intent,)),
+                ),
+            )
+        after_zero = loads(dumps(snapshot(fx.engine)))
+        strat_zero = next(item for item in after_zero.strategies if f'{item.strategy_id}:{item.version}' == ref)
+        self.assertEqual(strat_zero.entry_block_code, 'research_model_size_zero')
+
+    def test_all_research_model_ui_keys_come_from_dedicated_string_module(self):
+        declared = {key for _phase, _order, key, _text in RESEARCH_MODEL_ENTRIES}
+        root = Path(__file__).resolve().parents[1]
+        sources = (
+            root / 'desktop_app/features/trading/research_model_view.py',
+            root / 'desktop_app/features/trading/research_model_dialog.py',
+            root / 'desktop_app/features/trading/labels.py',
+            root / 'desktop_app/features/trading/workspaces.py',
+            root / 'desktop_app/features/trading/strategy_research_feedback.py',
+        )
+        used: set[str] = set()
+        for path in sources:
+            used.update(re.findall(r"'(research_model\.[a-z0-9_]+)'", path.read_text(encoding='utf-8')))
+        self.assertTrue(used)
+        self.assertTrue(used.issubset(declared), f'Missing keys: {sorted(used - declared)}')
+        for key in sorted(used):
+            self.assertTrue(ui_text(key), key)
+
+
+if __name__ == '__main__':
+    unittest.main()

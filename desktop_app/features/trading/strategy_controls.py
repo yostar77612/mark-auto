@@ -4,6 +4,14 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel
 
 from desktop_app.features.trading.labels import policy_label
+from desktop_app.features.trading.research_model_view import (
+    is_research_model_view,
+    research_model_activate_summary,
+    research_model_decision_text,
+    research_model_reason_text,
+    research_model_research_summary_lines,
+    research_model_simulation_tooltip,
+)
 from desktop_app.features.trading.widgets import selected_id
 from desktop_app.features.trading.strategy_explain import explain_prompt
 from desktop_app.features.trading.strategy_research_feedback import StrategyResearchFeedback
@@ -17,6 +25,10 @@ def recent_signal_text(code):
 
 
 def strategy_block_reason(strategy, error_texts):
+    if is_research_model_view(strategy):
+        model_reason = research_model_reason_text(strategy.entry_block_code)
+        if model_reason:
+            return model_reason
     if strategy.entry_block_code:
         return ' '.join(error_texts[strategy.entry_block_code]) if strategy.entry_block_code in error_texts else ui_text('u3.research_needed')
     if strategy.state not in ('RESEARCHED', 'DISABLED', 'ACTIVE') or strategy.evidence in (
@@ -71,37 +83,51 @@ class StrategyControls:
     def render(self, state):
         if self.research_feedback is not None:
             self.research_feedback.render(state)
+        sim_only = state.environment is Environment.BROKER_SIMULATION
+        self.window.research_model_create.setEnabled(sim_only)
+        self.window.research_model_create.setToolTip('' if sim_only else research_model_simulation_tooltip(self.window.strategy_error_texts))
         strategy = self.selected(state)
+        is_model = is_research_model_view(strategy)
         if strategy is None:
             self.details.setText(ui_text('v2.select_strategy'))
             self.research_details.setText(ui_text('v2.select_strategy'))
         else:
             reason = strategy_block_reason(strategy, self.window.strategy_error_texts)
+            signal_text = research_model_decision_text(strategy, state) if is_model else recent_signal_text(strategy.recent_signal)
+            extra_reason = '' if (is_model and reason == signal_text) else reason
             self.details.setText(
-                ui_text('u3.selection_details').format(
-                    strategy.name, strategy.version, self.window._environment_label(strategy.environment), recent_signal_text(strategy.recent_signal)
-                )
-                + ('\n' + reason if reason else '')
+                ui_text('u3.selection_details').format(strategy.name, strategy.version, self.window._environment_label(strategy.environment), signal_text)
+                + ('\n' + extra_reason if extra_reason else '')
             )
-            self.research_details.setText(self.details.text() + '\n' + ui_text('u3.research_scope'))
+            model_summary = research_model_research_summary_lines(strategy) if is_model else ''
+            self.research_details.setText(self.details.text() + ('\n' + model_summary if model_summary else '') + '\n' + ui_text('u3.research_scope'))
         for control in (self.window.version_button, self.window.clone_strategy_button, self.window.disable_strategy_button, self.window.delete_strategy_button):
             control.setEnabled(strategy is not None)
+        self.window.version_button.setToolTip(research_model_simulation_tooltip(self.window.strategy_error_texts) if is_model and not sim_only else '')
+        if is_model and not sim_only:
+            self.window.version_button.setEnabled(False)
         has_fills = strategy is not None and (
             (state.context_id, selected_id(self.window.strategies)) in self.filled_versions
             or any((item.strategy_id, item.strategy_version) == (strategy.strategy_id, strategy.version) for item in state.positions)
         )
         self.window.delete_strategy_button.setEnabled(strategy is not None and not has_fills)
         self.window.delete_strategy_button.setToolTip(ui_text('u3.delete_warning'))
-        self.window.deploy_button.setEnabled(
-            strategy is not None and state.environment is not Environment.LIVE and not strategy_block_reason(strategy, self.window.strategy_error_texts)
-        )
-        self.window.deploy_button.setToolTip(
+        deploy_reason = (
             ui_text('m2t.orders_disabled')
             if state.environment is Environment.LIVE
+            else research_model_simulation_tooltip(self.window.strategy_error_texts)
+            if is_model and not sim_only
             else strategy_block_reason(strategy, self.window.strategy_error_texts)
             if strategy
             else ui_text('v2.select_strategy')
         )
+        self.window.deploy_button.setEnabled(
+            strategy is not None
+            and state.environment is not Environment.LIVE
+            and (not is_model or sim_only)
+            and not strategy_block_reason(strategy, self.window.strategy_error_texts)
+        )
+        self.window.deploy_button.setToolTip(deploy_reason)
         self.window.go_strategy_research.setEnabled(strategy is not None)
 
     def research(self):
@@ -136,6 +162,9 @@ class StrategyControls:
         if self.window.state.environment is Environment.LIVE:
             self.window._feedback(ui_text('m2t.orders_disabled'))
             return
+        if is_research_model_view(strategy) and self.window.state.environment is not Environment.BROKER_SIMULATION:
+            self.window._feedback(research_model_simulation_tooltip(self.window.strategy_error_texts))
+            return
         if strategy.allocation <= 0:
             self.window._feedback(ui_text('v2.strategy_config_missing'))
             return
@@ -145,19 +174,22 @@ class StrategyControls:
             return
         state = self.window.state
         stamp, identity = self.stamp(state), f'{strategy.strategy_id}:{strategy.version}'
-        text = ui_text('v2.deploy_summary').format(
-            strategy.name,
-            strategy.version,
-            self.window._environment_label(strategy.environment),
-            strategy.account_ref,
-            strategy.instrument_id,
-            policy_label(strategy.policy_label),
-            strategy.allocation,
-            strategy.risk_fraction * 100,
-        )
-        text += '\n' + ui_text('v2.expiry_summary').format(
-            ui_text('v2.expiry_roll' if strategy.expiry_action == 'ROLL' else 'v2.expiry_exit'), strategy.roll_contract_id or ui_text('v2.no_roll_target')
-        )
+        if is_research_model_view(strategy):
+            text = research_model_activate_summary(strategy)
+        else:
+            text = ui_text('v2.deploy_summary').format(
+                strategy.name,
+                strategy.version,
+                self.window._environment_label(strategy.environment),
+                strategy.account_ref,
+                strategy.instrument_id,
+                policy_label(strategy.policy_label),
+                strategy.allocation,
+                strategy.risk_fraction * 100,
+            )
+            text += '\n' + ui_text('v2.expiry_summary').format(
+                ui_text('v2.expiry_roll' if strategy.expiry_action == 'ROLL' else 'v2.expiry_exit'), strategy.roll_contract_id or ui_text('v2.no_roll_target')
+            )
         if not self.window._confirm(text):
             return
         if self.stamp(self.window.state) != stamp or selected_id(self.window.strategies) != identity:

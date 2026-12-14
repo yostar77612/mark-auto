@@ -173,6 +173,7 @@ def research_model_evidence(record: StrategyRecord, spec: InstrumentSpec, calend
         fingerprint,
         profile.profile_id if profile else '',
         profile.source_digest if profile else '',
+        data_period=f'{kept[0].trade_date.isoformat()} ~ {kept[-1].trade_date.isoformat()}',
     )
 
 

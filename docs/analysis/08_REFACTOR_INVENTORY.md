@@ -1046,6 +1046,9 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `desktop_app/strings/research_strategies.py` | 55 | shared | `desktop_app/strings/research_strategies.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 | `quantlab/trading/runtime/research_strategies.py` | 46 | composition | `quantlab/trading/runtime/research_strategies.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 | `quantlab/trading/application/research_model_execution.py` | 463 | application | `quantlab/trading/application/research_model_execution.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/features/trading/research_model_dialog.py` | 262 | presentation | `desktop_app/features/trading/research_model_dialog.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/features/trading/research_model_view.py` | 171 | presentation | `desktop_app/features/trading/research_model_view.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/strings/research_model_strategies.py` | 58 | shared | `desktop_app/strings/research_model_strategies.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 

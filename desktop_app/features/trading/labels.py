@@ -45,6 +45,7 @@ STATE_KEYS = {
     'REJECTED': 'v2.order_rejected',
     'UNKNOWN': 'v2.order_unknown',
     'LOCAL_SYNTHETIC_TRAINING': 'v2.training_evidence',
+    'RESEARCH_MODEL_TRAINING': 'research_model.evidence_label',
     'CALENDAR_MISSING': 'v2.calendar_missing',
 }
 POLICY_KEYS = {'INTRADAY': 'v2.intraday', 'SWING': 'v2.swing', 'POSITION': 'v2.position', 'CUSTOM': 'v2.custom'}
