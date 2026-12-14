@@ -306,8 +306,7 @@ class RunDs18ExecutionTests(unittest.TestCase):
         # Single position: drop 20 bars between 60..79 so morning trade (entered at 46) is still open at minute 150
         # when afternoon short conditions occur; afternoon signal must NOT open a second trade.
         bars_overlap = [b for b in self._morning_long_day() if not (60 <= b.minute_idx < 80)]
-        # Make minute 150 weak (still above morning stop 19921? No, afternoon needs close < o0 - 2*med = 19960,
-        # which is ABOVE morning stop 19921!).
+        # Make minute 150 weak (close 19955 < o0 - 2*med = 19960 while staying above morning stop 19921).
         for idx, b in enumerate(bars_overlap):
             if b.minute_idx == 150:
                 bars_overlap[idx] = IntradayBar(150, D('19955'), D('19965'), D('19945'), D('19955'))
@@ -317,9 +316,7 @@ class RunDs18ExecutionTests(unittest.TestCase):
         self.assertEqual(len(res_single.trades), 1)
         self.assertEqual(res_single.trades[0].leg, 'ds18_morn_L')
 
-        # No new entry within last 30 min: craft a short session (session_minutes=175) where minute 144 has m_rem=31
-        # -> next_min_rem == 30 (NOT > 30) -> engine blocks entry even though ds18_signal sees 120 <= m_rem? Wait:
-        # test via entry bar m_rem <= 30 on a session whose bar 45 has session_minutes=76 (m_rem=31, next_min_rem=30).
+        # No new entry within last 30 min: bar 45 has m_rem=31 so entry bar 46 has m_rem=30 (not > 30) -> blocked.
         short_sess_bars = self._morning_long_day()[:76]
         res_late = run_ds18((IntradaySession(date(2026, 4, 7), False, 76, tuple(short_sess_bars)),))
         self.assertEqual(len(res_late.trades), 0)
@@ -333,6 +330,80 @@ class RunDs18ExecutionTests(unittest.TestCase):
             run_ds18((), capital=DEFAULT_CAPITAL, risk_fraction=D('0'))
         with self.assertRaises(DomainError):
             run_ds18((), capital=DEFAULT_CAPITAL, risk_fraction=D('0.06'))
+
+    def test_qa_mutations_non_gap_stop_exact_boundaries_sizing_ref_compounding_and_warmup(self):
+        # M5: Subsequent bar (not entry bar) touches stop WITHOUT gap-through -> fills at stop - side * 1.
+        bars_touch = self._morning_long_day()
+        bars_touch[55] = IntradayBar(55, D('20050'), D('20060'), D('19910'), D('20000'))  # open > 19921 >= low
+        res_touch = run_ds18((IntradaySession(date(2026, 4, 7), False, NORMAL_MINUTES, tuple(bars_touch)),))
+        self.assertEqual(len(res_touch.trades), 1)
+        self.assertEqual(res_touch.trades[0].exit_minute, 55)
+        self.assertEqual(res_touch.trades[0].exit_fill, D('19920'))  # 19921 - 1
+        self.assertEqual(res_touch.trades[0].reason, 'stop')
+
+        # M12 & M19: Exact boundaries med_bps == 5.5 and pos == 0.75 trigger morning LONG.
+        # Set med = 11 (half_range = 5.5), close = 20000 -> med_bps = (11 / 20000) * 10000 = 5.5 exact.
+        # Set o0 = 19939 -> drift = 20000 - 19939 = 61 >= 5.5 * 11 = 60.5.
+        # Set run_lo = 19925, run_hi = 20025 (span = 100) -> pos = (20000 - 19925) / 100 = 0.75 exact.
+        exact_bars = [IntradayBar(m, D('19939'), D('19944.5'), D('19933.5'), D('19939')) for m in range(45)]
+        exact_bars[10] = IntradayBar(10, D('19939'), D('19944.5'), D('19925'), D('19939'))  # sets run_lo = 19925
+        exact_bars[20] = IntradayBar(20, D('19939'), D('20025'), D('19939'), D('19939'))  # sets run_hi = 20025
+        exact_bars.append(IntradayBar(45, D('19995'), D('20005.5'), D('19994.5'), D('20000')))
+        exact_sess = IntradaySession(date(2026, 4, 7), False, NORMAL_MINUTES, tuple(exact_bars))
+        sig_exact = ds18_signal(exact_sess, 45)
+        self.assertIsNotNone(sig_exact)
+        self.assertEqual(sig_exact.leg, 'ds18_morn_L')
+        # Just below pos == 0.75 (run_hi = 20026 -> pos = 75/101 < 0.75) -> None.
+        below_pos_bars = list(exact_bars)
+        below_pos_bars[20] = IntradayBar(20, D('19939'), D('20026'), D('19939'), D('19939'))
+        self.assertIsNone(ds18_signal(IntradaySession(date(2026, 4, 7), False, NORMAL_MINUTES, tuple(below_pos_bars)), 45))
+        # Just below med_bps == 5.5 (close = 20001 -> med_bps = 11/20001*10000 < 5.5) -> None.
+        below_vol_bars = list(exact_bars)
+        below_vol_bars[45] = IntradayBar(45, D('19995'), D('20006.5'), D('19995.5'), D('20001'))
+        self.assertIsNone(ds18_signal(IntradaySession(date(2026, 4, 7), False, NORMAL_MINUTES, tuple(below_vol_bars)), 45))
+
+        # M23: Settlement day (285m) at minute_idx == 141 (m_rem == 144, inside [120, 150], but mi < 142) -> None.
+        settle_141 = _make_flat_bars(0, 170, price=D('20000'), half_range=D('10'))
+        settle_141[141] = IntradayBar(141, D('19955'), D('19965'), D('19945'), D('19955'))
+        self.assertIsNone(ds18_signal(IntradaySession(date(2026, 4, 15), True, SETTLEMENT_MINUTES, tuple(settle_141)), 141))
+
+        # M16: Engine warmup i >= 10 inside run_ds18: bars[9] at minute 45 does NOT enter; bars[10] at minute 45 DOES enter.
+        base_morn = self._morning_long_day()
+        warmup_blocked = [b for b in base_morn if b.minute_idx >= 36]  # minute 45 sits at index i == 9 (< 10)
+        self.assertEqual(warmup_blocked[9].minute_idx, 45)
+        self.assertEqual(len(run_ds18((IntradaySession(date(2026, 4, 7), False, NORMAL_MINUTES, tuple(warmup_blocked)),)).trades), 0)
+        warmup_allowed = [b for b in base_morn if b.minute_idx >= 35]  # minute 45 sits at index i == 10 (>= 10)
+        self.assertEqual(warmup_allowed[10].minute_idx, 45)
+        self.assertEqual(len(run_ds18((IntradaySession(date(2026, 4, 7), False, NORMAL_MINUTES, tuple(warmup_allowed)),)).trades), 1)
+
+        # M7: Position sizing uses bar open (ref_entry = 20120), NOT entry_fill (20121).
+        # At stop = 19921: loss(20120, 19921, 1) = 199*10 + 20 + fee_tax(20120,1) + fee_tax(19921,1) = 2010 + 35 + 34 = 2079.
+        # Whereas loss(20121, 19921, 1) = 200*10 + 20 + 35 + 34 = 2089.
+        # Choose capital = 208,000 -> 1% budget = 2,080: fits at ref_entry=20120 (2079 <= 2080 -> qty=1)
+        # but would yield qty=0 if erroneously sized with entry_fill=20121 (2089 > 2080).
+        self.assertEqual(ds18_loss_at_stop(D('20120'), D('19921'), 1), D('2079'))
+        self.assertEqual(ds18_loss_at_stop(D('20121'), D('19921'), 1), D('2089'))
+        res_ref = run_ds18((IntradaySession(date(2026, 4, 7), False, NORMAL_MINUTES, tuple(base_morn)),), capital=D('208000'))
+        self.assertEqual(len(res_ref.trades), 1)
+        self.assertEqual(res_ref.trades[0].quantity, 1)
+
+        # M8: Multi-session equity compounding increases day-2 contract count after day-1 profit.
+        day1_bars = self._morning_long_day()
+        day1_bars[141] = IntradayBar(141, D('23000'), D('23010'), D('22990'), D('23000'))  # large day-1 profit
+        day2_bars = self._morning_long_day()
+        res_comp = run_ds18(
+            (
+                IntradaySession(date(2026, 4, 7), False, NORMAL_MINUTES, tuple(day1_bars)),
+                IntradaySession(date(2026, 4, 8), False, NORMAL_MINUTES, tuple(day2_bars)),
+            ),
+            capital=D('1000000'),
+        )
+        self.assertEqual(len(res_comp.trades), 2)
+        q1 = ds18_contracts_for(D('1000000'), D('20120'), D('19921'), 1)
+        q2 = ds18_contracts_for(D('1000000') + res_comp.trades[0].net_pnl, D('20120'), D('19921'), 1)
+        self.assertGreater(q2, q1)
+        self.assertEqual(res_comp.trades[0].quantity, q1)
+        self.assertEqual(res_comp.trades[1].quantity, q2)
 
 
 if __name__ == '__main__':

@@ -7,11 +7,24 @@ from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from quantlab.trading.domain.arithmetic import decimal_operation
-from quantlab.trading.domain.auto_cycle import EvaluationCursor
+from quantlab.trading.domain.auto_cycle import EvaluationCursor, complete_buckets, evaluation_key, force_exit_window
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
-from quantlab.trading.domain.models import Environment, InstrumentSpec, Side
+from quantlab.trading.domain.intraday_models import (
+    DEFAULT_RISK_FRACTION as DS18_RISK_FRACTION,
+    NO_NEW_ENTRY_MINS_TO_CLOSE,
+    IntradayBar,
+    IntradaySession,
+    ds18_contracts_for,
+    ds18_signal,
+    ds18_stop_price,
+    run_ds18,
+)
+from quantlab.trading.domain.models import Environment, HoldingKind, InstrumentSpec, OrderStatus, Side
 from quantlab.trading.domain.research_strategies import (
+    NORMAL_MINUTES,
     POINT_VALUE,
+    SESSION_OPEN,
+    SETTLEMENT_MINUTES,
     SLIPPAGE_POINTS,
     TAIPEI,
     WARMUP_SESSIONS,
@@ -22,11 +35,12 @@ from quantlab.trading.domain.research_strategies import (
 from quantlab.trading.domain.risk import RiskPolicy
 from quantlab.trading.domain.strategy import (
     RESEARCH_MODEL_DAILY_LOSS_FRACTION,
-    RESEARCH_MODEL_RISK_FRACTION,
     TMF_CONSERVATIVE_MARGIN,
     effective_strategy_spec,
+    is_intraday_research_model,
     is_research_model_parameters,
     is_tmf,
+    research_model_spec,
     resolve_tmf_near,
 )
 from quantlab.trading.domain.validation import DomainError
@@ -116,9 +130,10 @@ def assert_research_model_environment(environment: Environment) -> None:
 
 
 def research_model_risk_policy(record: StrategyRecord) -> RiskPolicy:
+    model_spec = research_model_spec(record.parameters.research_model)
     return RiskPolicy(
         total_budget=record.form.allocation,
-        trade_fraction=RESEARCH_MODEL_RISK_FRACTION,
+        trade_fraction=model_spec.risk_fraction,
         daily_fraction=RESEARCH_MODEL_DAILY_LOSS_FRACTION,
         group_fraction=RESEARCH_MODEL_GROUP_FRACTION,
     )
@@ -138,15 +153,31 @@ def _dataset_digest(model_id: str, snapshot) -> str:
 
 @decimal_operation
 def research_model_evidence(record: StrategyRecord, spec: InstrumentSpec, calendar, fees, profile, source, now: datetime) -> ResearchResult:
-    """Replay the frozen ES10/ES18 model outside engine.lock to produce typed training evidence."""
+    """Replay the frozen research model (ES10/ES18/DS18) outside engine.lock to produce typed training evidence."""
     assert_research_model_environment(record.form.environment)
     if source is None:
         raise DomainError('research_model_source_unavailable', 'research model data source required')
     model_id = record.parameters.research_model
-    model_result, snapshot = source.evaluate_model(model_id, record.form.allocation, risk_fraction=record.form.risk_fraction, now=now)
-    kept = snapshot.sessions.sessions
-    if len(kept) < MIN_RESEARCH_SESSIONS:
-        raise DomainError('research_model_data_insufficient', 'at least 120 kept day sessions required')
+    if model_id == 'DS18':
+        snapshot = source.load_sessions(now=now)
+        kept = snapshot.sessions.sessions
+        if len(kept) < MIN_RESEARCH_SESSIONS:
+            raise DomainError('research_model_data_insufficient', 'at least 120 kept day sessions required')
+        intraday_sessions = tuple(
+            IntradaySession(
+                trade_date=session.trade_date,
+                settlement=session.settlement,
+                session_minutes=session.expected,
+                bars=tuple(IntradayBar(m.index, m.open, m.high, m.low, m.close) for m in session.minutes),
+            )
+            for session in kept
+        )
+        model_result = run_ds18(intraday_sessions, capital=record.form.allocation)
+    else:
+        model_result, snapshot = source.evaluate_model(model_id, record.form.allocation, risk_fraction=record.form.risk_fraction, now=now)
+        kept = snapshot.sessions.sessions
+        if len(kept) < MIN_RESEARCH_SESSIONS:
+            raise DomainError('research_model_data_insufficient', 'at least 120 kept day sessions required')
     day_index = {session.trade_date: idx for idx, session in enumerate(kept)}
     trades: list[ResearchTrade] = []
     equity = peak = drawdown = ZERO
@@ -193,7 +224,7 @@ def _owned_lots(engine: 'TradingEngine', record: StrategyRecord):
 def _candidates(engine: 'TradingEngine'):
     rows = []
     for record in engine.state.strategies:
-        if not is_research_model_record(record):
+        if not is_research_model_record(record) or is_intraday_research_model(record.parameters):
             continue
         owned = _owned_lots(engine, record)
         if record.state == 'ACTIVE' or owned:
@@ -574,3 +605,179 @@ def observe_research_model_limits(engine: 'TradingEngine') -> None:
             issues=tuple(sorted(set((*state.issues, 'research_model_daily_loss_limit')))),
         )
         engine._persist('research_model_daily_loss_limit', proposed)
+
+
+def research_model_intraday_entry_plan(
+    engine: 'TradingEngine', record: StrategyRecord, decision: claims.IntradayModelDecision
+) -> tuple[InstrumentSpec, Side, Decimal, Decimal, int]:
+    """Build verified entry parameters for an intraday research-model decision (DS18)."""
+    assert_research_model_environment(engine.configuration.environment)
+    assert_research_model_environment(record.form.environment)
+    if not is_intraday_research_model(record.parameters):
+        raise DomainError('strategy_parameters_invalid', 'intraday research model record required')
+    if (decision.strategy_id, decision.version) != (record.strategy_id, record.version) or decision.trade_date != engine.state.trading_day:
+        raise DomainError('risk_rejected', 'intraday research model decision mismatch')
+    spec = engine._strategy_spec(engine.catalog.resolve(decision.instrument_id), record)
+    quote = engine.quotes.get(spec.instrument_id)
+    if quote is None:
+        raise DomainError('stale_quote', 'no verified decision quote')
+    side = Side(decision.side)
+    price = quote.ask if side is Side.BUY else quote.bid
+    stop = decision.stop_price
+    if stop <= ZERO:
+        raise DomainError('risk_rejected', 'research model stop price non-positive')
+    sign = 1 if side is Side.BUY else -1
+    qty = min(
+        ds18_contracts_for(record.form.allocation, price, stop, sign, risk_fraction=DS18_RISK_FRACTION),
+        record.parameters.contracts,
+    )
+    if qty < 1:
+        raise DomainError('research_model_size_zero', 'model risk sizing yielded zero contracts')
+    return spec, side, price, stop, qty
+
+
+@decimal_operation
+def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRecord, owned, cache, incoming_bars, exits_only: bool) -> bool:
+    """Evaluate completed 1m bars for DS18 intraday research model; returns True if caller must stop."""
+    from .automatic import UNCERTAIN, _evaluation_result, pause_automatic
+    from .coordinator import _entry_decision, _exit_decision
+
+    assert_research_model_environment(engine.configuration.environment)
+    assert_research_model_environment(record.form.environment)
+    entry_id = ''
+    if record.state == 'ACTIVE':
+        try:
+            entry_id = resolve_tmf_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day).instrument_id
+        except DomainError as error:
+            if error.code == 'strategy_settlement_day':
+                if not owned:
+                    _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'strategy_settlement_day')
+            else:
+                raise
+    instruments = {lot.instrument_id for lot in owned} | ({entry_id} if entry_id else set())
+    incoming_ids = {bar.instrument_id for bar in incoming_bars}
+    open_mins = SESSION_OPEN.hour * 60 + SESSION_OPEN.minute
+
+    for instrument_id in sorted(instruments & incoming_ids):
+        spec = engine.catalog.resolve(instrument_id)
+        session = calendar_for_instrument(engine.calendar, spec).day_session(engine.state.trading_day)
+        buckets = complete_buckets(cache.get(instrument_id, ()), '1m', session, engine.clock.now())
+        if not buckets:
+            continue
+        is_settlement = spec.expiry == engine.state.trading_day
+        expected = SETTLEMENT_MINUTES if is_settlement else NORMAL_MINUTES
+        pairs = []
+        for bar in buckets:
+            local = bar.start.astimezone(TAIPEI)
+            min_idx = (local.hour * 60 + local.minute) - open_mins
+            if 0 <= min_idx < expected:
+                pairs.append((bar, IntradayBar(min_idx, bar.open, bar.high, bar.low, bar.close)))
+        if not pairs:
+            continue
+        intraday_session = IntradaySession(engine.state.trading_day, is_settlement, expected, tuple(ib for _, ib in pairs))
+
+        for t, (bar, ib) in enumerate(pairs):
+            cursor = EvaluationCursor(record.strategy_id, record.version, instrument_id, '1m', bar.end)
+            automatic_state = claims.claim_cursor(engine.state.automatic, cursor, engine.clock.now(), bar.end + timedelta(minutes=1))
+            if automatic_state is None:
+                continue
+            engine._persist('automatic_evaluation_claimed', replace(engine.state, automatic=automatic_state))
+            key, code = evaluation_key(cursor), ''
+            try:
+                current_owned = _owned_lots(engine, record)
+                for lot in current_owned:
+                    if lot.instrument_id != instrument_id:
+                        continue
+                    _exit_decision(engine, lot, {}, intraday_timer=False, evaluate_signal=False, as_of=bar.end, decision_key=key + ':exit:' + lot.lot_id)
+                current_owned = _owned_lots(engine, record)
+                for lot in current_owned:
+                    if lot.instrument_id != instrument_id:
+                        continue
+                    if any(o.plan.exit_lot_id == lot.lot_id and o.status in ACTIVE for o in engine.state.orders):
+                        continue
+                    entry_order = next((o for o in engine.state.orders if o.order_id == lot.lot_id), None)
+                    decision = next(
+                        (d for d in reversed(engine.state.automatic.intraday_decisions) if entry_order is not None and d.key == entry_order.key),
+                        None,
+                    )
+                    if decision is not None and decision.max_hold_bars is not None:
+                        bars_held = sum(1 for b, _ in pairs if decision.bar_end < b.end <= bar.end)
+                        if bars_held >= decision.max_hold_bars:
+                            engine.exit_lot(lot.lot_id, protective=False, key=key + ':exit:' + lot.lot_id)
+                            _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'DS18:EXITED')
+
+                current_owned = _owned_lots(engine, record)
+                has_pending = any(o.plan.strategy_id == record.strategy_id and not o.plan.reduce_only and o.status in ACTIVE for o in engine.state.orders)
+                if not exits_only and record.state == 'ACTIVE' and instrument_id == entry_id and not current_owned and not has_pending:
+                    window = force_exit_window(HoldingKind.INTRADAY, spec.market, session)
+                    if window is not None and engine.clock.now() >= window.due_at:
+                        raise DomainError('intraday_force_exit')
+                    m_rem = expected - ib.minute_idx
+                    if m_rem - 1 > NO_NEW_ENTRY_MINS_TO_CLOSE:
+                        sig = ds18_signal(intraday_session, t)
+                        if sig is not None and sig.leg == 'ds18_aft_S':
+                            aft_tag = (record.strategy_id, record.version, engine.state.trading_day)
+                            if aft_tag in engine.state.automatic.intraday_afternoon_days:
+                                sig = None
+                            else:
+                                updated_auto = replace(
+                                    engine.state.automatic,
+                                    intraday_afternoon_days=(*engine.state.automatic.intraday_afternoon_days, aft_tag),
+                                )
+                                engine._persist('intraday_afternoon_triggered', replace(engine.state, automatic=updated_auto))
+                        if sig is not None:
+                            live_spec = engine._strategy_spec(spec, record)
+                            quote = engine.quotes.get(live_spec.instrument_id)
+                            if quote is None:
+                                raise DomainError('stale_quote', 'no verified decision quote')
+                            side = Side.BUY if sig.side > 0 else Side.SELL
+                            price = quote.ask if side is Side.BUY else quote.bid
+                            stop = ds18_stop_price(price, sig.stop_distance, sig.side)
+                            if stop <= ZERO:
+                                raise DomainError('risk_rejected', 'research model stop price non-positive')
+                            qty = min(
+                                ds18_contracts_for(record.form.allocation, price, stop, sig.side, risk_fraction=DS18_RISK_FRACTION),
+                                record.parameters.contracts,
+                            )
+                            if qty < 1:
+                                code = 'research_model_size_zero'
+                                _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'research_model_size_zero')
+                            else:
+                                decision = claims.IntradayModelDecision(
+                                    key=key,
+                                    strategy_id=record.strategy_id,
+                                    version=record.version,
+                                    instrument_id=live_spec.instrument_id,
+                                    trade_date=engine.state.trading_day,
+                                    bar_end=bar.end,
+                                    side=side.value,
+                                    leg=sig.leg,
+                                    stop_price=stop,
+                                    max_hold_bars=sig.max_hold_bars,
+                                )
+                                updated_auto = replace(
+                                    engine.state.automatic,
+                                    intraday_decisions=(*engine.state.automatic.intraday_decisions, decision),
+                                )
+                                engine._persist('intraday_model_decision_saved', replace(engine.state, automatic=updated_auto))
+                                _entry_decision(
+                                    engine,
+                                    engine.strategy(f'{record.strategy_id}:{record.version}'),
+                                    {},
+                                    decision_key=key,
+                                    as_of=bar.end,
+                                    intraday_signal=decision,
+                                )
+            except DomainError as error:
+                if engine.storage_failed:
+                    raise
+                code = error.code
+            result, order_id = _evaluation_result(engine, cursor)
+            result = OrderStatus.UNKNOWN if result is None and code == 'outcome_unknown' else result
+            completed = claims.complete_evaluation(engine.state.automatic, cursor, result, order_id=order_id, code=code)
+            if completed is not None and completed != engine.state.automatic:
+                engine._persist('automatic_evaluation_completed', replace(engine.state, automatic=completed))
+            if result in UNCERTAIN or (code and code != 'research_model_size_zero'):
+                pause_automatic(engine, code or 'order_result_unknown')
+                return True
+    return False

@@ -16,6 +16,7 @@ import shiboken6
 
 from desktop_app.components.async_status import AsyncStatus
 from desktop_app.features.trading import TradingWindow
+from desktop_app.features.trading.minute_research_feedback import minute_capable
 from desktop_app.features.trading.research_model_dialog import ResearchModelDialog, _near_tmf_instrument
 from desktop_app.features.trading.research_model_view import (
     research_model_activate_summary,
@@ -111,29 +112,37 @@ def _model_strategy(
     version: int = 1,
     state: str = 'RESEARCHED',
     evidence: str = 'RESEARCH_MODEL_TRAINING',
-    allocation: Decimal = Decimal('2000000'),
-    contracts: int = 2,
+    allocation: Decimal | None = None,
+    contracts: int | None = None,
     environment: Environment = Environment.BROKER_SIMULATION,
     recent_signal: str = '',
     entry_block_code: str = '',
     research_summary: str = '42|600000|120000|2025-01-02 ~ 2026-08-31',
     model_notice_code: str = '',
 ) -> StrategyView:
-    name = 'ES10 微台日線均值回歸' if model == 'ES10' else 'ES18 微台日線均值回歸＋爆量腿'
+    is_ds18 = model == 'DS18'
+    default_names = {
+        'ES10': 'ES10 微台日線均值回歸',
+        'ES18': 'ES18 微台日線均值回歸＋爆量腿',
+        'DS18': 'DS18 微台當沖',
+    }
+    name = default_names.get(model, default_names['ES18'])
+    alloc = allocation if allocation is not None else (Decimal('1000000') if is_ds18 else Decimal('2000000'))
+    qty = contracts if contracts is not None else (5 if is_ds18 else 2)
     return StrategyView(
         strategy_id,
         name,
         version,
         Market.INDEX_FUTURE,
         'TAIFEX:TMF:202612',
-        HoldingKind.CUSTOM,
-        'CUSTOM:0-5',
+        HoldingKind.INTRADAY if is_ds18 else HoldingKind.CUSTOM,
+        'INTRADAY' if is_ds18 else 'CUSTOM:0-5',
         state,
         'SIM-FUT-1',
         environment,
         evidence,
-        allocation,
-        Decimal('0.03'),
+        alloc,
+        Decimal('0.02') if is_ds18 else Decimal('0.03'),
         'EXIT',
         '',
         today_order_count=0,
@@ -141,10 +150,10 @@ def _model_strategy(
         activity_state='RUNNING' if state == 'ACTIVE' else state,
         recent_signal=recent_signal,
         parameters=StrategyParameters(
-            '1d',
-            Decimal('0.02'),
-            allocation,
-            contracts=contracts,
+            '1m' if is_ds18 else '1d',
+            Decimal('0.01') if is_ds18 else Decimal('0.02'),
+            alloc,
+            contracts=qty,
             instrument_rule='TMF_NEAR',
             research_model=model,
         ),
@@ -322,6 +331,60 @@ class ResearchModelDialogTests(unittest.TestCase):
         self.assertEqual(_near_tmf_instrument(normal_state, rev), 'TAIFEX:TMF:202612')
         rev_form, _rev_params = self._dialog(normal_state, revision=rev).build_payload()
         self.assertEqual(rev_form.instrument_id, 'TAIFEX:TMF:202612')
+
+    def test_ds18_model_option_defaults_payload_and_revision(self):
+        dialog = self._dialog()
+        ds18_idx = dialog.model.findData('DS18')
+        self.assertGreaterEqual(ds18_idx, 0)
+        dialog.model.setCurrentIndex(ds18_idx)
+        self.assertIn('DS18 微台當沖（早盤順勢、午盤空頭），1 分 K，當天平倉', dialog.description.text())
+        self.assertIn('未通過全部門檻', dialog.description.text())
+        self.assertIn('+6.9%', dialog.description.text())
+        self.assertEqual(dialog.allocation.text(), '1,000,000')
+        self.assertEqual(dialog.contracts.value(), 5)
+        self.assertEqual(dialog.name.text(), 'DS18 微台當沖')
+
+        form, params = dialog.build_payload()
+        self.assertEqual(form.rule_kind, 'RESEARCH_MODEL')
+        self.assertEqual(form.market, Market.INDEX_FUTURE)
+        self.assertEqual(form.holding_kind, HoldingKind.INTRADAY)
+        self.assertEqual((form.min_days, form.max_days), (0, 0))
+        self.assertEqual(form.direction, Side.BUY)
+        self.assertEqual(form.expiry_action, 'EXIT')
+        self.assertEqual(form.risk_fraction, Decimal('0.02'))
+        self.assertEqual(form.allocation, Decimal('1000000'))
+        self.assertEqual(params.bar_interval, '1m')
+        self.assertEqual(params.instrument_rule, 'TMF_NEAR')
+        self.assertEqual(params.research_model, 'DS18')
+        self.assertEqual(params.contracts, 5)
+
+        # Switching back to ES10 restores ES10 defaults when untouched.
+        dialog.model.setCurrentIndex(dialog.model.findData('ES10'))
+        self.assertEqual(dialog.allocation.text(), '2,000,000')
+        self.assertEqual(dialog.contracts.value(), 2)
+        self.assertEqual(dialog.name.text(), 'ES10 微台日線均值回歸')
+
+        # Revision mode for DS18 locks model/account/name and keeps DS18 form/parameters.
+        existing = _model_strategy(strategy_id='strat-ds18', model='DS18', allocation=Decimal('1500000'), contracts=3)
+        rev_dialog = self._dialog(revision=existing)
+        self.assertFalse(rev_dialog.model.isEnabled())
+        self.assertFalse(rev_dialog.account.isEnabled())
+        self.assertFalse(rev_dialog.name.isEnabled())
+        self.assertTrue(rev_dialog.allocation.isEnabled())
+        self.assertTrue(rev_dialog.contracts.isEnabled())
+        self.assertEqual(rev_dialog.allocation.text(), '1,500,000')
+        self.assertEqual(rev_dialog.contracts.value(), 3)
+        rev_dialog.allocation.setText('2,000,000')
+        rev_dialog.contracts.setValue(4)
+        rev_form, rev_params = rev_dialog.build_payload()
+        self.assertEqual(rev_form.parent_strategy_id, 'strat-ds18')
+        self.assertEqual(rev_form.holding_kind, HoldingKind.INTRADAY)
+        self.assertEqual((rev_form.min_days, rev_form.max_days), (0, 0))
+        self.assertEqual(rev_form.risk_fraction, Decimal('0.02'))
+        self.assertEqual(rev_form.allocation, Decimal('2000000'))
+        self.assertEqual(rev_params.bar_interval, '1m')
+        self.assertEqual(rev_params.research_model, 'DS18')
+        self.assertEqual(rev_params.contracts, 4)
 
 
 class ResearchModelWindowUiTests(unittest.TestCase):
@@ -667,6 +730,70 @@ class ResearchModelWindowUiTests(unittest.TestCase):
         self.assertIn('+780,000', details)
         self.assertIn('2025-01-02 ~ 2026-08-31', details)
         self.assertIn(research_model_record_text('ES18'), details)
+
+    def test_ds18_list_decisions_confirmation_and_research_tab(self):
+        ds18 = _model_strategy(strategy_id='s-ds18', model='DS18', state='ACTIVE', recent_signal='')
+        self._apply(_sim_state(strategies=(ds18,)))
+        self.assertEqual(self.window.strategies.item(0, 3).text(), '微台近月')
+        self.assertEqual(self.window.strategies.item(0, 4).text(), '研究模型 DS18（當沖）')
+        self.assertEqual(self.window.strategies.item(0, 7).text(), '研究模型回測證據')
+        self.assertIn('等待訊號', self.window.strategies.item(0, 10).text())
+
+        # All DS18 active states render expected decision text and informational notices never block deploy_button.
+        for signal, notice_code, expected in (
+            ('', '', '等待訊號'),
+            ('DS18:ds18_morn_L:19921', '', '早盤做多，停損 19,921'),
+            ('DS18:ds18_morn_S:20320', '', '早盤做空，停損 20,320'),
+            ('DS18:ds18_aft_S:20155', '', '午盤做空，停損 20,155'),
+            ('DS18:EXITED', '', '已平倉'),
+            ('research_model_size_zero', 'research_model_size_zero', '資金不足 1 口'),
+            ('strategy_settlement_day', 'strategy_settlement_day', '結算日不交易'),
+        ):
+            with self.subTest(signal=signal, notice_code=notice_code):
+                row = _model_strategy(strategy_id='s-ds18', model='DS18', state='ACTIVE', recent_signal=signal, model_notice_code=notice_code)
+                self._apply(_sim_state(strategies=(row,)))
+                self.window.strategies.selectRow(0)
+                self.assertIn(expected, self.window.strategy_controls.details.text())
+                self.assertEqual(strategy_block_reason(row, self.window.strategy_error_texts), '')
+                self.assertTrue(self.window.deploy_button.isEnabled())
+
+        # Activation confirmation text for DS18 includes all M9 spec clauses.
+        summary = research_model_activate_summary(_model_strategy(strategy_id='s-ds18', model='DS18', state='RESEARCHED'))
+        for expected in (
+            'DS18',
+            '1,000,000',
+            '1%',
+            '10 倍分鐘中位波幅',
+            '5',
+            '13:35 起強制平倉',
+            '只在永豐模擬下單',
+            research_model_record_text('DS18'),
+            '同帳戶只能啟用一個研究模型策略',
+        ):
+            self.assertIn(expected, summary)
+
+        # Research tab on DS18 uses UiAction.RESEARCH (NOT RESEARCH_MINUTES) because minute_capable(ds18) is False.
+        draft_ds18 = _model_strategy(strategy_id='s-ds18', model='DS18', state='RULE_VALID', evidence='NONE', research_summary='')
+        self.assertFalse(minute_capable(draft_ds18))
+        self._apply(_sim_state(strategies=(draft_ds18,)))
+        self.window.strategies.selectRow(0)
+        self.window.strategy_tabs.setCurrentIndex(1)
+        with self._held_research(summary='28|95000|42000|2025-01-02 ~ 2026-08-31'):
+            pass
+        self.assertEqual([cmd.action for cmd in self.facade.commands], [UiAction.RESEARCH])
+        details = self.window.strategy_controls.research_details.text()
+        self.assertIn('28', details)
+        self.assertIn('+95,000', details)
+        self.assertIn(research_model_record_text('DS18'), details)
+
+        # LOCAL/LIVE block DS18 creation, revision, and deployment.
+        for env in (Environment.LOCAL, Environment.LIVE):
+            with self.subTest(ds18_env=env):
+                self._apply(_sim_state(environment=env, strategies=(_model_strategy(strategy_id='s-ds18', model='DS18', environment=env),)))
+                self.window.strategies.selectRow(0)
+                self.assertFalse(self.window.research_model_create.isEnabled())
+                self.assertFalse(self.window.version_button.isEnabled())
+                self.assertFalse(self.window.deploy_button.isEnabled())
 
 
 class ResearchModelProjectionAndStringsTests(unittest.TestCase):

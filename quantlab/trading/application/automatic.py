@@ -11,7 +11,12 @@ from .automatic_capacity import assert_automatic_observation, automatic_daily_pn
 from .coordinator import _entry_decision, _exit_decision
 from .execution import ExecutionService
 from .preflight import assert_preflight
-from .research_model_execution import is_research_model_record, observe_research_model_limits
+from .research_model_execution import (
+    evaluate_intraday_research_model,
+    is_research_model_record,
+    observe_research_model_limits,
+    resolve_research_model_spec,
+)
 from .sessions import resolve_session
 from .state import ACTIVE
 from quantlab.trading.domain.auto_cycle import (
@@ -26,7 +31,7 @@ from quantlab.trading.domain.auto_cycle import (
 from quantlab.trading.domain.automatic_calendar import automatic_day_calendar, calendar_for_instrument
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderStatus
-from quantlab.trading.domain.strategy import CompletedBar, is_tmf, resolve_tmf_near
+from quantlab.trading.domain.strategy import CompletedBar, is_intraday_research_model, is_tmf, resolve_tmf_near
 from quantlab.trading.domain.validation import DomainError
 
 if TYPE_CHECKING:
@@ -92,11 +97,11 @@ def _entry_proofs(engine) -> None:
 
 
 def _assert_entry_window(engine) -> None:
-    scopes = {
-        (row.form.instrument_id, row.policy, engine.state.trading_day)
-        for row in engine.state.strategies
-        if row.parameters is not None and row.state == 'ACTIVE' and row.policy.kind is HoldingKind.INTRADAY
-    }
+    scopes = set()
+    for row in engine.state.strategies:
+        if row.parameters is not None and row.state == 'ACTIVE' and row.policy.kind is HoldingKind.INTRADAY:
+            inst = resolve_research_model_spec(engine, allow_settlement_day=True).instrument_id if is_research_model_record(row) else row.form.instrument_id
+            scopes.add((inst, row.policy, engine.state.trading_day))
     scopes.update(
         (lot.instrument_id, lot.policy, lot.holding_origin)
         for lot in engine.state.positions
@@ -306,6 +311,10 @@ def on_completed_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> Non
                 continue
             if record.parameters.bar_interval == '1d':
                 continue  # Daily decisions are saved at close, never dispatched there.
+            if is_intraday_research_model(record.parameters):
+                if evaluate_intraday_research_model(engine, record, owned, cache, bars, exits_only):
+                    return
+                continue
             entry_id = record.form.instrument_id
             if record.state == 'ACTIVE' and record.parameters.instrument_rule == 'TMF_NEAR':
                 entry_id = resolve_tmf_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day).instrument_id

@@ -13,6 +13,7 @@ def minute_capable(strategy) -> bool:
         and strategy.holding_kind is HoldingKind.INTRADAY
         and strategy.market is Market.INDEX_FUTURE
         and strategy.parameters.bar_interval in ('1m', '5m')
+        and not getattr(strategy.parameters, 'research_model', '')
     )
 
 
