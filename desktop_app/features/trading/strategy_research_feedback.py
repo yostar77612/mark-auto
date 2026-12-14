@@ -3,6 +3,7 @@
 from PySide6.QtCore import Qt
 
 from desktop_app.features.trading.minute_research_feedback import minute_error_hint, minute_summary
+from desktop_app.features.trading.research_model_view import is_research_model_view, research_model_research_summary_lines
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.domain.models import Environment
@@ -88,6 +89,7 @@ class StrategyResearchFeedback:
             sources = {
                 'LOCAL_SYNTHETIC_TRAINING': ui_text('research.feedback.local'),
                 'OFFICIAL_DAILY_TRAINING': ui_text('research.feedback.official'),
+                'RESEARCH_MODEL_TRAINING': ui_text('research_model.research_source'),
             }
             source = sources.get(strategy.evidence)
             if source is None:
@@ -96,7 +98,12 @@ class StrategyResearchFeedback:
             heading = ui_text('research.feedback.passed')
             next_text = ui_text('research.feedback.list') if state.environment is Environment.LIVE else ui_text('research.feedback.activate')
             next_action = self.return_to_list
-        self.show('empty', ui_text('research.feedback.summary').format(self.caption, heading, source), next_text=next_text, next_action=next_action)
+        message = ui_text('research.feedback.summary').format(self.caption, heading, source)
+        if action is UiAction.RESEARCH and is_research_model_view(strategy):
+            extra = research_model_research_summary_lines(strategy)
+            if extra:
+                message += '\n' + extra
+        self.show('empty', message, next_text=next_text, next_action=next_action)
 
     def failed(self):
         if self.scope == self.context(self.window.state):

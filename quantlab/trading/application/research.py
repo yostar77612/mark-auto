@@ -47,6 +47,7 @@ class ResearchResult:
     producer_profile: str = ''
     source_digest: str = ''
     daily_basis: 'DailyResearchBasis | None' = field(default=None, kw_only=True)
+    data_period: str = field(default='', kw_only=True)
 
 
 register(ResearchTrade, ResearchResult)

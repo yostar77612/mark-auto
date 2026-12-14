@@ -189,7 +189,10 @@ def _strategy_buttons(self, layout, definitions: tuple[tuple[str, str, object], 
         widget.clicked.connect(callback)
         widgets[name] = widget
         setattr(self, name, widget)
-    layout.addWidget(self.new_strategy_button, alignment=Qt.AlignmentFlag.AlignLeft)
+    create_bar = FlowLayout()
+    create_bar.addWidget(self.new_strategy_button)
+    create_bar.addWidget(self.research_model_create)
+    layout.addLayout(create_bar)
     toolbar = FlowLayout()
     for name in (
         'deploy_button',
@@ -240,6 +243,7 @@ def _strategy_page(self) -> None:
         listing_layout,
         (
             ('v2.new_strategy', 'new_strategy_button', self.new_strategy),
+            ('research_model.create_button', 'research_model_create', self.new_research_model_strategy),
             ('v2.new_version', 'version_button', self.new_version),
             ('v2.deploy', 'deploy_button', self.deploy_selected),
             ('u3.clone', 'clone_strategy_button', lambda: self.strategy_controls.manage(UiAction.CLONE_STRATEGY)),

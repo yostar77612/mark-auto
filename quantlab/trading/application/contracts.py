@@ -282,6 +282,8 @@ class StrategyView:
     margin_source: str = ''
     resolved_instrument_id: str = ''
     entry_block_code: str = ''
+    research_summary: str = ''
+    model_notice_code: str = ''
 
 
 @dataclass(frozen=True)
@@ -418,6 +420,9 @@ class DailyIntentView:
     order_id: str = ''
     code: str = ''
     intent_key: str = ''
+    side: str = ''
+    stop_points: Decimal | None = None
+    model_reason: str = ''
 
 
 @dataclass(frozen=True)

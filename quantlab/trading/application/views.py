@@ -123,14 +123,38 @@ def _resolved_instruments(engine: 'TradingEngine', state):
     return resolved, blocked
 
 
+def _model_research_summary(record) -> str:
+    if not record.research_blob:
+        return ''
+    from .codec import loads
+    from .research import ResearchResult
+
+    result = loads(record.research_blob)
+    if not isinstance(result, ResearchResult):
+        return ''
+    return f'{len(result.trades)}|{result.net_pnl:.0f}|{result.drawdown:.0f}|{result.data_period}'
+
+
 def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_days, orders, resolved, blocked) -> StrategyView:
     key = (s.strategy_id, s.version)
     track = tracks.get(key)
     instrument = resolved[key]
     is_model = is_research_model_parameters(s.parameters)
-    block_code = blocked.get(key, '')
-    if is_model and not block_code and s.recent_signal in ('research_model_data_missing', 'strategy_settlement_day', 'research_model_size_zero'):
-        block_code = s.recent_signal
+    raw_block = blocked.get(key, '')
+    block_code = '' if (is_model and raw_block == 'strategy_settlement_day') else raw_block
+    model_notice_code = ''
+    if is_model and s.state == 'ACTIVE':
+        if raw_block == 'strategy_settlement_day':
+            model_notice_code = 'strategy_settlement_day'
+        elif s.recent_signal in ('research_model_data_missing', 'strategy_settlement_day', 'research_model_size_zero'):
+            model_notice_code = s.recent_signal
+        else:
+            latest_intent = next(
+                (row for row in reversed(state.automatic.daily.intents) if (row.cursor.strategy_id, row.cursor.version) == key),
+                None,
+            )
+            if latest_intent is not None and latest_intent.code == 'research_model_size_zero' and latest_intent.target_trade_date >= state.trading_day:
+                model_notice_code = 'research_model_size_zero'
     return StrategyView(
         s.strategy_id,
         s.form.name,
@@ -183,6 +207,8 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
         else '',
         resolved_instrument_id=instrument,
         entry_block_code=block_code,
+        research_summary=_model_research_summary(s) if is_model else '',
+        model_notice_code=model_notice_code,
     )
 
 
@@ -389,6 +415,9 @@ def _automatic_view(engine: 'TradingEngine', state) -> AutomaticView:
                 row.order_id,
                 row.code,
                 row.key,
+                side=row.side,
+                stop_points=row.stop_points,
+                model_reason=row.model_reason,
             )
             for row in state.automatic.daily.intents
         ),

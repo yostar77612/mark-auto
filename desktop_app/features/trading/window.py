@@ -27,6 +27,8 @@ from desktop_app.features.trading.widgets import fit_available_screen, label, se
 from desktop_app.features.trading.rendering import render_tables
 from desktop_app.features.trading.workspaces import build
 from desktop_app.features.trading.wizard import StrategyWizard
+from desktop_app.features.trading.research_model_dialog import ResearchModelDialog
+from desktop_app.features.trading.research_model_view import is_research_model_view, research_model_simulation_tooltip
 from desktop_app.features.trading.context_header import install_context_header, refresh_context_header
 from desktop_app.features.trading.trading_page import LIVE_ORDER_ACTIONS, refresh_trading_environment
 from desktop_app.features.trading.manual_intents import MANUAL_ACTIONS
@@ -372,13 +374,42 @@ class TradingWindow(QMainWindow):
     def new_strategy(self) -> None:
         self._wizard('')
 
+    def new_research_model_strategy(self) -> None:
+        self._research_model_dialog()
+
     def new_version(self) -> None:
         identity = selected_id(self.strategies)
         strategy = next((item for item in self.state.strategies if f'{item.strategy_id}:{item.version}' == identity), None)
         if strategy is not None:
-            self._wizard(strategy.strategy_id, revision=strategy)
+            if is_research_model_view(strategy):
+                self._research_model_dialog(revision=strategy)
+            else:
+                self._wizard(strategy.strategy_id, revision=strategy)
         else:
             self._feedback(ui_text('v2.select_strategy'))
+
+    def _research_model_dialog(self, *, revision=None) -> None:
+        if self._operation is not None or self._priority_operation is not None:
+            self._feedback(ui_text('v2.busy'))
+            return
+        if self.state.environment is not Environment.BROKER_SIMULATION:
+            self._feedback(research_model_simulation_tooltip(self.strategy_error_texts))
+            return
+        scope = (self.state.context_id, self.state.context_epoch, self.state.environment, self.state.account_ref)
+        dialog = ResearchModelDialog(self.state, self, revision=revision)
+        if dialog.exec() == ResearchModelDialog.DialogCode.Accepted:
+            current = (self.state.context_id, self.state.context_epoch, self.state.environment, self.state.account_ref)
+            if current != scope:
+                self._feedback(ui_text('v2.state_conflict'))
+                dialog.deleteLater()
+                return
+            self.command(
+                UiAction.REVISE_STRATEGY if revision else UiAction.CREATE_TYPED_STRATEGY,
+                f'{revision.strategy_id}:{revision.version}' if revision else '',
+                strategy=dialog.accepted_form,
+                strategy_parameters=dialog.accepted_parameters,
+            )
+        dialog.deleteLater()
 
     def _wizard(self, parent_strategy_id: str, *, revision=None) -> None:
         if self._operation is not None or self._priority_operation is not None:

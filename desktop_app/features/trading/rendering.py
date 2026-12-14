@@ -9,6 +9,12 @@ from desktop_app.features.trading.widgets import rows
 from desktop_app.features.trading.reconciliation_rows import reconciliation_cells
 from desktop_app.features.trading.trading_page import refresh_position_details, position_quantity, position_time
 from desktop_app.features.trading.strategy_controls import recent_signal_text
+from desktop_app.features.trading.research_model_view import (
+    is_research_model_view,
+    research_model_decision_text,
+    research_model_instrument_label,
+    research_model_policy_label,
+)
 
 
 def render_tables(window, state: UiState, *, state_changed: bool) -> None:
@@ -32,14 +38,14 @@ def _render_strategies(self, state: UiState) -> None:
                     item.name,
                     str(item.version),
                     self._market_label(item.market),
-                    item.instrument_id,
-                    policy_label(item.policy_label),
+                    research_model_instrument_label() if is_research_model_view(item) else item.instrument_id,
+                    research_model_policy_label(item) if is_research_model_view(item) else policy_label(item.policy_label),
                     state_label(item.state),
                     item.account_ref,
                     state_label(item.evidence),
                     self._environment_label(item.environment),
                     f'{item.today_pnl:,.2f}' if item.today_pnl is not None else ui_text('watch.unknown'),
-                    recent_signal_text(item.recent_signal),
+                    research_model_decision_text(item, state) if is_research_model_view(item) else recent_signal_text(item.recent_signal),
                 ),
             )
             for item in state.strategies
