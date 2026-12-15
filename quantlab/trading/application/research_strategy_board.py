@@ -10,6 +10,13 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal
 import logging
 
+from quantlab.trading.domain.intraday_models import (
+    MTX_FEE_PER_SIDE,
+    MTX_POINT_VALUE,
+    IntradaySession,
+    build_intraday_sessions,
+    run_ds18,
+)
 from quantlab.trading.domain.research_strategies import (
     DEFAULT_CAPITAL,
     DEFAULT_RISK_FRACTION,
@@ -29,7 +36,17 @@ from quantlab.trading.domain.research_strategies import (
 )
 from quantlab.trading.domain.validation import DomainError
 
-from .research_strategy_contracts import ResearchStrategyQuery, ResearchStrategyRow, ResearchStrategyView, ResearchTradeView
+from .research_strategy_contracts import (
+    DS18_FORWARD_CAPITAL,
+    DS18_FORWARD_QTY,
+    DS18_FORWARD_START,
+    Ds18ForwardView,
+    Ds18TradeView,
+    ResearchStrategyQuery,
+    ResearchStrategyRow,
+    ResearchStrategyView,
+    ResearchTradeView,
+)
 
 logger = logging.getLogger(__name__)
 DEFAULT_INSTRUMENT = 'TAIFEX:TMFR1'
@@ -66,22 +83,39 @@ class ResearchStrategyBoard:
     settlement_days returns the TAIFEX final settlement dates known to the app (the bundled official list plus the
     listed TMF contracts); a settlement day ends at 13:30 and flattens the models at 13:25."""
 
-    def __init__(self, store, settlement_days: Callable[[], frozenset[date]], now: Callable[[], datetime], capital: Decimal = DEFAULT_CAPITAL) -> None:
+    def __init__(
+        self,
+        store,
+        settlement_days: Callable[[], frozenset[date]],
+        now: Callable[[], datetime],
+        capital: Decimal = DEFAULT_CAPITAL,
+        *,
+        is_trading_day: Callable[[date], bool] | None = None,
+    ) -> None:
         self.store, self.settlement_days, self.now, self.capital = store, settlement_days, now, capital
+        self.is_trading_day = is_trading_day
         self._cache: tuple[tuple, ResearchStrategyView] | None = None
         self._session_cache: tuple[tuple, ModelSessionSnapshot] | None = None
         self._model_cache: dict[tuple, tuple[ModelResult, ModelSessionSnapshot]] = {}
 
-    def _read_sessions(self, instrument_id: str, now: datetime, today: date, settle: frozenset[date]) -> SessionSet:
+    def _is_trading_day(self, day: date) -> bool:
+        if self.is_trading_day is not None:
+            return bool(self.is_trading_day(day))
+        return day.weekday() < 5
+
+    def _read_day_minutes(self, instrument_id: str, now: datetime, today: date, settle: frozenset[date], start_day: date) -> list:
         minutes = []
-        day = window_start(today, WINDOW_SESSIONS)
+        day = start_day
         while day <= today:
             if day.weekday() < 5 and (day < today or session_closed(day, day in settle, now)):
                 start = datetime.combine(day, _DAY_OPEN, TAIPEI).astimezone(timezone.utc)
                 end = datetime.combine(day, _DAY_CLOSE, TAIPEI).astimezone(timezone.utc)
                 minutes.extend(bar for bar in self.store.read(instrument_id, start, end) if bar.trade_date == day)
             day += timedelta(days=1)
-        return build_sessions(minutes, settle)
+        return minutes
+
+    def _read_sessions(self, instrument_id: str, now: datetime, today: date, settle: frozenset[date]) -> SessionSet:
+        return build_sessions(self._read_day_minutes(instrument_id, now, today, settle, window_start(today, WINDOW_SESSIONS)), settle)
 
     def load_sessions(self, instrument_id: str = DEFAULT_INSTRUMENT, *, now: datetime | None = None) -> ModelSessionSnapshot:
         """Load the closed day sessions for ``instrument_id`` using the shared M7 window and cache."""
@@ -151,27 +185,41 @@ class ResearchStrategyBoard:
 
     def view(self, query: ResearchStrategyQuery) -> ResearchStrategyView:
         if self.store is None:
-            return ResearchStrategyView(query.instrument_id, 'OFFLINE', capital=self.capital)
+            return ResearchStrategyView(query.instrument_id, 'OFFLINE', capital=self.capital, ds18=Ds18ForwardView(state='OFFLINE'))
         now = self.now()
         try:
             last = self.store.last_bar(query.instrument_id)
             settle = frozenset(self.settlement_days())
         except Exception as error:  # the K-line store is a disk boundary; the panel must survive any failure of it
-            return ResearchStrategyView(query.instrument_id, 'EMPTY', capital=self.capital, code=_reason(error))
+            code = _reason(error)
+            return ResearchStrategyView(query.instrument_id, 'EMPTY', capital=self.capital, code=code, ds18=Ds18ForwardView(state='EMPTY', code=code))
         today = now.astimezone(TAIPEI).date()
+        is_trading_today = self._is_trading_day(today)
         closed_today = session_closed(today, today in settle, now)
+        post_delay = closed_today and _post_settle_delay(today, settle, now)
         try:
-            in_progress = (not closed_today) and today.weekday() < 5 and self._has_today_day_bars(query.instrument_id, today)
+            in_progress = (not closed_today) and is_trading_today and self._has_today_day_bars(query.instrument_id, today)
         except Exception as error:  # same boundary as last_bar above
-            return ResearchStrategyView(query.instrument_id, 'EMPTY', capital=self.capital, code=_reason(error))
-        key = (query.instrument_id, None if last is None else last.end, today, closed_today, in_progress, settle)
+            code = _reason(error)
+            return ResearchStrategyView(query.instrument_id, 'EMPTY', capital=self.capital, code=code, ds18=Ds18ForwardView(state='EMPTY', code=code))
+        key = (query.instrument_id, None if last is None else last.end, today, is_trading_today, closed_today, post_delay, in_progress, settle)
         if self._cache is not None and self._cache[0] == key:
             return self._cache[1]
         try:
-            view = self._build(query.instrument_id, now, today, settle, session_in_progress=in_progress)
+            view = self._build(
+                query.instrument_id,
+                now,
+                today,
+                settle,
+                is_trading_today=is_trading_today,
+                closed_today=closed_today,
+                post_delay=post_delay,
+                session_in_progress=in_progress,
+            )
         except Exception as error:  # same boundary: report reason code instead of failing the read
             logger.error('research strategy board failed (%s)', type(error).__name__)
-            return ResearchStrategyView(query.instrument_id, 'EMPTY', capital=self.capital, code=_reason(error))
+            code = _reason(error)
+            return ResearchStrategyView(query.instrument_id, 'EMPTY', capital=self.capital, code=code, ds18=Ds18ForwardView(state='EMPTY', code=code))
         self._cache = (key, view)
         return view
 
@@ -180,11 +228,125 @@ class ResearchStrategyBoard:
         end = datetime.combine(today, _DAY_CLOSE, TAIPEI).astimezone(timezone.utc)
         return any(bar.trade_date == today and bar.session.upper() == 'DAY' for bar in self.store.read(instrument_id, start, end))
 
-    def _build(self, instrument_id: str, now: datetime, today: date, settle: frozenset[date], *, session_in_progress: bool = False) -> ResearchStrategyView:
-        sessions = self._read_sessions(instrument_id, now, today, settle)
+    def _build_ds18(
+        self,
+        minutes: list,
+        today: date,
+        settle: frozenset[date],
+        *,
+        is_trading_today: bool,
+        closed_today: bool,
+        post_delay: bool,
+        session_in_progress: bool,
+    ) -> Ds18ForwardView:
+        if today < DS18_FORWARD_START:
+            return Ds18ForwardView(state='EMPTY')
+        today_status = ''
+        if is_trading_today:
+            if not closed_today:
+                today_status = 'in_progress' if session_in_progress else ''
+            elif not post_delay:
+                today_status = 'awaiting_close_delay'
+        end_day = today if (is_trading_today and closed_today and post_delay) else today - timedelta(days=1)
+        raw_sessions: tuple[IntradaySession, ...] = (
+            build_intraday_sessions(minutes, settle, start_date=DS18_FORWARD_START, end_date=end_day) if end_day >= DS18_FORWARD_START else ()
+        )
+        kept: list[IntradaySession] = []
+        today_complete = False
+        for sess in raw_sessions:
+            if sess.trade_date == today:
+                if sess.bars and sess.bars[-1].minute_idx == sess.session_minutes - 1:
+                    kept.append(sess)
+                    today_complete = True
+            else:
+                kept.append(sess)
+        if is_trading_today and closed_today and post_delay and not today_complete:
+            today_status = 'incomplete'
+        if not kept:
+            return Ds18ForwardView(state='EMPTY', today_status=today_status)
+        result = run_ds18(
+            kept,
+            capital=DS18_FORWARD_CAPITAL,
+            fixed_quantity=DS18_FORWARD_QTY,
+            point_value=MTX_POINT_VALUE,
+            fee_per_side=MTX_FEE_PER_SIDE,
+        )
+        trade_views = tuple(
+            Ds18TradeView(
+                trade_date=t.entry_date,
+                leg=t.leg,
+                side=t.side,
+                quantity=t.quantity,
+                entry_minute=t.entry_minute,
+                entry_price=t.entry_fill,
+                stop_price=t.stop,
+                exit_minute=t.exit_minute,
+                exit_price=t.exit_fill,
+                reason=t.reason,
+                net_pnl=t.net_pnl,
+            )
+            for t in result.trades
+        )
+        latest_date = kept[-1].trade_date
+        latest_trades = tuple(t for t in trade_views if t.trade_date == latest_date)
+        return_pct = (result.net_pnl / DS18_FORWARD_CAPITAL) * Decimal('100')
+        max_dd_pct = (result.max_drawdown / DS18_FORWARD_CAPITAL) * Decimal('100')
+        worst_trade = min((t.net_pnl for t in result.trades), default=None)
+        stale = (today_status not in ('in_progress', 'awaiting_close_delay')) and (today - latest_date).days > 4
+        return Ds18ForwardView(
+            state='READY',
+            latest_date=latest_date,
+            latest_trades=latest_trades,
+            today_status=today_status,
+            forward_start=DS18_FORWARD_START,
+            capital=DS18_FORWARD_CAPITAL,
+            fixed_quantity=DS18_FORWARD_QTY,
+            trading_days=len(kept),
+            trade_count=len(result.trades),
+            win_count=sum(1 for t in result.trades if t.net_pnl > 0),
+            net_pnl=result.net_pnl,
+            return_pct=return_pct,
+            max_drawdown=result.max_drawdown,
+            max_drawdown_pct=max_dd_pct,
+            worst_trade=worst_trade,
+            last_updated=latest_date,
+            trades=trade_views[-RECENT_TRADES:],
+            stale=stale,
+        )
+
+    def _build(
+        self,
+        instrument_id: str,
+        now: datetime,
+        today: date,
+        settle: frozenset[date],
+        *,
+        is_trading_today: bool = True,
+        closed_today: bool = True,
+        post_delay: bool = True,
+        session_in_progress: bool = False,
+    ) -> ResearchStrategyView:
+        es_start = window_start(today, WINDOW_SESSIONS)
+        read_start = min(es_start, DS18_FORWARD_START - timedelta(days=7)) if today >= DS18_FORWARD_START else es_start
+        all_minutes = self._read_day_minutes(instrument_id, now, today, settle, read_start)
+        es_minutes = all_minutes if read_start == es_start else [bar for bar in all_minutes if bar.trade_date >= es_start]
+        sessions = build_sessions(es_minutes, settle)
+        try:
+            ds18_view = self._build_ds18(
+                all_minutes,
+                today,
+                settle,
+                is_trading_today=is_trading_today,
+                closed_today=closed_today,
+                post_delay=post_delay,
+                session_in_progress=session_in_progress,
+            )
+        except Exception as error:  # isolate DS18 errors so ES10/ES18 views remain unaffected
+            logger.error('ds18 forward board failed (%s)', type(error).__name__)
+            ds18_view = Ds18ForwardView(state='EMPTY', code=_reason(error))
         kept = sessions.sessions
         if not kept:
-            return ResearchStrategyView(instrument_id, 'EMPTY', capital=self.capital)
+            return ResearchStrategyView(instrument_id, 'EMPTY', capital=self.capital, ds18=ds18_view)
         first, data_date, close = kept[0].trade_date, kept[-1].trade_date, kept[-1].close
         upcoming = sorted(d for d in settle if d > data_date and d >= today)
         stale = (not session_in_progress) and (today - data_date).days > 4
@@ -197,6 +359,7 @@ class ResearchStrategyBoard:
             'next_settlement': upcoming[0] if upcoming else None,
             'session_in_progress': session_in_progress,
             'stale': stale,
+            'ds18': ds18_view,
         }
         if len(kept) <= WARMUP_SESSIONS:
             return ResearchStrategyView(instrument_id, 'ACCUMULATING', progress_needed=WARMUP_SESSIONS + 1, **common)

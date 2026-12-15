@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from dataclasses import replace
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PurePath
 import sqlite3
 import sys
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -20,13 +22,17 @@ if str(ROOT) not in sys.path:
 
 from quantlab.trading.domain.intraday_models import (  # noqa: E402
     DEFAULT_CAPITAL,
-    IntradayBar,
+    MTX_FEE_PER_SIDE,
+    MTX_POINT_VALUE,
     IntradaySession,
+    build_intraday_sessions,
     run_ds18,
 )
 from quantlab.trading.domain.research_strategies import (  # noqa: E402
+    FEE_PER_SIDE,
     MIN_COVERAGE,
     NORMAL_MINUTES,
+    POINT_VALUE,
     SESSION_OPEN,
     SETTLEMENT_MINUTES,
     TAIPEI,
@@ -36,12 +42,16 @@ UTC = timezone.utc
 DEFAULT_RESEARCH_SCRIPTS = Path(r'C:\Users\Mark\Documents\MarkAuto-research\scripts')
 
 
+def _ro_sqlite_uri(path: PurePath) -> str:
+    """Build a cross-platform RFC 8089 SQLite read-only URI (POSIX and Windows)."""
+    return f'{path.as_uri()}?mode=ro&immutable=1'
+
+
 def _ro_connect(snapshot_path: Path) -> sqlite3.Connection:
     resolved = snapshot_path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f'SQLite snapshot not found: {resolved}')
-    uri = f'file:/{resolved.as_posix()}?mode=ro&immutable=1'
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(_ro_sqlite_uri(resolved), uri=True)
     conn.execute('PRAGMA query_only=ON')
     return conn
 
@@ -56,6 +66,63 @@ def _parse_utc_iso(raw: str) -> datetime:
     return dt.astimezone(UTC)
 
 
+def _read_snapshot_rows(
+    snapshot_path: Path,
+    instrument_id: str,
+    start_date: date,
+    end_date: date,
+    settlement_from: str | None = None,
+) -> tuple[list[tuple], list[date]]:
+    # Query strictly bounded by [start_date, end_date] in UTC so rows outside range are never read.
+    utc_start = f'{start_date.isoformat()}T00:00:00'
+    utc_end = f'{end_date.isoformat()}T06:00:00'
+    conn = _ro_connect(snapshot_path)
+    try:
+        cal_dates: list[date] = []
+        if settlement_from is not None:
+            cal_rows = conn.execute(
+                "SELECT DISTINCT start_utc FROM bars_1m WHERE instrument_id=? AND session='DAY' AND start_utc >= ? AND start_utc < ?",
+                (settlement_from, utc_start, utc_end),
+            ).fetchall()
+            cal_dates = sorted(
+                {_parse_utc_iso(s).astimezone(TAIPEI).date() for (s,) in cal_rows if start_date <= _parse_utc_iso(s).astimezone(TAIPEI).date() <= end_date}
+            )
+        rows = conn.execute(
+            "SELECT start_utc, open, high, low, close, volume FROM bars_1m "
+            "WHERE instrument_id=? AND session='DAY' AND start_utc >= ? AND start_utc < ? ORDER BY start_utc",
+            (instrument_id, utc_start, utc_end),
+        ).fetchall()
+    finally:
+        conn.close()
+    return rows, cal_dates
+
+
+def _rows_to_bar_inputs(rows: list[tuple]) -> list[SimpleNamespace]:
+    return [
+        SimpleNamespace(
+            start=_parse_utc_iso(start_s),
+            open=Decimal(str(o_s)),
+            high=Decimal(str(h_s)),
+            low=Decimal(str(l_s)),
+            close=Decimal(str(c_s)),
+            session='DAY',
+        )
+        for start_s, o_s, h_s, l_s, c_s, _vol in rows
+    ]
+
+
+def load_app_sessions(
+    snapshot_path: Path,
+    instrument_id: str,
+    start_date: date,
+    end_date: date,
+    settlement_days: frozenset[date],
+) -> tuple[IntradaySession, ...]:
+    """Read ``bars_1m`` read-only and convert via the shared ``build_intraday_sessions`` helper."""
+    rows, _cal = _read_snapshot_rows(snapshot_path, instrument_id, start_date, end_date)
+    return build_intraday_sessions(_rows_to_bar_inputs(rows), settlement_days, start_date=start_date, end_date=end_date)
+
+
 def _load_dual_sessions(
     snapshot_path: Path,
     instrument_id: str,
@@ -66,27 +133,7 @@ def _load_dual_sessions(
 ):
     import numpy as np
 
-    # Query strictly bounded by [start_date - 1d, end_date + 1d] in UTC so rows outside range are never read.
-    utc_start = f'{start_date.isoformat()}T00:00:00'
-    utc_end = f'{end_date.isoformat()}T06:00:00'
-
-    conn = _ro_connect(snapshot_path)
-    try:
-        cal_rows = conn.execute(
-            "SELECT DISTINCT start_utc FROM bars_1m WHERE instrument_id=? AND session='DAY' AND start_utc >= ? AND start_utc < ?",
-            (settlement_from, utc_start, utc_end),
-        ).fetchall()
-        cal_dates = sorted(
-            {_parse_utc_iso(s).astimezone(TAIPEI).date() for (s,) in cal_rows if start_date <= _parse_utc_iso(s).astimezone(TAIPEI).date() <= end_date}
-        )
-        rows = conn.execute(
-            "SELECT start_utc, open, high, low, close, volume FROM bars_1m "
-            "WHERE instrument_id=? AND session='DAY' AND start_utc >= ? AND start_utc < ? ORDER BY start_utc",
-            (instrument_id, utc_start, utc_end),
-        ).fetchall()
-    finally:
-        conn.close()
-
+    rows, cal_dates = _read_snapshot_rows(snapshot_path, instrument_id, start_date, end_date, settlement_from=settlement_from)
     grouped: dict[date, list[tuple[int, int, str, str, str, str, float]]] = defaultdict(list)
     for start_s, o_s, h_s, l_s, c_s, vol in rows:
         dt_utc = _parse_utc_iso(start_s)
@@ -101,10 +148,9 @@ def _load_dual_sessions(
         grouped[day].append((int(dt_utc.timestamp()), min_idx, str(o_s), str(h_s), str(l_s), str(c_s), float(vol or 0.0)))
 
     all_dates = sorted(grouped)
-    settlement_dates = research_sessions_mod.compute_tmf_settlement_days(cal_dates or all_dates)
+    settlement_dates = frozenset(research_sessions_mod.compute_tmf_settlement_days(cal_dates or all_dates))
 
     research_sessions = []
-    app_sessions: list[IntradaySession] = []
     market_label = 'TMFR1' if instrument_id == 'TAIFEX:TMFR1' else 'TMF'
 
     for day in all_dates:
@@ -155,15 +201,8 @@ def _load_dual_sessions(
                 rolling_med_range=rolling_med,
             )
         )
-        app_sessions.append(
-            IntradaySession(
-                trade_date=day,
-                settlement=is_settle,
-                session_minutes=expected,
-                bars=tuple(IntradayBar(r[1], Decimal(r[2]), Decimal(r[3]), Decimal(r[4]), Decimal(r[5])) for r in deduped),
-            )
-        )
-    return tuple(research_sessions), tuple(app_sessions)
+    app_sessions: tuple[IntradaySession, ...] = build_intraday_sessions(_rows_to_bar_inputs(rows), settlement_dates, start_date=start_date, end_date=end_date)
+    return tuple(research_sessions), app_sessions
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -174,6 +213,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--instrument', default='TAIFEX:TMFR1', help='Instrument ID (default: TAIFEX:TMFR1).')
     parser.add_argument('--settlement-from', default='TAIFEX:TXFR1', help='Instrument for deriving settlement calendar.')
     parser.add_argument('--capital', default=str(DEFAULT_CAPITAL), help='Initial capital in TWD (default: 1000000).')
+    parser.add_argument('--contract', choices=('tmf', 'mtx'), default='tmf', help='Cost/multiplier spec: tmf (10 TWD, 30 fee) or mtx (50 TWD, 40 fee).')
+    parser.add_argument('--fixed-qty', type=int, default=None, help='Optional fixed contract quantity (e.g. 1 for M10 forward record).')
     parser.add_argument('--research-scripts', type=Path, default=DEFAULT_RESEARCH_SCRIPTS, help='Path to MarkAuto-research/scripts.')
     args = parser.parse_args(argv)
 
@@ -192,9 +233,27 @@ def main(argv: list[str] | None = None) -> int:
     capital = Decimal(args.capital)
 
     r_sessions, a_sessions = _load_dual_sessions(args.snapshot, args.instrument, start_date, end_date, args.settlement_from, research_sessions_mod)
-    spec = research_markets.TMFR1_SPEC if args.instrument == 'TAIFEX:TMFR1' else research_markets.TMF_SPEC
-    r_res = research_engine.run_backtest(r_sessions, DS18DualPhaseMorningAfternoon(DS18_FROZEN), spec, initial_equity=float(capital))
-    a_res = run_ds18(a_sessions, capital=capital)
+    base_spec = research_markets.TMFR1_SPEC if args.instrument == 'TAIFEX:TMFR1' else research_markets.TMF_SPEC
+    if args.contract == 'mtx':
+        spec = replace(base_spec, multiplier=float(MTX_POINT_VALUE), fee_per_contract=float(MTX_FEE_PER_SIDE))
+        point_value, fee_per_side = MTX_POINT_VALUE, MTX_FEE_PER_SIDE
+    else:
+        spec = base_spec
+        point_value, fee_per_side = POINT_VALUE, FEE_PER_SIDE
+    r_res = research_engine.run_backtest(
+        r_sessions,
+        DS18DualPhaseMorningAfternoon(DS18_FROZEN),
+        spec,
+        initial_equity=float(capital),
+        fixed_qty=float(args.fixed_qty) if args.fixed_qty is not None else None,
+    )
+    a_res = run_ds18(
+        a_sessions,
+        capital=capital,
+        fixed_quantity=args.fixed_qty,
+        point_value=point_value,
+        fee_per_side=fee_per_side,
+    )
 
     print(f'Instrument: {args.instrument} | Range: {start_date} .. {end_date} | Sessions: {len(a_sessions)}')
     print(f'Research trades: {len(r_res.trades)} | Final equity: {r_res.final_equity:,.2f}')

@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import date
-from decimal import Decimal
+from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_CEILING, Decimal
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import sqlite3
+import tempfile
 import unittest
 
 from quantlab.trading.domain.intraday_models import (
     DEFAULT_CAPITAL,
     DEFAULT_RISK_FRACTION,
     DS18_MORNING_MAX_HOLD,
+    MTX_FEE_PER_SIDE,
+    MTX_POINT_VALUE,
     IntradayBar,
     IntradaySession,
+    build_intraday_sessions,
     ds18_contracts_for,
     ds18_loss_at_stop,
     ds18_signal,
@@ -19,7 +25,8 @@ from quantlab.trading.domain.intraday_models import (
     rolling_median_range,
     run_ds18,
 )
-from quantlab.trading.domain.research_strategies import NORMAL_MINUTES, POINT_VALUE, SETTLEMENT_MINUTES, SLIPPAGE_POINTS, fee_tax
+from quantlab.trading.domain.live_bars import LiveBar
+from quantlab.trading.domain.research_strategies import NORMAL_MINUTES, POINT_VALUE, SETTLEMENT_MINUTES, SLIPPAGE_POINTS, TAIPEI, TAX_RATE, fee_tax
 from quantlab.trading.domain.validation import DomainError
 
 D = Decimal
@@ -404,6 +411,132 @@ class RunDs18ExecutionTests(unittest.TestCase):
         self.assertGreater(q2, q1)
         self.assertEqual(res_comp.trades[0].quantity, q1)
         self.assertEqual(res_comp.trades[1].quantity, q2)
+
+
+class M10FixedMtxAndSessionBuilderTests(unittest.TestCase):
+    """M10 Test Plan 1b & 2: fixed 1-lot MTX parameters and shared build_intraday_sessions parity."""
+
+    def _morning_long_day(self, *, half_range: Decimal = D('10')) -> list[IntradayBar]:
+        bars = _make_flat_bars(0, 45, price=D('20000'), half_range=half_range)
+        med = half_range * 2
+        bars.append(_bar(45, D('20000') + med * 6, D('20000') + med * 6 + half_range, D('20000') + med * 6 - half_range, D('20000') + med * 6))
+        bars.extend(_make_flat_bars(46, 200, price=D('20000') + med * 6, half_range=half_range))
+        return bars
+
+    def test_plan1b_fixed_quantity_mtx_enters_even_when_1pct_sizing_zero_and_uses_mtx_costs(self):
+        # Pin MTX spec constants literally (50 TWD/pt, 40 TWD/side commission).
+        self.assertEqual(MTX_POINT_VALUE, D('50'))
+        self.assertEqual(MTX_FEE_PER_SIDE, D('40'))
+
+        # Wide bar range (half_range=300 -> med=600 -> stop_dist=6000) makes 1% risk on 300k (3,000 TWD) yield 0 contracts.
+        bars = self._morning_long_day(half_range=D('300'))
+        # Close profitably at bar 141 (+100 pts from open 23600 -> entry fill 23601, exit open 23700 -> exit fill 23699).
+        bars[141] = _bar(141, 23700, 23710, 23690, 23700)
+        sess1 = IntradaySession(date(2026, 12, 2), False, NORMAL_MINUTES, tuple(bars))
+        sess2 = IntradaySession(date(2026, 12, 3), False, NORMAL_MINUTES, tuple(bars))
+
+        # Default risk-sized run on 300,000 capital skips entry (qty == 0).
+        risk_sized = run_ds18((sess1, sess2), capital=D('300000'))
+        self.assertEqual(len(risk_sized.trades), 0)
+        self.assertEqual(risk_sized.skipped_zero_qty, 2)
+
+        # Fixed 1-lot MTX run enters both days with qty=1, 50 TWD/pt, 40 TWD fee/side + ceil tax, non-compounding.
+        mtx = run_ds18(
+            (sess1, sess2),
+            capital=D('300000'),
+            fixed_quantity=1,
+            point_value=MTX_POINT_VALUE,
+            fee_per_side=MTX_FEE_PER_SIDE,
+        )
+        self.assertEqual(len(mtx.trades), 2)
+        self.assertEqual(mtx.skipped_zero_qty, 0)
+        entry_fill = D('23601')
+        exit_fill = D('23699')
+        # Hand-verified literal MTX calculation: 98 pts * 50 = 4900; entry fee+tax = ceil(40 + 23601*50*0.00002) = 64;
+        # exit fee+tax = ceil(40 + 23699*50*0.00002) = 64 -> net_pnl = 4900 - 128 = 4772.
+        expected_fee = (D('40') + entry_fill * D('50') * TAX_RATE).to_integral_value(rounding=ROUND_CEILING) + (
+            D('40') + exit_fill * D('50') * TAX_RATE
+        ).to_integral_value(rounding=ROUND_CEILING)
+        expected_pnl = (exit_fill - entry_fill) * D('50') - expected_fee
+        self.assertEqual(expected_pnl, D('4772'))
+        for trade in mtx.trades:
+            self.assertEqual(trade.quantity, 1)
+            self.assertEqual(trade.entry_fill, entry_fill)
+            self.assertEqual(trade.exit_fill, exit_fill)
+            self.assertEqual(trade.net_pnl, expected_pnl)
+        self.assertEqual(mtx.net_pnl, expected_pnl * 2)
+        self.assertEqual(mtx.final_capital, D('300000') + expected_pnl * 2)
+
+        # Validation rejects invalid optional parameters.
+        for kwargs in ({'fixed_quantity': 0}, {'fixed_quantity': -1}, {'point_value': D('0')}, {'fee_per_side': D('-1')}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(DomainError):
+                run_ds18((sess1,), **kwargs)
+
+    def test_plan2_build_intraday_sessions_rules_and_compare_tool_parity(self):
+        utc = timezone.utc
+
+        def _lb(day: date, m_idx: int, o: int, h: int, lo: int, c: int, *, session: str = 'DAY') -> LiveBar:
+            start = datetime(day.year, day.month, day.day, 8, 45, tzinfo=TAIPEI).astimezone(utc) + timedelta(minutes=m_idx)
+            return LiveBar('TAIFEX:TMFR1', start, start + timedelta(minutes=1), day, session, D(o), D(h), D(lo), D(c), 10, True)
+
+        d_norm = date(2026, 12, 1)  # Tuesday, normal (300m)
+        d_settle = date(2026, 12, 2)  # Wednesday, settlement (285m)
+        d_short = date(2026, 12, 3)  # Thursday, <60% (179 bars -> dropped)
+        d_wknd = date(2026, 12, 5)  # Saturday -> dropped
+
+        bars: list[LiveBar] = []
+        # Normal day: 180 bars (exact 60% threshold) + 1 duplicate at minute 5 (first must win!) + 1 night bar (ignored).
+        for m in range(180):
+            bars.append(_lb(d_norm, m, 20000 + m, 20010 + m, 19990 + m, 20005 + m))
+        bars.append(_lb(d_norm, 5, 99999, 99999, 99999, 99999))  # duplicate minute 5
+        bars.append(_lb(d_norm, 0, 11111, 11111, 11111, 11111, session='NIGHT'))
+        # Settlement day: 300 bars stored -> truncated to 285 bars (0..284).
+        for m in range(300):
+            bars.append(_lb(d_settle, m, 20100, 20110, 20090, 20100))
+        # Short day: 179 bars (< 0.6 * 300 = 180) -> dropped.
+        for m in range(179):
+            bars.append(_lb(d_short, m, 20200, 20210, 20190, 20200))
+        # Weekend day: 200 bars -> dropped.
+        for m in range(200):
+            bars.append(_lb(d_wknd, m, 20300, 20310, 20290, 20300))
+
+        sessions = build_intraday_sessions(bars, frozenset({d_settle}))
+        self.assertEqual([s.trade_date for s in sessions], [d_norm, d_settle])
+        self.assertEqual((sessions[0].settlement, sessions[0].session_minutes, len(sessions[0].bars)), (False, NORMAL_MINUTES, 180))
+        self.assertEqual(sessions[0].bars[5].open, D('20005'))  # first bar won dedup
+        self.assertEqual((sessions[1].settlement, sessions[1].session_minutes, len(sessions[1].bars)), (True, SETTLEMENT_MINUTES, SETTLEMENT_MINUTES))
+        self.assertEqual(sessions[1].bars[-1].minute_idx, SETTLEMENT_MINUTES - 1)
+
+        # Verify cross-platform SQLite read-only URI construction (B1: POSIX and Windows, including spaces).
+        from tools import compare_ds18_research as cmp_tool
+
+        self.assertEqual(
+            cmp_tool._ro_sqlite_uri(PurePosixPath('/tmp/test dir/snapshot.sqlite3')),
+            'file:///tmp/test%20dir/snapshot.sqlite3?mode=ro&immutable=1',
+        )
+        self.assertEqual(
+            cmp_tool._ro_sqlite_uri(PureWindowsPath(r'C:\Users\Mark\data\snapshot.sqlite3')),
+            'file:///C:/Users/Mark/data/snapshot.sqlite3?mode=ro&immutable=1',
+        )
+
+        # Verify tools/compare_ds18_research.py load_app_sessions uses _ro_connect + build_intraday_sessions identically.
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / 'synth_snapshot.sqlite'
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute('CREATE TABLE bars_1m (instrument_id TEXT, session TEXT, start_utc TEXT, open TEXT, high TEXT, low TEXT, close TEXT, volume REAL)')
+                for b in bars:
+                    conn.execute(
+                        'INSERT INTO bars_1m VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                        (b.instrument_id, b.session, b.start.isoformat(), str(b.open), str(b.high), str(b.low), str(b.close), float(b.volume)),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            tool_sessions = cmp_tool.load_app_sessions(db_path, 'TAIFEX:TMFR1', d_norm, d_wknd, frozenset({d_settle}))
+            self.assertEqual(tool_sessions, sessions)
 
 
 if __name__ == '__main__':

@@ -9,21 +9,31 @@ over the trailing up to 60 present 1m bars (minimum 10 bars, even count averaged
 from __future__ import annotations
 
 from bisect import bisect_left, insort
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 from .research_strategies import (
+    FEE_PER_SIDE,
     MARGIN_CAP,
     MARGIN_RATE,
+    MIN_COVERAGE,
+    NORMAL_MINUTES,
     POINT_VALUE,
+    SESSION_OPEN,
+    SETTLEMENT_MINUTES,
     SLIPPAGE_POINTS,
-    fee_tax,
+    TAIPEI,
+    TAX_RATE,
 )
 from .validation import DomainError
 
 STRATEGY_ID = 'DS18'
+MTX_POINT_VALUE = Decimal('50')  # MTX (Mini-TAIEX): 50 TWD per index point
+MTX_FEE_PER_SIDE = Decimal('40')  # MTX assumed commission: 40 TWD per contract per side
+_DAY_CLOSE = time(13, 45)
 
 MED_WINDOW = 60
 MED_MIN_PERIODS = 10
@@ -163,19 +173,96 @@ def _session_rolling_medians(bars: Sequence[IntradayBar]) -> list[Decimal | None
     return result
 
 
+def build_intraday_sessions(
+    bars: Iterable[object],
+    settlement_days: frozenset[date],
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> tuple[IntradaySession, ...]:
+    """Convert stored 1m day-session bars into ordered ``IntradaySession`` objects.
+
+    Shared by ``ResearchStrategyBoard`` and ``tools/compare_ds18_research.py``:
+    - Keeps Taipei weekday DAY bars within ``[08:45, 13:45)`` (or ``< 285`` minutes on settlement days).
+    - Sorts chronologically per day, deduplicates by ``minute_idx`` (keeping the first bar at each minute),
+      and drops days with fewer than ``MIN_COVERAGE`` (60%) of expected minutes.
+    """
+    open_mins = SESSION_OPEN.hour * 60 + SESSION_OPEN.minute
+    grouped: dict[date, list[tuple[object, int, Decimal, Decimal, Decimal, Decimal]]] = defaultdict(list)
+    for bar in bars:
+        session_kind = getattr(bar, 'session', 'DAY')
+        if isinstance(session_kind, str) and session_kind.upper() != 'DAY':
+            continue
+        dt_utc = bar.start
+        local = dt_utc.astimezone(TAIPEI)
+        day = local.date()
+        trade_date = getattr(bar, 'trade_date', day)
+        if trade_date != day or day.weekday() >= 5:
+            continue
+        if start_date is not None and day < start_date:
+            continue
+        if end_date is not None and day > end_date:
+            continue
+        tod = local.time()
+        if tod < SESSION_OPEN or tod >= _DAY_CLOSE:
+            continue
+        min_idx = (tod.hour * 60 + tod.minute) - open_mins
+        grouped[day].append((dt_utc, min_idx, bar.open, bar.high, bar.low, bar.close))
+
+    sessions: list[IntradaySession] = []
+    for day in sorted(grouped):
+        is_settle = day in settlement_days
+        expected = SETTLEMENT_MINUTES if is_settle else NORMAL_MINUTES
+        day_rows = [row for row in grouped[day] if 0 <= row[1] < expected]
+        day_rows.sort(key=lambda row: row[0])
+        deduped: list[IntradayBar] = []
+        seen_minutes: set[int] = set()
+        for _dt, min_idx, o, h, lo, c in day_rows:
+            if min_idx in seen_minutes:
+                continue
+            seen_minutes.add(min_idx)
+            deduped.append(IntradayBar(min_idx, o, h, lo, c))
+        if not deduped or Decimal(len(deduped)) < MIN_COVERAGE * expected:
+            continue
+        sessions.append(IntradaySession(trade_date=day, settlement=is_settle, session_minutes=expected, bars=tuple(deduped)))
+    return tuple(sessions)
+
+
+def _leg_fee_tax(
+    price: Decimal,
+    quantity: int,
+    *,
+    point_value: Decimal = POINT_VALUE,
+    fee_per_side: Decimal = FEE_PER_SIDE,
+) -> Decimal:
+    """Single-leg commission + futures transaction tax, rounded up to whole TWD."""
+    if quantity <= 0 or (fee_per_side == _ZERO and TAX_RATE == _ZERO):
+        return _ZERO
+    return (fee_per_side * quantity + price * point_value * quantity * TAX_RATE).to_integral_value(rounding=ROUND_CEILING)
+
+
 def ds18_stop_price(entry_fill: Decimal, stop_distance: Decimal, side: int) -> Decimal:
     """Protective stop anchored at entry_fill, rounded outward to whole TMF ticks."""
     raw = entry_fill - side * stop_distance
     return raw.to_integral_value(rounding=ROUND_FLOOR if side > 0 else ROUND_CEILING)
 
 
-def ds18_loss_at_stop(entry_ref: Decimal, stop_price: Decimal, quantity: int) -> Decimal:
-    """Planned full-in loss at protective stop for ``quantity`` TMF contracts."""
+def ds18_loss_at_stop(
+    entry_ref: Decimal,
+    stop_price: Decimal,
+    quantity: int,
+    *,
+    point_value: Decimal = POINT_VALUE,
+    fee_per_side: Decimal = FEE_PER_SIDE,
+) -> Decimal:
+    """Planned full-in loss at protective stop for ``quantity`` contracts."""
     if quantity <= 0:
         return _ZERO
-    dist_loss = abs(entry_ref - stop_price) * POINT_VALUE * quantity
-    rt_fee_tax = fee_tax(entry_ref, quantity) + fee_tax(stop_price, quantity)
-    rt_slip = _TWO * SLIPPAGE_POINTS * POINT_VALUE * quantity
+    dist_loss = abs(entry_ref - stop_price) * point_value * quantity
+    rt_fee_tax = _leg_fee_tax(entry_ref, quantity, point_value=point_value, fee_per_side=fee_per_side) + _leg_fee_tax(
+        stop_price, quantity, point_value=point_value, fee_per_side=fee_per_side
+    )
+    rt_slip = _TWO * SLIPPAGE_POINTS * point_value * quantity
     return dist_loss + rt_fee_tax + rt_slip
 
 
@@ -186,13 +273,15 @@ def ds18_contracts_for(
     side: int,
     *,
     risk_fraction: Decimal = DEFAULT_RISK_FRACTION,
+    point_value: Decimal = POINT_VALUE,
+    fee_per_side: Decimal = FEE_PER_SIDE,
 ) -> int:
-    """Whole TMF contracts within ``risk_fraction`` of capital and 50% conservative margin cap."""
+    """Whole contracts within ``risk_fraction`` of capital and 50% conservative margin cap."""
     if capital <= _ZERO or entry_ref <= _ZERO or stop_price <= _ZERO or risk_fraction <= _ZERO:
         return 0
     if (side > 0 and stop_price >= entry_ref) or (side < 0 and stop_price <= entry_ref):
         return 0
-    margin_per_unit = MARGIN_RATE * entry_ref * POINT_VALUE
+    margin_per_unit = MARGIN_RATE * entry_ref * point_value
     if margin_per_unit <= _ZERO:
         return 0
     margin_cap = int((MARGIN_CAP * capital) // margin_per_unit)
@@ -202,7 +291,7 @@ def ds18_contracts_for(
     lo, hi = 0, margin_cap
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if ds18_loss_at_stop(entry_ref, stop_price, mid) <= risk_budget:
+        if ds18_loss_at_stop(entry_ref, stop_price, mid, point_value=point_value, fee_per_side=fee_per_side) <= risk_budget:
             lo = mid
         else:
             hi = mid - 1
@@ -286,9 +375,13 @@ def _close_trade(
     stop: Decimal,
     exit_fill: Decimal,
     reason: str,
+    point_value: Decimal = POINT_VALUE,
+    fee_per_side: Decimal = FEE_PER_SIDE,
 ) -> IntradayTrade:
-    filled_pnl = (exit_fill - entry_fill) * POINT_VALUE * quantity * side
-    costs = fee_tax(entry_fill, quantity) + fee_tax(exit_fill, quantity)
+    filled_pnl = (exit_fill - entry_fill) * point_value * quantity * side
+    costs = _leg_fee_tax(entry_fill, quantity, point_value=point_value, fee_per_side=fee_per_side) + _leg_fee_tax(
+        exit_fill, quantity, point_value=point_value, fee_per_side=fee_per_side
+    )
     return IntradayTrade(
         leg=leg,
         side=side,
@@ -309,12 +402,22 @@ def run_ds18(
     sessions: Sequence[IntradaySession],
     capital: Decimal = DEFAULT_CAPITAL,
     risk_fraction: Decimal = DEFAULT_RISK_FRACTION,
+    *,
+    fixed_quantity: int | None = None,
+    point_value: Decimal = POINT_VALUE,
+    fee_per_side: Decimal = FEE_PER_SIDE,
 ) -> IntradayModelResult:
     """Replay DS18 across an ordered sequence of day sessions with research-engine fill parity."""
     if not capital.is_finite() or capital <= _ZERO:
         raise DomainError('validation_failed', 'ds18 capital')
     if not risk_fraction.is_finite() or not (_ZERO < risk_fraction <= Decimal('0.05')):
         raise DomainError('validation_failed', 'ds18 risk_fraction')
+    if fixed_quantity is not None and (type(fixed_quantity) is not int or fixed_quantity < 1):
+        raise DomainError('validation_failed', 'ds18 fixed_quantity')
+    if not point_value.is_finite() or point_value <= _ZERO:
+        raise DomainError('validation_failed', 'ds18 point_value')
+    if not fee_per_side.is_finite() or fee_per_side < _ZERO:
+        raise DomainError('validation_failed', 'ds18 fee_per_side')
 
     initial = Decimal(capital)
     equity = initial
@@ -363,6 +466,8 @@ def run_ds18(
                 stop=pos_stop,
                 exit_fill=exit_fill,
                 reason=reason,
+                point_value=point_value,
+                fee_per_side=fee_per_side,
             )
             trades.append(trade)
             equity += trade.net_pnl
@@ -397,7 +502,19 @@ def run_ds18(
                     entry_fill = o + sig.side * SLIPPAGE_POINTS
                     stop_p = ds18_stop_price(entry_fill, sig.stop_distance, sig.side)
                     if abs(entry_fill - stop_p) > MIN_DISTANCE_MULT * sig_med:
-                        qty = ds18_contracts_for(equity, o, stop_p, sig.side, risk_fraction=risk_fraction)
+                        qty = (
+                            fixed_quantity
+                            if fixed_quantity is not None
+                            else ds18_contracts_for(
+                                equity,
+                                o,
+                                stop_p,
+                                sig.side,
+                                risk_fraction=risk_fraction,
+                                point_value=point_value,
+                                fee_per_side=fee_per_side,
+                            )
+                        )
                         if qty < 1:
                             skipped_zero_qty += 1
                         else:

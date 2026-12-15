@@ -10,6 +10,7 @@ from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.stock_future_research import third_wednesday
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import watch_future
+from .sinopac_calendar import built_in_calendar
 
 
 def _is_tmf_spec(spec) -> bool:
@@ -59,10 +60,19 @@ def _fallback_settlement_days(bundled: frozenset[date], known: frozenset[date], 
     return frozenset(extra)
 
 
+def _resolve_calendar(bundle, fallback_calendar):
+    for owner in (getattr(bundle, 'engine', None), getattr(bundle, 'resources', None)):
+        calendar = getattr(owner, 'calendar', None)
+        if calendar is not None and getattr(calendar, 'days', ()):
+            return calendar
+    return fallback_calendar
+
+
 def attach_research_strategies(bundle, *, now: Callable[[], datetime] | None = None) -> ResearchStrategyBoard:
-    """Attach the read-only ES10/ES18 board to ``bundle``; never touches any order or download path."""
+    """Attach the read-only ES10/ES18/DS18 board to ``bundle``; never touches any order or download path."""
     clock = now or (lambda: datetime.now(timezone.utc))
     bundled: frozenset[date] | None = None
+    default_calendar = built_in_calendar()
 
     def settlement_days() -> frozenset[date]:
         nonlocal bundled
@@ -72,7 +82,14 @@ def attach_research_strategies(bundle, *, now: Callable[[], datetime] | None = N
         today = clock().astimezone(TAIPEI).date()
         return known | _fallback_settlement_days(bundled, known, today)
 
-    board = ResearchStrategyBoard(getattr(bundle, 'kline_store', None), settlement_days, clock)
+    def is_trading_day(day: date) -> bool:
+        calendar = _resolve_calendar(bundle, default_calendar)
+        days = calendar.days
+        if days and days[0] <= day <= days[-1]:
+            return any(s.trade_date == day and s.kind == 'DAY' for s in calendar.sessions)
+        return day.weekday() < 5
+
+    board = ResearchStrategyBoard(getattr(bundle, 'kline_store', None), settlement_days, clock, is_trading_day=is_trading_day)
     bundle.research_strategies = board
     engine = getattr(bundle, 'engine', None)
     if engine is not None and getattr(getattr(engine, 'configuration', None), 'environment', None) is Environment.BROKER_SIMULATION:

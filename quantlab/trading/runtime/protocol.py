@@ -26,6 +26,8 @@ from quantlab.trading.application.sector_contracts import (
 )
 from quantlab.trading.application.screener_contracts import DownloadedRowView, ScreenerQuery, ScreenerRowView, ScreenerView
 from quantlab.trading.application.research_strategy_contracts import (
+    Ds18ForwardView,
+    Ds18TradeView,
     ResearchStrategyQuery,
     ResearchStrategyRow,
     ResearchStrategyView,
@@ -153,4 +155,4 @@ register(SectorQuery, SectorBoardView, MemberView, SectorStat)
 register(SectorGroupsCommand, SectorGroupsView, GroupEditView, SectorAlert, SectorAlertParams, MonitorCount, ShareBaseline)
 register(SectorHistoryQuery, SectorHistoryView, HistoryRow)
 register(ScreenerQuery, ScreenerView, ScreenerRowView, DownloadedRowView, ScreenerParams)
-register(ResearchStrategyQuery, ResearchStrategyView, ResearchStrategyRow, ResearchTradeView)
+register(ResearchStrategyQuery, ResearchStrategyView, ResearchStrategyRow, ResearchTradeView, Ds18ForwardView, Ds18TradeView)
