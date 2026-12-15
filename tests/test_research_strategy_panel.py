@@ -3,6 +3,8 @@
 from datetime import date
 from decimal import Decimal
 import os
+from pathlib import Path
+import re
 import unittest
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -16,8 +18,11 @@ from desktop_app.features.trading.market_terminal import MarketTerminalWidget
 from desktop_app.features.trading.market_terminal_layout import PANEL_IDS, terminal_preset
 from desktop_app.features.trading.research_strategy_panel import ResearchStrategyPanel, _points_text
 from desktop_app.strings.catalog import ui_text
+from desktop_app.strings.research_strategies import ENTRIES as RESEARCH_STRAT_ENTRIES
 from quantlab.research_core.adapters.market_layout import LayoutStore
 from quantlab.trading.application.research_strategy_contracts import (
+    Ds18ForwardView,
+    Ds18TradeView,
     ResearchStrategyRow,
     ResearchStrategyView,
     ResearchTradeView,
@@ -364,6 +369,118 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         self.assertGreaterEqual(self.panel.table.minimumHeight(), header_height + 6 * row_height + 2 * self.panel.table.frameWidth())
         self.assertGreaterEqual(self.panel.table.height(), self.panel.table.minimumHeight())
         self.assertGreaterEqual(self.panel.table.viewport().height(), 6 * row_height)
+
+    def test_ds18_button_forward_record_three_blocks_scroll_and_string_source(self):
+        ds18_btn = self.panel.strategy_buttons['DS18']
+        self.assertEqual(ds18_btn.objectName(), 'research_strategy_ds18')
+        self.assertTrue(ds18_btn.accessibleName())
+        self.assertFalse(ds18_btn.isChecked())
+
+        trades = (
+            Ds18TradeView(date(2026, 12, 2), 'ds18_morn_L', 1, 1, 46, D('21501'), D('21301'), 141, D('21620'), 'time_exit', D('5850')),
+            Ds18TradeView(date(2026, 12, 4), 'ds18_aft_S', -1, 1, 151, D('21400'), D('21600'), 295, D('21460'), 'forced_close', D('-3120')),
+        )
+        ds18_ready = Ds18ForwardView(
+            state='READY',
+            latest_date=date(2026, 12, 4),
+            latest_trades=(trades[1],),
+            today_status='incomplete',
+            trading_days=4,
+            trade_count=2,
+            win_count=1,
+            net_pnl=D('2730'),
+            return_pct=D('0.91'),
+            max_drawdown=D('3120'),
+            max_drawdown_pct=D('1.04'),
+            worst_trade=D('-3120'),
+            last_updated=date(2026, 12, 4),
+            trades=trades,
+        )
+        view = ResearchStrategyView(
+            instrument_id='TAIFEX:TMFR1',
+            state='ACCUMULATING',
+            data_date=date(2026, 12, 4),
+            sessions=4,
+            progress_needed=81,
+            ds18=ds18_ready,
+        )
+        self.panel.render_view(view)
+        # Switch to DS18: shows all three blocks even while ES is ACCUMULATING!
+        ds18_btn.click()
+        self.assertTrue(ds18_btn.isChecked())
+        self.assertFalse(self.panel.strategy_buttons['ES10'].isChecked())
+
+        self.assertIn('30 萬資金、每次 1 口小台（模擬計算）', self.panel.info.text())
+        self.assertIn('2026-12-04', self.panel.info.text())
+        self.assertIn('今日資料不完整，顯示最近完整交易日', self.panel.info.text())
+        self.assertIn('最近交易日 2026-12-04', self.panel.action.text())
+        self.assertIn('午盤做空', self.panel.action.text())
+        self.assertIn('11:16', self.panel.action.text())
+        self.assertIn('21400', self.panel.action.text())
+        self.assertIn('21600', self.panel.action.text())
+        self.assertIn('收盤平倉', self.panel.action.text())
+        self.assertIn('-3,120', self.panel.action.text())
+        self.assertNotIn('\u2212', self.panel.action.text())
+
+        self.assertIn('2026-12-01 起', self.panel.position.text())
+        self.assertIn('交易日 4 天', self.panel.position.text())
+        self.assertIn('交易 2 筆', self.panel.position.text())
+        self.assertIn('50.0%', self.panel.position.text())
+        self.assertIn('+2,730 元', self.panel.position.text())
+        self.assertIn('+0.91%', self.panel.position.text())
+
+        self.assertIn('最大回撤 3,120 元（1.04%）', self.panel.summary.text())
+        self.assertIn('最差單筆 -3,120 元', self.panel.summary.text())
+        self.assertIn('最後更新 2026-12-04', self.panel.summary.text())
+
+        headers = [self.panel.table.horizontalHeaderItem(i).text() for i in range(self.panel.table.columnCount())]
+        self.assertEqual(headers, ['日期', '腿／方向', '進場', '出場', '出場原因', '淨損益（元）'])
+        self.assertEqual(self.panel.table.rowCount(), 2)
+        self.assertEqual(self.panel.table.item(0, 0).text(), '2026-12-04')
+        self.assertEqual(self.panel.table.item(0, 1).text(), '午盤做空')
+        self.assertEqual(self.panel.table.item(0, 5).text(), '-3,120')
+        self.assertEqual(self.panel.table.item(1, 0).text(), '2026-12-02')
+        self.assertEqual(self.panel.table.item(1, 1).text(), '早盤做多')
+        self.assertEqual(self.panel.table.item(1, 5).text(), '+5,850')
+
+        self.assertIn('DS18 微台當沖（早盤順勢、午盤空頭），1 分 K，當天平倉。只顯示模型在已收盤交易日的結果，不下單。', self.panel.note.text())
+        self.assertIn('研究期未通過全部門檻；保留段 2026-09～11 破例只跑一次 +6.9%（跌勢、多為空單）；前瞻紀錄從 2026-12-01 起。', self.panel.note.text())
+
+        # No-signal latest day renders 無訊號.
+        no_sig_view = ResearchStrategyView(
+            instrument_id='TAIFEX:TMFR1',
+            state='ACCUMULATING',
+            ds18=Ds18ForwardView(
+                state='READY',
+                latest_date=date(2026, 12, 5),
+                latest_trades=(),
+                trading_days=5,
+                last_updated=date(2026, 12, 5),
+            ),
+        )
+        self.panel.render_view(no_sig_view)
+        self.assertEqual(self.panel.action.text(), '最近交易日 2026-12-05：無訊號')
+
+        # Compact resize keeps all DS18 labels wrapped inside research_scroll.
+        self.panel.resize(300, 260)
+        self.panel.show()
+        self.app.processEvents()
+        for label in (self.panel.info, self.panel.action, self.panel.position, self.panel.summary, self.panel.note):
+            self.assertTrue(label.wordWrap())
+            self.assertTrue(self.panel.scroll.widget().isAncestorOf(label))
+
+        # Switching back to ES10 restores ES headers and ES note cleanly.
+        self.panel.strategy_buttons['ES10'].click()
+        es_headers = [self.panel.table.horizontalHeaderItem(i).text() for i in range(self.panel.table.columnCount())]
+        self.assertEqual(es_headers, ['進場日', '出場日', '方向', '依據', '點數', '出場原因'])
+        self.assertEqual(self.panel.note.text(), ui_text('research_strat.note'))
+
+        # All research_strat.* keys used in research_strategy_panel.py come from desktop_app/strings/research_strategies.py.
+        declared = {key for _phase, _order, key, _text in RESEARCH_STRAT_ENTRIES}
+        panel_src = (Path(__file__).resolve().parents[1] / 'desktop_app/features/trading/research_strategy_panel.py').read_text(encoding='utf-8')
+        used = set(re.findall(r"'(research_strat\.[a-z0-9_]+)'", panel_src))
+        self.assertTrue(used)
+        self.assertTrue(used.issubset(declared), f'Missing keys: {sorted(used - declared)}')
 
 
 class MarketTerminalResearchTabTests(unittest.TestCase):

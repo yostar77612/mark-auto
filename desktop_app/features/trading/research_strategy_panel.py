@@ -27,7 +27,11 @@ from quantlab.trading.application.research_strategy_contracts import ResearchStr
 REFRESH_MS = 60_000
 _MIN_VISIBLE_ROWS = 6
 _FUTURE = SimpleNamespace(exchange='TAIFEX')  # integral index-point ticks for TMF
-_STRATEGIES = (('ES10', 'research_strategy_es10', 'research_strat.btn_es10'), ('ES18', 'research_strategy_es18', 'research_strat.btn_es18'))
+_STRATEGIES = (
+    ('ES10', 'research_strategy_es10', 'research_strat.btn_es10'),
+    ('ES18', 'research_strategy_es18', 'research_strat.btn_es18'),
+    ('DS18', 'research_strategy_ds18', 'research_strat.btn_ds18'),
+)
 _COLUMNS = (
     'research_strat.col_entry_date',
     'research_strat.col_exit_date',
@@ -36,12 +40,23 @@ _COLUMNS = (
     'research_strat.col_points',
     'research_strat.col_reason',
 )
+_DS18_COLUMNS = (
+    'research_strat.ds18_col_date',
+    'research_strat.ds18_col_leg',
+    'research_strat.ds18_col_entry',
+    'research_strat.ds18_col_exit',
+    'research_strat.col_reason',
+    'research_strat.ds18_col_pnl',
+)
 _LEG_KEYS = {
     'leg1': 'research_strat.leg1',
     'leg2': 'research_strat.leg2',
     'leg3': 'research_strat.leg3',
     'leg4': 'research_strat.leg4',
     'leg5': 'research_strat.leg5',
+    'ds18_morn_L': 'research_strat.ds18_leg_morn_l',
+    'ds18_morn_S': 'research_strat.ds18_leg_morn_s',
+    'ds18_aft_S': 'research_strat.ds18_leg_aft_s',
 }
 _REASON_KEYS = {
     'rule_exit': 'research_strat.reason_rule_exit',
@@ -50,6 +65,14 @@ _REASON_KEYS = {
     'stop_gap': 'research_strat.reason_stop_gap',
     'settlement_forced_close': 'research_strat.reason_settlement_forced_close',
     'skipped_session_exit': 'research_strat.reason_skipped_session_exit',
+    'time_exit': 'research_strat.ds18_reason_time_exit',
+    'forced_close': 'research_strat.ds18_reason_forced_close',
+    'forced_close_tail_missing': 'research_strat.ds18_reason_forced_tail',
+}
+_DS18_TODAY_STATUS_KEYS = {
+    'in_progress': 'research_strat.ds18_today_in_progress',
+    'awaiting_close_delay': 'research_strat.ds18_today_awaiting',
+    'incomplete': 'research_strat.ds18_today_incomplete',
 }
 
 
@@ -86,6 +109,29 @@ def _points_text(value, signed: bool = False) -> str:
 
 def _date_text(value) -> str:
     return ui_text('watch.unknown') if value is None else value.isoformat()
+
+
+def _minute_hhmm(minute_idx: int) -> str:
+    total = 8 * 60 + 45 + minute_idx
+    return f'{total // 60:02d}:{total % 60:02d}'
+
+
+def _pct_text(value, *, signed: bool = False) -> str:
+    if value is None:
+        return ui_text('watch.unknown')
+    rounded = Decimal(value).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    if rounded == 0:
+        return '0%'
+    if signed and rounded > 0:
+        return f'+{rounded:.2f}%'
+    return f'{rounded:.2f}%'
+
+
+def _win_rate_text(win_count: int, trade_count: int) -> str:
+    if trade_count <= 0:
+        return ui_text('watch.unknown')
+    rate = (Decimal(win_count) * Decimal('100') / Decimal(trade_count)).quantize(Decimal('0.1'), rounding=ROUND_HALF_UP)
+    return f'{rate:.1f}%'
 
 
 class ResearchStrategyPanel(QWidget):
@@ -201,8 +247,15 @@ class ResearchStrategyPanel(QWidget):
             return
         self.strategy_id = strategy_id
         self._sync_buttons()
+        self._sync_strategy_chrome()
         if self._last_view is not None:
             self.render_view(self._last_view)
+
+    def _sync_strategy_chrome(self) -> None:
+        is_ds18 = self.strategy_id == 'DS18'
+        columns = _DS18_COLUMNS if is_ds18 else _COLUMNS
+        self.table.setHorizontalHeaderLabels([ui_text(key) for key in columns])
+        self.note.setText(ui_text('research_strat.ds18_note' if is_ds18 else 'research_strat.note'))
 
     def _submit(self, operation, completed) -> None:
         def finish(value, error):
@@ -250,6 +303,10 @@ class ResearchStrategyPanel(QWidget):
 
     def render_view(self, view) -> None:
         self._last_view = view
+        self._sync_strategy_chrome()
+        if self.strategy_id == 'DS18':
+            self._render_ds18(view)
+            return
         self._render_info(view)
         if view.state != 'READY':
             self._clear_detail()
@@ -262,6 +319,104 @@ class ResearchStrategyPanel(QWidget):
         self.position.setText(self._format_position(row))
         self.summary.setText(ui_text('research_strat.summary').format(row.trade_count, row.win_count, _points_text(row.net_points, signed=True)))
         self._render_trades(row.trades)
+
+    def _render_ds18(self, view) -> None:
+        ds18 = getattr(view, 'ds18', None)
+        if ds18 is None:
+            state = 'OFFLINE' if view.state == 'OFFLINE' else 'EMPTY'
+            parts = [ui_text('research_strat.state_offline' if state == 'OFFLINE' else 'research_strat.ds18_state_empty')]
+            if view.code:
+                parts.append(ui_text('research_strat.reason').format(view.code))
+            self.info.setText(' · '.join(parts))
+            self._clear_detail()
+            return
+        parts = []
+        if ds18.state == 'READY':
+            parts.append(ui_text('research_strat.ds18_info_ready').format(_date_text(ds18.latest_date), ds18.trading_days))
+        elif ds18.state == 'OFFLINE':
+            parts.append(ui_text('research_strat.state_offline'))
+        else:
+            parts.append(ui_text('research_strat.ds18_state_empty'))
+        status_key = _DS18_TODAY_STATUS_KEYS.get(ds18.today_status)
+        if status_key is not None:
+            parts.append(ui_text(status_key))
+        if ds18.stale:
+            parts.append(ui_text('research_strat.info_stale'))
+        if ds18.code:
+            parts.append(ui_text('research_strat.reason').format(ds18.code))
+        self.info.setText(' · '.join(parts))
+        if ds18.state != 'READY':
+            self._clear_detail()
+            return
+        if not ds18.latest_trades:
+            self.action.setText(ui_text('research_strat.ds18_latest_none').format(_date_text(ds18.latest_date)))
+        else:
+            briefs = [
+                ui_text('research_strat.ds18_trade_brief').format(
+                    _leg_text(t.leg),
+                    _minute_hhmm(t.entry_minute),
+                    price_number(t.entry_price, _FUTURE),
+                    price_number(t.stop_price, _FUTURE),
+                    _minute_hhmm(t.exit_minute),
+                    price_number(t.exit_price, _FUTURE),
+                    _reason_text(t.reason),
+                    _points_text(t.net_pnl, signed=True),
+                )
+                for t in ds18.latest_trades
+            ]
+            self.action.setText(
+                ui_text('research_strat.ds18_latest_trades').format(_date_text(ds18.latest_date), ui_text('research_strat.ds18_trade_sep').join(briefs))
+            )
+        self.position.setText(
+            ui_text('research_strat.ds18_forward_line1').format(
+                _date_text(ds18.forward_start),
+                ds18.trading_days,
+                ds18.trade_count,
+                _win_rate_text(ds18.win_count, ds18.trade_count),
+                _points_text(ds18.net_pnl, signed=True),
+                _pct_text(ds18.return_pct, signed=True),
+            )
+        )
+        worst_text = (
+            ui_text('watch.unknown')
+            if ds18.worst_trade is None
+            else ui_text('research_strat.ds18_worst_val').format(_points_text(ds18.worst_trade, signed=True))
+        )
+        self.summary.setText(
+            ui_text('research_strat.ds18_forward_line2').format(
+                _money_text(ds18.max_drawdown),
+                _pct_text(ds18.max_drawdown_pct, signed=False),
+                worst_text,
+                _date_text(ds18.last_updated),
+            )
+        )
+        self._render_ds18_trades(ds18.trades)
+
+    def _render_ds18_trades(self, trades) -> None:
+        ordered = tuple(reversed(trades))
+        self.table.setRowCount(len(ordered))
+        up, down = self.host.colours(self.host)
+        for row_idx, trade in enumerate(ordered):
+            pnl_text = _points_text(trade.net_pnl, signed=True)
+            colour = up if trade.net_pnl > 0 else down if trade.net_pnl < 0 else ''
+            entry_cell = ui_text('research_strat.ds18_time_price').format(_minute_hhmm(trade.entry_minute), price_number(trade.entry_price, _FUTURE))
+            exit_cell = ui_text('research_strat.ds18_time_price').format(_minute_hhmm(trade.exit_minute), price_number(trade.exit_price, _FUTURE))
+            cells = (
+                (trade.trade_date.isoformat(), ''),
+                (_leg_text(trade.leg), ''),
+                (entry_cell, ''),
+                (exit_cell, ''),
+                (_reason_text(trade.reason), ''),
+                (pnl_text, colour),
+            )
+            for col_idx, (text, cell_colour) in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                if cell_colour:
+                    item.setForeground(QColor(cell_colour))
+                if col_idx == 5:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(row_idx, col_idx, item)
 
     def _render_info(self, view) -> None:
         parts = []

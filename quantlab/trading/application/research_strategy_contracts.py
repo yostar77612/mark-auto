@@ -12,10 +12,19 @@ from quantlab.trading.domain.validation import DomainError, identity
 
 # OFFLINE: the K-line store is not attached; EMPTY: no stored day sessions; ACCUMULATING: fewer kept sessions than the
 # warm-up needs (progress_sessions / progress_needed); READY: the models ran on the last closed session.
+BOARD_STRATEGY_IDS = (*STRATEGY_IDS, 'DS18')
 STATES = ('OFFLINE', 'EMPTY', 'ACCUMULATING', 'READY')
 ACTIONS = ('NONE', 'ENTER', 'EXIT', 'HOLD')
 LEGS = ('', 'leg1', 'leg2', 'leg3', 'leg4', 'leg5')
 EXIT_REASONS = ('', 'rule_exit', 'max_hold', 'stop', 'stop_gap', 'settlement_forced_close', 'skipped_session_exit')
+
+DS18_STATES = ('OFFLINE', 'EMPTY', 'READY')
+DS18_LEGS = ('', 'ds18_morn_L', 'ds18_morn_S', 'ds18_aft_S')
+DS18_EXIT_REASONS = ('', 'stop', 'time_exit', 'forced_close', 'forced_close_tail_missing')
+DS18_TODAY_STATUSES = ('', 'in_progress', 'awaiting_close_delay', 'incomplete')
+DS18_FORWARD_START = date(2026, 12, 1)
+DS18_FORWARD_CAPITAL = Decimal('300000')
+DS18_FORWARD_QTY = 1
 
 
 @dataclass(frozen=True)
@@ -94,6 +103,73 @@ class ResearchStrategyRow:
 
 
 @dataclass(frozen=True)
+class Ds18TradeView:
+    """One closed DS18 forward trade (fixed 1 MTX contract, 50 TWD/point, 40 TWD/side + tax)."""
+
+    trade_date: date
+    leg: str
+    side: int
+    quantity: int
+    entry_minute: int
+    entry_price: Decimal
+    stop_price: Decimal
+    exit_minute: int
+    exit_price: Decimal
+    reason: str
+    net_pnl: Decimal
+
+    def __post_init__(self) -> None:
+        if (
+            self.leg not in DS18_LEGS[1:]
+            or self.side not in (1, -1)
+            or self.quantity < 1
+            or self.entry_minute < 0
+            or self.exit_minute < 0
+            or self.reason not in DS18_EXIT_REASONS[1:]
+        ):
+            raise DomainError('validation_failed', 'ds18 trade view')
+
+
+@dataclass(frozen=True)
+class Ds18ForwardView:
+    """Read-only DS18 forward record (from 2026-12-01, 300,000 TWD capital, fixed 1 MTX contract)."""
+
+    state: str = 'EMPTY'
+    latest_date: date | None = None
+    latest_trades: tuple[Ds18TradeView, ...] = ()
+    today_status: str = ''
+    forward_start: date = DS18_FORWARD_START
+    capital: Decimal = DS18_FORWARD_CAPITAL
+    fixed_quantity: int = DS18_FORWARD_QTY
+    trading_days: int = 0
+    trade_count: int = 0
+    win_count: int = 0
+    net_pnl: Decimal = Decimal('0')
+    return_pct: Decimal = Decimal('0')
+    max_drawdown: Decimal = Decimal('0')
+    max_drawdown_pct: Decimal = Decimal('0')
+    worst_trade: Decimal | None = None
+    last_updated: date | None = None
+    trades: tuple[Ds18TradeView, ...] = ()
+    code: str = ''
+    stale: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            self.state not in DS18_STATES
+            or self.today_status not in DS18_TODAY_STATUSES
+            or self.capital <= 0
+            or self.fixed_quantity < 1
+            or min(self.trading_days, self.trade_count, self.win_count) < 0
+            or self.win_count > self.trade_count
+            or self.max_drawdown < 0
+            or self.max_drawdown_pct < 0
+            or type(self.stale) is not bool
+        ):
+            raise DomainError('validation_failed', 'ds18 forward view')
+
+
+@dataclass(frozen=True)
 class ResearchStrategyView:
     instrument_id: str
     state: str = 'EMPTY'
@@ -108,6 +184,7 @@ class ResearchStrategyView:
     code: str = ''  # reason code when the K-line store cannot be read
     session_in_progress: bool = False
     stale: bool = False
+    ds18: Ds18ForwardView | None = None
 
     def __post_init__(self) -> None:
         identity(self.instrument_id)
@@ -118,5 +195,6 @@ class ResearchStrategyView:
             or self.capital <= 0
             or type(self.session_in_progress) is not bool
             or type(self.stale) is not bool
+            or (self.ds18 is not None and not isinstance(self.ds18, Ds18ForwardView))
         ):
             raise DomainError('validation_failed', 'research strategy view')

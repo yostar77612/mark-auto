@@ -8,13 +8,25 @@ import unittest
 from unittest.mock import patch
 
 from quantlab.taifex_expiries import load_expiries
+from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.research_strategy_board import RECENT_TRADES, ResearchStrategyBoard
 from quantlab.trading.application.research_strategy_contracts import (
+    DS18_FORWARD_CAPITAL,
+    DS18_FORWARD_QTY,
+    DS18_FORWARD_START,
+    Ds18ForwardView,
+    Ds18TradeView,
     ResearchStrategyQuery,
     ResearchStrategyRow,
     ResearchStrategyView,
     ResearchTradeView,
+)
+from quantlab.trading.domain.intraday_models import (
+    MTX_FEE_PER_SIDE,
+    MTX_POINT_VALUE,
+    build_intraday_sessions,
+    run_ds18,
 )
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.models import InstrumentSpec, Market, QuantityUnit
@@ -607,6 +619,149 @@ class RuntimeAttachmentTests(unittest.TestCase):
         board = attach_research_strategies(bundle)
         self.assertIs(bundle.research_strategies, board)
         self.assertEqual(recorded, [(watch_future('TMFR1'),)])
+
+
+class Ds18ForwardBoardTests(unittest.TestCase):
+    """M10 Test Plan #1 & #3: DS18 forward record in ResearchStrategyBoard (300k, fixed 1 MTX) + codec."""
+
+    @staticmethod
+    def _ds18_day_bars(day: date, *, trigger_morning: bool, settlement: bool = False, count: int | None = None) -> list[LiveBar]:
+        total = count if count is not None else (SETTLEMENT_MINUTES if settlement else NORMAL_MINUTES)
+        bars: list[LiveBar] = []
+        for m in range(total):
+            start = datetime(day.year, day.month, day.day, 8, 45, tzinfo=TAIPEI).astimezone(UTC) + timedelta(minutes=m)
+            if m < 45 or not trigger_morning:
+                o, h, lo, c = D('20000'), D('20010'), D('19990'), D('20000')
+            elif m == 45:
+                o, h, lo, c = D('20110'), D('20125'), D('20105'), D('20120')
+            elif m == 141:
+                # Profitable exit bar after 95-bar hold.
+                o, h, lo, c = D('20180'), D('20190'), D('20170'), D('20180')
+            else:
+                o, h, lo, c = D('20120'), D('20130'), D('20110'), D('20120')
+            bars.append(LiveBar('TAIFEX:TMFR1', start, start + timedelta(minutes=1), day, 'DAY', o, h, lo, c, 10, True))
+        return bars
+
+    def test_plan1_ds18_forward_start_mtx_parity_recent_12_and_today_completeness(self):
+        # Build 3 days BEFORE 2026-12-01 (must be excluded from forward stats!) + 16 weekdays from 2026-12-01 onward
+        # (including a settlement day 2026-12-16 and a <60% incomplete historical day 2026-12-04).
+        pre_days = [date(2026, 11, 26), date(2026, 11, 27), date(2026, 11, 30)]
+        fwd_days = [d for d in _weekdays_ending(date(2026, 12, 23), 17) if d >= DS18_FORWARD_START]
+        self.assertEqual(fwd_days[0], DS18_FORWARD_START)
+        settle_day = date(2026, 12, 16)
+        incomplete_hist = date(2026, 12, 4)
+        today = fwd_days[-1]  # 2026-12-23
+        settle = frozenset({settle_day})
+
+        bars: list[LiveBar] = []
+        # Pre-12-01 days have morning signals -> must NOT enter DS18 forward stats!
+        for d in pre_days:
+            bars.extend(self._ds18_day_bars(d, trigger_morning=True))
+        # Forward days before today: 14 complete trigger days + 1 incomplete (<60%) day -> 14 trades (> 12!).
+        for d in fwd_days[:-1]:
+            if d == incomplete_hist:
+                bars.extend(self._ds18_day_bars(d, trigger_morning=True, count=100))
+            elif d == settle_day:
+                bars.extend(self._ds18_day_bars(d, trigger_morning=True, settlement=True))
+            else:
+                bars.extend(self._ds18_day_bars(d, trigger_morning=True))
+        # Today starts with partial 200 bars (missing final minute 299!).
+        bars.extend(self._ds18_day_bars(today, trigger_morning=True, count=200))
+
+        store = FakeKlineStore(bars)
+        clock = [datetime(today.year, today.month, today.day, 11, 0, tzinfo=TAIPEI).astimezone(UTC)]
+        board = ResearchStrategyBoard(store, lambda: settle, lambda: clock[0])
+
+        # 1. Intraday (11:00 Taipei): ES is ACCUMULATING (<81 sessions), but DS18 is ALREADY READY up to previous complete day!
+        v_intraday = board.view(ResearchStrategyQuery())
+        self.assertEqual(v_intraday.state, 'ACCUMULATING')
+        self.assertIsNotNone(v_intraday.ds18)
+        self.assertEqual(v_intraday.ds18.state, 'READY')
+        self.assertEqual(v_intraday.ds18.today_status, 'in_progress')
+        self.assertEqual(v_intraday.ds18.latest_date, fwd_days[-2])
+        self.assertEqual(v_intraday.ds18.forward_start, DS18_FORWARD_START)
+        self.assertEqual(v_intraday.ds18.capital, DS18_FORWARD_CAPITAL)
+        self.assertEqual(v_intraday.ds18.fixed_quantity, DS18_FORWARD_QTY)
+
+        # Direct run_ds18 parity on exact kept forward sessions (< today).
+        kept_before_today = build_intraday_sessions(bars, settle, start_date=DS18_FORWARD_START, end_date=fwd_days[-2])
+        direct = run_ds18(
+            kept_before_today,
+            capital=DS18_FORWARD_CAPITAL,
+            fixed_quantity=DS18_FORWARD_QTY,
+            point_value=MTX_POINT_VALUE,
+            fee_per_side=MTX_FEE_PER_SIDE,
+        )
+        self.assertGreater(len(direct.trades), RECENT_TRADES)
+        self.assertEqual(v_intraday.ds18.trading_days, len(kept_before_today))
+        self.assertEqual(v_intraday.ds18.trade_count, len(direct.trades))
+        self.assertEqual(v_intraday.ds18.win_count, sum(1 for t in direct.trades if t.net_pnl > 0))
+        self.assertEqual(v_intraday.ds18.net_pnl, direct.net_pnl)
+        self.assertEqual(v_intraday.ds18.max_drawdown, direct.max_drawdown)
+        self.assertEqual(v_intraday.ds18.return_pct, (direct.net_pnl / DS18_FORWARD_CAPITAL) * D('100'))
+        self.assertEqual(v_intraday.ds18.max_drawdown_pct, (direct.max_drawdown / DS18_FORWARD_CAPITAL) * D('100'))
+        self.assertEqual(v_intraday.ds18.worst_trade, min(t.net_pnl for t in direct.trades))
+        self.assertEqual(len(v_intraday.ds18.trades), RECENT_TRADES)
+        self.assertEqual([t.trade_date for t in v_intraday.ds18.trades], [t.entry_date for t in direct.trades[-RECENT_TRADES:]])
+        self.assertNotIn(pre_days[0], [t.trade_date for t in v_intraday.ds18.trades])
+
+        # 2. Closed < 10 min (13:50 Taipei): today_status == 'awaiting_close_delay', today still excluded!
+        clock[0] = datetime(today.year, today.month, today.day, 13, 50, tzinfo=TAIPEI).astimezone(UTC)
+        v_await = board.view(ResearchStrategyQuery())
+        self.assertEqual(v_await.ds18.today_status, 'awaiting_close_delay')
+        self.assertEqual(v_await.ds18.latest_date, fwd_days[-2])
+
+        # 3. Closed >= 10 min (13:56 Taipei), but today only has 200 bars (missing final minute 299!) -> 'incomplete', today excluded!
+        clock[0] = datetime(today.year, today.month, today.day, 13, 56, tzinfo=TAIPEI).astimezone(UTC)
+        v_incomp = board.view(ResearchStrategyQuery())
+        self.assertEqual(v_incomp.ds18.today_status, 'incomplete')
+        self.assertEqual(v_incomp.ds18.latest_date, fwd_days[-2])
+
+        # Cache hit at same clock & store state makes 0 store.read calls.
+        reads_before = len(store.read_calls)
+        self.assertIs(board.view(ResearchStrategyQuery()), v_incomp)
+        self.assertEqual(len(store.read_calls), reads_before)
+
+        # 4. Remaining bars for today (200..299, including final minute 299) arrive -> cache invalidates, today INCLUDED!
+        today_rest = self._ds18_day_bars(today, trigger_morning=True)[200:]
+        store.bars.extend(today_rest)
+        v_done = board.view(ResearchStrategyQuery())
+        self.assertEqual(v_done.ds18.today_status, '')
+        self.assertEqual(v_done.ds18.latest_date, today)
+        self.assertEqual(v_done.ds18.trading_days, len(kept_before_today) + 1)
+        self.assertEqual(len(v_done.ds18.latest_trades), 1)
+        self.assertEqual(v_done.ds18.latest_trades[0].leg, 'ds18_morn_L')
+
+        # 5. Codec wire omission when ds18=None & lossless round-trip when populated.
+        plain = ResearchStrategyView('TAIFEX:TMFR1', 'EMPTY')
+        wire_plain = dumps(plain)
+        self.assertNotIn('"ds18"', wire_plain)
+        self.assertEqual(loads(wire_plain), plain)
+        self.assertEqual(loads(dumps(v_done)), v_done)
+
+    def test_ds18_contract_validation(self):
+        good = Ds18TradeView(date(2026, 12, 2), 'ds18_morn_L', 1, 1, 46, D('20121'), D('19921'), 141, D('20179'), 'time_exit', D('2800'))
+        self.assertEqual(good.quantity, 1)
+        for bad in ({'leg': 'leg1'}, {'side': 0}, {'quantity': 0}, {'entry_minute': -1}, {'reason': 'bogus'}):
+            kw = dict(
+                trade_date=date(2026, 12, 2),
+                leg='ds18_morn_L',
+                side=1,
+                quantity=1,
+                entry_minute=46,
+                entry_price=D('20121'),
+                stop_price=D('19921'),
+                exit_minute=141,
+                exit_price=D('20179'),
+                reason='time_exit',
+                net_pnl=D('2800'),
+            )
+            kw.update(bad)
+            with self.subTest(bad=bad), self.assertRaises(DomainError):
+                Ds18TradeView(**kw)
+        for bad_view in ({'state': 'ACCUMULATING'}, {'today_status': 'bad'}, {'capital': D('0')}, {'fixed_quantity': 0}, {'max_drawdown': D('-1')}):
+            with self.subTest(bad_view=bad_view), self.assertRaises(DomainError):
+                Ds18ForwardView(**bad_view)
 
 
 if __name__ == '__main__':

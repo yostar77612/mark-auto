@@ -57,6 +57,7 @@ def _encode(value: object, depth: int = 0) -> object:
             ),
             'quantlab.trading.application.contracts.StrategyView': (('research_summary', ''), ('model_notice_code', '')),
             'quantlab.trading.application.contracts.DailyIntentView': (('side', ''), ('stop_points', None), ('model_reason', '')),
+            'quantlab.trading.application.research_strategy_contracts.ResearchStrategyView': (('ds18', None),),
         }.get(key, ())
         return {
             '@': key,
