@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import replace
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PurePath
 import sqlite3
 import sys
 from types import SimpleNamespace
@@ -42,12 +42,16 @@ UTC = timezone.utc
 DEFAULT_RESEARCH_SCRIPTS = Path(r'C:\Users\Mark\Documents\MarkAuto-research\scripts')
 
 
+def _ro_sqlite_uri(path: PurePath) -> str:
+    """Build a cross-platform RFC 8089 SQLite read-only URI (POSIX and Windows)."""
+    return f'{path.as_uri()}?mode=ro&immutable=1'
+
+
 def _ro_connect(snapshot_path: Path) -> sqlite3.Connection:
     resolved = snapshot_path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f'SQLite snapshot not found: {resolved}')
-    uri = f'file:/{resolved.as_posix()}?mode=ro&immutable=1'
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(_ro_sqlite_uri(resolved), uri=True)
     conn.execute('PRAGMA query_only=ON')
     return conn
 

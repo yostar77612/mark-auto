@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from quantlab.taifex_expiries import load_expiries
+import quantlab.trading.runtime.protocol  # noqa: F401  # registers ResearchStrategyView/Ds18ForwardView DTOs for standalone runs
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.research_strategy_board import RECENT_TRADES, ResearchStrategyBoard
@@ -762,6 +763,113 @@ class Ds18ForwardBoardTests(unittest.TestCase):
         for bad_view in ({'state': 'ACCUMULATING'}, {'today_status': 'bad'}, {'capital': D('0')}, {'fixed_quantity': 0}, {'max_drawdown': D('-1')}):
             with self.subTest(bad_view=bad_view), self.assertRaises(DomainError):
                 Ds18ForwardView(**bad_view)
+
+    def test_n3_ds18_failure_isolated_so_es_rows_stay_ready_and_identical(self):
+        # Build 92 days ending 2026-12-04 so ES10/ES18 are READY and DS18 has forward days.
+        end_day = date(2026, 12, 4)
+        days = _weekdays_ending(end_day, 92)
+        bars: list[LiveBar] = []
+        base = 20000
+        for idx in range(91):
+            o = base + idx * 10
+            bars.extend(_make_day_bars(days[idx], o, o + 80, o - 40, o + 40, volume=10))
+        prev_close = base + 90 * 10 + 40
+        bars.extend(_make_day_bars(days[91], prev_close + 150, prev_close + 160, prev_close - 20, prev_close - 10, volume=30))
+        now = datetime(2026, 12, 4, 14, 0, tzinfo=TAIPEI).astimezone(UTC)
+
+        baseline = ResearchStrategyBoard(FakeKlineStore(bars), frozenset, lambda: now).view(ResearchStrategyQuery())
+        self.assertEqual(baseline.state, 'READY')
+        self.assertEqual(baseline.ds18.state, 'READY')
+
+        with patch('quantlab.trading.application.research_strategy_board.run_ds18', side_effect=DomainError('ds18_calc_failed', 'boom')):
+            isolated = ResearchStrategyBoard(FakeKlineStore(bars), frozenset, lambda: now).view(ResearchStrategyQuery())
+        self.assertEqual(isolated.state, 'READY')
+        self.assertEqual(isolated.rows, baseline.rows)
+        self.assertEqual(isolated.data_date, baseline.data_date)
+        self.assertEqual(isolated.ds18, Ds18ForwardView(state='EMPTY', code='ds18_calc_failed'))
+
+    def test_n4_weekday_national_holiday_shows_no_incomplete_today_status(self):
+        # 2026-12-25 is a Friday national holiday in Taiwan (built_in_calendar has 2026-12-24 then 2026-12-28).
+        bars = []
+        for d in (date(2026, 12, 22), date(2026, 12, 23), date(2026, 12, 24)):
+            bars.extend(self._ds18_day_bars(d, trigger_morning=True))
+        store = FakeKlineStore(bars)
+        holiday_after_close = datetime(2026, 12, 25, 14, 5, tzinfo=TAIPEI).astimezone(UTC)
+        bundle = SimpleNamespace(kline_store=store, engine=None, resources=None, research_strategies=None)
+        board = attach_research_strategies(bundle, now=lambda: holiday_after_close)
+
+        holiday_view = board.view(ResearchStrategyQuery())
+        self.assertEqual(holiday_view.ds18.state, 'READY')
+        self.assertEqual(holiday_view.ds18.latest_date, date(2026, 12, 24))
+        self.assertEqual(holiday_view.ds18.today_status, '')
+
+        # Contrast: on an actual trading day (2026-12-28 Monday) after 13:55 with no today bars, today_status IS 'incomplete'.
+        trading_day_after_close = datetime(2026, 12, 28, 14, 5, tzinfo=TAIPEI).astimezone(UTC)
+        board_td = attach_research_strategies(bundle, now=lambda: trading_day_after_close)
+        td_view = board_td.view(ResearchStrategyQuery())
+        self.assertEqual(td_view.ds18.today_status, 'incomplete')
+
+    def test_mutations_post_close_delay_with_complete_today_stale_boundary_and_worst_trade_min(self):
+        # 1. Complete today (all 300 normal bars present) MUST still be excluded before close+10m (13:54) and included at 13:55.
+        d1, d2 = date(2026, 12, 2), date(2026, 12, 3)
+        complete_bars = self._ds18_day_bars(d1, trigger_morning=True) + self._ds18_day_bars(d2, trigger_morning=True)
+        store = FakeKlineStore(complete_bars)
+        clock = [datetime(2026, 12, 3, 13, 54, tzinfo=TAIPEI).astimezone(UTC)]
+        board = ResearchStrategyBoard(store, frozenset, lambda: clock[0])
+
+        before_delay = board.view(ResearchStrategyQuery())
+        self.assertEqual(before_delay.ds18.today_status, 'awaiting_close_delay')
+        self.assertEqual(before_delay.ds18.latest_date, d1)
+        self.assertEqual(before_delay.ds18.trading_days, 1)
+
+        clock[0] = datetime(2026, 12, 3, 13, 55, tzinfo=TAIPEI).astimezone(UTC)
+        at_delay = board.view(ResearchStrategyQuery())
+        self.assertEqual(at_delay.ds18.today_status, '')
+        self.assertEqual(at_delay.ds18.latest_date, d2)
+        self.assertEqual(at_delay.ds18.trading_days, 2)
+
+        # 2. DS18 stale boundary: latest_date = 2026-12-03 -> 4 days later (12-07) False; 5 days later (12-08) True; intraday False.
+        for label, moment, add_today_bar, expected_stale in (
+            ('4_days_fresh', datetime(2026, 12, 7, 14, 0, tzinfo=TAIPEI).astimezone(UTC), False, False),
+            ('5_days_stale', datetime(2026, 12, 8, 14, 0, tzinfo=TAIPEI).astimezone(UTC), False, True),
+            ('intraday_not_stale', datetime(2026, 12, 10, 10, 0, tzinfo=TAIPEI).astimezone(UTC), True, False),
+        ):
+            with self.subTest(stale_case=label):
+                case_bars = list(complete_bars)
+                if add_today_bar:
+                    case_bars.extend(self._ds18_day_bars(date(2026, 12, 10), trigger_morning=False, count=15))
+                v = ResearchStrategyBoard(FakeKlineStore(case_bars), frozenset, lambda m=moment: m).view(ResearchStrategyQuery())
+                self.assertEqual(v.ds18.stale, expected_stale)
+
+        # 3. worst_trade picks exact minimum across trades with distinct P&L (worst trade strictly in the middle!).
+        def _day_with_exit(day: date, exit_open: Decimal) -> list[LiveBar]:
+            out = []
+            for m in range(NORMAL_MINUTES):
+                start = datetime(day.year, day.month, day.day, 8, 45, tzinfo=TAIPEI).astimezone(UTC) + timedelta(minutes=m)
+                if m < 45:
+                    o, h, lo, c = D('20000'), D('20010'), D('19990'), D('20000')
+                elif m == 45:
+                    o, h, lo, c = D('20110'), D('20125'), D('20105'), D('20120')
+                elif m == 141:
+                    o, h, lo, c = exit_open, exit_open + D('10'), exit_open - D('10'), exit_open
+                else:
+                    o, h, lo, c = D('20120'), D('20130'), D('20110'), D('20120')
+                out.append(LiveBar('TAIFEX:TMFR1', start, start + timedelta(minutes=1), day, 'DAY', o, h, lo, c, 10, True))
+            return out
+
+        # Trade 1 (12-01): +80 pts; Trade 2 (12-02): -100 pts (worst, in the middle!); Trade 3 (12-03): +20 pts.
+        mixed_bars = (
+            _day_with_exit(date(2026, 12, 1), D('20200')) + _day_with_exit(date(2026, 12, 2), D('20020')) + _day_with_exit(date(2026, 12, 3), D('20140'))
+        )
+        mixed_now = datetime(2026, 12, 3, 14, 0, tzinfo=TAIPEI).astimezone(UTC)
+        mixed_view = ResearchStrategyBoard(FakeKlineStore(mixed_bars), frozenset, lambda: mixed_now).view(ResearchStrategyQuery())
+        pnls = [t.net_pnl for t in mixed_view.ds18.trades]
+        self.assertEqual(len(pnls), 3)
+        self.assertLess(pnls[1], D('0'))
+        self.assertGreater(pnls[0], D('0'))
+        self.assertGreater(pnls[2], D('0'))
+        self.assertEqual(mixed_view.ds18.worst_trade, pnls[1])
+        self.assertEqual(mixed_view.ds18.worst_trade, min(pnls))
 
 
 if __name__ == '__main__':

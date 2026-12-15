@@ -446,6 +446,12 @@ class ResearchStrategyPanelTests(unittest.TestCase):
         self.assertIn('DS18 微台當沖（早盤順勢、午盤空頭），1 分 K，當天平倉。只顯示模型在已收盤交易日的結果，不下單。', self.panel.note.text())
         self.assertIn('研究期未通過全部門檻；保留段 2026-09～11 破例只跑一次 +6.9%（跌勢、多為空單）；前瞻紀錄從 2026-12-01 起。', self.panel.note.text())
 
+        # N6: DS18 mode sets DS18-specific accessibleNames (not ES '模型部位' / '近一年統計').
+        self.assertEqual(self.panel.action.accessibleName(), ui_text('research_strat.ds18_action_name'))
+        self.assertEqual(self.panel.position.accessibleName(), ui_text('research_strat.ds18_position_name'))
+        self.assertEqual(self.panel.summary.accessibleName(), ui_text('research_strat.ds18_summary_name'))
+        self.assertEqual(self.panel.table.accessibleName(), ui_text('research_strat.ds18_table_name'))
+
         # No-signal latest day renders 無訊號.
         no_sig_view = ResearchStrategyView(
             instrument_id='TAIFEX:TMFR1',
@@ -469,11 +475,15 @@ class ResearchStrategyPanelTests(unittest.TestCase):
             self.assertTrue(label.wordWrap())
             self.assertTrue(self.panel.scroll.widget().isAncestorOf(label))
 
-        # Switching back to ES10 restores ES headers and ES note cleanly.
+        # Switching back to ES10 restores ES headers, ES note, and ES accessibleNames cleanly.
         self.panel.strategy_buttons['ES10'].click()
         es_headers = [self.panel.table.horizontalHeaderItem(i).text() for i in range(self.panel.table.columnCount())]
         self.assertEqual(es_headers, ['進場日', '出場日', '方向', '依據', '點數', '出場原因'])
         self.assertEqual(self.panel.note.text(), ui_text('research_strat.note'))
+        self.assertEqual(self.panel.action.accessibleName(), ui_text('research_strat.action_name'))
+        self.assertEqual(self.panel.position.accessibleName(), ui_text('research_strat.position_name'))
+        self.assertEqual(self.panel.summary.accessibleName(), ui_text('research_strat.summary_name'))
+        self.assertEqual(self.panel.table.accessibleName(), ui_text('research_strat.table_name'))
 
         # All research_strat.* keys used in research_strategy_panel.py come from desktop_app/strings/research_strategies.py.
         declared = {key for _phase, _order, key, _text in RESEARCH_STRAT_ENTRIES}

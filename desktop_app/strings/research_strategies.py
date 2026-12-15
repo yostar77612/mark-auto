@@ -103,4 +103,8 @@ ENTRIES = (
         'DS18 微台當沖（早盤順勢、午盤空頭），1 分 K，當天平倉。只顯示模型在已收盤交易日的結果，不下單。研究期未通過全部門檻；保留段 2026-09～11 破例只跑一次 +6.9%（跌勢、多為空單）；前瞻紀錄從 2026-12-01 起。',
     ),
     (78, 3605, 'research_strat.ds18_trade_sep', '；'),
+    (78, 3606, 'research_strat.ds18_action_name', 'DS18 最近交易日結果'),
+    (78, 3607, 'research_strat.ds18_position_name', 'DS18 前瞻紀錄摘要'),
+    (78, 3608, 'research_strat.ds18_summary_name', 'DS18 前瞻回撤與更新日期'),
+    (78, 3609, 'research_strat.ds18_table_name', 'DS18 近期前瞻交易'),
 )

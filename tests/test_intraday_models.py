@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import sqlite3
 import tempfile
 import unittest
@@ -424,6 +424,10 @@ class M10FixedMtxAndSessionBuilderTests(unittest.TestCase):
         return bars
 
     def test_plan1b_fixed_quantity_mtx_enters_even_when_1pct_sizing_zero_and_uses_mtx_costs(self):
+        # Pin MTX spec constants literally (50 TWD/pt, 40 TWD/side commission).
+        self.assertEqual(MTX_POINT_VALUE, D('50'))
+        self.assertEqual(MTX_FEE_PER_SIDE, D('40'))
+
         # Wide bar range (half_range=300 -> med=600 -> stop_dist=6000) makes 1% risk on 300k (3,000 TWD) yield 0 contracts.
         bars = self._morning_long_day(half_range=D('300'))
         # Close profitably at bar 141 (+100 pts from open 23600 -> entry fill 23601, exit open 23700 -> exit fill 23699).
@@ -448,10 +452,13 @@ class M10FixedMtxAndSessionBuilderTests(unittest.TestCase):
         self.assertEqual(mtx.skipped_zero_qty, 0)
         entry_fill = D('23601')
         exit_fill = D('23699')
-        expected_fee = (MTX_FEE_PER_SIDE + entry_fill * MTX_POINT_VALUE * TAX_RATE).to_integral_value(rounding=ROUND_CEILING) + (
-            MTX_FEE_PER_SIDE + exit_fill * MTX_POINT_VALUE * TAX_RATE
+        # Hand-verified literal MTX calculation: 98 pts * 50 = 4900; entry fee+tax = ceil(40 + 23601*50*0.00002) = 64;
+        # exit fee+tax = ceil(40 + 23699*50*0.00002) = 64 -> net_pnl = 4900 - 128 = 4772.
+        expected_fee = (D('40') + entry_fill * D('50') * TAX_RATE).to_integral_value(rounding=ROUND_CEILING) + (
+            D('40') + exit_fill * D('50') * TAX_RATE
         ).to_integral_value(rounding=ROUND_CEILING)
-        expected_pnl = (exit_fill - entry_fill) * MTX_POINT_VALUE - expected_fee
+        expected_pnl = (exit_fill - entry_fill) * D('50') - expected_fee
+        self.assertEqual(expected_pnl, D('4772'))
         for trade in mtx.trades:
             self.assertEqual(trade.quantity, 1)
             self.assertEqual(trade.entry_fill, entry_fill)
@@ -500,8 +507,19 @@ class M10FixedMtxAndSessionBuilderTests(unittest.TestCase):
         self.assertEqual((sessions[1].settlement, sessions[1].session_minutes, len(sessions[1].bars)), (True, SETTLEMENT_MINUTES, SETTLEMENT_MINUTES))
         self.assertEqual(sessions[1].bars[-1].minute_idx, SETTLEMENT_MINUTES - 1)
 
-        # Verify tools/compare_ds18_research.py _load_dual_sessions uses build_intraday_sessions and matches research bars identically.
+        # Verify cross-platform SQLite read-only URI construction (B1: POSIX and Windows, including spaces).
         from tools import compare_ds18_research as cmp_tool
+
+        self.assertEqual(
+            cmp_tool._ro_sqlite_uri(PurePosixPath('/tmp/test dir/snapshot.sqlite3')),
+            'file:///tmp/test%20dir/snapshot.sqlite3?mode=ro&immutable=1',
+        )
+        self.assertEqual(
+            cmp_tool._ro_sqlite_uri(PureWindowsPath(r'C:\Users\Mark\data\snapshot.sqlite3')),
+            'file:///C:/Users/Mark/data/snapshot.sqlite3?mode=ro&immutable=1',
+        )
+
+        # Verify tools/compare_ds18_research.py load_app_sessions uses _ro_connect + build_intraday_sessions identically.
 
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / 'synth_snapshot.sqlite'

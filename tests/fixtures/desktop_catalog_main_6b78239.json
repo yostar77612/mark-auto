@@ -3606,7 +3606,11 @@
       "research_strat.ds18_time_price": "{0} @ {1}",
       "research_strat.ds18_worst_val": "{0} 元",
       "research_strat.ds18_note": "DS18 微台當沖（早盤順勢、午盤空頭），1 分 K，當天平倉。只顯示模型在已收盤交易日的結果，不下單。研究期未通過全部門檻；保留段 2026-09～11 破例只跑一次 +6.9%（跌勢、多為空單）；前瞻紀錄從 2026-12-01 起。",
-      "research_strat.ds18_trade_sep": "；"
+      "research_strat.ds18_trade_sep": "；",
+      "research_strat.ds18_action_name": "DS18 最近交易日結果",
+      "research_strat.ds18_position_name": "DS18 前瞻紀錄摘要",
+      "research_strat.ds18_summary_name": "DS18 前瞻回撤與更新日期",
+      "research_strat.ds18_table_name": "DS18 近期前瞻交易"
     }
   },
   "aliases": {
@@ -8541,6 +8545,10 @@
       "research_strat.ds18_worst_val": "{0} 元",
       "research_strat.ds18_note": "DS18 微台當沖（早盤順勢、午盤空頭），1 分 K，當天平倉。只顯示模型在已收盤交易日的結果，不下單。研究期未通過全部門檻；保留段 2026-09～11 破例只跑一次 +6.9%（跌勢、多為空單）；前瞻紀錄從 2026-12-01 起。",
       "research_strat.ds18_trade_sep": "；",
+      "research_strat.ds18_action_name": "DS18 最近交易日結果",
+      "research_strat.ds18_position_name": "DS18 前瞻紀錄摘要",
+      "research_strat.ds18_summary_name": "DS18 前瞻回撤與更新日期",
+      "research_strat.ds18_table_name": "DS18 近期前瞻交易",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
       "ui.campaign_generator.text_1": "模型研究僅支援官方 ChatGPT 訂閱；不提供本機模型或付費 API 備援",
@@ -13471,7 +13479,11 @@
     "research_strat.ds18_time_price",
     "research_strat.ds18_worst_val",
     "research_strat.ds18_note",
-    "research_strat.ds18_trade_sep"
+    "research_strat.ds18_trade_sep",
+    "research_strat.ds18_action_name",
+    "research_strat.ds18_position_name",
+    "research_strat.ds18_summary_name",
+    "research_strat.ds18_table_name"
   ],
   "alias_order": [
     "ui.research_controls.text_1",

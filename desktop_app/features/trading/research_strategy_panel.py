@@ -256,6 +256,10 @@ class ResearchStrategyPanel(QWidget):
         columns = _DS18_COLUMNS if is_ds18 else _COLUMNS
         self.table.setHorizontalHeaderLabels([ui_text(key) for key in columns])
         self.note.setText(ui_text('research_strat.ds18_note' if is_ds18 else 'research_strat.note'))
+        self.action.setAccessibleName(ui_text('research_strat.ds18_action_name' if is_ds18 else 'research_strat.action_name'))
+        self.position.setAccessibleName(ui_text('research_strat.ds18_position_name' if is_ds18 else 'research_strat.position_name'))
+        self.summary.setAccessibleName(ui_text('research_strat.ds18_summary_name' if is_ds18 else 'research_strat.summary_name'))
+        self.table.setAccessibleName(ui_text('research_strat.ds18_table_name' if is_ds18 else 'research_strat.table_name'))
 
     def _submit(self, operation, completed) -> None:
         def finish(value, error):
