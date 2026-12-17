@@ -22,7 +22,7 @@ import math
 import statistics
 
 from quantlab.core import ValidationError
-from quantlab.trading.domain.costs import FeeSchedule, ProductFeeSchedule
+from quantlab.trading.domain.costs import FeeSchedule
 
 EULER_GAMMA = 0.5772156649015329
 PRECISION = Decimal('0.000000000001')
@@ -378,18 +378,6 @@ def scale_fee_schedule(fees: FeeSchedule, *, multiplier: int = 2) -> FeeSchedule
     factor = Decimal(multiplier)
     digest = sha256(f'{fees.version}:x{multiplier}'.encode('utf-8')).hexdigest()[:24]
     version = f'stress-x{multiplier}-{digest}'
-    if isinstance(fees, ProductFeeSchedule) and fees.futures_fees_by_product:
-        return ProductFeeSchedule(
-            version=version,
-            buy_rate=fees.buy_rate * factor,
-            sell_rate=fees.sell_rate * factor,
-            sell_tax_rate=fees.sell_tax_rate * factor,
-            minimum_fee=fees.minimum_fee * factor,
-            futures_fee_per_contract=fees.futures_fee_per_contract * factor,
-            futures_tax_rate=fees.futures_tax_rate * factor,
-            slippage_ticks=fees.slippage_ticks * multiplier,
-            futures_fees_by_product=tuple((root, fee * factor) for root, fee in fees.futures_fees_by_product),
-        )
     return FeeSchedule(
         version=version,
         buy_rate=fees.buy_rate * factor,

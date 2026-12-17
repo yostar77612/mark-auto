@@ -9,7 +9,7 @@ from quantlab.taifex_expiries import load_expiries
 from quantlab.trading.application.broker_settings import _secret_reference
 from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.maintenance import ExpiryCoverage, key_expiry_status, maintenance_check
-from quantlab.trading.domain.validation import DomainError, identity
+from quantlab.trading.domain.validation import DomainError, decimal_value, identity
 
 
 @dataclass(frozen=True)
@@ -20,7 +20,12 @@ class StockMaintenanceSettings:
     slippage_ticks: int = 1
     mxf_fee_per_contract: Decimal = DEFAULT_MXF_FEE_PER_CONTRACT
 
+    def __post_init__(self) -> None:
+        decimal_value(self.mxf_fee_per_contract, 'MXF fee', nonnegative=True)
+
     def fees(self, *, stock_kind='STOCK', day_trade=False):
+        # MXF per-contract fee is stored independently and excluded from FeeSchedule identity
+        # (version/fingerprint/wire) so existing TMF/stock strategies and daily baselines stay unchanged.
         return FeeSchedule.taiwan(
             discount=self.discount,
             minimum_fee=self.minimum_fee,
@@ -28,7 +33,6 @@ class StockMaintenanceSettings:
             slippage_ticks=self.slippage_ticks,
             stock_kind=stock_kind,
             day_trade=day_trade,
-            futures_fees_by_product=(('MXF', self.mxf_fee_per_contract),),
         )
 
 
@@ -57,22 +61,24 @@ class StockMaintenanceStore:
     def save(self, settings: StockMaintenanceSettings) -> FeeSchedule:
         fees = settings.fees()
         body = self.store.load()
-        raw = {
+        version_row = {
             'discount': str(settings.discount),
             'minimum_fee': str(settings.minimum_fee),
             'tmf_fee_per_contract': str(settings.tmf_fee_per_contract),
             'slippage_ticks': settings.slippage_ticks,
-            'mxf_fee_per_contract': str(settings.mxf_fee_per_contract),
         }
+        raw = dict(version_row)
+        if settings.mxf_fee_per_contract != DEFAULT_MXF_FEE_PER_CONTRACT:
+            raw['mxf_fee_per_contract'] = str(settings.mxf_fee_per_contract)
         body['cost_inputs_v1'] = raw
         # Append-only historical cost snapshots: research evidence is never rewritten.
         saved_versions = body.get('cost_versions_v1', {})
         if type(saved_versions) is not dict:
             raise DomainError('validation_failed', 'cost history invalid; original preserved')
         versions = dict(saved_versions)
-        if fees.version in versions and versions[fees.version] != raw:
+        if fees.version in versions and versions[fees.version] != version_row:
             raise DomainError('validation_failed', 'cost identity conflict')
-        versions[fees.version] = raw
+        versions[fees.version] = version_row
         body['cost_versions_v1'] = versions
         self.store.save(body)
         return fees

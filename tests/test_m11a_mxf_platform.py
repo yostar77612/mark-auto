@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication
@@ -16,11 +16,11 @@ import shiboken6
 
 from desktop_app.features.trading.broker_panel import BrokerPanel
 from desktop_app.strings.catalog import ui_text
-from quantlab.research_core.domain.validation_metrics import scale_fee_schedule
 from quantlab.trading.adapters.shioaji.account_discovery import discover_accounts
 from quantlab.trading.adapters.shioaji.gateway import ShioajiAdapter
 from quantlab.trading.adapters.shioaji.sdk import InstrumentBinding, SDK_VERSION
 from quantlab.trading.adapters.shioaji.sdk_facade import ShioajiSDKFacade
+from quantlab.trading.adapters.shioaji.stock_grid import StockGridEvidence
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.context import Catalog, ExecutionConfiguration
 from quantlab.trading.application.contracts import UiAction, UiCommand
@@ -34,7 +34,7 @@ from quantlab.trading.application.sinopac_contracts import SinopacConnectionSett
 from quantlab.trading.application.state import AppState
 from quantlab.trading.application.views import snapshot as engine_snapshot
 from quantlab.trading.domain.automatic_calendar import TAIPEI, automatic_day_calendar, calendar_for_instrument
-from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule, ProductFeeSchedule
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.models import (
     CapabilitySnapshot,
     Environment,
@@ -77,6 +77,20 @@ from test_trading_sdk_facade import StrictSDK
 
 D = Decimal
 NOW = datetime(2026, 11, 1, tzinfo=timezone.utc)
+# Exact FeeSchedule.taiwan() identity on main (verified in-workspace): must never drift.
+MAIN_TAIWAN_VERSION = 'tw-cost-v2-f84493c23ae6a6dcaca046c1d2506ba05dcc2e3fc0af06016f3820fd108010dc'
+MAIN_TAIWAN_FINGERPRINT = '5369a305ce5ae24d3db8b43d88d5ad098f064dd5178562f0677e5aa8013a4ec5'
+MAIN_TAIWAN_WIRE = (
+    '{"@":"quantlab.trading.domain.costs.FeeSchedule","fields":{'
+    '"buy_rate":{"@":"decimal","value":"0.001425"},'
+    '"futures_fee_per_contract":{"@":"decimal","value":"30"},'
+    '"futures_tax_rate":{"@":"decimal","value":"0.00002"},'
+    '"minimum_fee":{"@":"decimal","value":"20"},'
+    '"sell_rate":{"@":"decimal","value":"0.001425"},'
+    '"sell_tax_rate":{"@":"decimal","value":"0.003"},'
+    '"slippage_ticks":1,'
+    '"version":"' + MAIN_TAIWAN_VERSION + '"}}'
+)
 
 
 def mxf_spec(
@@ -300,40 +314,69 @@ class M11aPerProductFeesAndSettingsTests(unittest.TestCase):
     def setUp(self):
         initialize()
 
-    def test_product_fee_schedule_prices_tmf_and_mxf_independently_with_tax(self):
-        fees = FeeSchedule.taiwan(futures_fee_per_contract=D('30'), futures_fees_by_product=(('MXF', D('40')),))
-        self.assertIsInstance(fees, FeeSchedule)
-        self.assertIsInstance(fees, ProductFeeSchedule)
-        self.assertTrue(fees.version.startswith('tw-cost-v3-'))
+    def test_mxf_fee_schedule_keeps_main_identity_and_applies_independent_mxf_fee(self):
+        fees = FeeSchedule.taiwan()
+        self.assertIs(type(fees), FeeSchedule)
+        self.assertEqual(fees.version, MAIN_TAIWAN_VERSION)
+        self.assertEqual(fee_fingerprint(fees), MAIN_TAIWAN_FINGERPRINT)
+        self.assertEqual(dumps(fees), MAIN_TAIWAN_WIRE)
+
         tmf, mxf = tmf_spec(), mxf_spec()
         # TMF: fee 30 + tax 22000*10*0.00002 (4.4) = ceil(34.4) = 35
+        self.assertEqual(fees.futures_fee_for(tmf), D('30'))
         self.assertEqual(fees.transaction(tmf, Side.BUY, D('22000'), 1), D('35'))
         self.assertEqual(fees.transaction(tmf, Side.SELL, D('22000'), 1), D('35'))
-        # MXF: fee 40 + tax 22000*50*0.00002 (22) = 62
+        # Default MXF fee = 40: 40 + tax 22000*50*0.00002 (22) = 62
+        self.assertEqual(fees.futures_fee_for(mxf), D('40'))
         self.assertEqual(fees.transaction(mxf, Side.BUY, D('22000'), 1), D('62'))
         self.assertEqual(fees.transaction(mxf, Side.SELL, D('22000'), 1), D('62'))
         # MXF fractional tax: 23456*50*0.00002 = 23.456 -> ceil(40 + 23.456) = 64
         self.assertEqual(fees.transaction(mxf, Side.BUY, D('23456'), 1), D('64'))
-        # Custom MXF fee changes version and fingerprint
-        custom = FeeSchedule.taiwan(futures_fee_per_contract=D('30'), futures_fees_by_product={'MXF': D('35')})
-        self.assertNotEqual(custom.version, fees.version)
-        self.assertNotEqual(fee_fingerprint(custom), fee_fingerprint(fees))
-        self.assertEqual(custom.transaction(mxf, Side.BUY, D('22000'), 2), D('114'))
-        # Wire round-trip and stress scaling
-        self.assertEqual(loads(dumps(fees)), fees)
-        stressed = scale_fee_schedule(fees, multiplier=2)
-        self.assertIsInstance(stressed, ProductFeeSchedule)
-        self.assertEqual(stressed.futures_fee_for(mxf), D('80'))
-        self.assertEqual(stressed.futures_fee_for(tmf), D('60'))
-        # Invalid product fee entries rejected
-        for bad in ((('mxf', D('40')),), (('MXF', D('-1')),), (('MXF', D('40')), ('MXF', D('45')))):
+        # Independent MXF fee injection updates MXF costs without touching TMF or FeeSchedule identity
+        self.assertEqual(fees.futures_fee_for(mxf, mxf_fee_per_contract=D('35')), D('35'))
+        self.assertEqual(fees.futures_fee_for(tmf, mxf_fee_per_contract=D('35')), D('30'))
+        self.assertEqual(fees.transaction(mxf, Side.BUY, D('22000'), 2, mxf_fee_per_contract=D('35')), D('114'))
+        self.assertEqual(fees.round_trip(mxf, D('22000'), D('22000'), 1, mxf_fee_per_contract=D('35')), D('114'))
+        self.assertEqual(fees.loss_at_stop(mxf, D('22000'), D('21900'), 1, mxf_fee_per_contract=D('35')), D('5214'))
+        self.assertEqual(fees.entry_cash(mxf, D('22000'), 1, mxf_fee_per_contract=D('35')), D('175407'))
+        self.assertEqual(fees.version, MAIN_TAIWAN_VERSION)
+        self.assertEqual(fee_fingerprint(fees), MAIN_TAIWAN_FINGERPRINT)
+        for bad in (D('-1'), D('NaN')):
             with self.subTest(bad=bad), self.assertRaises(DomainError):
-                FeeSchedule.taiwan(futures_fees_by_product=bad)
+                fees.futures_fee_for(mxf, mxf_fee_per_contract=bad)
 
-    def test_stock_maintenance_store_supports_legacy_and_mxf_fee_persistence(self):
+    def test_stock_maintenance_store_preserves_main_fees_identity_and_omits_default_mxf_fee(self):
         with tempfile.TemporaryDirectory() as root:
             store = StockMaintenanceStore(Path(root))
-            self.assertEqual(store.load().mxf_fee_per_contract, DEFAULT_MXF_FEE_PER_CONTRACT)
+            default_settings = store.load()
+            self.assertEqual(default_settings.mxf_fee_per_contract, DEFAULT_MXF_FEE_PER_CONTRACT)
+            default_fees = default_settings.fees()
+            self.assertIs(type(default_fees), FeeSchedule)
+            self.assertEqual(default_fees.version, MAIN_TAIWAN_VERSION)
+            self.assertEqual(fee_fingerprint(default_fees), MAIN_TAIWAN_FINGERPRINT)
+            self.assertEqual(dumps(default_fees), MAIN_TAIWAN_WIRE)
+
+            # N1: saving default mxf_fee_per_contract=40 omits it from cost_inputs_v1 so older versions can read it
+            saved_default = store.save(StockMaintenanceSettings())
+            self.assertEqual(saved_default.version, MAIN_TAIWAN_VERSION)
+            raw_default = store.store.load()['cost_inputs_v1']
+            self.assertEqual(set(raw_default), {'discount', 'minimum_fee', 'tmf_fee_per_contract', 'slippage_ticks'})
+            self.assertNotIn('mxf_fee_per_contract', raw_default)
+
+            # Saving custom MXF fee writes mxf_fee_per_contract without colliding with cost_versions_v1 or changing FeeSchedule identity
+            saved_custom = store.save(StockMaintenanceSettings(mxf_fee_per_contract=D('35')))
+            self.assertEqual(saved_custom.version, MAIN_TAIWAN_VERSION)
+            self.assertEqual(fee_fingerprint(saved_custom), MAIN_TAIWAN_FINGERPRINT)
+            self.assertEqual(store.store.load()['cost_inputs_v1']['mxf_fee_per_contract'], '35')
+            reloaded = store.load()
+            self.assertEqual(reloaded.mxf_fee_per_contract, D('35'))
+            self.assertEqual(reloaded.fees().futures_fee_for(mxf_spec(), mxf_fee_per_contract=reloaded.mxf_fee_per_contract), D('35'))
+            self.assertEqual(reloaded.fees().futures_fee_for(tmf_spec(), mxf_fee_per_contract=reloaded.mxf_fee_per_contract), D('30'))
+
+            # Reverting to default 40 omits the key again
+            store.save(StockMaintenanceSettings(mxf_fee_per_contract=D('40')))
+            self.assertNotIn('mxf_fee_per_contract', store.store.load()['cost_inputs_v1'])
+
             # Legacy 4-key JSON file without mxf_fee_per_contract loads with default 40
             store.store.save(
                 {
@@ -347,14 +390,8 @@ class M11aPerProductFeesAndSettingsTests(unittest.TestCase):
             )
             legacy = store.load()
             self.assertEqual((legacy.tmf_fee_per_contract, legacy.mxf_fee_per_contract), (D('25'), D('40')))
-            # Saving custom MXF fee persists and creates a distinct immutable version
-            first = store.save(StockMaintenanceSettings(tmf_fee_per_contract=D('30'), mxf_fee_per_contract=D('40')))
-            second = store.save(StockMaintenanceSettings(tmf_fee_per_contract=D('30'), mxf_fee_per_contract=D('35')))
-            self.assertNotEqual(first.version, second.version)
-            reloaded = store.load()
-            self.assertEqual(reloaded.mxf_fee_per_contract, D('35'))
-            self.assertEqual(reloaded.fees().futures_fee_for(mxf_spec()), D('35'))
-            self.assertEqual(reloaded.fees().futures_fee_for(tmf_spec()), D('30'))
+            with self.assertRaises(DomainError):
+                StockMaintenanceSettings(mxf_fee_per_contract=D('-1'))
 
     def test_sinopac_connection_settings_omits_default_mxf_fee_on_wire_and_validates(self):
         default_settings = SinopacConnectionSettings()
@@ -430,9 +467,53 @@ class M11aSinopacResourcesMxfBindingTests(unittest.TestCase):
         self.assertEqual((mxf.underlying, mxf.multiplier, mxf.margin, mxf.exchange, mxf.tick_size), ('MXF', D('50'), D('175250'), 'TAIFEX', D('1')))
         self.assertEqual(mxf.source, 'shioaji-ContractV2-MXF')
         self.assertEqual(mxf.tick_rule_id, 'fixed-MXF-v1')
+        self.assertEqual(both.fees.version, MAIN_TAIWAN_VERSION)
+        self.assertEqual(fee_fingerprint(both.fees), MAIN_TAIWAN_FINGERPRINT)
+        self.assertEqual(both.mxf_fee_per_contract, D('45'))
         self.assertEqual(both.fees.futures_fee_for(both.catalog.resolve('TMF:202611')), D('30'))
-        self.assertEqual(both.fees.futures_fee_for(mxf), D('45'))
+        self.assertEqual(both.fees.futures_fee_for(mxf), D('40'))
+        self.assertEqual(both.fees.futures_fee_for(mxf, mxf_fee_per_contract=both.mxf_fee_per_contract), D('45'))
         self.assertEqual(len(both.limits), 4)
+
+    def test_generated_resources_fees_identity_matches_main_for_stock_and_futures_accounts(self):
+        initialize()
+        self.owner.configuration = SinopacConnectionSettings()
+        futures_res = generated_resources(self.owner, self.reference, include_next=True)
+        self.assertIs(type(futures_res.fees), FeeSchedule)
+        self.assertEqual(futures_res.fees.version, MAIN_TAIWAN_VERSION)
+        self.assertEqual(fee_fingerprint(futures_res.fees), MAIN_TAIWAN_FINGERPRINT)
+        self.assertEqual(dumps(futures_res.fees), MAIN_TAIWAN_WIRE)
+        self.assertEqual(futures_res.mxf_fee_per_contract, D('40'))
+
+        stock = SimpleNamespace(code='2330', exchange='TSE', currency='TWD', trading_suspended=False, unit=1000, limit_down=90, limit_up=110)
+        self.metadata['2330'] = stock
+        raw_stock = SimpleNamespace(account_type='S', broker_id='F002000', account_id='1234567', signed=True)
+        stock_accounts = discover_accounts([raw_stock], Environment.BROKER_SIMULATION, alias_key=b'fake-account-alias-key-for-tests!')
+        stock_owner = SimpleNamespace(
+            accounts=stock_accounts,
+            configuration=SinopacConnectionSettings(),
+            shared=SimpleNamespace(facade=self.facade),
+            clock=SimpleNamespace(now=lambda: NOW),
+            query_ready=True,
+        )
+        evidence = StockGridEvidence(
+            '2330',
+            'TSE',
+            'COMMON_STOCK',
+            'TW0002330008',
+            'ESVUFR',
+            'https://isin.twse.com.tw/isin/e_C_public.jsp?strMode=2',
+            '2026-11-01',
+            'a' * 64,
+            NOW,
+        )
+        with patch('quantlab.trading.runtime.sinopac_resources.load_classification', return_value=evidence):
+            stock_res = generated_resources(stock_owner, stock_accounts[0].alias)
+        self.assertIs(type(stock_res.fees), FeeSchedule)
+        self.assertEqual(stock_res.fees.version, MAIN_TAIWAN_VERSION)
+        self.assertEqual(fee_fingerprint(stock_res.fees), MAIN_TAIWAN_FINGERPRINT)
+        self.assertEqual(dumps(stock_res.fees), MAIN_TAIWAN_WIRE)
+        self.assertEqual(stock_res.mxf_fee_per_contract, D('40'))
 
     def test_mxf_failures_fail_closed_without_affecting_tmf(self):
         # Missing MXF next when include_next=True -> MXF omitted, TMF near+next intact
@@ -589,7 +670,7 @@ class M11aLiveAndLocalMxfOrderGuardTests(unittest.TestCase):
             {'test-future': adapter},
             configuration=ExecutionConfiguration(Environment.LIVE, '', 'test-future', False, False, True),
             ownership_clock=clock.now,
-            fees=FeeSchedule.taiwan(futures_fees_by_product=(('MXF', D('40')),)),
+            fees=FeeSchedule.taiwan(),
         )
         engine.quote(Quote(mxf.instrument_id, D('22000'), D('22000'), D('22000'), NOW, NOW, NOW.date()))
         with self.assertRaises(DomainError) as eng_err:

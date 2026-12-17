@@ -43,6 +43,7 @@ class SinopacResources:
     limits: tuple[ContractPriceLimits, ...]
     margin_source: str = 'exchange-TAIFEX-TMF-initial-35050-TWD-20260812-observed-20261101'
     fee_source: str = 'application-fee-estimate-v1-not-broker-billing'
+    mxf_fee_per_contract: Decimal = DEFAULT_MXF_FEE_PER_CONTRACT
 
 
 def _stock_binding(facade, now):
@@ -153,7 +154,6 @@ def generated_resources(owner, account_ref, *, include_next=False):
         discount=discount,
         minimum_fee=owner.configuration.minimum_fee,
         futures_fee_per_contract=owner.configuration.tmf_fee_per_contract,
-        futures_fees_by_product=(('MXF', mxf_fee),),
     )
     limits = ()
     for current, current_info in pairs:
@@ -177,4 +177,13 @@ def generated_resources(owner, account_ref, *, include_next=False):
         'sinopac-generated-v1',
     )
     bindings = tuple(current for current, _ in pairs)
-    return SinopacResources(Catalog(tuple(current.spec for current in bindings)), bindings, built_in_calendar(), fees, (account,), (capability,), limits)
+    return SinopacResources(
+        Catalog(tuple(current.spec for current in bindings)),
+        bindings,
+        built_in_calendar(),
+        fees,
+        (account,),
+        (capability,),
+        limits,
+        mxf_fee_per_contract=mxf_fee,
+    )
