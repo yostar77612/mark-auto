@@ -5,7 +5,8 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import sqlite3
-from threading import RLock
+from threading import Event, Lock, RLock, Thread
+from time import monotonic
 from uuid import uuid4
 
 from .daily_stock_store import DailyStockStorage
@@ -111,6 +112,10 @@ _FULL_CHECK_INTERVAL = timedelta(days=30)
 _OPEN_TOKEN = 'open:'
 
 
+# Bound how long close() waits after interrupting an in-flight background quick_check.
+_CLOSE_INTERRUPT_WAIT_SECONDS = 1.0
+
+
 def _wal_bytes(path: Path) -> int | None:
     """Size of the database's -wal file, 0 when absent, None when it cannot be read."""
     try:
@@ -124,7 +129,7 @@ def _wal_bytes(path: Path) -> int | None:
 class KlineStore:
     """Thread-safe SQLite cache with official-history precedence and preserved recovery."""
 
-    def __init__(self, path: Path, *, arrival_clock=None):
+    def __init__(self, path: Path, *, arrival_clock=None, background_check: bool = False):
         if sqlite3.sqlite_version_info < (3, 53, 0):
             raise DomainError('validation_failed', 'patched SQLite runtime required')
         if not path.is_absolute() or path.is_symlink():
@@ -132,6 +137,7 @@ class KlineStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self._lock = RLock()
+        self._state_lock = Lock()
         self.warning_code = ''
         self._arrival_clock = arrival_clock
         self.recovered_path: Path | None = None
@@ -139,29 +145,66 @@ class KlineStore:
         self._recent: dict[str, tuple[str, str, list[str], tuple[LiveBar, ...]]] = {}
         self._dirty: dict[str, str] = {}
         self._token = _OPEN_TOKEN + uuid4().hex
+        self._checking = False
+        self._closing = False
+        self._closed = False
+        self._check_error: DomainError | None = None
+        self._check_thread: Thread | None = None
+        self._check_done = Event()
+        self._check_done.set()
         try:
-            self._open()
+            self._open(allow_background=background_check)
         except (sqlite3.DatabaseError, DomainError) as exc:
             if isinstance(exc, sqlite3.OperationalError):
                 self._db.close()
                 raise DomainError('kline_store_unavailable', 'cache is temporarily unavailable') from None
-            self._db.close()
-            suffix = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '-' + uuid4().hex[:8]
-            preserved = path.with_name(path.name + '.bad-' + suffix)
-            # Keep the WAL beside the preserved database too: it may contain user data.
-            for ending in ('', '-wal', '-shm'):
-                original = Path(str(path) + ending)
-                if original.exists():
-                    original.rename(Path(str(preserved) + ending))
-            self.recovered_path = preserved
-            self.warning_code = 'kline_store_unavailable'
-            self._open()
+            self._preserve_and_reopen()
 
-    def _open(self) -> None:
+    def _close_without_checkpoint(self) -> None:
+        """Close a corrupt connection without letting SQLite checkpoint WAL frames into the main file."""
+        guard = None
+        try:
+            guard = sqlite3.connect(f'{self.path.as_uri()}?mode=ro', uri=True, timeout=0.5)
+            guard.execute('BEGIN')
+            guard.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchall()
+        except sqlite3.Error:
+            if guard is not None:
+                try:
+                    guard.close()
+                except sqlite3.Error:
+                    pass
+                guard = None
+        try:
+            self._db.close()
+        finally:
+            if guard is not None:
+                try:
+                    guard.close()
+                except sqlite3.Error:
+                    pass
+
+    def _preserve_and_reopen(self) -> None:
+        self._close_without_checkpoint()
+        suffix = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '-' + uuid4().hex[:8]
+        preserved = self.path.with_name(self.path.name + '.bad-' + suffix)
+        # Keep the WAL beside the preserved database too: it may contain user data.
+        for ending in ('', '-wal', '-shm'):
+            original = Path(str(self.path) + ending)
+            if original.exists():
+                original.rename(Path(str(preserved) + ending))
+        self._recent.clear()
+        self._dirty.clear()
+        self.recovered_path = preserved
+        self.warning_code = 'kline_store_unavailable'
+        self._open(allow_background=False)
+
+    def _open(self, *, allow_background: bool = False) -> None:
+        existed = self.path.exists()
         wal_pending = _wal_bytes(self.path) != 0  # unreadable counts as pending
         self._db = sqlite3.connect(self.path, timeout=2, check_same_thread=False)
         full = wal_pending or self._full_check_due()
-        if full:
+        defer_check = allow_background and existed and full
+        if full and not defer_check:
             self._full_check()
         self._db.execute('PRAGMA journal_mode=WAL')
         self._db.execute('PRAGMA synchronous=FULL')
@@ -185,9 +228,79 @@ class KlineStore:
             if len(self._db.execute(f'PRAGMA table_info({table})').fetchall()) != expected:
                 raise DomainError('kline_store_unavailable', 'invalid cache schema')
         self._db.commit()
-        if not self._record_open(full) and not full:
-            self._full_check()  # without the open flag an unclean exit could go unseen, so check now
+        recorded = self._record_open(full and not defer_check)
+        if not recorded and not full:
+            if allow_background and existed:
+                defer_check = True
+            else:
+                self._full_check()  # without the open flag an unclean exit could go unseen, so check now
         self.daily = DailyStockStorage(self._db, self._lock, arrival_clock=self._arrival_clock)
+        if defer_check:
+            with self._state_lock:
+                self._checking = True
+                self.warning_code = 'kline_store_checking'
+                self._check_done.clear()
+            self._check_thread = Thread(target=self._run_background_check, name='kline-store-check', daemon=True)
+            self._check_thread.start()
+
+    def _is_closing(self) -> bool:
+        with self._state_lock:
+            return self._closing
+
+    def _require_ready(self) -> None:
+        with self._state_lock:
+            if self._checking:
+                raise DomainError('kline_store_checking', 'K-line store integrity check in progress')
+            if self._check_error is not None:
+                raise self._check_error
+
+    def wait_for_check(self, timeout: float | None = None) -> bool:
+        """Wait until any background integrity check finishes; True when no check is pending."""
+        return self._check_done.wait(timeout=timeout)
+
+    def _run_background_check(self) -> None:
+        try:
+            if self._is_closing():
+                return
+            try:
+                self._full_check()
+            except (sqlite3.DatabaseError, DomainError) as exc:
+                if self._is_closing():
+                    return
+                if isinstance(exc, sqlite3.OperationalError):
+                    with self._lock, self._state_lock:
+                        if self._closing:
+                            return
+                        self._check_error = DomainError('kline_store_unavailable', 'cache is temporarily unavailable')
+                        self.warning_code = 'kline_store_unavailable'
+                        self._checking = False
+                    return
+                with self._lock:
+                    if self._is_closing():
+                        return
+                    self._preserve_and_reopen()
+                    with self._state_lock:
+                        self._checking = False
+                return
+            with self._lock:
+                if self._is_closing():
+                    return
+                self._record_open(full_checked=True)
+                with self._state_lock:
+                    if self._closing:
+                        return
+                    if self.warning_code == 'kline_store_checking':
+                        self.warning_code = ''
+                    self._checking = False
+        finally:
+            with self._state_lock:
+                closing = self._closing
+                self._check_done.set()
+            if closing:
+                try:
+                    self._db.close()
+                except sqlite3.Error:
+                    pass
 
     def _full_check(self) -> None:
         if self._db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
@@ -207,16 +320,58 @@ class KlineStore:
         now = datetime.now(timezone.utc)
         return checked.tzinfo is None or not now - _FULL_CHECK_INTERVAL < checked <= now
 
+    def _checkpoint_truncate(self) -> None:
+        """Best-effort WAL truncation after a passing full check; failure never prevents stale-token cleanup."""
+        try:
+            self._db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+        except sqlite3.Error:
+            pass
+
+    def _try_exclusive(self) -> tuple[bool, int]:
+        """Acquire an immediate EXCLUSIVE transaction; succeeds only when no other SQLite connection is open."""
+        old_timeout = self._db.execute('PRAGMA busy_timeout').fetchone()[0]
+        self._db.execute('PRAGMA busy_timeout=0')
+        try:
+            self._db.execute('PRAGMA locking_mode=EXCLUSIVE')
+            self._db.execute('BEGIN EXCLUSIVE')
+            return True, old_timeout
+        except sqlite3.OperationalError:
+            self._db.rollback()
+            try:
+                self._db.execute('PRAGMA locking_mode=NORMAL')
+            except sqlite3.Error:
+                pass
+            self._db.execute(f'PRAGMA busy_timeout={old_timeout}')
+            return False, old_timeout
+
+    def _release_exclusive(self, old_timeout: int) -> None:
+        try:
+            self._db.execute('PRAGMA locking_mode=NORMAL')
+            self._db.execute('SELECT 1 FROM meta LIMIT 1').fetchall()
+        except sqlite3.Error:
+            pass
+        try:
+            self._db.execute(f'PRAGMA busy_timeout={old_timeout}')
+        except sqlite3.Error:
+            pass
+
     def _record_open(self, full_checked: bool) -> bool:
         """Keep this store's open token until close(); False when it could not be written.
 
-        Under the write lock, an empty WAL means no other store has written since the last one closed, and every store
-        writes its token on open, so any token present was left by an unclean exit. Those are cleared only after the
-        full check has run on this open.
+        After a passing full check on this open, attempt a best-effort WAL truncate and clear earlier open:* tokens
+        whenever no other SQLite connection is live (verified via an immediate EXCLUSIVE lock, regardless of WAL size
+        or checkpoint outcome). If another connection is still open, keep its token intact. Never clear tokens without
+        a passing check.
         """
+        if full_checked:
+            self._checkpoint_truncate()
+        exclusive, old_timeout = (False, 0)
         try:
-            self._db.execute('BEGIN IMMEDIATE')
-            if full_checked and _wal_bytes(self.path) == 0:
+            if full_checked:
+                exclusive, old_timeout = self._try_exclusive()
+            if not exclusive:
+                self._db.execute('BEGIN IMMEDIATE')
+            if full_checked and exclusive:
                 self._db.execute('DELETE FROM meta WHERE key GLOB ?', (_OPEN_TOKEN + '*',))
             self._db.execute('INSERT OR REPLACE INTO meta VALUES(?,?)', (self._token, datetime.now(timezone.utc).isoformat()))
             if full_checked:
@@ -225,70 +380,99 @@ class KlineStore:
         except sqlite3.Error:
             self._db.rollback()
             return False
+        finally:
+            if exclusive:
+                self._release_exclusive(old_timeout)
         return True
 
     @property
     def revision(self) -> int:
-        return self.daily.revision
+        with self._lock:
+            self._require_ready()
+            return self.daily.revision
 
     @property
     def verification_revision(self) -> int:
-        return self.daily.verification_revision
+        self._require_ready()
+        if not self._lock.acquire(blocking=False):
+            raise DomainError('official_stock_invalid', 'official cache is being updated')
+        try:
+            self._require_ready()
+            return self.daily.verification_revision
+        finally:
+            self._lock.release()
 
     def import_daily(self, batch) -> None:
-        self.daily.import_daily(batch)
+        with self._lock:
+            self._require_ready()
+            self.daily.import_daily(batch)
 
     def official_payload_arrival(self, source_url, digest):
-        return self.daily.official_payload_arrival(source_url, digest)
+        with self._lock:
+            self._require_ready()
+            return self.daily.official_payload_arrival(source_url, digest)
 
     def official_manifest_archive(self, source_digest):
-        return self.daily.official_manifest_archive(source_digest)
+        with self._lock:
+            self._require_ready()
+            return self.daily.official_manifest_archive(source_digest)
 
     def official_payload(self, source_url, digest):
-        return self.daily.official_payload(source_url, digest)
+        with self._lock:
+            self._require_ready()
+            return self.daily.official_payload(source_url, digest)
 
     def daily_history(self, instrument_id, start, end):
-        return self.daily.daily_history(instrument_id, start, end)
+        with self._lock:
+            self._require_ready()
+            return self.daily.daily_history(instrument_id, start, end)
 
     def daily_coverage(self, instrument_id, start, end):
-        return self.daily.daily_coverage(instrument_id, start, end)
+        with self._lock:
+            self._require_ready()
+            return self.daily.daily_coverage(instrument_id, start, end)
 
     def upsert(self, bars: tuple[LiveBar, ...], *, source: str = 'SHIOAJI_KBARS') -> None:
         if source not in ('SHIOAJI_KBARS', 'LIVE_TICKS'):
             raise DomainError('validation_failed', 'unknown minute source')
         rows = tuple(_bar_row(bar, source) for bar in bars)
-        with self._lock, self._db:
-            self.daily._observe_revision()
-            result = self._db.executemany(
-                '''
-                INSERT INTO bars_1m VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instrument_id,start_utc) DO UPDATE SET
-                end_utc=excluded.end_utc,trade_date=excluded.trade_date,session=excluded.session,
-                open=excluded.open,high=excluded.high,low=excluded.low,close=excluded.close,volume=excluded.volume,source=excluded.source
-                WHERE bars_1m.source!='SHIOAJI_KBARS' OR excluded.source='SHIOAJI_KBARS'
-            ''',
-                rows,
-            )
-            self.daily._record_changes(result.rowcount, changed=bool(rows))
-            for row in rows:
-                if row[0] in self._recent:
-                    self._dirty[row[0]] = min(self._dirty.get(row[0], row[1]), row[1])
+        with self._lock:
+            self._require_ready()
+            with self._db:
+                self.daily._observe_revision()
+                result = self._db.executemany(
+                    '''
+                    INSERT INTO bars_1m VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instrument_id,start_utc) DO UPDATE SET
+                    end_utc=excluded.end_utc,trade_date=excluded.trade_date,session=excluded.session,
+                    open=excluded.open,high=excluded.high,low=excluded.low,close=excluded.close,volume=excluded.volume,source=excluded.source
+                    WHERE bars_1m.source!='SHIOAJI_KBARS' OR excluded.source='SHIOAJI_KBARS'
+                ''',
+                    rows,
+                )
+                self.daily._record_changes(result.rowcount, changed=bool(rows))
+                for row in rows:
+                    if row[0] in self._recent:
+                        self._dirty[row[0]] = min(self._dirty.get(row[0], row[1]), row[1])
 
     def mark_coverage(self, instrument_id: str, start: datetime, end: datetime) -> None:
         instrument_id, first, last = _range(instrument_id, start, end)
-        with self._lock, self._db:
-            self.daily._observe_revision()
-            ranges = self._db.execute(
-                'SELECT start_utc,end_utc FROM coverage WHERE instrument_id=? AND end_utc>=? AND start_utc<=?', (instrument_id, first, last)
-            ).fetchall()
-            first = min([first, *(row[0] for row in ranges)])
-            last = max([last, *(row[1] for row in ranges)])
-            removed = self._db.execute('DELETE FROM coverage WHERE instrument_id=? AND end_utc>=? AND start_utc<=?', (instrument_id, first, last))
-            inserted = self._db.execute('INSERT INTO coverage VALUES(?,?,?)', (instrument_id, first, last))
-            self.daily._record_changes(removed.rowcount + inserted.rowcount)
+        with self._lock:
+            self._require_ready()
+            with self._db:
+                self.daily._observe_revision()
+                ranges = self._db.execute(
+                    'SELECT start_utc,end_utc FROM coverage WHERE instrument_id=? AND end_utc>=? AND start_utc<=?', (instrument_id, first, last)
+                ).fetchall()
+                first = min([first, *(row[0] for row in ranges)])
+                last = max([last, *(row[1] for row in ranges)])
+                removed = self._db.execute('DELETE FROM coverage WHERE instrument_id=? AND end_utc>=? AND start_utc<=?', (instrument_id, first, last))
+                inserted = self._db.execute('INSERT INTO coverage VALUES(?,?,?)', (instrument_id, first, last))
+                self.daily._record_changes(removed.rowcount + inserted.rowcount)
 
     def missing_ranges(self, instrument_id: str, start: datetime, end: datetime) -> tuple[tuple[datetime, datetime], ...]:
         instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:
+            self._require_ready()
             rows = self._db.execute(
                 'SELECT start_utc,end_utc FROM coverage WHERE instrument_id=? AND end_utc>? AND start_utc<? ORDER BY start_utc', (instrument_id, first, last)
             ).fetchall()
@@ -304,6 +488,7 @@ class KlineStore:
     def read(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
         instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:
+            self._require_ready()
             rows = self._db.execute(_READ, (instrument_id, first, last)).fetchall()
         return tuple(_decode(row) for row in rows)
 
@@ -314,6 +499,7 @@ class KlineStore:
         """
         instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:
+            self._require_ready()
             cached = self._recent.pop(instrument_id, None)
             dirty = self._dirty.pop(instrument_id, None)
             if cached is not None and cached[0] <= first:
@@ -350,17 +536,20 @@ class KlineStore:
         """
         instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:
+            self._require_ready()
             rows = self._db.execute(_DAILY, (instrument_id, first, last, instrument_id, instrument_id)).fetchall()
         return tuple(_decode_day(instrument_id, row) for row in rows)
 
     def last_bar(self, instrument_id: str) -> LiveBar | None:
         identity(instrument_id)
         with self._lock:
+            self._require_ready()
             row = self._db.execute('SELECT * FROM bars_1m WHERE instrument_id=? ORDER BY start_utc DESC LIMIT 1', (instrument_id,)).fetchone()
         return _decode(row) if row is not None else None
 
     def queried_bars(self, day: date) -> int:
         with self._lock:
+            self._require_ready()
             row = self._db.execute('SELECT value FROM meta WHERE key=?', ('queried_bars:' + day.isoformat(),)).fetchone()
         return int(row[0]) if row else 0
 
@@ -369,6 +558,7 @@ class KlineStore:
         # instrument instead of a scan of every bar. The scan took about 1.2 s per call at 12 million minute bars, and
         # connecting called it 8 times, which overran the 8 s connection deadline (2026-11-20).
         with self._lock:
+            self._require_ready()
             ids = {row[0] for table in ('bars_1m', 'bars_1d') for row in self._db.execute(_DISTINCT_IDS.format(table=table)) if row[0] is not None}
         return tuple(sorted(ids))
 
@@ -379,6 +569,7 @@ class KlineStore:
         instrument costs no table scan and no COUNT (a year of one stock is about 65,000 rows)."""
         identity(instrument_id)
         with self._lock:
+            self._require_ready()
             # Two scalar subqueries, not MIN and MAX in one SELECT: SQLite turns a lone min() or max() into one index seek,
             # but a pair is a walk over every row of the instrument (13 ms for a year of minutes against 0.03 ms).
             first, last = self._db.execute(
@@ -392,20 +583,45 @@ class KlineStore:
 
     def record_queried_bars(self, day: date, count: int) -> None:
         integer(count, 'queried bars')
-        with self._lock, self._db:
-            self.daily._observe_revision()
-            result = self._db.execute(
-                'INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+?',
-                ('queried_bars:' + day.isoformat(), str(count), count),
-            )
-            self.daily._record_changes(result.rowcount)
+        with self._lock:
+            self._require_ready()
+            with self._db:
+                self.daily._observe_revision()
+                result = self._db.execute(
+                    'INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+?',
+                    ('queried_bars:' + day.isoformat(), str(count), count),
+                )
+                self.daily._record_changes(result.rowcount)
 
     def close(self) -> None:
+        with self._state_lock:
+            self._closing = True
+            thread = self._check_thread
+            checking = self._checking
+        if checking and thread is not None:
+            deadline = monotonic() + _CLOSE_INTERRUPT_WAIT_SECONDS
+            while thread.is_alive() and monotonic() < deadline:
+                try:
+                    self._db.interrupt()
+                except sqlite3.Error:
+                    pass
+                thread.join(timeout=min(0.1, max(0.0, deadline - monotonic())))
         with self._lock:
-            try:
-                self._db.rollback()  # closing has always discarded an unfinished transaction
-                self._db.execute('DELETE FROM meta WHERE key=?', (self._token,))
-                self._db.commit()
-            except sqlite3.Error:
-                pass  # the token stays, so the next open runs the full check
-            self._db.close()
+            with self._state_lock:
+                if self._closed:
+                    return
+                self._closed = True
+                leave_token = self._checking or self._check_error is not None
+            still_alive = thread is not None and thread.is_alive()
+            if not leave_token and not still_alive:
+                try:
+                    self._db.rollback()  # closing has always discarded an unfinished transaction
+                    self._db.execute('DELETE FROM meta WHERE key=?', (self._token,))
+                    self._db.commit()
+                except sqlite3.Error:
+                    pass  # the token stays, so the next open runs the full check
+            if not still_alive:
+                try:
+                    self._db.close()
+                except sqlite3.Error:
+                    pass

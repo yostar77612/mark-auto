@@ -104,9 +104,17 @@ class MarketTerminalService:
         self.on_tick: Callable[[Tick, tuple[LiveBar, ...]], None] = lambda tick, bars: None
         self.on_bars: Callable[[str, tuple[LiveBar, ...], datetime, date], None] = lambda key, bars, now, day: None
 
+    def _stored_instrument_ids(self) -> tuple[str, ...]:
+        try:
+            return self.store.instrument_ids()
+        except DomainError as exc:
+            if exc.code != 'kline_store_checking':
+                raise
+            return ()
+
     def _all_instruments(self) -> dict[str, WatchInstrument]:
         items = {item.instrument_id: item for item in (*FIXED_INDICES, *self.directory())}
-        for key in self.store.instrument_ids():
+        for key in self._stored_instrument_ids():
             prefix, _, code = key.partition(':')
             exchange = {'TWSE': 'TSE', 'TPEX': 'OTC', 'INDEX': 'INDEX', 'TAIFEX': 'TAIFEX'}.get(prefix)
             if key in items or exchange is None:
@@ -123,7 +131,7 @@ class MarketTerminalService:
         items = self._all_instruments()
         if self.session.connected:
             return tuple(items.values())
-        cached = set(self.store.instrument_ids())
+        cached = set(self._stored_instrument_ids())
         fixed = {item.instrument_id for item in FIXED_INDICES}
         return tuple(item for key, item in items.items() if key in cached | fixed)
 
@@ -318,7 +326,12 @@ class MarketTerminalService:
             today = now.astimezone(_TAIPEI).date()
             trading_day = any(tick.trade_date == today for tick in self._ticks.values())
             if not trading_day:
-                trading_day = any((last := self.store.last_bar(item.instrument_id)) is not None and last.trade_date == today for item in instruments)
+                try:
+                    trading_day = any((last := self.store.last_bar(item.instrument_id)) is not None and last.trade_date == today for item in instruments)
+                except DomainError as exc:
+                    if exc.code != 'kline_store_checking':
+                        raise
+                    return
             self.history.after_close(instruments, trading_day=trading_day)
             self._after_close_background(now, trading_day)
 
@@ -362,7 +375,11 @@ class MarketTerminalService:
         for bar in bars:
             if bar.incomplete:
                 continue
-            self.store.upsert((bar,), source='LIVE_TICKS')
+            try:
+                self.store.upsert((bar,), source='LIVE_TICKS')
+            except DomainError as exc:
+                if exc.code != 'kline_store_checking':
+                    raise
             retained = self._live.get(bar.instrument_id, ())
             cutoff = self.now() - timedelta(days=self.settings.buffer_trade_days)
             self._live[bar.instrument_id] = tuple(item for item in (*retained, bar) if item.start >= cutoff)
@@ -477,19 +494,28 @@ class MarketTerminalService:
             result = []
             now = self.now()
             for key in keys:
+                checking = False
                 cached = self._view_bars.get(key)
-                if cached is None or cached[0] != self.store.revision:
-                    cached = self.store.revision, self.store.read(key, now - timedelta(days=30), now)
-                    self._view_bars[key] = cached
+                try:
+                    rev = self.store.revision
+                    if cached is None or cached[0] != rev:
+                        cached = rev, self.store.read(key, now - timedelta(days=30), now)
+                        self._view_bars[key] = cached
+                    bars = cached[1]
+                except DomainError as exc:
+                    if exc.code != 'kline_store_checking':
+                        raise
+                    checking = True
+                    bars = ()
                 details = self.session.quote_details(key)
                 view = watch_view(
                     key,
                     self._ticks.get(key),
-                    cached[1],
+                    bars,
                     now,
                     self.session.connected and key not in self._await_tick,
                     self.settings,
-                    errors.get(key, ''),
+                    'kline_store_checking' if checking else errors.get(key, ''),
                     details,
                 )
                 if key in self._minutes and self._minutes[key].bar.incomplete:
@@ -499,7 +525,12 @@ class MarketTerminalService:
 
     @property
     def market_revision(self) -> int:
-        return self._revision + self.store.revision
+        try:
+            return self._revision + self.store.revision
+        except DomainError as exc:
+            if exc.code != 'kline_store_checking':
+                raise
+            return self._revision
 
     def health(self, views: tuple[MarketWatchView, ...]) -> OverviewMarketSummary:
         return OverviewMarketSummary(

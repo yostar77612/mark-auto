@@ -51,4 +51,5 @@ ENTRIES = (
     (56, 2679, 'terminal.cache_rebuilt', '本機 K 線庫已重建，原檔已保留；歷史 K 線會自動重新下載'),
     # Weekly chart period (2026-11-26), appended to the latest lane.
     (78, 3465, 'terminal.period_1w', '週K'),
+    (78, 3626, 'terminal.cache_checking', 'K 線資料檢查中，完成前圖表與下載暫停'),
 )

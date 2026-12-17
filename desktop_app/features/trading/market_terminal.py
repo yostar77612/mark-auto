@@ -259,7 +259,9 @@ class MarketTerminalWidget(QWidget):
                 self._render_status()
             elif error is not None:
                 self._series_read = None
-                self.history_error.setText(ui_text('watch.request_error'))
+                self.history_error.setText(
+                    ui_text('terminal.cache_checking') if getattr(error, 'code', '') == 'kline_store_checking' else ui_text('watch.request_error')
+                )
                 self.retry.show()
             elif generation != self._generation:
                 self._series_read = None

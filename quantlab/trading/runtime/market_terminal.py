@@ -78,7 +78,7 @@ class SessionBridge:
 def attach_terminal(bundle):
     connection = bundle.market_connection
     preferences = MarketTerminalSettings(bundle.launch.root / 'settings.json', lock=connection.settings_lock)
-    store = KlineStore(bundle.launch.root / 'market' / 'klines.sqlite3')
+    store = KlineStore(bundle.launch.root / 'market' / 'klines.sqlite3', background_check=True)
     bridge = SessionBridge(connection)
     history = HistorySync(store, bridge)
     service = MarketTerminalService(
