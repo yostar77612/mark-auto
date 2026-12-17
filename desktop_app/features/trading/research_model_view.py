@@ -23,6 +23,8 @@ def is_research_model_view(strategy: StrategyView | None) -> bool:
 
 
 def research_model_record_text(model_id: str) -> str:
+    if model_id == 'DS18_MXF':
+        return ui_text('research_model.record_ds18_mxf')
     if model_id == 'DS18':
         return ui_text('research_model.record_ds18')
     return ui_text('research_model.record_es18' if model_id == 'ES18' else 'research_model.record_es10')
@@ -30,23 +32,35 @@ def research_model_record_text(model_id: str) -> str:
 
 def research_model_description(model_id: str) -> str:
     desc_key = (
-        'research_model.model_ds18_desc' if model_id == 'DS18' else 'research_model.model_es18_desc' if model_id == 'ES18' else 'research_model.model_es10_desc'
+        'research_model.model_ds18_mxf_desc'
+        if model_id == 'DS18_MXF'
+        else 'research_model.model_ds18_desc'
+        if model_id == 'DS18'
+        else 'research_model.model_es18_desc'
+        if model_id == 'ES18'
+        else 'research_model.model_es10_desc'
     )
     return ui_text('research_model.model_desc_with_record').format(ui_text(desc_key), research_model_record_text(model_id))
 
 
 def research_model_default_name(model_id: str) -> str:
+    if model_id == 'DS18_MXF':
+        return ui_text('research_model.default_name_ds18_mxf')
     if model_id == 'DS18':
         return ui_text('research_model.default_name_ds18')
     return ui_text('research_model.default_name_es18' if model_id == 'ES18' else 'research_model.default_name_es10')
 
 
-def research_model_instrument_label() -> str:
+def research_model_instrument_label(strategy: StrategyView | None = None) -> str:
+    if research_model_id(strategy) == 'DS18_MXF':
+        return ui_text('research_model.instrument_label_mxf')
     return ui_text('research_model.instrument_label')
 
 
 def research_model_policy_label(strategy: StrategyView) -> str:
     model_id = research_model_id(strategy)
+    if model_id == 'DS18_MXF':
+        return ui_text('research_model.policy_label_ds18_mxf')
     if model_id == 'DS18':
         return ui_text('research_model.policy_label_ds18')
     return ui_text('research_model.policy_label').format(model_id)
@@ -107,6 +121,8 @@ def research_model_reason_text(code: str) -> str:
         return ui_text('research_model.reason_settlement_day')
     if code == 'research_model_size_zero':
         return ui_text('research_model.reason_size_zero')
+    if code == 'research_model_margin_insufficient':
+        return ui_text('research_model.reason_margin_insufficient')
     if code == 'research_model_session_incomplete':
         return ui_text('research_model.ds18_session_incomplete')
     return ''
@@ -115,7 +131,14 @@ def research_model_reason_text(code: str) -> str:
 def _ds18_decision_text(strategy: StrategyView) -> str:
     code = strategy.model_notice_code or (
         strategy.recent_signal
-        if strategy.recent_signal in ('strategy_settlement_day', 'research_model_size_zero', 'research_model_data_missing', 'research_model_session_incomplete')
+        if strategy.recent_signal
+        in (
+            'strategy_settlement_day',
+            'research_model_size_zero',
+            'research_model_margin_insufficient',
+            'research_model_data_missing',
+            'research_model_session_incomplete',
+        )
         else ''
     )
     if code == 'strategy_settlement_day':
@@ -143,7 +166,7 @@ def research_model_decision_text(strategy: StrategyView, state: UiState | None =
     """Plain-Chinese summary of the model's latest decision or non-action reason."""
     if strategy.state != 'ACTIVE':
         return ui_text('u3.no_signal')
-    if research_model_id(strategy) == 'DS18':
+    if research_model_id(strategy) in ('DS18', 'DS18_MXF'):
         return _ds18_decision_text(strategy)
     reason = research_model_reason_text(strategy.model_notice_code)
     if reason:
@@ -179,6 +202,14 @@ def research_model_decision_text(strategy: StrategyView, state: UiState | None =
 def research_model_activate_summary(strategy: StrategyView) -> str:
     model_id = research_model_id(strategy)
     contracts = strategy.parameters.contracts if strategy.parameters is not None else 1
+    if model_id == 'DS18_MXF':
+        return ui_text('research_model.activate_confirm_ds18_mxf').format(
+            strategy.name,
+            strategy.version,
+            strategy.account_ref,
+            _format_int(strategy.allocation),
+            research_model_record_text(model_id),
+        )
     if model_id == 'DS18':
         return ui_text('research_model.activate_confirm_ds18').format(
             strategy.name,

@@ -349,7 +349,7 @@ class ManualTradingService:
             allowed,
             decision.cash_required,
             decision.risk_required,
-            engine.fees.transaction(spec, form.side, form.limit_price, form.quantity),
+            engine.fees.transaction(spec, form.side, form.limit_price, form.quantity, mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None)),
             available,
             CAPACITY_SOURCE,
             self.cost_source,

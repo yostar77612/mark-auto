@@ -28,7 +28,7 @@ def strategy_instruments(engine: 'TradingEngine') -> tuple[str, ...]:
     from .research_model_execution import is_research_model_record, resolve_research_model_spec
 
     return tuple(
-        resolve_research_model_spec(engine, allow_settlement_day=True).instrument_id if is_research_model_record(record) else record.form.instrument_id
+        resolve_research_model_spec(engine, record, allow_settlement_day=True).instrument_id if is_research_model_record(record) else record.form.instrument_id
         for record in engine.state.strategies
         if record.state == 'ACTIVE'
     )

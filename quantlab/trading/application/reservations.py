@@ -29,18 +29,24 @@ def current_reservations(engine: 'TradingEngine') -> tuple[Reservation, ...]:
             from quantlab.trading.domain.strategy import effective_strategy_spec
 
             spec = effective_strategy_spec(spec)
+        mxf_fee = getattr(engine, 'mxf_fee_per_contract', None)
         risk = sum(
             (
                 engine.fees.loss_at_stop(
-                    spec, lot.risk_entry_price or lot.entry_price, stops.get(lot.lot_id, order.plan.stop_price), lot.quantity, lot.direction
+                    spec,
+                    lot.risk_entry_price or lot.entry_price,
+                    stops.get(lot.lot_id, order.plan.stop_price),
+                    lot.quantity,
+                    lot.direction,
+                    mxf_fee_per_contract=mxf_fee,
                 )
                 for lot in owned
             ),
             Decimal('0'),
         )
         if pending:
-            risk += engine.fees.loss_at_stop(spec, order.plan.limit_price, order.plan.stop_price, pending, order.plan.side)
-        cash = engine.fees.entry_cash(spec, order.plan.limit_price, pending, order.plan.side) if pending else Decimal('0')
+            risk += engine.fees.loss_at_stop(spec, order.plan.limit_price, order.plan.stop_price, pending, order.plan.side, mxf_fee_per_contract=mxf_fee)
+        cash = engine.fees.entry_cash(spec, order.plan.limit_price, pending, order.plan.side, mxf_fee_per_contract=mxf_fee) if pending else Decimal('0')
         quantity = sum(lot.quantity for lot in owned) + pending
         if quantity:
             result.append(replace(order.reservation, quantity=quantity, risk=max(order.reservation.risk, risk), cash=max(order.reservation.cash, cash)))

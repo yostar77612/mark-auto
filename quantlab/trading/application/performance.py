@@ -77,16 +77,19 @@ def seed_track(strategy_id: str, version: int, now: datetime, day: date) -> Vers
 
 
 @decimal_operation
-def liquidation_value(spec: InstrumentSpec, lot: PositionLot, quote: Quote, fees: FeeSchedule) -> Decimal:
+def liquidation_value(spec: InstrumentSpec, lot: PositionLot, quote: Quote, fees: FeeSchedule, *, mxf_fee_per_contract: Decimal | None = None) -> Decimal:
     """Pure net liquidation using an actual quote; caller owns its time proof."""
     if not lot.quantity:
         return ZERO
     sign = 1 if lot.direction is Side.BUY else -1
     price = quote.bid if sign == 1 else quote.ask
     side = Side.SELL if sign == 1 else Side.BUY
-    cost = lot.entry_price * lot.quantity * spec.multiplier * sign + (
-        fees.transaction(spec, side, price, lot.quantity) + fees.slippage(spec, lot.quantity, legs=1, prices=(price,))
+    tx_fee = (
+        fees.transaction(spec, side, price, lot.quantity)
+        if mxf_fee_per_contract is None
+        else fees.transaction(spec, side, price, lot.quantity, mxf_fee_per_contract=mxf_fee_per_contract)
     )
+    cost = lot.entry_price * lot.quantity * spec.multiplier * sign + (tx_fee + fees.slippage(spec, lot.quantity, legs=1, prices=(price,)))
     return cast(Decimal, unrealized_pnl(price, lot.quantity * sign, spec, cost, freshness=Freshness.LIVE))
 
 
@@ -99,7 +102,7 @@ def unrealized_liquidation(engine: 'TradingEngine', lot: PositionLot) -> Decimal
     quote = engine.quotes.get(lot.instrument_id)
     if quote is None or not 0 <= (engine.clock.now() - quote.source_at).total_seconds() <= 30:
         raise DomainError('stale_quote', 'open position valuation is unknown')
-    return liquidation_value(spec, lot, quote, engine.fees)
+    return liquidation_value(spec, lot, quote, engine.fees, mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None))
 
 
 def _next_track(

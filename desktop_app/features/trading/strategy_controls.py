@@ -24,7 +24,13 @@ def recent_signal_text(code):
 
 
 _MODEL_INFORMATIONAL_CODES = frozenset(
-    {'research_model_data_missing', 'strategy_settlement_day', 'research_model_size_zero', 'research_model_session_incomplete'}
+    {
+        'research_model_data_missing',
+        'strategy_settlement_day',
+        'research_model_size_zero',
+        'research_model_margin_insufficient',
+        'research_model_session_incomplete',
+    }
 )
 
 

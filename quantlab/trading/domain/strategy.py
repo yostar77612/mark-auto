@@ -68,6 +68,16 @@ class ResearchModelSpec:
     bar_interval: str
     risk_fraction: Decimal
     instrument_rule: str = 'TMF_NEAR'
+    product_root: str = 'TMF'
+    min_allocation: Decimal = Decimal('500000')
+    max_allocation: Decimal = Decimal('10000000')
+    fixed_contracts: int | None = None
+    risk_budget_multiplier: Decimal = Decimal('1')
+    daily_loss_fraction: Decimal = Decimal('0.10')
+
+    @property
+    def effective_trade_risk_fraction(self) -> Decimal:
+        return self.risk_fraction * self.risk_budget_multiplier
 
 
 RESEARCH_MODEL_SPECS = MappingProxyType(
@@ -75,6 +85,21 @@ RESEARCH_MODEL_SPECS = MappingProxyType(
         'ES10': ResearchModelSpec('ES10', HoldingKind.CUSTOM, 0, 5, '1d', Decimal('0.03')),
         'ES18': ResearchModelSpec('ES18', HoldingKind.CUSTOM, 0, 5, '1d', Decimal('0.03')),
         'DS18': ResearchModelSpec('DS18', HoldingKind.INTRADAY, 0, 0, '1m', Decimal('0.02')),
+        'DS18_MXF': ResearchModelSpec(
+            'DS18_MXF',
+            HoldingKind.INTRADAY,
+            0,
+            0,
+            '1m',
+            Decimal('0.03'),
+            instrument_rule='MXF_NEAR',
+            product_root='MXF',
+            min_allocation=Decimal('300000'),
+            max_allocation=Decimal('10000000'),
+            fixed_contracts=1,
+            risk_budget_multiplier=Decimal('6'),
+            daily_loss_fraction=Decimal('0.25'),
+        ),
     }
 )
 RESEARCH_MODELS = frozenset(RESEARCH_MODEL_SPECS)
@@ -119,11 +144,13 @@ class StrategyParameters:
         integer(self.contracts, 'contracts', 1)
         if self.bar_interval not in ('1m', '5m', '1d') or self.stop_fraction >= 1 or self.contracts > 5:
             raise DomainError('strategy_parameters_invalid')
-        if self.instrument_rule not in ('EXACT', 'TMF_NEAR') or any(
+        if self.instrument_rule not in ('EXACT', 'TMF_NEAR', 'MXF_NEAR') or any(
             type(value) is not bool for value in (self.stock_intraday_enabled, self.stock_intraday_confirmed)
         ):
             raise DomainError('strategy_parameters_invalid')
         if type(self.research_model) is not str or (self.research_model and self.research_model not in RESEARCH_MODELS):
+            raise DomainError('strategy_parameters_invalid')
+        if self.instrument_rule == 'MXF_NEAR' and self.research_model != 'DS18_MXF':
             raise DomainError('strategy_parameters_invalid')
 
 
@@ -184,26 +211,32 @@ def is_tmf(spec: InstrumentSpec) -> bool:
     return _match_future_root(spec, 'TMF')
 
 
+def is_mxf(spec: InstrumentSpec) -> bool:
+    """Match actual MXF contract identities, never the shared TAIEX underlying."""
+    return _match_future_root(spec, 'MXF')
+
+
 def validate_strategy_parameters(kind: HoldingKind, spec: InstrumentSpec, parameters: StrategyParameters, *, policy: HoldingPolicy | None = None) -> None:
     """Validate the typed strategy input once, before it enters the ledger."""
     if parameters.bar_interval not in strategy_defaults(kind).intervals:
         raise DomainError('strategy_parameters_invalid', 'interval not supported by holding type')
     if kind in (HoldingKind.SWING, HoldingKind.POSITION) and spec.market is not Market.STOCK:
         raise DomainError('strategy_instrument_restricted', 'swing and position strategies require stocks')
-    if spec.market is not Market.STOCK and not is_tmf(spec):
-        raise DomainError('strategy_instrument_restricted', 'only TMF futures are supported')
     if parameters.research_model:
-        if not is_tmf(spec):
-            raise DomainError('strategy_instrument_restricted', 'research models require TMF futures')
         model_spec = research_model_spec(parameters.research_model)
+        if not _match_future_root(spec, model_spec.product_root):
+            raise DomainError('strategy_instrument_restricted', f'research model {model_spec.model_id} requires {model_spec.product_root} futures')
         if (
             parameters.instrument_rule != model_spec.instrument_rule
             or parameters.bar_interval != model_spec.bar_interval
             or kind is not model_spec.holding_kind
+            or (model_spec.fixed_contracts is not None and parameters.contracts != model_spec.fixed_contracts)
             or (policy is not None and (policy.min_days != model_spec.min_days or policy.max_days != model_spec.max_days))
         ):
             raise DomainError('strategy_parameters_invalid', 'research model strategy parameters invalid')
         return
+    if spec.market is not Market.STOCK and not is_tmf(spec):
+        raise DomainError('strategy_instrument_restricted', 'only TMF futures are supported')
     if kind is HoldingKind.INTRADAY and spec.market is Market.STOCK:
         if not parameters.stock_intraday_enabled or not parameters.stock_intraday_confirmed:
             raise DomainError('strategy_daytrade_confirmation_required')

@@ -22,15 +22,13 @@ from .registry import initialize
 from .state import ACTIVE, AppState, StrategyRecord
 from quantlab.trading.domain.calendar import TradingCalendar
 from quantlab.trading.domain.arithmetic import decimal_operation
-from quantlab.trading.domain.costs import FeeSchedule
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.models import Environment, HoldingKind, HoldingPolicy, Market, OrderPlan, OrderStatus, Quote, Reservation, Side
 from quantlab.trading.domain.policies import ExitCoordinator, check_entry_eligibility, holding_window
 from quantlab.trading.domain.risk import RiskPolicy, RiskService
 from quantlab.trading.domain.validation import DomainError, decimal_value
 from quantlab.trading.domain.execution_policy import orders_enabled
 from quantlab.trading.domain.strategy import (
-    RESEARCH_MODEL_MAX_ALLOCATION,
-    RESEARCH_MODEL_MIN_ALLOCATION,
     CompletedBar,
     StrategyParameters,
     is_research_model_parameters,
@@ -64,6 +62,7 @@ class TradingEngine:
         live_market: LiveMarketService | None = None,
         automatic_entry_check: Callable[[], None] | None = None,
         daily_signal_source: OfficialDailySignalSource | None = None,
+        mxf_fee_per_contract: Decimal = DEFAULT_MXF_FEE_PER_CONTRACT,
     ):
         initialize()
         self.journal, self.clock, self.calendar, self.catalog = journal, clock, calendar, catalog
@@ -98,6 +97,8 @@ class TradingEngine:
         self.latencies: deque[float] = deque(maxlen=10000)
         self.storage_failed = False
         self.fees = fees if fees is not None else FeeSchedule()
+        decimal_value(mxf_fee_per_contract, 'MXF fee', nonnegative=True)
+        self.mxf_fee_per_contract = mxf_fee_per_contract
         self.explicit_cost_schedule = fees is not None
         self.state = AppState(
             trading_day=clock.now().date(),
@@ -217,7 +218,11 @@ class TradingEngine:
 
     def risk(self) -> RiskService:
         settings = self.state.settings
-        return RiskService(RiskPolicy(trade_fraction=settings.risk_fraction, daily_fraction=settings.daily_loss_fraction), self.fees)
+        return RiskService(
+            RiskPolicy(trade_fraction=settings.risk_fraction, daily_fraction=settings.daily_loss_fraction),
+            self.fees,
+            mxf_fee_per_contract=getattr(self, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT),
+        )
 
     def quote(self, quote: Quote) -> None:
         with self.lock:
@@ -299,7 +304,7 @@ class TradingEngine:
             raise DomainError('validation_failed', 'strategy form')
         if is_model:
             model_spec = research_model_spec(parameters.research_model)
-            if form.risk_fraction != model_spec.risk_fraction or not RESEARCH_MODEL_MIN_ALLOCATION <= form.allocation <= RESEARCH_MODEL_MAX_ALLOCATION:
+            if form.risk_fraction != model_spec.risk_fraction or not model_spec.min_allocation <= form.allocation <= model_spec.max_allocation:
                 raise DomainError('risk_rejected', 'research model allocation/risk')
         elif form.risk_fraction not in (Decimal('0.02'), Decimal('0.03')) or not ZERO < form.allocation <= Decimal('100000'):
             raise DomainError('risk_rejected', 'strategy allocation/risk')
@@ -386,7 +391,7 @@ class TradingEngine:
         if is_research_model_parameters(strategy.parameters):
             from .research_model_execution import resolve_research_model_spec
 
-            spec = resolve_research_model_spec(self, allow_settlement_day=True)
+            spec = resolve_research_model_spec(self, strategy, allow_settlement_day=True)
         else:
             spec = self.catalog.resolve(strategy.form.instrument_id)
         capability = self._strategy_capability(strategy)
@@ -432,14 +437,18 @@ class TradingEngine:
 
         evidence = loads(strategy.research_blob) if strategy.research_blob else None
         if isinstance(evidence, ResearchResult):
+            extra_material: tuple[object, ...] = ()
             if is_research_model_parameters(strategy.parameters):
-                from .research_model_execution import research_model_evidence_materials
+                from .research_model_execution import research_model_evidence_materials, research_model_fingerprint_extra
 
-                evidence_spec, evidence_calendar = research_model_evidence_materials(self)
+                evidence_spec, evidence_calendar = research_model_evidence_materials(self, strategy)
+                extra_material = research_model_fingerprint_extra(strategy, getattr(self, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT))
             else:
                 evidence_spec = self._strategy_spec(self.catalog.resolve(strategy.form.instrument_id), strategy)
                 evidence_calendar = self._strategy_calendar(strategy, strategy.form.instrument_id)
-            expected = research_fingerprint(strategy, evidence_spec, evidence_calendar, self.fees, evidence.dataset_id, self.profile)
+            expected = research_fingerprint(
+                strategy, evidence_spec, evidence_calendar, self.fees, evidence.dataset_id, self.profile, extra_material=extra_material
+            )
         else:
             expected = ''
         if (
@@ -467,7 +476,7 @@ class TradingEngine:
             if is_model:
                 from .research_model_execution import resolve_research_model_spec
 
-                deploy_spec = resolve_research_model_spec(self, allow_settlement_day=True)
+                deploy_spec = resolve_research_model_spec(self, strategy, allow_settlement_day=True)
             else:
                 deploy_spec = self.catalog.resolve(strategy.form.instrument_id)
             validate_strategy_parameters(strategy.policy.kind, deploy_spec, strategy.parameters, policy=strategy.policy)
@@ -486,10 +495,17 @@ class TradingEngine:
         if not is_model and m2_account and active_cash + strategy.form.allocation > self.account(strategy.form.account_ref).allocated_cash:
             raise DomainError('strategy_allocation_exceeded')
         self.validate_strategy(reference)
-        tmf_near = strategy.parameters is not None and strategy.parameters.instrument_rule == 'TMF_NEAR'
+        near_rule = (
+            strategy.parameters.instrument_rule if strategy.parameters is not None and strategy.parameters.instrument_rule in ('TMF_NEAR', 'MXF_NEAR') else ''
+        )
         for existing in self.state.strategies:
-            existing_near = existing.parameters is not None and existing.parameters.instrument_rule == 'TMF_NEAR'
-            model_near_conflict = tmf_near and existing_near and (is_model or is_research_model_parameters(existing.parameters))
+            existing_is_model = is_research_model_parameters(existing.parameters)
+            existing_near = (
+                existing.parameters.instrument_rule
+                if existing.parameters is not None and existing.parameters.instrument_rule in ('TMF_NEAR', 'MXF_NEAR')
+                else ''
+            )
+            model_near_conflict = (is_model and existing_is_model) or (bool(near_rule) and existing_near == near_rule and (is_model or existing_is_model))
             if (
                 existing.state == 'ACTIVE'
                 and existing.form.account_ref == strategy.form.account_ref
@@ -544,7 +560,7 @@ class TradingEngine:
         if form is None and is_research_model_parameters(record.parameters):
             from .research_model_execution import resolve_research_model_spec
 
-            source = replace(source, instrument_id=resolve_research_model_spec(self, allow_settlement_day=True).instrument_id)
+            source = replace(source, instrument_id=resolve_research_model_spec(self, record, allow_settlement_day=True).instrument_id)
         return self.create_strategy(replace(source, parent_strategy_id=record.strategy_id), parameters if form else record.parameters)
 
     def delete_strategy(self, reference: str) -> None:
@@ -618,19 +634,29 @@ class TradingEngine:
                 plan = replace(plan, state_version=self.state.version)
             strategy_instrument = strategy.form.instrument_id if strategy is not None else ''
             if strategy is not None and strategy.parameters is not None and not plan.reduce_only:
-                from quantlab.trading.domain.strategy import resolve_tmf_near
+                from quantlab.trading.domain.strategy import resolve_near, resolve_tmf_near
 
                 parameters = strategy.parameters
                 if parameters.instrument_rule == 'TMF_NEAR':
                     strategy_instrument = resolve_tmf_near(self.catalog.instruments, self.calendar, self.state.trading_day).instrument_id
+                elif parameters.instrument_rule == 'MXF_NEAR':
+                    strategy_instrument = resolve_near(self.catalog.instruments, self.calendar, self.state.trading_day, 'MXF').instrument_id
                 if spec.expiry == self.state.trading_day:
                     raise DomainError('strategy_settlement_day')
                 spec = self._strategy_spec(spec, strategy)
+                mxf_fee = getattr(self, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT)
                 if spec.market is Market.STOCK:
-                    if plan.quantity % 1000 or self.fees.entry_cash(spec, plan.limit_price, plan.quantity, plan.side) > parameters.entry_amount:
+                    if (
+                        plan.quantity % 1000
+                        or self.fees.entry_cash(spec, plan.limit_price, plan.quantity, plan.side, mxf_fee_per_contract=mxf_fee) > parameters.entry_amount
+                    ):
                         raise DomainError('strategy_size_insufficient', 'whole stock lots within the per-entry amount required')
                 elif is_model:
-                    if not 1 <= plan.quantity <= parameters.contracts:
+                    model_spec = research_model_spec(parameters.research_model)
+                    if model_spec.fixed_contracts is not None:
+                        if plan.quantity != model_spec.fixed_contracts:
+                            raise DomainError('strategy_size_insufficient', 'fixed contract count required for research model')
+                    elif not 1 <= plan.quantity <= parameters.contracts:
                         raise DomainError('strategy_size_insufficient', 'research model contract count exceeds configured limit')
                 elif plan.quantity != parameters.contracts:
                     raise DomainError('strategy_size_insufficient', 'frozen contract count required')
@@ -716,13 +742,18 @@ class TradingEngine:
             risk = self.risk()
             strategy_cash_limit = None
             if strategy is not None:
+                mxf_fee = getattr(self, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT)
                 if is_model:
-                    # ES10/ES18 use an isolated RiskPolicy scaled to their simulation research capital.
+                    # Research models use an isolated RiskPolicy scaled to their simulation research capital.
                     from .research_model_execution import research_model_risk_policy
 
-                    risk = RiskService(research_model_risk_policy(strategy), self.fees)
+                    risk = RiskService(research_model_risk_policy(strategy), self.fees, mxf_fee_per_contract=mxf_fee)
                 else:
-                    risk = RiskService(replace(risk.policy, trade_fraction=min(risk.policy.trade_fraction, strategy.form.risk_fraction)), self.fees)
+                    risk = RiskService(
+                        replace(risk.policy, trade_fraction=min(risk.policy.trade_fraction, strategy.form.risk_fraction)),
+                        self.fees,
+                        mxf_fee_per_contract=mxf_fee,
+                    )
                 pending_cash = sum(
                     (
                         r.cash
@@ -750,9 +781,12 @@ class TradingEngine:
                         ),
                         ZERO,
                     )
+                    trade_risk_fraction = (
+                        research_model_spec(strategy.parameters.research_model).effective_trade_risk_fraction if is_model else strategy.form.risk_fraction
+                    )
                     if (
-                        owned_risk + self.fees.loss_at_stop(spec, plan.limit_price, plan.stop_price, plan.quantity, plan.side)
-                        > strategy.form.allocation * strategy.form.risk_fraction
+                        owned_risk + self.fees.loss_at_stop(spec, plan.limit_price, plan.stop_price, plan.quantity, plan.side, mxf_fee_per_contract=mxf_fee)
+                        > strategy.form.allocation * trade_risk_fraction
                     ):
                         raise DomainError('risk_rejected', 'isolated strategy risk budget exceeded')
             all_reservations = self.reservations()

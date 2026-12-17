@@ -21,6 +21,7 @@ from quantlab.trading.application.engine import TradingEngine
 from quantlab.trading.application.facade import LocalFacade
 from quantlab.trading.application.manual_contracts import ManualScope, ManualTradingView
 from quantlab.trading.application.manual_routing import refusal_command
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT
 from quantlab.trading.domain.models import Environment, Market, OrderStatus
 from quantlab.trading.domain.strategy import index_future_product
 from quantlab.trading.domain.validation import DomainError
@@ -296,6 +297,7 @@ class ManualRuntime:
                         {ref: gateway for ref in accounts},
                         configuration=configuration,
                         fees=first.fees,
+                        mxf_fee_per_contract=getattr(first, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT),
                         source_profile=compute_profile(),
                         research_runner=SpawnResearchRunner(),
                     )
@@ -316,6 +318,7 @@ class ManualRuntime:
             engine.gateways = {ref: gateway for ref in set(accounts) | obligations}
             engine.manual_markets = {ref: markets[ref] for ref in engine.gateways}
             engine.configuration, engine.catalog, engine.calendar, engine.fees = configuration, catalog, first.calendar, first.fees
+            engine.mxf_fee_per_contract = getattr(first, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT)
             engine.automatic_capabilities = {row.account_ref: row for resource in resources for row in resource.capabilities}
             engine.automatic_entry_check = lambda: self._check_automatic_maintenance(engine)
             from .official_daily_source import OfficialDailyStockSource
@@ -381,7 +384,12 @@ class ManualRuntime:
 
         engine = self.bundle.engine
         bindings = {row.spec.instrument_id: row for resource in resources for row in resource.bindings}
-        changed = any(resource.calendar != engine.calendar or resource.fees != engine.fees for resource in resources)
+        changed = any(
+            resource.calendar != engine.calendar
+            or resource.fees != engine.fees
+            or getattr(resource, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT) != getattr(engine, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT)
+            for resource in resources
+        )
         for key, row in bindings.items():
             old = self.adapter.bindings.get(key)
             if old is None or row.sdk_code != old.sdk_code or replace(row.spec, effective_at=old.spec.effective_at) != old.spec:

@@ -45,15 +45,15 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
     if is_research_model_record(record):
         assert_research_model_environment(record.form.environment)
         assert_research_model_environment(engine.configuration.environment)
-        spec, calendar = research_model_evidence_materials(engine)
-        fees, profile = engine.fees, engine.profile
+        spec, calendar = research_model_evidence_materials(engine, record)
+        fees, profile, mxf_fee = engine.fees, engine.profile, getattr(engine, 'mxf_fee_per_contract', None)
         model_source = getattr(engine, 'research_model_source', None)
         if model_source is None:
             raise DomainError('research_model_source_unavailable', 'research model data source required')
         with engine.lock.suspended():
-            result = research_model_evidence(record, spec, calendar, fees, profile, model_source, now)
+            result = research_model_evidence(record, spec, calendar, fees, profile, model_source, now, mxf_fee_per_contract=mxf_fee)
         current = engine.strategy(reference)
-        current_spec, current_calendar = research_model_evidence_materials(engine)
+        current_spec, current_calendar = research_model_evidence_materials(engine, current)
         if (
             current.form != record.form
             or current.definition != record.definition
@@ -62,6 +62,7 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
             or current.evidence_hash != record.evidence_hash
             or current_calendar != calendar
             or engine.fees != fees
+            or getattr(engine, 'mxf_fee_per_contract', None) != mxf_fee
             or current_spec != spec
             or engine.profile != profile
             or engine.state.engine_closed
@@ -296,7 +297,9 @@ def fill_local_pending(engine: 'TradingEngine') -> None:
         # the decision quote and cost reserve, never a fill beyond its limit.
         price = order.plan.limit_price
         average = (order.average_price * order.filled + price * remaining) / order.plan.quantity
-        fee = engine.fees.incremental_transaction(spec, order.plan.side, average, order.plan.quantity, order.costs)
+        fee = engine.fees.incremental_transaction(
+            spec, order.plan.side, average, order.plan.quantity, order.costs, mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None)
+        )
         engine.fence()
         engine.simulation.fill(order.plan.account_ref, order.order_id, remaining, price, fee)
         engine.simulation.persist_remote()

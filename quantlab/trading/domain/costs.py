@@ -128,7 +128,16 @@ class FeeSchedule:
         )
 
     @decimal_operation
-    def incremental_transaction(self, spec: InstrumentSpec, side: Side, average_price: Decimal, cumulative_quantity: int, previous_fee: Decimal) -> Decimal:
+    def incremental_transaction(
+        self,
+        spec: InstrumentSpec,
+        side: Side,
+        average_price: Decimal,
+        cumulative_quantity: int,
+        previous_fee: Decimal,
+        *,
+        mxf_fee_per_contract: Decimal | None = None,
+    ) -> Decimal:
         """Local per-order minimum-fee assumption, not broker-verified billing.
 
         Charge only the increase of the cumulative order fee so a partial fill
@@ -137,7 +146,7 @@ class FeeSchedule:
         become a cash refund merely because a later estimate is lower.
         """
         decimal_value(previous_fee, 'previous billed fee', nonnegative=True)
-        total = self.transaction(spec, side, average_price, cumulative_quantity)
+        total = self.transaction(spec, side, average_price, cumulative_quantity, mxf_fee_per_contract=mxf_fee_per_contract)
         return max(ZERO, total - previous_fee)
 
     @decimal_operation
@@ -177,8 +186,16 @@ class FeeSchedule:
             + self.slippage(spec, quantity, prices=(entry, stop))
         )
 
-    def unit_risk(self, spec: InstrumentSpec, entry: Decimal, stop: Decimal, side: Side = Side.BUY) -> Decimal:
-        return self.loss_at_stop(spec, entry, stop, 1, side)
+    def unit_risk(
+        self,
+        spec: InstrumentSpec,
+        entry: Decimal,
+        stop: Decimal,
+        side: Side = Side.BUY,
+        *,
+        mxf_fee_per_contract: Decimal | None = None,
+    ) -> Decimal:
+        return self.loss_at_stop(spec, entry, stop, 1, side, mxf_fee_per_contract=mxf_fee_per_contract)
 
     @decimal_operation
     def entry_cash(

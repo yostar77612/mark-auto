@@ -97,7 +97,7 @@ def _order_trading_days(engine: 'TradingEngine') -> dict:
                     raise
                 from .research_model_execution import research_model_evidence_materials
 
-                _, calendar = research_model_evidence_materials(engine)
+                _, calendar = research_model_evidence_materials(engine, record)
         days[order.order_id] = _session_day(calendar, order.plan.decision_at, starts)
     return days
 
@@ -112,15 +112,18 @@ def _by_strategy(rows, plan: bool) -> dict:
 
 
 def _resolved_instruments(engine: 'TradingEngine', state):
-    from quantlab.trading.domain.strategy import resolve_tmf_near
+    from quantlab.trading.domain.strategy import resolve_near, resolve_tmf_near
 
     resolved, blocked = {}, {}
     for record in state.strategies:
         reference = record.strategy_id, record.version
         resolved[reference] = record.form.instrument_id
-        if record.parameters is not None and record.parameters.instrument_rule == 'TMF_NEAR':
+        if record.parameters is not None and record.parameters.instrument_rule in ('TMF_NEAR', 'MXF_NEAR'):
             try:
-                resolved[reference] = resolve_tmf_near(engine.catalog.instruments, engine.calendar, state.trading_day).instrument_id
+                if record.parameters.instrument_rule == 'TMF_NEAR':
+                    resolved[reference] = resolve_tmf_near(engine.catalog.instruments, engine.calendar, state.trading_day).instrument_id
+                else:
+                    resolved[reference] = resolve_near(engine.catalog.instruments, engine.calendar, state.trading_day, 'MXF').instrument_id
             except DomainError as error:
                 resolved[reference], blocked[reference] = '', error.code
     return resolved, blocked
@@ -155,7 +158,7 @@ def _intraday_model_projection(state, key, raw_block, order_days, orders) -> tup
             ev
             for ev in reversed(state.automatic.evaluations)
             if (ev.cursor.strategy_id, ev.cursor.version) == key
-            and ev.code in ('research_model_size_zero', 'research_model_session_incomplete')
+            and ev.code in ('research_model_size_zero', 'research_model_session_incomplete', 'research_model_margin_insufficient')
             and ev.cursor.bar_end.astimezone(_TAIPEI).date() == today
         ),
         None,
