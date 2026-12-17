@@ -7,7 +7,7 @@ from decimal import Decimal
 from quantlab.research_core.adapters.settings_store import SettingsStore
 from quantlab.taifex_expiries import load_expiries
 from quantlab.trading.application.broker_settings import _secret_reference
-from quantlab.trading.domain.costs import FeeSchedule
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.maintenance import ExpiryCoverage, key_expiry_status, maintenance_check
 from quantlab.trading.domain.validation import DomainError, identity
 
@@ -18,6 +18,7 @@ class StockMaintenanceSettings:
     minimum_fee: Decimal = Decimal('20')
     tmf_fee_per_contract: Decimal = Decimal('30')
     slippage_ticks: int = 1
+    mxf_fee_per_contract: Decimal = DEFAULT_MXF_FEE_PER_CONTRACT
 
     def fees(self, *, stock_kind='STOCK', day_trade=False):
         return FeeSchedule.taiwan(
@@ -27,6 +28,7 @@ class StockMaintenanceSettings:
             slippage_ticks=self.slippage_ticks,
             stock_kind=stock_kind,
             day_trade=day_trade,
+            futures_fees_by_product=(('MXF', self.mxf_fee_per_contract),),
         )
 
 
@@ -39,10 +41,13 @@ class StockMaintenanceStore:
         if raw is None:
             return StockMaintenanceSettings()
         try:
-            if set(raw) != {'discount', 'minimum_fee', 'tmf_fee_per_contract', 'slippage_ticks'}:
+            legacy_keys = {'discount', 'minimum_fee', 'tmf_fee_per_contract', 'slippage_ticks'}
+            current_keys = legacy_keys | {'mxf_fee_per_contract'}
+            if set(raw) not in (legacy_keys, current_keys):
                 raise ValueError('schema')
+            mxf_fee = Decimal(raw['mxf_fee_per_contract']) if 'mxf_fee_per_contract' in raw else DEFAULT_MXF_FEE_PER_CONTRACT
             settings = StockMaintenanceSettings(
-                Decimal(raw['discount']), Decimal(raw['minimum_fee']), Decimal(raw['tmf_fee_per_contract']), raw['slippage_ticks']
+                Decimal(raw['discount']), Decimal(raw['minimum_fee']), Decimal(raw['tmf_fee_per_contract']), raw['slippage_ticks'], mxf_fee
             )
             settings.fees()
             return settings
@@ -57,6 +62,7 @@ class StockMaintenanceStore:
             'minimum_fee': str(settings.minimum_fee),
             'tmf_fee_per_contract': str(settings.tmf_fee_per_contract),
             'slippage_ticks': settings.slippage_ticks,
+            'mxf_fee_per_contract': str(settings.mxf_fee_per_contract),
         }
         body['cost_inputs_v1'] = raw
         # Append-only historical cost snapshots: research evidence is never rewritten.

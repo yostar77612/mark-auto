@@ -192,7 +192,11 @@ class BrokerPanel(QWidget):
         self.tmf_fee = QLineEdit(self.fee_group)
         self.tmf_fee.setAccessibleName(ui_text('m2.maintenance.tmf_fee'))
         self.tmf_fee.setToolTip(ui_text('m2.maintenance.tmf_fee'))
-        for widget in (self.minimum_fee, self.tmf_fee):
+        self.mxf_fee = QLineEdit(self.fee_group)
+        self.mxf_fee.setObjectName('sinopac_mxf_fee')
+        self.mxf_fee.setAccessibleName(ui_text('m2.maintenance.mxf_fee'))
+        self.mxf_fee.setToolTip(ui_text('m2.maintenance.mxf_fee'))
+        for widget in (self.minimum_fee, self.tmf_fee, self.mxf_fee):
             widget.setMaxLength(30)
             widget.textEdited.connect(self._changed)
             label = self._label(widget.accessibleName())
@@ -222,6 +226,7 @@ class BrokerPanel(QWidget):
             expires_on,
             Decimal(self.minimum_fee.text().strip()),
             Decimal(self.tmf_fee.text().strip()),
+            Decimal(self.mxf_fee.text().strip()),
         )
 
     def _changed(self):
@@ -295,6 +300,7 @@ class BrokerPanel(QWidget):
             self.fee_discount.setText(str(view.settings.fee_discount))
             self.minimum_fee.setText(str(view.settings.minimum_fee))
             self.tmf_fee.setText(str(view.settings.tmf_fee_per_contract))
+            self.mxf_fee.setText(str(view.settings.mxf_fee_per_contract))
         if not self._certificate_dirty:
             self.certificate_path.setText(view.settings.certificate_path)
             self.certificate_secret_ref.setText(view.settings.certificate_secret_ref)
@@ -370,7 +376,7 @@ class BrokerPanel(QWidget):
     def _enabled(self):
         busy = self._busy or self.view.phase in ('CONNECTING', 'DISCONNECTING')
         connected = self._available and self.view.phase == 'CONNECTED' and not self._connection_dirty and not busy
-        for widget in (self.environment, self.key_ref, self.key_expiry, self.fee_discount, self.minimum_fee, self.tmf_fee, self.save_connect):
+        for widget in (self.environment, self.key_ref, self.key_expiry, self.fee_discount, self.minimum_fee, self.tmf_fee, self.mxf_fee, self.save_connect):
             widget.setEnabled(not busy)
         self.disconnect_button.setEnabled(not self._busy and self.view.phase in ('CONNECTED', 'CONNECTING'))
         _certificate_controls(self, connected)

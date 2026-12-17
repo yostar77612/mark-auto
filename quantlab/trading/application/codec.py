@@ -58,6 +58,8 @@ def _encode(value: object, depth: int = 0) -> object:
             'quantlab.trading.application.contracts.StrategyView': (('research_summary', ''), ('model_notice_code', '')),
             'quantlab.trading.application.contracts.DailyIntentView': (('side', ''), ('stop_points', None), ('model_reason', '')),
             'quantlab.trading.application.research_strategy_contracts.ResearchStrategyView': (('ds18', None),),
+            'quantlab.trading.application.sinopac_contracts.SinopacConnectionSettings': (('mxf_fee_per_contract', Decimal('40')),),
+            'quantlab.trading.domain.costs.ProductFeeSchedule': (('futures_fees_by_product', ()),),
         }.get(key, ())
         return {
             '@': key,

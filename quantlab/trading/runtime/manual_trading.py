@@ -22,6 +22,7 @@ from quantlab.trading.application.facade import LocalFacade
 from quantlab.trading.application.manual_contracts import ManualScope, ManualTradingView
 from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.domain.models import Environment, Market, OrderStatus
+from quantlab.trading.domain.strategy import index_future_product
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.contracts import BrokerOrder
 from .manual_resources import ManualResourceStore
@@ -39,6 +40,16 @@ MANUAL_ACTIONS = frozenset(
     )
 )
 ATTEMPT_SOURCE = 'APP_CONFIRMED_SIM_MANUAL_ATTEMPT_KEY_PERMISSION_UNVERIFIED'
+
+
+def _needs_next_future(instruments):
+    counts = {}
+    for spec in instruments:
+        if spec.market is Market.INDEX_FUTURE:
+            product = index_future_product(spec)
+            key = product.root if product is not None else spec.underlying
+            counts[key] = counts.get(key, 0) + 1
+    return not counts or any(count < 2 for count in counts.values())
 
 
 def _update_automatic_margin_sources(engine, resources):
@@ -435,7 +446,7 @@ class ManualRuntime:
             elif any(row.expires_at <= self.owner.clock.now() for row in self.adapter.capabilities.values()) or (
                 self.owner.resource_factory is None
                 and any(row.parameters is not None and row.form.market is Market.INDEX_FUTURE for row in self.bundle.engine.state.strategies)
-                and len([spec for spec in self.bundle.engine.catalog.instruments if spec.market is Market.INDEX_FUTURE]) < 2
+                and _needs_next_future(self.bundle.engine.catalog.instruments)
             ):
                 self._renew_facts(stamp, self._resources(selected))
             engine, adapter, service = self.bundle.engine, self.adapter, self.service

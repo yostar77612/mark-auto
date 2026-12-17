@@ -10,7 +10,7 @@ from .sessions import DailyBaselineEvidence, resolve_session, synchronize_sessio
 from quantlab.trading.domain.automatic_calendar import automatic_day_calendar
 from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.risk import AccountDailyBaseline
-from quantlab.trading.domain.strategy import is_tmf
+from quantlab.trading.domain.strategy import is_index_future_contract
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.arithmetic import decimal_operation
 
@@ -26,7 +26,9 @@ def automatic_baseline_rows(engine: 'TradingEngine', evidence: DailyBaselineEvid
         if engine.configuration.environment is not Environment.BROKER_SIMULATION or not engine.state.manual_books:
             raise DomainError('capability_missing', 'confirmed shared SIM books required')
         synchronize_session(engine)
-        calendar = automatic_day_calendar(engine.calendar, tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_tmf(spec)))
+        calendar = automatic_day_calendar(
+            engine.calendar, tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_index_future_contract(spec))
+        )
         context = resolve_session(calendar, engine.clock.now())
         validate_baseline(
             evidence,

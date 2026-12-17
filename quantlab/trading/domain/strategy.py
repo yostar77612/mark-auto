@@ -19,7 +19,42 @@ from .validation import DomainError, aware, decimal_value, identity, integer
 FIELDS = frozenset(('close', 'sma5', 'sma20', 'return5', 'volume'))
 OPERATORS = frozenset(('GT', 'GE', 'LT', 'LE', 'EQ'))
 STAGES = ('RULES_VALID', 'BACKTEST', 'WALK_FORWARD', 'PAPER', 'BROKER_SIMULATION', 'ENABLEABLE')
-TMF_CONSERVATIVE_MARGIN = Decimal('50000')
+
+
+@dataclass(frozen=True)
+class IndexFutureProduct:
+    """Authoritative product metadata for supported TAIFEX index futures."""
+
+    root: str
+    exchange: str
+    multiplier: Decimal
+    conservative_margin: Decimal
+    exchange_reference_margin: Decimal
+    default_fee_per_contract: Decimal
+
+
+INDEX_FUTURE_PRODUCTS = MappingProxyType(
+    {
+        'TMF': IndexFutureProduct(
+            root='TMF',
+            exchange='TAIFEX',
+            multiplier=Decimal('10'),
+            conservative_margin=Decimal('50000'),
+            exchange_reference_margin=Decimal('35050'),
+            default_fee_per_contract=Decimal('30'),
+        ),
+        'MXF': IndexFutureProduct(
+            root='MXF',
+            exchange='TAIFEX',
+            multiplier=Decimal('50'),
+            conservative_margin=Decimal('175250'),
+            exchange_reference_margin=Decimal('175250'),
+            default_fee_per_contract=Decimal('40'),
+        ),
+    }
+)
+TMF_CONSERVATIVE_MARGIN = INDEX_FUTURE_PRODUCTS['TMF'].conservative_margin
+MXF_CONSERVATIVE_MARGIN = INDEX_FUTURE_PRODUCTS['MXF'].conservative_margin
 
 
 @dataclass(frozen=True)
@@ -121,9 +156,32 @@ def strategy_defaults(kind: HoldingKind) -> StrategyDefaults:
     }[kind]
 
 
+def _match_future_root(spec: InstrumentSpec, root: str) -> bool:
+    product = INDEX_FUTURE_PRODUCTS.get(root)
+    if product is None or not isinstance(spec, InstrumentSpec):
+        return False
+    pattern = rf'(?:{re.escape(product.exchange)}:)?{re.escape(product.root)}:?[0-9]{{6}}'
+    return spec.market is Market.INDEX_FUTURE and spec.exchange == product.exchange and re.fullmatch(pattern, spec.instrument_id) is not None
+
+
+def index_future_product(spec: InstrumentSpec) -> IndexFutureProduct | None:
+    """Return the supported index-future product metadata if spec matches a real contract."""
+    if not isinstance(spec, InstrumentSpec) or spec.market is not Market.INDEX_FUTURE:
+        return None
+    for root, product in INDEX_FUTURE_PRODUCTS.items():
+        if _match_future_root(spec, root):
+            return product
+    return None
+
+
+def is_index_future_contract(spec: InstrumentSpec) -> bool:
+    """Match actual contracts of supported TAIFEX index-future products (TMF, MXF)."""
+    return index_future_product(spec) is not None
+
+
 def is_tmf(spec: InstrumentSpec) -> bool:
     """Match actual TMF contract identities, never the shared TAIEX underlying."""
-    return spec.market is Market.INDEX_FUTURE and spec.exchange == 'TAIFEX' and re.fullmatch(r'(?:TAIFEX:)?TMF:?[0-9]{6}', spec.instrument_id) is not None
+    return _match_future_root(spec, 'TMF')
 
 
 def validate_strategy_parameters(kind: HoldingKind, spec: InstrumentSpec, parameters: StrategyParameters, *, policy: HoldingPolicy | None = None) -> None:
@@ -154,9 +212,10 @@ def validate_strategy_parameters(kind: HoldingKind, spec: InstrumentSpec, parame
 
 
 def effective_strategy_spec(spec: InstrumentSpec) -> InstrumentSpec:
-    """Use the labelled conservative TMF margin only when the broker omitted it."""
-    if is_tmf(spec) and spec.margin is None:
-        return replace(spec, margin=TMF_CONSERVATIVE_MARGIN)
+    """Use the labelled conservative margin only when the broker omitted it."""
+    product = index_future_product(spec)
+    if product is not None and spec.margin is None:
+        return replace(spec, margin=product.conservative_margin)
     return spec
 
 
@@ -192,21 +251,28 @@ def strategy_quantity(
     return SizingDecision(quantity, source, required)
 
 
-def resolve_tmf_near(instruments: tuple[InstrumentSpec, ...], calendar: TradingCalendar, day: date) -> InstrumentSpec:
+def resolve_near(instruments: tuple[InstrumentSpec, ...], calendar: TradingCalendar, day: date, root: str) -> InstrumentSpec:
     """Roll on the preceding verified trading day; block every settlement day."""
+    if root not in INDEX_FUTURE_PRODUCTS:
+        raise DomainError('instrument_unresolved', f'unsupported futures product {root}')
     day_index = calendar.index(day)
-    contracts = sorted((spec for spec in instruments if is_tmf(spec) and spec.expiry >= day), key=lambda spec: spec.expiry)
+    contracts = sorted((spec for spec in instruments if _match_future_root(spec, root) and spec.expiry >= day), key=lambda spec: spec.expiry)
     if not contracts:
-        raise DomainError('instrument_unresolved', 'TMF near-month contract unavailable')
+        raise DomainError('instrument_unresolved', f'{root} near-month contract unavailable')
     front = contracts[0]
     if day == front.expiry:
         raise DomainError('strategy_settlement_day')
     expiry_index = calendar.index(front.expiry)
     if day_index >= expiry_index - 1:
         if len(contracts) < 2:
-            raise DomainError('instrument_unresolved', 'TMF next-month contract unavailable')
+            raise DomainError('instrument_unresolved', f'{root} next-month contract unavailable')
         return contracts[1]
     return front
+
+
+def resolve_tmf_near(instruments: tuple[InstrumentSpec, ...], calendar: TradingCalendar, day: date) -> InstrumentSpec:
+    """Roll on the preceding verified trading day; block every settlement day."""
+    return resolve_near(instruments, calendar, day, 'TMF')
 
 
 @dataclass(frozen=True)

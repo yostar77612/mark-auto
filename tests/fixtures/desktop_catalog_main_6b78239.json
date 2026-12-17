@@ -3610,7 +3610,8 @@
       "research_strat.ds18_action_name": "DS18 最近交易日結果",
       "research_strat.ds18_position_name": "DS18 前瞻紀錄摘要",
       "research_strat.ds18_summary_name": "DS18 前瞻回撤與更新日期",
-      "research_strat.ds18_table_name": "DS18 近期前瞻交易"
+      "research_strat.ds18_table_name": "DS18 近期前瞻交易",
+      "m2.maintenance.mxf_fee": "小台每口手續費（元）"
     }
   },
   "aliases": {
@@ -8549,6 +8550,7 @@
       "research_strat.ds18_position_name": "DS18 前瞻紀錄摘要",
       "research_strat.ds18_summary_name": "DS18 前瞻回撤與更新日期",
       "research_strat.ds18_table_name": "DS18 近期前瞻交易",
+      "m2.maintenance.mxf_fee": "小台每口手續費（元）",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
       "ui.campaign_generator.text_1": "模型研究僅支援官方 ChatGPT 訂閱；不提供本機模型或付費 API 備援",
@@ -13483,7 +13485,8 @@
     "research_strat.ds18_action_name",
     "research_strat.ds18_position_name",
     "research_strat.ds18_summary_name",
-    "research_strat.ds18_table_name"
+    "research_strat.ds18_table_name",
+    "m2.maintenance.mxf_fee"
   ],
   "alias_order": [
     "ui.research_controls.text_1",

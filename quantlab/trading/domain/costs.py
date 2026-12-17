@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from hashlib import sha256
 import json
+import re
 
 from .arithmetic import decimal_operation
 from .models import InstrumentSpec, Market, Side
@@ -15,6 +16,41 @@ from .validation import DomainError, decimal_value, identity, integer
 
 
 ZERO = Decimal('0')
+DEFAULT_MXF_FEE_PER_CONTRACT = Decimal('40')
+
+
+def _future_product_root(spec: InstrumentSpec) -> str:
+    if spec.market is Market.INDEX_FUTURE:
+        match = re.fullmatch(r'(?:TAIFEX:)?([A-Z]+):?[0-9]{6}', spec.instrument_id)
+        if match is not None:
+            return match.group(1)
+    return spec.underlying
+
+
+def _normalize_product_fees(raw: tuple[tuple[str, Decimal], ...] | dict[str, Decimal] | None) -> tuple[tuple[str, Decimal], ...]:
+    if not raw:
+        return ()
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    elif type(raw) is tuple:
+        items = list(raw)
+    else:
+        raise DomainError('validation_failed', 'futures_fees_by_product must be a tuple or dict')
+    if len(items) > 64:
+        raise DomainError('validation_failed', 'futures_fees_by_product exceeds bound')
+    seen: set[str] = set()
+    normalized: list[tuple[str, Decimal]] = []
+    for row in items:
+        if type(row) is not tuple or len(row) != 2:
+            raise DomainError('validation_failed', 'futures_fees_by_product entry')
+        root, fee = row
+        identity(root, 'futures product root')
+        if root != root.upper() or root in seen:
+            raise DomainError('validation_failed', 'futures_fees_by_product root')
+        decimal_value(fee, 'product futures fee', nonnegative=True)
+        seen.add(root)
+        normalized.append((root, fee))
+    return tuple(sorted(normalized, key=lambda pair: pair[0]))
 
 
 @dataclass(frozen=True)
@@ -45,6 +81,7 @@ class FeeSchedule:
         slippage_ticks: int = 1,
         stock_kind: str = 'STOCK',
         day_trade: bool = False,
+        futures_fees_by_product: tuple[tuple[str, Decimal], ...] | dict[str, Decimal] | None = None,
     ) -> 'FeeSchedule':
         """An explicit instrument/tax treatment, shared by every consumer.
 
@@ -55,11 +92,20 @@ class FeeSchedule:
         decimal_value(discount, 'fee discount', positive=True)
         if discount > 1 or stock_kind not in ('STOCK', 'ETF') or type(day_trade) is not bool:
             raise DomainError('validation_failed', 'Taiwan cost treatment')
+        product_fees = _normalize_product_fees(futures_fees_by_product)
         tax = Decimal('0.001') if stock_kind == 'ETF' else Decimal('0.0015') if day_trade else Decimal('0.003')
         rate = Decimal('0.001425') * discount
         material = (str(rate), str(tax), str(minimum_fee), str(futures_fee_per_contract), '0.00002', slippage_ticks, stock_kind, day_trade)
+        if product_fees:
+            v3_material = (*material, tuple((root, str(fee)) for root, fee in product_fees))
+            version = 'tw-cost-v3-' + sha256(json.dumps(v3_material, separators=(',', ':')).encode()).hexdigest()
+            return ProductFeeSchedule(version, rate, rate, tax, minimum_fee, futures_fee_per_contract, Decimal('0.00002'), slippage_ticks, product_fees)
         version = 'tw-cost-v2-' + sha256(json.dumps(material, separators=(',', ':')).encode()).hexdigest()
         return cls(version, rate, rate, tax, minimum_fee, futures_fee_per_contract, Decimal('0.00002'), slippage_ticks)
+
+    def futures_fee_for(self, spec: InstrumentSpec) -> Decimal:
+        """Per-contract fee for a futures instrument; subclasses may vary by product."""
+        return self.futures_fee_per_contract
 
     @decimal_operation
     def transaction(self, spec: InstrumentSpec, side: Side, price: Decimal, quantity: int) -> Decimal:
@@ -74,7 +120,7 @@ class FeeSchedule:
             fee = max(self.minimum_fee, notional * (self.buy_rate if side is Side.BUY else self.sell_rate))
             tax = notional * self.sell_tax_rate if side is Side.SELL else ZERO
         else:
-            fee = self.futures_fee_per_contract * quantity
+            fee = self.futures_fee_for(spec) * quantity
             tax = notional * self.futures_tax_rate
         return (fee + tax).quantize(Decimal('1'), rounding=ROUND_CEILING)
 
@@ -131,3 +177,25 @@ class FeeSchedule:
     def entry_cash(self, spec: InstrumentSpec, price: Decimal, quantity: int, side: Side = Side.BUY) -> Decimal:
         principal = price * quantity if spec.market is Market.STOCK else (spec.margin or ZERO) * quantity
         return principal + self.transaction(spec, side, price, quantity) + self.slippage(spec, quantity, prices=(price, price))
+
+
+@dataclass(frozen=True)
+class ProductFeeSchedule(FeeSchedule):
+    """Immutable FeeSchedule with explicit per-product futures per-contract fees."""
+
+    futures_fees_by_product: tuple[tuple[str, Decimal], ...] = ()
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if type(self.futures_fees_by_product) is not tuple:
+            raise DomainError('validation_failed', 'futures_fees_by_product must be a tuple')
+        normalized = _normalize_product_fees(self.futures_fees_by_product)
+        if self.futures_fees_by_product != normalized:
+            raise DomainError('validation_failed', 'futures_fees_by_product must be uniquely sorted')
+
+    def futures_fee_for(self, spec: InstrumentSpec) -> Decimal:
+        root = _future_product_root(spec)
+        for product, fee in self.futures_fees_by_product:
+            if product == root:
+                return fee
+        return self.futures_fee_per_contract

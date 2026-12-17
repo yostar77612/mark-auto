@@ -11,7 +11,7 @@ from quantlab.trading.application.contracts import UiAction, UiCommand, UiReceip
 from quantlab.trading.application.codec import dumps
 from quantlab.trading.domain.live_bars import LiveBar, compose_minute, finalize_minute
 from quantlab.trading.domain.models import Environment
-from quantlab.trading.domain.strategy import is_tmf
+from quantlab.trading.domain.strategy import is_index_future_contract
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation
 from .preflight import sinopac_preflight_facts
@@ -132,7 +132,12 @@ class AutomaticRuntime:
             stream = adapter.tick_stream
             if stream is None or not adapter.connected or adapter.environment is not Environment.BROKER_SIMULATION:
                 return
-            selected = {key for group in adapter.subscriptions.values() for key in group if key in adapter.bindings and is_tmf(adapter.bindings[key].spec)}
+            selected = {
+                key
+                for group in adapter.subscriptions.values()
+                for key in group
+                if key in adapter.bindings and is_index_future_contract(adapter.bindings[key].spec)
+            }
             if not selected:
                 return
             stamp = adapter, engine, manual.stamp

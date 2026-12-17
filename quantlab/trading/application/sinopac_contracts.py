@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal
 import ntpath
 
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT
 from quantlab.trading.domain.maintenance import PreOpenMaintenance
 from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.validation import DomainError, decimal_value, identity, integer
@@ -21,6 +22,7 @@ class SinopacConnectionSettings:
     api_key_expires_on: date | None = None
     minimum_fee: Decimal = Decimal('20')
     tmf_fee_per_contract: Decimal = Decimal('30')
+    mxf_fee_per_contract: Decimal = DEFAULT_MXF_FEE_PER_CONTRACT
 
     def __post_init__(self) -> None:
         if not isinstance(self.environment, Environment) or self.environment not in (Environment.BROKER_SIMULATION, Environment.LIVE):
@@ -38,6 +40,7 @@ class SinopacConnectionSettings:
         decimal_value(self.fee_discount, 'fee discount', positive=True)
         decimal_value(self.minimum_fee, 'minimum fee', nonnegative=True)
         decimal_value(self.tmf_fee_per_contract, 'TMF fee', nonnegative=True)
+        decimal_value(self.mxf_fee_per_contract, 'MXF fee', nonnegative=True)
         if self.fee_discount > 1:
             raise DomainError('validation_failed', 'fee discount')
 

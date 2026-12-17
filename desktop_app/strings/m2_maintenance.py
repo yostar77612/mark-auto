@@ -16,4 +16,5 @@ ENTRIES = (
     (65, 2974, 'm2.maintenance.annual_reminder', '十二月起請核對並更新下一年度交易日曆與期貨到期資料。'),
     (65, 2975, 'm2.maintenance.unknown', '開盤前維護狀態：未知；請確認設定並重新取得資料。'),
     (65, 2976, 'm2.maintenance.ready', '維護資料已涵蓋檢查範圍；這不代表已取得下單權限。'),
+    (78, 3610, 'm2.maintenance.mxf_fee', '小台每口手續費（元）'),
 )

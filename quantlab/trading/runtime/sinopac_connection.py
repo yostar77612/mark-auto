@@ -53,6 +53,7 @@ class SinopacConnection:
             api_key_expires_on=self.maintenance.key_expiry(self.configuration.key_ref),
             minimum_fee=costs.minimum_fee,
             tmf_fee_per_contract=costs.tmf_fee_per_contract,
+            mxf_fee_per_contract=costs.mxf_fee_per_contract,
         )
         if environment is not None:
             self.configuration = replace(self.configuration, environment=environment)
@@ -166,6 +167,7 @@ class SinopacConnection:
                         discount=settings.fee_discount,
                         minimum_fee=settings.minimum_fee,
                         tmf_fee_per_contract=settings.tmf_fee_per_contract,
+                        mxf_fee_per_contract=settings.mxf_fee_per_contract,
                     )
                 )
                 self.preferences.save(settings, selected)
