@@ -14,7 +14,7 @@ from quantlab.trading.domain.automatic_calendar import automatic_day_calendar, c
 from quantlab.trading.domain.freshness import LiveMarketSettings
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.models import Environment, Market, OrderStatus, Quote
-from quantlab.trading.domain.strategy import is_research_model_parameters, is_tmf
+from quantlab.trading.domain.strategy import is_index_future_contract, is_research_model_parameters
 from quantlab.trading.domain.validation import DomainError
 
 if TYPE_CHECKING:
@@ -63,7 +63,11 @@ def _assert_provider(engine):
 
 
 def _supported(engine, market=None):
-    return tuple(spec for spec in engine.catalog.instruments if (spec.market is Market.STOCK or is_tmf(spec)) and (market is None or spec.market is market))
+    return tuple(
+        spec
+        for spec in engine.catalog.instruments
+        if (spec.market is Market.STOCK or is_index_future_contract(spec)) and (market is None or spec.market is market)
+    )
 
 
 def _account_calendar(engine, reference):

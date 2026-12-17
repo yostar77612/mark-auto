@@ -176,10 +176,12 @@ def _synchronize_session(engine: 'TradingEngine') -> bool:
     calendar = engine.calendar
     if engine.state.manual_books and any(row.parameters is not None for row in engine.state.strategies):
         from quantlab.trading.domain.automatic_calendar import automatic_day_calendar
-        from quantlab.trading.domain.strategy import is_tmf
+        from quantlab.trading.domain.strategy import is_index_future_contract
         from quantlab.trading.domain.models import Market
 
-        calendar = automatic_day_calendar(calendar, tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_tmf(spec)))
+        calendar = automatic_day_calendar(
+            calendar, tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_index_future_contract(spec))
+        )
     context = resolve_session(calendar, engine.clock.now(), night_enabled=engine.state.settings.night_enabled)
     state = engine.state
     rollback = context.trade_date < state.trading_day

@@ -14,9 +14,10 @@ from quantlab.trading.adapters.shioaji.sdk import InstrumentBinding, sdk_decimal
 from quantlab.trading.adapters.shioaji.account_discovery import DiscoveredAccount
 from quantlab.trading.adapters.shioaji.stock_grid import CLASSIFICATIONS
 from quantlab.trading.application.context import Catalog
-from quantlab.trading.domain.costs import FeeSchedule
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.calendar import TradingCalendar
 from quantlab.trading.domain.models import CapabilitySnapshot, InstrumentSpec, Market, QuantityUnit
+from quantlab.trading.domain.strategy import INDEX_FUTURE_PRODUCTS
 from quantlab.trading.domain.validation import DomainError
 from .sinopac_calendar import built_in_calendar, CALENDAR_ID
 from .sinopac_classification import load_classification
@@ -42,6 +43,7 @@ class SinopacResources:
     limits: tuple[ContractPriceLimits, ...]
     margin_source: str = 'exchange-TAIFEX-TMF-initial-35050-TWD-20260812-observed-20261101'
     fee_source: str = 'application-fee-estimate-v1-not-broker-billing'
+    mxf_fee_per_contract: Decimal = DEFAULT_MXF_FEE_PER_CONTRACT
 
 
 def _stock_binding(facade, now):
@@ -75,47 +77,62 @@ def _stock_binding(facade, now):
     return InstrumentBinding(spec, '2330', evidence), info
 
 
-def _future_binding(facade, now, offset=0):
+def _future_binding(facade, now, offset=0, *, root='TMF', contracts=None):
+    product = INDEX_FUTURE_PRODUCTS.get(root)
+    if product is None:
+        raise DomainError('instrument_unresolved', f'unsupported futures product {root}')
     candidates = []
-    for base in facade.execution_contracts('FUT'):
+    source = facade.execution_contracts('FUT') if contracts is None else contracts
+    for base in source:
         code = sdk_text(sdk_value(base, 'code'))
-        if not code.startswith('TMF') or code.endswith(('R1', 'R2')):
+        if not code.startswith(root) or code.endswith(('R1', 'R2')):
             continue
         info = facade.contracts.info(base)
-        if sdk_text(sdk_value(info, 'root')) == 'TMF' and sdk_value(info, 'delivery_date') >= now.astimezone(ZoneInfo('Asia/Taipei')).date():
+        if sdk_text(sdk_value(info, 'root')) == root and sdk_value(info, 'delivery_date') >= now.astimezone(ZoneInfo('Asia/Taipei')).date():
             candidates.append((sdk_value(info, 'delivery_date'), code, info))
     if len(candidates) <= offset:
-        raise DomainError('instrument_unresolved', 'actual unexpired TMF contract unavailable')
+        raise DomainError('instrument_unresolved', f'actual unexpired {root} contract unavailable')
     _, code, info = sorted(candidates, key=lambda item: (item[0], item[1]))[offset]
-    if sdk_text(sdk_value(info, 'exchange')) != 'TAIFEX' or sdk_decimal(sdk_value(info, 'multiplier'), 'TMF multiplier') != 10:
-        raise DomainError('instrument_unresolved', 'TMF identity or multiplier mismatch')
+    if sdk_text(sdk_value(info, 'exchange')) != product.exchange or sdk_decimal(sdk_value(info, 'multiplier'), f'{root} multiplier') != product.multiplier:
+        raise DomainError('instrument_unresolved', f'{root} identity or multiplier mismatch')
     basis = sdk_text(sdk_value(info, 'tick_basis'))
     bands = facade.contracts.tick_bands(info) if basis == 'price' else ()
     if basis not in ('fixed', 'price') or basis == 'fixed' and sdk_value(info, 'tick_rule') is not None:
-        raise DomainError('instrument_unresolved', 'TMF tick evidence unavailable')
-    tick = bands[0].tick if bands else sdk_decimal(sdk_value(info, 'tick'), 'TMF tick')
+        raise DomainError('instrument_unresolved', f'{root} tick evidence unavailable')
+    tick = bands[0].tick if bands else sdk_decimal(sdk_value(info, 'tick'), f'{root} tick')
     month = sdk_text(sdk_value(info, 'delivery_month'))
     spec = InstrumentSpec(
-        'TMF:' + month,
+        f'{root}:{month}',
         Market.INDEX_FUTURE,
         'TWD',
         QuantityUnit.CONTRACT,
         1,
-        Decimal(10),
+        product.multiplier,
         tick,
-        'TMF',
+        root,
         'shioaji-1.7.9-generated-v1',
-        'shioaji-ContractV2-TMF',
+        f'shioaji-ContractV2-{root}',
         now,
         expiry=sdk_value(info, 'delivery_date'),
-        margin=Decimal('35050'),
-        exchange='TAIFEX',
+        margin=product.exchange_reference_margin,
+        exchange=product.exchange,
         delivery_month=month,
-        tick_rule_id=sdk_text(sdk_value(info, 'tick_rule')) if bands else 'fixed-TMF-v1',
+        tick_rule_id=sdk_text(sdk_value(info, 'tick_rule')) if bands else f'fixed-{root}-v1',
         calendar_id=CALENDAR_ID,
         price_bands=bands,
     )
     return InstrumentBinding(spec, code), info
+
+
+def _optional_future_bindings(facade, now, *, root, include_next, contracts):
+    """Fail-closed optional secondary futures binding (e.g. MXF) without affecting TMF."""
+    try:
+        pairs = (_future_binding(facade, now, 0, root=root, contracts=contracts),)
+        if include_next:
+            pairs = (*pairs, _future_binding(facade, now, 1, root=root, contracts=contracts))
+        return pairs
+    except Exception:
+        return ()
 
 
 def generated_resources(owner, account_ref, *, include_next=False):
@@ -123,12 +140,21 @@ def generated_resources(owner, account_ref, *, include_next=False):
     if account is None:
         raise DomainError('capability_missing', 'discovered account required')
     now, facade = owner.clock.now(), owner.shared.facade
-    binding, info = _stock_binding(facade, now) if account.market is Market.STOCK else _future_binding(facade, now)
-    pairs = ((binding, info),)
-    if include_next and account.market is Market.INDEX_FUTURE:
-        pairs = (*pairs, _future_binding(facade, now, 1))
+    if account.market is Market.STOCK:
+        pairs = (_stock_binding(facade, now),)
+    else:
+        contracts = tuple(facade.execution_contracts('FUT'))
+        pairs = (_future_binding(facade, now, 0, root='TMF', contracts=contracts),)
+        if include_next:
+            pairs = (*pairs, _future_binding(facade, now, 1, root='TMF', contracts=contracts))
+        pairs = (*pairs, *_optional_future_bindings(facade, now, root='MXF', include_next=include_next, contracts=contracts))
     discount = owner.configuration.fee_discount
-    fees = FeeSchedule.taiwan(discount=discount, minimum_fee=owner.configuration.minimum_fee, futures_fee_per_contract=owner.configuration.tmf_fee_per_contract)
+    mxf_fee = getattr(owner.configuration, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT)
+    fees = FeeSchedule.taiwan(
+        discount=discount,
+        minimum_fee=owner.configuration.minimum_fee,
+        futures_fee_per_contract=owner.configuration.tmf_fee_per_contract,
+    )
     limits = ()
     for current, current_info in pairs:
         lower, upper = getattr(current_info, 'limit_down', None), getattr(current_info, 'limit_up', None)
@@ -151,4 +177,13 @@ def generated_resources(owner, account_ref, *, include_next=False):
         'sinopac-generated-v1',
     )
     bindings = tuple(current for current, _ in pairs)
-    return SinopacResources(Catalog(tuple(current.spec for current in bindings)), bindings, built_in_calendar(), fees, (account,), (capability,), limits)
+    return SinopacResources(
+        Catalog(tuple(current.spec for current in bindings)),
+        bindings,
+        built_in_calendar(),
+        fees,
+        (account,),
+        (capability,),
+        limits,
+        mxf_fee_per_contract=mxf_fee,
+    )

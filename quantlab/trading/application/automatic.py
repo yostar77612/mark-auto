@@ -31,7 +31,7 @@ from quantlab.trading.domain.auto_cycle import (
 from quantlab.trading.domain.automatic_calendar import automatic_day_calendar, calendar_for_instrument
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderStatus
-from quantlab.trading.domain.strategy import CompletedBar, is_intraday_research_model, is_tmf, resolve_tmf_near
+from quantlab.trading.domain.strategy import CompletedBar, is_index_future_contract, is_intraday_research_model, is_tmf, resolve_tmf_near
 from quantlab.trading.domain.validation import DomainError
 
 if TYPE_CHECKING:
@@ -77,7 +77,7 @@ def _healthy(engine) -> None:
 
 
 def _entry_proofs(engine) -> None:
-    supported = tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_tmf(spec))
+    supported = tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_index_future_contract(spec))
     context = resolve_session(automatic_day_calendar(engine.calendar, supported), engine.clock.now())
     if context.trade_date != engine.state.trading_day:
         raise DomainError('account_daily_baseline_required', 'ledger day must be synchronized before accepting its closing evidence')

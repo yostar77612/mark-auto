@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from hashlib import sha256
 import json
+import re
 
 from .arithmetic import decimal_operation
 from .models import InstrumentSpec, Market, Side
@@ -15,6 +16,15 @@ from .validation import DomainError, decimal_value, identity, integer
 
 
 ZERO = Decimal('0')
+DEFAULT_MXF_FEE_PER_CONTRACT = Decimal('40')
+
+
+def _future_product_root(spec: InstrumentSpec) -> str:
+    if spec.market is Market.INDEX_FUTURE:
+        match = re.fullmatch(r'(?:TAIFEX:)?([A-Z]+):?[0-9]{6}', spec.instrument_id)
+        if match is not None:
+            return match.group(1)
+    return spec.underlying
 
 
 @dataclass(frozen=True)
@@ -61,8 +71,31 @@ class FeeSchedule:
         version = 'tw-cost-v2-' + sha256(json.dumps(material, separators=(',', ':')).encode()).hexdigest()
         return cls(version, rate, rate, tax, minimum_fee, futures_fee_per_contract, Decimal('0.00002'), slippage_ticks)
 
+    def futures_fee_for(self, spec: InstrumentSpec, *, mxf_fee_per_contract: Decimal | None = None) -> Decimal:
+        """Per-contract fee for a futures instrument.
+
+        MXF per-contract fee is intentionally kept outside FeeSchedule identity
+        (version/fingerprint/wire) so existing TMF/stock strategies and daily
+        baselines remain unchanged. M11-B binds mxf_fee_per_contract into
+        DS18-MXF research evidence fingerprint material so fee changes require
+        re-researching DS18-MXF.
+        """
+        if mxf_fee_per_contract is not None:
+            decimal_value(mxf_fee_per_contract, 'MXF fee', nonnegative=True)
+        if _future_product_root(spec) == 'MXF':
+            return DEFAULT_MXF_FEE_PER_CONTRACT if mxf_fee_per_contract is None else mxf_fee_per_contract
+        return self.futures_fee_per_contract
+
     @decimal_operation
-    def transaction(self, spec: InstrumentSpec, side: Side, price: Decimal, quantity: int) -> Decimal:
+    def transaction(
+        self,
+        spec: InstrumentSpec,
+        side: Side,
+        price: Decimal,
+        quantity: int,
+        *,
+        mxf_fee_per_contract: Decimal | None = None,
+    ) -> Decimal:
         if not isinstance(spec, InstrumentSpec) or not isinstance(side, Side):
             raise DomainError('validation_failed', 'cost instrument/side')
         decimal_value(price, 'price', positive=True)
@@ -74,14 +107,25 @@ class FeeSchedule:
             fee = max(self.minimum_fee, notional * (self.buy_rate if side is Side.BUY else self.sell_rate))
             tax = notional * self.sell_tax_rate if side is Side.SELL else ZERO
         else:
-            fee = self.futures_fee_per_contract * quantity
+            fee = self.futures_fee_for(spec, mxf_fee_per_contract=mxf_fee_per_contract) * quantity
             tax = notional * self.futures_tax_rate
         return (fee + tax).quantize(Decimal('1'), rounding=ROUND_CEILING)
 
     @decimal_operation
-    def round_trip(self, spec: InstrumentSpec, entry: Decimal, stop: Decimal, quantity: int, side: Side = Side.BUY) -> Decimal:
+    def round_trip(
+        self,
+        spec: InstrumentSpec,
+        entry: Decimal,
+        stop: Decimal,
+        quantity: int,
+        side: Side = Side.BUY,
+        *,
+        mxf_fee_per_contract: Decimal | None = None,
+    ) -> Decimal:
         exit_side = Side.SELL if side is Side.BUY else Side.BUY
-        return self.transaction(spec, side, entry, quantity) + self.transaction(spec, exit_side, stop, quantity)
+        return self.transaction(spec, side, entry, quantity, mxf_fee_per_contract=mxf_fee_per_contract) + self.transaction(
+            spec, exit_side, stop, quantity, mxf_fee_per_contract=mxf_fee_per_contract
+        )
 
     @decimal_operation
     def incremental_transaction(self, spec: InstrumentSpec, side: Side, average_price: Decimal, cumulative_quantity: int, previous_fee: Decimal) -> Decimal:
@@ -117,10 +161,19 @@ class FeeSchedule:
         return distance * spec.multiplier * quantity
 
     @decimal_operation
-    def loss_at_stop(self, spec: InstrumentSpec, entry: Decimal, stop: Decimal, quantity: int, side: Side = Side.BUY) -> Decimal:
+    def loss_at_stop(
+        self,
+        spec: InstrumentSpec,
+        entry: Decimal,
+        stop: Decimal,
+        quantity: int,
+        side: Side = Side.BUY,
+        *,
+        mxf_fee_per_contract: Decimal | None = None,
+    ) -> Decimal:
         return (
             abs(entry - stop) * spec.multiplier * quantity
-            + self.round_trip(spec, entry, stop, quantity, side)
+            + self.round_trip(spec, entry, stop, quantity, side, mxf_fee_per_contract=mxf_fee_per_contract)
             + self.slippage(spec, quantity, prices=(entry, stop))
         )
 
@@ -128,6 +181,18 @@ class FeeSchedule:
         return self.loss_at_stop(spec, entry, stop, 1, side)
 
     @decimal_operation
-    def entry_cash(self, spec: InstrumentSpec, price: Decimal, quantity: int, side: Side = Side.BUY) -> Decimal:
+    def entry_cash(
+        self,
+        spec: InstrumentSpec,
+        price: Decimal,
+        quantity: int,
+        side: Side = Side.BUY,
+        *,
+        mxf_fee_per_contract: Decimal | None = None,
+    ) -> Decimal:
         principal = price * quantity if spec.market is Market.STOCK else (spec.margin or ZERO) * quantity
-        return principal + self.transaction(spec, side, price, quantity) + self.slippage(spec, quantity, prices=(price, price))
+        return (
+            principal
+            + self.transaction(spec, side, price, quantity, mxf_fee_per_contract=mxf_fee_per_contract)
+            + self.slippage(spec, quantity, prices=(price, price))
+        )

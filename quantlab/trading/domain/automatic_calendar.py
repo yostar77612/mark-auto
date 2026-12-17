@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from quantlab.trading.domain.calendar import TradingCalendar, TradingSession
 from quantlab.trading.domain.models import InstrumentSpec, Market
-from quantlab.trading.domain.strategy import is_tmf
+from quantlab.trading.domain.strategy import is_index_future_contract
 from quantlab.trading.domain.validation import DomainError
 
 TAIPEI = ZoneInfo('Asia/Taipei')
@@ -49,8 +49,8 @@ def _project_calendar(base: TradingCalendar, key: str, sessions: tuple[TradingSe
 def calendar_for_instrument(base: TradingCalendar, spec: InstrumentSpec) -> TradingCalendar:
     """Keep verified DAY dates, replace legacy common hours with product hours."""
     stock = spec.market is Market.STOCK
-    if not stock and not is_tmf(spec):
-        raise DomainError('strategy_instrument_restricted', 'automatic calendar supports stocks and actual TMF contracts only')
+    if not stock and not is_index_future_contract(spec):
+        raise DomainError('strategy_instrument_restricted', 'automatic calendar supports stocks and actual index future contracts only')
     opens = STOCK_OPEN if stock else TMF_OPEN
     sessions = tuple(
         TradingSession(

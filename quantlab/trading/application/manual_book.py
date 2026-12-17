@@ -167,13 +167,15 @@ def manual_day_ready(engine: 'TradingEngine', book: ManualBook) -> bool:
         return False
     from .sessions import DailyBaselineEvidence, resolve_session, validate_baseline
     from quantlab.trading.domain.automatic_calendar import automatic_day_calendar
-    from quantlab.trading.domain.strategy import is_tmf
+    from quantlab.trading.domain.strategy import is_index_future_contract
 
     evidence = engine.state.automatic_daily_evidence
     if not isinstance(evidence, DailyBaselineEvidence):
         return False
     try:
-        calendar = automatic_day_calendar(engine.calendar, tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_tmf(spec)))
+        calendar = automatic_day_calendar(
+            engine.calendar, tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_index_future_contract(spec))
+        )
         context = resolve_session(calendar, engine.clock.now())
         if context.trade_date != engine.state.trading_day:
             return False
