@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING
 from quantlab.trading.domain.arithmetic import decimal_operation
 from quantlab.trading.domain.auto_cycle import EvaluationCursor, complete_buckets, evaluation_key, force_exit_window
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT
 from quantlab.trading.domain.intraday_models import (
     DEFAULT_RISK_FRACTION as DS18_RISK_FRACTION,
+    MTX_POINT_VALUE,
     NO_NEW_ENTRY_MINS_TO_CLOSE,
     IntradayBar,
     IntradaySession,
@@ -34,13 +36,15 @@ from quantlab.trading.domain.research_strategies import (
 )
 from quantlab.trading.domain.risk import RiskPolicy
 from quantlab.trading.domain.strategy import (
-    RESEARCH_MODEL_DAILY_LOSS_FRACTION,
+    MXF_CONSERVATIVE_MARGIN,
     TMF_CONSERVATIVE_MARGIN,
     effective_strategy_spec,
     is_intraday_research_model,
+    is_mxf,
     is_research_model_parameters,
     is_tmf,
     research_model_spec,
+    resolve_near,
     resolve_tmf_near,
 )
 from quantlab.trading.domain.validation import DomainError
@@ -61,9 +65,12 @@ RESEARCH_MODEL_EVIDENCE = 'RESEARCH_MODEL_TRAINING'
 RESEARCH_MODEL_GROUP_FRACTION = Decimal('0.04')
 CANONICAL_TMF_ID = 'TMF:200001'
 CANONICAL_TMF_MONTH = '200001'
+CANONICAL_MXF_ID = 'MXF:200001'
+CANONICAL_MXF_MONTH = '200001'
 CANONICAL_TMF_EXPIRY = date(2000, 1, 1)
 CANONICAL_TMF_EFFECTIVE_AT = datetime(2000, 1, 1, tzinfo=timezone.utc)
 DECISION_SETTLE_DELAY = timedelta(minutes=10)
+NON_PAUSING_INTRADAY_CODES = ('research_model_size_zero', 'research_model_session_incomplete', 'research_model_margin_insufficient')
 
 
 def _session_close_at(day: date, settlement: bool) -> datetime:
@@ -84,38 +91,67 @@ def is_research_model_record(record: StrategyRecord | None) -> bool:
     return record is not None and is_research_model_parameters(record.parameters)
 
 
-def resolve_research_model_spec(engine: 'TradingEngine', *, allow_settlement_day: bool = False) -> InstrumentSpec:
-    """Resolve the live near-month TMF contract without relying on stored form.instrument_id."""
+def research_model_product_root(record: StrategyRecord | None) -> str:
+    if record is not None and is_research_model_parameters(record.parameters):
+        return research_model_spec(record.parameters.research_model).product_root
+    return 'TMF'
+
+
+def resolve_research_model_spec(engine: 'TradingEngine', record: StrategyRecord | None = None, *, allow_settlement_day: bool = False) -> InstrumentSpec:
+    """Resolve the live near-month contract for a research model without relying on stored form.instrument_id."""
+    root = research_model_product_root(record)
     try:
-        return resolve_tmf_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day)
+        if root == 'TMF':
+            return resolve_tmf_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day)
+        return resolve_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day, root)
     except DomainError as error:
         if not allow_settlement_day or error.code != 'strategy_settlement_day':
             raise
         day = engine.state.trading_day
-        contracts = sorted((spec for spec in engine.catalog.instruments if is_tmf(spec) and spec.expiry >= day), key=lambda spec: spec.expiry)
+        matcher = is_mxf if root == 'MXF' else is_tmf
+        contracts = sorted((spec for spec in engine.catalog.instruments if matcher(spec) and spec.expiry >= day), key=lambda spec: spec.expiry)
         if not contracts:
-            raise DomainError('instrument_unresolved', 'TMF near-month contract unavailable') from None
+            raise DomainError('instrument_unresolved', f'{root} near-month contract unavailable') from None
         return contracts[0]
 
 
 def canonical_research_model_spec(spec: InstrumentSpec) -> InstrumentSpec:
-    """Normalize month- and login-varying TMF fields so research fingerprints survive rolls and restarts."""
-    if not is_tmf(spec):
-        raise DomainError('strategy_instrument_restricted', 'research models require TMF futures')
-    return replace(
-        spec,
-        instrument_id=CANONICAL_TMF_ID,
-        effective_at=CANONICAL_TMF_EFFECTIVE_AT,
-        expiry=CANONICAL_TMF_EXPIRY,
-        delivery_month=CANONICAL_TMF_MONTH,
-        margin=TMF_CONSERVATIVE_MARGIN,
-    )
+    """Normalize month- and login-varying futures fields so research fingerprints survive rolls and restarts."""
+    if is_tmf(spec):
+        return replace(
+            spec,
+            instrument_id=CANONICAL_TMF_ID,
+            effective_at=CANONICAL_TMF_EFFECTIVE_AT,
+            expiry=CANONICAL_TMF_EXPIRY,
+            delivery_month=CANONICAL_TMF_MONTH,
+            margin=TMF_CONSERVATIVE_MARGIN,
+        )
+    if is_mxf(spec):
+        return replace(
+            spec,
+            instrument_id=CANONICAL_MXF_ID,
+            effective_at=CANONICAL_TMF_EFFECTIVE_AT,
+            expiry=CANONICAL_TMF_EXPIRY,
+            delivery_month=CANONICAL_MXF_MONTH,
+            margin=MXF_CONSERVATIVE_MARGIN,
+        )
+    raise DomainError('strategy_instrument_restricted', 'research models require supported index futures')
 
 
-def research_model_evidence_materials(engine: 'TradingEngine'):
-    """Return canonical TMF spec and projected calendar for stable research_fingerprint verification."""
-    spec = canonical_research_model_spec(resolve_research_model_spec(engine, allow_settlement_day=True))
+def research_model_evidence_materials(engine: 'TradingEngine', record: StrategyRecord | None = None):
+    """Return canonical futures spec and projected calendar for stable research_fingerprint verification."""
+    spec = canonical_research_model_spec(resolve_research_model_spec(engine, record, allow_settlement_day=True))
     return spec, calendar_for_instrument(engine.calendar, spec)
+
+
+def research_model_fingerprint_extra(record: StrategyRecord, mxf_fee_per_contract: Decimal | None) -> tuple[object, ...]:
+    """Bind MXF fee setting into DS18-MXF research evidence only, keeping TMF/stock fingerprints untouched."""
+    if not is_research_model_record(record):
+        return ()
+    if research_model_spec(record.parameters.research_model).product_root != 'MXF':
+        return ()
+    fee = DEFAULT_MXF_FEE_PER_CONTRACT if mxf_fee_per_contract is None else mxf_fee_per_contract
+    return (('mxf_fee_per_contract', fee),)
 
 
 def research_model_keys(engine: 'TradingEngine') -> frozenset[tuple[str, int]]:
@@ -129,12 +165,14 @@ def assert_research_model_environment(environment: Environment) -> None:
         raise DomainError('research_model_simulation_only', 'research models are restricted to broker simulation')
 
 
+@decimal_operation
 def research_model_risk_policy(record: StrategyRecord) -> RiskPolicy:
     model_spec = research_model_spec(record.parameters.research_model)
+    multiplier = model_spec.risk_budget_multiplier
     return RiskPolicy(
-        total_budget=record.form.allocation,
+        total_budget=record.form.allocation * multiplier,
         trade_fraction=model_spec.risk_fraction,
-        daily_fraction=RESEARCH_MODEL_DAILY_LOSS_FRACTION,
+        daily_fraction=model_spec.daily_loss_fraction / multiplier,
         group_fraction=RESEARCH_MODEL_GROUP_FRACTION,
     )
 
@@ -152,13 +190,24 @@ def _dataset_digest(model_id: str, snapshot) -> str:
 
 
 @decimal_operation
-def research_model_evidence(record: StrategyRecord, spec: InstrumentSpec, calendar, fees, profile, source, now: datetime) -> ResearchResult:
-    """Replay the frozen research model (ES10/ES18/DS18) outside engine.lock to produce typed training evidence."""
+def research_model_evidence(
+    record: StrategyRecord,
+    spec: InstrumentSpec,
+    calendar,
+    fees,
+    profile,
+    source,
+    now: datetime,
+    *,
+    mxf_fee_per_contract: Decimal | None = None,
+) -> ResearchResult:
+    """Replay the frozen research model (ES10/ES18/DS18/DS18_MXF) outside engine.lock to produce typed training evidence."""
     assert_research_model_environment(record.form.environment)
     if source is None:
         raise DomainError('research_model_source_unavailable', 'research model data source required')
     model_id = record.parameters.research_model
-    if model_id == 'DS18':
+    is_mxf_model = model_id == 'DS18_MXF'
+    if model_id in ('DS18', 'DS18_MXF'):
         snapshot = source.load_sessions(now=now)
         kept = snapshot.sessions.sessions
         if len(kept) < MIN_RESEARCH_SESSIONS:
@@ -172,7 +221,17 @@ def research_model_evidence(record: StrategyRecord, spec: InstrumentSpec, calend
             )
             for session in kept
         )
-        model_result = run_ds18(intraday_sessions, capital=record.form.allocation)
+        if is_mxf_model:
+            fee = DEFAULT_MXF_FEE_PER_CONTRACT if mxf_fee_per_contract is None else mxf_fee_per_contract
+            model_result = run_ds18(
+                intraday_sessions,
+                capital=record.form.allocation,
+                fixed_quantity=1,
+                point_value=MTX_POINT_VALUE,
+                fee_per_side=fee,
+            )
+        else:
+            model_result = run_ds18(intraday_sessions, capital=record.form.allocation)
     else:
         model_result, snapshot = source.evaluate_model(model_id, record.form.allocation, risk_fraction=record.form.risk_fraction, now=now)
         kept = snapshot.sessions.sessions
@@ -182,14 +241,19 @@ def research_model_evidence(record: StrategyRecord, spec: InstrumentSpec, calend
     trades: list[ResearchTrade] = []
     equity = peak = drawdown = ZERO
     for trade in model_result.trades:
-        gross = (trade.exit_fill - trade.entry_fill) * POINT_VALUE * trade.quantity * trade.side
-        costs = fee_tax(trade.entry_fill, trade.quantity) + fee_tax(trade.exit_fill, trade.quantity)
+        if is_mxf_model:
+            gross = (trade.exit_fill - trade.entry_fill) * MTX_POINT_VALUE * trade.quantity * trade.side
+            costs = gross - trade.net_pnl
+        else:
+            gross = (trade.exit_fill - trade.entry_fill) * POINT_VALUE * trade.quantity * trade.side
+            costs = fee_tax(trade.entry_fill, trade.quantity) + fee_tax(trade.exit_fill, trade.quantity)
         trades.append(ResearchTrade(day_index[trade.entry_date], day_index[trade.exit_date], trade.quantity, trade.entry_fill, trade.exit_fill, gross, costs))
         equity += gross - costs
         peak = max(peak, equity)
         drawdown = max(drawdown, peak - equity)
     dataset_id = _dataset_digest(model_id, snapshot)
-    fingerprint = research_fingerprint(record, spec, calendar, fees, dataset_id, profile)
+    extra = research_model_fingerprint_extra(record, mxf_fee_per_contract)
+    fingerprint = research_fingerprint(record, spec, calendar, fees, dataset_id, profile, extra_material=extra)
     return ResearchResult(
         record.strategy_id,
         record.version,
@@ -382,7 +446,7 @@ def observe_models(engine: 'TradingEngine') -> None:
             close_at = _session_close_at(today, is_settlement)
             if now < close_at + DECISION_SETTLE_DELAY:
                 continue
-            active_spec = engine.catalog.resolve(owned[0].instrument_id) if owned else resolve_research_model_spec(engine, allow_settlement_day=True)
+            active_spec = engine.catalog.resolve(owned[0].instrument_id) if owned else resolve_research_model_spec(engine, current, allow_settlement_day=True)
             calendar = calendar_for_instrument(engine.calendar, active_spec)
             origin = calendar.day_session(today)
             next_day = next((row for row in calendar.sessions if row.kind == 'DAY' and row.trade_date > origin.trade_date), None)
@@ -537,10 +601,10 @@ def research_model_capacity(engine: 'TradingEngine', record: StrategyRecord, *, 
     )
 
 
-def _active_model_allocation(engine: 'TradingEngine') -> Decimal | None:
+def _active_model_limit_basis(engine: 'TradingEngine') -> tuple[Decimal, Decimal] | None:
     active = next((row for row in engine.state.strategies if is_research_model_record(row) and row.state == 'ACTIVE'), None)
     if active is not None:
-        return active.form.allocation
+        return active.form.allocation, research_model_spec(active.parameters.research_model).daily_loss_fraction
     es_keys = research_model_keys(engine)
     if not es_keys:
         return None
@@ -556,17 +620,20 @@ def _active_model_allocation(engine: 'TradingEngine') -> Decimal | None:
     if not relevant_keys:
         return None
     latest = next((row for row in reversed(engine.state.strategies) if (row.strategy_id, row.version) in relevant_keys), None)
-    return latest.form.allocation if latest is not None else None
+    if latest is None:
+        return None
+    return latest.form.allocation, research_model_spec(latest.parameters.research_model).daily_loss_fraction
 
 
 @decimal_operation
 def observe_research_model_limits(engine: 'TradingEngine') -> None:
-    """Latch research_model_daily_loss_limit and pause automatic execution if ES daily loss >= 10%."""
+    """Latch research_model_daily_loss_limit and pause automatic execution if model daily loss hits its cap."""
     if engine.configuration.environment is not Environment.BROKER_SIMULATION:
         return
-    allocation = _active_model_allocation(engine)
-    if allocation is None:
+    basis = _active_model_limit_basis(engine)
+    if basis is None:
         return
+    allocation, loss_fraction = basis
     state = engine.state
     today = state.trading_day
     if today in state.automatic.research_model_daily_locks:
@@ -595,7 +662,7 @@ def observe_research_model_limits(engine: 'TradingEngine') -> None:
         if proposed != state:
             engine._persist('research_model_risk_observed', proposed)
         return
-    if -daily_pnl >= allocation * RESEARCH_MODEL_DAILY_LOSS_FRACTION:
+    if -daily_pnl >= allocation * loss_fraction:
         locks = tuple(sorted(set((*state.automatic.research_model_daily_locks, today))))
         paused = claims.pause(replace(state.automatic, research_model_daily_locks=locks), 'research_model_daily_loss_limit')
         proposed = replace(
@@ -607,10 +674,39 @@ def observe_research_model_limits(engine: 'TradingEngine') -> None:
         engine._persist('research_model_daily_loss_limit', proposed)
 
 
+@decimal_operation
+def _assert_fixed_contract_margin(
+    engine: 'TradingEngine', record: StrategyRecord, live_spec: InstrumentSpec, price: Decimal, side: Side, quantity: int
+) -> None:
+    """Refuse fixed-contract entry without pausing automatic execution when strategy margin/cash cannot cover 1 lot."""
+    required_cash = engine.fees.entry_cash(live_spec, price, quantity, side, mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None))
+    pending_cash = sum(
+        (
+            r.cash
+            for r in engine.reservations()
+            if any(o.order_id == r.reservation_id and o.plan.strategy_id == record.strategy_id for o in engine.state.orders)
+        ),
+        ZERO,
+    )
+    owned_cash = ZERO
+    for lot in engine.state.positions:
+        if lot.strategy_id == record.strategy_id and lot.quantity:
+            inst = engine._strategy_spec(engine.catalog.resolve(lot.instrument_id), record)
+            owned_cash += (inst.margin or ZERO) * lot.quantity
+    strategy_pnl = sum((track.equity for track in engine.state.performance_tracks if track.strategy_id == record.strategy_id), ZERO)
+    available_cash = max(ZERO, record.form.allocation + min(ZERO, strategy_pnl) - owned_cash - pending_cash)
+    if any(book.account_ref == record.form.account_ref for book in engine.state.manual_books):
+        cap = research_model_capacity(engine, record, for_exit=False)
+        cap_cash = max(ZERO, min(cap.allocated_cash, cap.settled_cash, cap.broker_limit) - cap.settlement_reserved - cap.margin_used - pending_cash)
+        available_cash = min(available_cash, cap_cash)
+    if required_cash > available_cash:
+        raise DomainError('research_model_margin_insufficient', 'insufficient margin for fixed-contract research model entry')
+
+
 def research_model_intraday_entry_plan(
     engine: 'TradingEngine', record: StrategyRecord, decision: claims.IntradayModelDecision
 ) -> tuple[InstrumentSpec, Side, Decimal, Decimal, int]:
-    """Build verified entry parameters for an intraday research-model decision (DS18)."""
+    """Build verified entry parameters for an intraday research-model decision (DS18 / DS18_MXF)."""
     assert_research_model_environment(engine.configuration.environment)
     assert_research_model_environment(record.form.environment)
     if not is_intraday_research_model(record.parameters):
@@ -626,6 +722,11 @@ def research_model_intraday_entry_plan(
     stop = decision.stop_price
     if stop <= ZERO:
         raise DomainError('risk_rejected', 'research model stop price non-positive')
+    model_spec = research_model_spec(record.parameters.research_model)
+    if model_spec.fixed_contracts is not None:
+        qty = model_spec.fixed_contracts
+        _assert_fixed_contract_margin(engine, record, spec, price, side, qty)
+        return spec, side, price, stop, qty
     sign = 1 if side is Side.BUY else -1
     qty = min(
         ds18_contracts_for(record.form.allocation, price, stop, sign, risk_fraction=DS18_RISK_FRACTION),
@@ -638,16 +739,20 @@ def research_model_intraday_entry_plan(
 
 @decimal_operation
 def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRecord, owned, cache, incoming_bars, exits_only: bool) -> bool:
-    """Evaluate completed 1m bars for DS18 intraday research model; returns True if caller must stop."""
+    """Evaluate completed 1m bars for DS18/DS18_MXF intraday research models; returns True if caller must stop."""
     from .automatic import UNCERTAIN, _evaluation_result, pause_automatic
     from .coordinator import _entry_decision, _exit_decision
 
     assert_research_model_environment(engine.configuration.environment)
     assert_research_model_environment(record.form.environment)
+    model_spec = research_model_spec(record.parameters.research_model)
     entry_id = ''
     if record.state == 'ACTIVE':
         try:
-            entry_id = resolve_tmf_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day).instrument_id
+            if model_spec.product_root == 'TMF':
+                entry_id = resolve_tmf_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day).instrument_id
+            else:
+                entry_id = resolve_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day, model_spec.product_root).instrument_id
         except DomainError as error:
             if error.code == 'strategy_settlement_day':
                 if not owned:
@@ -740,17 +845,33 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
                                     raise DomainError('stale_quote', 'no verified decision quote')
                                 side = Side.BUY if sig.side > 0 else Side.SELL
                                 price = quote.ask if side is Side.BUY else quote.bid
-                                stop = ds18_stop_price(price, sig.stop_distance, sig.side)
-                                if stop <= ZERO:
-                                    raise DomainError('risk_rejected', 'research model stop price non-positive')
-                                qty = min(
-                                    ds18_contracts_for(record.form.allocation, price, stop, sig.side, risk_fraction=DS18_RISK_FRACTION),
-                                    record.parameters.contracts,
-                                )
-                                if qty < 1:
-                                    code = 'research_model_size_zero'
-                                    _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'research_model_size_zero')
+                                if model_spec.fixed_contracts is not None:
+                                    raw_stop = price - sig.side * sig.stop_distance
+                                    if raw_stop <= ZERO:
+                                        raise DomainError('risk_rejected', 'research model stop price non-positive')
+                                    stop = live_spec.round_price(raw_stop, up=sig.side < 0)
+                                    qty = model_spec.fixed_contracts
+                                    try:
+                                        _assert_fixed_contract_margin(engine, record, live_spec, price, side, qty)
+                                    except DomainError as margin_error:
+                                        if margin_error.code == 'research_model_margin_insufficient':
+                                            code = 'research_model_margin_insufficient'
+                                            _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), code)
+                                            qty = 0
+                                        else:
+                                            raise
                                 else:
+                                    stop = ds18_stop_price(price, sig.stop_distance, sig.side)
+                                    if stop <= ZERO:
+                                        raise DomainError('risk_rejected', 'research model stop price non-positive')
+                                    qty = min(
+                                        ds18_contracts_for(record.form.allocation, price, stop, sig.side, risk_fraction=DS18_RISK_FRACTION),
+                                        record.parameters.contracts,
+                                    )
+                                    if qty < 1:
+                                        code = 'research_model_size_zero'
+                                        _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'research_model_size_zero')
+                                if qty >= 1:
                                     decision = claims.IntradayModelDecision(
                                         key=key,
                                         strategy_id=record.strategy_id,
@@ -787,7 +908,7 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
             completed = claims.complete_evaluation(engine.state.automatic, cursor, result, order_id=order_id, code=code)
             if completed is not None and completed != engine.state.automatic:
                 engine._persist('automatic_evaluation_completed', replace(engine.state, automatic=completed))
-            if result in UNCERTAIN or (code and code not in ('research_model_size_zero', 'research_model_session_incomplete')):
+            if result in UNCERTAIN or (code and code not in NON_PAUSING_INTRADAY_CODES):
                 pause_automatic(engine, code or 'order_result_unknown')
                 return True
     return False

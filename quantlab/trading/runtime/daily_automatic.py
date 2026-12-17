@@ -13,7 +13,7 @@ def _open(engine, *, any_market=False):
         if row.parameters is None or row.state != 'ACTIVE':
             continue
         if research_model_execution.is_research_model_record(row):
-            instruments.add(research_model_execution.resolve_research_model_spec(engine, allow_settlement_day=True).instrument_id)
+            instruments.add(research_model_execution.resolve_research_model_spec(engine, row, allow_settlement_day=True).instrument_id)
         else:
             instruments.add(row.form.instrument_id)
     instruments.update(lot.instrument_id for lot in engine.state.positions if lot.quantity)

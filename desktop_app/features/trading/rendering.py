@@ -38,7 +38,7 @@ def _render_strategies(self, state: UiState) -> None:
                     item.name,
                     str(item.version),
                     self._market_label(item.market),
-                    research_model_instrument_label() if is_research_model_view(item) else item.instrument_id,
+                    research_model_instrument_label(item) if is_research_model_view(item) else item.instrument_id,
                     research_model_policy_label(item) if is_research_model_view(item) else policy_label(item.policy_label),
                     state_label(item.state),
                     item.account_ref,

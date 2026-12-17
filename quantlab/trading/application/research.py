@@ -183,9 +183,18 @@ def research(
 
 
 def research_fingerprint(
-    strategy: StrategyRecord, spec: InstrumentSpec, calendar: TradingCalendar, fees: FeeSchedule, dataset: str, source_profile: ProducerProfile | None
+    strategy: StrategyRecord,
+    spec: InstrumentSpec,
+    calendar: TradingCalendar,
+    fees: FeeSchedule,
+    dataset: str,
+    source_profile: ProducerProfile | None,
+    *,
+    extra_material: tuple[object, ...] = (),
 ) -> str:
     material = (strategy.form, strategy.definition, strategy.policy, spec, calendar, fees, dataset, source_profile)
     if strategy.parameters is not None:
         material = (*material, strategy.parameters)
+    if extra_material:
+        material = (*material, *extra_material)
     return sha256(dumps(material).encode()).hexdigest()

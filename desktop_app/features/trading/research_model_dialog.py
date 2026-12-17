@@ -27,15 +27,19 @@ from quantlab.trading.domain.models import Environment, HoldingKind, Market, Sid
 from quantlab.trading.domain.validation import DomainError
 
 MIN_ALLOCATION = Decimal('500000')
+DS18_MXF_MIN_ALLOCATION = Decimal('300000')
 MAX_ALLOCATION = Decimal('10000000')
 DEFAULT_ALLOCATION = Decimal('2000000')
 DS18_DEFAULT_ALLOCATION = Decimal('1000000')
+DS18_MXF_DEFAULT_ALLOCATION = Decimal('300000')
 MIN_CONTRACTS = 1
 MAX_CONTRACTS = 5
 DEFAULT_CONTRACTS = 2
 DS18_DEFAULT_CONTRACTS = 5
+DS18_MXF_FIXED_CONTRACTS = 1
 RISK_FRACTION = Decimal('0.03')
 DS18_RISK_FRACTION = Decimal('0.02')
+DS18_MXF_RISK_FRACTION = Decimal('0.03')
 FIXED_STOP_FRACTION = Decimal('0.02')
 DS18_FIXED_STOP_FRACTION = Decimal('0.01')
 
@@ -56,21 +60,21 @@ def _previous_weekday(day: date) -> date:
     return previous
 
 
-def _near_tmf_instrument(state: UiState, revision: StrategyView | None) -> str:
-    """Resolve an unexpired near-month TMF contract from UiState without inventing IDs.
+def _near_future_instrument(state: UiState, revision: StrategyView | None, root: str = 'TMF') -> str:
+    """Resolve an unexpired near-month futures contract from UiState without inventing IDs.
 
     UiState does not carry a TradingCalendar, so create mode filters out contracts with
-    expiry_day <= trading_day and applies weekday T-1 roll matching domain resolve_tmf_near;
-    the engine re-resolves authoritatively with resolve_tmf_near during validation, research,
+    expiry_day <= trading_day and applies weekday T-1 roll matching domain resolve_near;
+    the engine re-resolves authoritatively with resolve_near during validation, research,
     and execution. Revision mode prefers revision.resolved_instrument_id first.
     """
     if revision is not None and revision.resolved_instrument_id:
         return revision.resolved_instrument_id
     today = _parse_iso_date(state.trading_day)
-    tmf_markets = [m for m in state.markets if m.market is Market.INDEX_FUTURE and (m.underlying == 'TMF' or 'TMF' in m.instrument_id)]
-    if tmf_markets:
+    future_markets = [m for m in state.markets if m.market is Market.INDEX_FUTURE and (m.underlying == root or root in m.instrument_id)]
+    if future_markets:
         candidates: list[tuple[str, str, str, date | None]] = []
-        for market in tmf_markets:
+        for market in future_markets:
             expiry = _parse_iso_date(market.expiry_day)
             if today is not None and expiry is not None and expiry <= today:
                 continue
@@ -82,7 +86,7 @@ def _near_tmf_instrument(state: UiState, revision: StrategyView | None) -> str:
         if today is not None and front_expiry is not None and today >= _previous_weekday(front_expiry):
             return candidates[1][2] if len(candidates) >= 2 else ''
         return candidates[0][2]
-    products = sorted(p.instrument_id for p in state.strategy_products if p.market is Market.INDEX_FUTURE and 'TMF' in p.instrument_id)
+    products = sorted(p.instrument_id for p in state.strategy_products if p.market is Market.INDEX_FUTURE and root in p.instrument_id)
     if products:
         return products[0]
     if revision is not None:
@@ -90,12 +94,16 @@ def _near_tmf_instrument(state: UiState, revision: StrategyView | None) -> str:
     return ''
 
 
-def _parse_allocation(text: str) -> Decimal:
+def _near_tmf_instrument(state: UiState, revision: StrategyView | None) -> str:
+    return _near_future_instrument(state, revision, 'TMF')
+
+
+def _parse_allocation(text: str, *, min_allocation: Decimal = MIN_ALLOCATION) -> Decimal:
     cleaned = text.replace(',', '').strip()
     if not cleaned:
         raise ValueError('empty allocation')
     value = Decimal(cleaned)
-    if not value.is_finite() or value < MIN_ALLOCATION or value > MAX_ALLOCATION:
+    if not value.is_finite() or value < min_allocation or value > MAX_ALLOCATION:
         raise ValueError('allocation out of range')
     return value
 
@@ -140,6 +148,15 @@ class ResearchModelDialog(QDialog):
         self.description.setTextFormat(Qt.TextFormat.PlainText)
         self.description.setWordWrap(True)
 
+        self.product_label = QLabel(ui_text('research_model.field_product'))
+        self.product_label.setObjectName('research_model_product_label')
+        self.product_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.product = QComboBox()
+        self.product.setObjectName('research_model_product')
+        self.product.setAccessibleName(ui_text('research_model.field_product'))
+        self.product.addItem(ui_text('research_model.product_tmf'), 'TMF')
+        self.product.addItem(ui_text('research_model.product_mxf'), 'MXF')
+
         self.account = QComboBox()
         self.account.setObjectName('research_model_account')
         self.account.setAccessibleName(ui_text('research_model.field_account'))
@@ -170,6 +187,7 @@ class ResearchModelDialog(QDialog):
 
         form.addRow(ui_text('research_model.field_model'), self.model)
         form.addRow('', self.description)
+        form.addRow(self.product_label, self.product)
         form.addRow(ui_text('research_model.field_account'), self.account)
         form.addRow(ui_text('research_model.field_allocation'), self.allocation)
         form.addRow('', self.allocation_hint)
@@ -202,7 +220,10 @@ class ResearchModelDialog(QDialog):
                     self.account.setCurrentIndex(self.account.count() - 1)
         if self.revision is not None:
             model_id = research_model_id(self.revision) or 'ES10'
-            self.model.setCurrentIndex(max(0, self.model.findData(model_id)))
+            base_model = 'DS18' if model_id == 'DS18_MXF' else model_id
+            product_code = 'MXF' if model_id == 'DS18_MXF' else 'TMF'
+            self.model.setCurrentIndex(max(0, self.model.findData(base_model)))
+            self.product.setCurrentIndex(max(0, self.product.findData(product_code)))
             idx = self.account.findData(self.revision.account_ref)
             if idx >= 0:
                 self.account.setCurrentIndex(idx)
@@ -213,46 +234,80 @@ class ResearchModelDialog(QDialog):
             if self.revision.parameters is not None:
                 self.contracts.setValue(self.revision.parameters.contracts)
             self.name.setText(self.revision.name)
-            # Revision mode opens ONLY allocation and max contracts.
+            # Revision mode opens ONLY allocation (and max contracts when not fixed).
             self.model.setEnabled(False)
+            self.product.setEnabled(False)
             self.account.setEnabled(False)
             self.name.setEnabled(False)
+            if model_id == 'DS18_MXF':
+                self.revise_hint.setText(ui_text('research_model.revise_hint_ds18_mxf'))
         self._refresh_model_copy()
 
     def _bind(self) -> None:
         self.model.currentIndexChanged.connect(self._on_model_changed)
+        self.product.currentIndexChanged.connect(self._on_model_changed)
         self.allocation.editingFinished.connect(self._format_allocation)
 
+    def _effective_model_id(self) -> str:
+        base = self.model.currentData() or 'ES10'
+        if base == 'DS18' and self.product.currentData() == 'MXF':
+            return 'DS18_MXF'
+        return base
+
     def _refresh_model_copy(self) -> None:
-        model_id = self.model.currentData() or 'ES10'
+        base_model = self.model.currentData() or 'ES10'
+        show_product = base_model == 'DS18'
+        self.product_label.setVisible(show_product)
+        self.product.setVisible(show_product)
+        model_id = self._effective_model_id()
         self.description.setText(research_model_description(model_id))
-        self.allocation_hint.setText(ui_text('research_model.allocation_hint_ds18' if model_id == 'DS18' else 'research_model.allocation_hint'))
-        self.contracts_hint.setText(ui_text('research_model.contracts_hint_ds18' if model_id == 'DS18' else 'research_model.contracts_hint'))
+        if model_id == 'DS18_MXF':
+            self.allocation_hint.setText(ui_text('research_model.allocation_hint_ds18_mxf'))
+            self.contracts_hint.setText(ui_text('research_model.contracts_hint_ds18_mxf'))
+            self.contracts.setValue(DS18_MXF_FIXED_CONTRACTS)
+            self.contracts.setEnabled(False)
+        else:
+            self.allocation_hint.setText(ui_text('research_model.allocation_hint_ds18' if model_id == 'DS18' else 'research_model.allocation_hint'))
+            self.contracts_hint.setText(ui_text('research_model.contracts_hint_ds18' if model_id == 'DS18' else 'research_model.contracts_hint'))
+            self.contracts.setEnabled(True)
 
     def _on_model_changed(self) -> None:
-        model_id = self.model.currentData() or 'ES10'
+        if (self.model.currentData() or 'ES10') != 'DS18' and self.product.currentData() != 'TMF':
+            self.product.blockSignals(True)
+            self.product.setCurrentIndex(max(0, self.product.findData('TMF')))
+            self.product.blockSignals(False)
+        model_id = self._effective_model_id()
         self._refresh_model_copy()
         if self.revision is None:
             defaults = {
                 research_model_default_name('ES10'),
                 research_model_default_name('ES18'),
                 research_model_default_name('DS18'),
+                research_model_default_name('DS18_MXF'),
                 '',
             }
             if self.name.text().strip() in defaults:
                 self.name.setText(research_model_default_name(model_id))
-            default_allocs = {f'{DEFAULT_ALLOCATION:,.0f}', f'{DS18_DEFAULT_ALLOCATION:,.0f}', str(DEFAULT_ALLOCATION), str(DS18_DEFAULT_ALLOCATION)}
+            default_allocs = {
+                f'{DEFAULT_ALLOCATION:,.0f}',
+                f'{DS18_DEFAULT_ALLOCATION:,.0f}',
+                f'{DS18_MXF_DEFAULT_ALLOCATION:,.0f}',
+                str(DEFAULT_ALLOCATION),
+                str(DS18_DEFAULT_ALLOCATION),
+                str(DS18_MXF_DEFAULT_ALLOCATION),
+            }
             if self.allocation.text().strip() in default_allocs:
-                target_alloc = DS18_DEFAULT_ALLOCATION if model_id == 'DS18' else DEFAULT_ALLOCATION
+                target_alloc = DS18_MXF_DEFAULT_ALLOCATION if model_id == 'DS18_MXF' else DS18_DEFAULT_ALLOCATION if model_id == 'DS18' else DEFAULT_ALLOCATION
                 self.allocation.setText(f'{target_alloc:,.0f}')
-            target_contracts = DS18_DEFAULT_CONTRACTS if model_id == 'DS18' else DEFAULT_CONTRACTS
-            if self.contracts.value() == self._last_default_contracts:
+            target_contracts = DS18_MXF_FIXED_CONTRACTS if model_id == 'DS18_MXF' else DS18_DEFAULT_CONTRACTS if model_id == 'DS18' else DEFAULT_CONTRACTS
+            if self.contracts.value() == self._last_default_contracts or model_id == 'DS18_MXF':
                 self.contracts.setValue(target_contracts)
             self._last_default_contracts = target_contracts
 
     def _format_allocation(self) -> None:
+        min_alloc = DS18_MXF_MIN_ALLOCATION if self._effective_model_id() == 'DS18_MXF' else MIN_ALLOCATION
         try:
-            value = _parse_allocation(self.allocation.text())
+            value = _parse_allocation(self.allocation.text(), min_allocation=min_alloc)
         except (InvalidOperation, ValueError):
             return
         self.allocation.setText(f'{value:,.0f}')
@@ -263,21 +318,25 @@ class ResearchModelDialog(QDialog):
         account_ref = self.account.currentData()
         if not account_ref:
             raise ValueError(ui_text('research_model.no_futures_account'))
-        instrument_id = _near_tmf_instrument(self.state, self.revision)
+        model_id = self._effective_model_id()
+        is_mxf = model_id == 'DS18_MXF'
+        is_ds18 = model_id in ('DS18', 'DS18_MXF')
+        root = 'MXF' if is_mxf else 'TMF'
+        instrument_id = _near_future_instrument(self.state, self.revision, root)
         if not instrument_id:
-            raise ValueError(ui_text('research_model.no_tmf_contract'))
+            raise ValueError(ui_text('research_model.no_mxf_contract' if is_mxf else 'research_model.no_tmf_contract'))
+        min_alloc = DS18_MXF_MIN_ALLOCATION if is_mxf else MIN_ALLOCATION
         try:
-            allocation = _parse_allocation(self.allocation.text())
+            allocation = _parse_allocation(self.allocation.text(), min_allocation=min_alloc)
         except (InvalidOperation, ValueError) as exc:
-            raise ValueError(ui_text('research_model.invalid_allocation')) from exc
-        contracts = self.contracts.value()
+            raise ValueError(ui_text('research_model.invalid_allocation_ds18_mxf' if is_mxf else 'research_model.invalid_allocation')) from exc
+        contracts = DS18_MXF_FIXED_CONTRACTS if is_mxf else self.contracts.value()
         if not MIN_CONTRACTS <= contracts <= MAX_CONTRACTS:
             raise ValueError(ui_text('research_model.invalid_contracts'))
         name = self.name.text().strip()
         if not name:
             raise ValueError(ui_text('research_model.invalid_name'))
-        model_id = self.model.currentData() or 'ES10'
-        is_ds18 = model_id == 'DS18'
+        risk_fraction = DS18_MXF_RISK_FRACTION if is_mxf else DS18_RISK_FRACTION if is_ds18 else RISK_FRACTION
         form = StrategyForm(
             name,
             Market.INDEX_FUTURE,
@@ -289,7 +348,7 @@ class ResearchModelDialog(QDialog):
             account_ref,
             self.state.environment,
             allocation,
-            DS18_RISK_FRACTION if is_ds18 else RISK_FRACTION,
+            risk_fraction,
             'RESEARCH_MODEL',
             self.revision.strategy_id if self.revision is not None else '',
             expiry_action='EXIT',
@@ -302,7 +361,7 @@ class ResearchModelDialog(QDialog):
             contracts=contracts,
             stock_intraday_enabled=False,
             stock_intraday_confirmed=False,
-            instrument_rule='TMF_NEAR',
+            instrument_rule='MXF_NEAR' if is_mxf else 'TMF_NEAR',
             research_model=model_id,
         )
         return form, parameters

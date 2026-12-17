@@ -93,7 +93,14 @@ def _confirm_action(engine: 'TradingEngine', job: CorporateActionJob) -> None:
         stop = (stops.get(before.lot_id, order.plan.stop_price) - job.action.cash_per_old_unit) * factor
         job.new_spec.validate_price(stop)
         stops[before.lot_id] = stop
-        risk = engine.fees.loss_at_stop(job.new_spec, after.risk_entry_price or after.entry_price, stop, after.quantity, after.direction)
+        risk = engine.fees.loss_at_stop(
+            job.new_spec,
+            after.risk_entry_price or after.entry_price,
+            stop,
+            after.quantity,
+            after.direction,
+            mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
+        )
         state = replace_order(state, replace(order, reservation=replace(order.reservation, quantity=after.quantity, risk=risk)))
     ids = {p.lot_id for p in job.after_lots}
     positions = tuple(p for p in state.positions if p.lot_id not in ids) + job.after_lots

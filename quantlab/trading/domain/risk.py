@@ -60,11 +60,14 @@ class DailyRiskState:
 
 
 class RiskService:
-    def __init__(self, policy: RiskPolicy, fees: FeeSchedule) -> None:
+    def __init__(self, policy: RiskPolicy, fees: FeeSchedule, *, mxf_fee_per_contract: Decimal | None = None) -> None:
         if not isinstance(policy, RiskPolicy) or not isinstance(fees, FeeSchedule):
             raise DomainError('validation_failed', 'risk policy/cost schedule')
+        if mxf_fee_per_contract is not None:
+            decimal_value(mxf_fee_per_contract, 'MXF fee', nonnegative=True)
         self.policy = policy
         self.fees = fees
+        self.mxf_fee_per_contract = mxf_fee_per_contract
 
     def _check_context(
         self,
@@ -163,10 +166,18 @@ class RiskService:
             quantity = self._size(plan, spec, lot_size, cash_limit, risk_limit)
             if not quantity:
                 raise DomainError('insufficient_funds' if cash_limit <= 0 else 'risk_rejected', 'no legal quantity fits')
-            cash = self.fees.entry_cash(spec, plan.limit_price, quantity, plan.side)
-            risk = self.fees.loss_at_stop(spec, plan.limit_price, plan.stop_price, quantity, plan.side)
+            cash = self.fees.entry_cash(spec, plan.limit_price, quantity, plan.side, mxf_fee_per_contract=self.mxf_fee_per_contract)
+            risk = self.fees.loss_at_stop(spec, plan.limit_price, plan.stop_price, quantity, plan.side, mxf_fee_per_contract=self.mxf_fee_per_contract)
             code = 'risk_accepted' if quantity == plan.quantity else 'risk_resized'
-            return RiskDecision(True, code, quantity, cash, risk, self.fees.unit_risk(spec, plan.limit_price, plan.stop_price, plan.side), daily_remaining)
+            return RiskDecision(
+                True,
+                code,
+                quantity,
+                cash,
+                risk,
+                self.fees.unit_risk(spec, plan.limit_price, plan.stop_price, plan.side, mxf_fee_per_contract=self.mxf_fee_per_contract),
+                daily_remaining,
+            )
         except DomainError as exc:
             return RiskDecision(False, exc.code, 0, ZERO, ZERO, ZERO, daily_remaining)
 
@@ -195,8 +206,8 @@ class RiskService:
         while low < high:
             middle = (low + high + 1) // 2
             quantity = middle * lot_size
-            cash = self.fees.entry_cash(spec, plan.limit_price, quantity, plan.side)
-            risk = self.fees.loss_at_stop(spec, plan.limit_price, plan.stop_price, quantity, plan.side)
+            cash = self.fees.entry_cash(spec, plan.limit_price, quantity, plan.side, mxf_fee_per_contract=self.mxf_fee_per_contract)
+            risk = self.fees.loss_at_stop(spec, plan.limit_price, plan.stop_price, quantity, plan.side, mxf_fee_per_contract=self.mxf_fee_per_contract)
             if cash <= cash_limit and risk <= risk_limit:
                 low = middle
             else:

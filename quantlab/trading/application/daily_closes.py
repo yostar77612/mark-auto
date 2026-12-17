@@ -207,7 +207,18 @@ def _seal_account(engine, reference, day, calendar):
         return
     pnl = sum((lot.realized_pnl for lot in lots), ZERO) - sum((order.costs for order in platform_orders if not order.plan.reduce_only), ZERO)
     pnl += sum(
-        (liquidation_value(engine.catalog.resolve(lot.instrument_id), lot, quotes[lot.instrument_id], engine.fees) for lot in lots if lot.quantity), ZERO
+        (
+            liquidation_value(
+                engine.catalog.resolve(lot.instrument_id),
+                lot,
+                quotes[lot.instrument_id],
+                engine.fees,
+                mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
+            )
+            for lot in lots
+            if lot.quantity
+        ),
+        ZERO,
     )
     from .daily_retention import order_digest
 

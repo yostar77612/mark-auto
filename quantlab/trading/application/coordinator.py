@@ -50,7 +50,12 @@ def fit_risk_budget(engine: 'TradingEngine', record: 'StrategyRecord', spec, pri
         ),
         Decimal('0'),
     )
-    while quantity > 0 and owned + engine.fees.loss_at_stop(spec, price, stop, quantity, record.form.direction) > budget:
+    while (
+        quantity > 0
+        and owned
+        + engine.fees.loss_at_stop(spec, price, stop, quantity, record.form.direction, mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None))
+        > budget
+    ):
         quantity -= spec.lot_size
     return max(quantity, 0)
 

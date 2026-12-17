@@ -31,7 +31,7 @@ from quantlab.trading.domain.auto_cycle import (
 from quantlab.trading.domain.automatic_calendar import automatic_day_calendar, calendar_for_instrument
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderStatus
-from quantlab.trading.domain.strategy import CompletedBar, is_index_future_contract, is_intraday_research_model, is_tmf, resolve_tmf_near
+from quantlab.trading.domain.strategy import CompletedBar, is_index_future_contract, is_intraday_research_model, is_mxf, is_tmf, resolve_tmf_near
 from quantlab.trading.domain.validation import DomainError
 
 if TYPE_CHECKING:
@@ -100,7 +100,9 @@ def _assert_entry_window(engine) -> None:
     scopes = set()
     for row in engine.state.strategies:
         if row.parameters is not None and row.state == 'ACTIVE' and row.policy.kind is HoldingKind.INTRADAY:
-            inst = resolve_research_model_spec(engine, allow_settlement_day=True).instrument_id if is_research_model_record(row) else row.form.instrument_id
+            inst = (
+                resolve_research_model_spec(engine, row, allow_settlement_day=True).instrument_id if is_research_model_record(row) else row.form.instrument_id
+            )
             scopes.add((inst, row.policy, engine.state.trading_day))
     scopes.update(
         (lot.instrument_id, lot.policy, lot.holding_origin)
@@ -219,13 +221,15 @@ def _owned_automatic_order(engine, order, force_keys) -> bool:
         return False
     if plan.instrument_id == record.form.instrument_id:
         return True
-    if record.parameters.instrument_rule != 'TMF_NEAR':
+    if record.parameters.instrument_rule not in ('TMF_NEAR', 'MXF_NEAR'):
         return False
+    root = 'MXF' if record.parameters.instrument_rule == 'MXF_NEAR' else 'TMF'
     try:
-        return is_tmf(engine.catalog.resolve(plan.instrument_id))
+        spec = engine.catalog.resolve(plan.instrument_id)
+        return is_mxf(spec) if root == 'MXF' else is_tmf(spec)
     except DomainError as error:
         if error.code == 'instrument_unresolved' and is_research_model_record(record):
-            return re.fullmatch(r'(?:TAIFEX:)?TMF:?[0-9]{6}', plan.instrument_id) is not None
+            return re.fullmatch(rf'(?:TAIFEX:)?{root}:?[0-9]{{6}}', plan.instrument_id) is not None
         raise
 
 

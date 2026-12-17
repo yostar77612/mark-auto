@@ -53,7 +53,12 @@ def apply_event(engine: 'TradingEngine', event: OrderEvent, *, reconciled: bool 
 
         spec = effective_strategy_spec(spec)
     cumulative_average = (order.average_price * order.filled + event.last_fill_price * delta) / event.cumulative_quantity if event.cumulative_quantity else ZERO
-    fee = engine.fees.incremental_transaction(spec, order.plan.side, cumulative_average, event.cumulative_quantity, order.costs) if delta else ZERO
+    mxf_fee = getattr(engine, 'mxf_fee_per_contract', None)
+    fee = (
+        engine.fees.incremental_transaction(spec, order.plan.side, cumulative_average, event.cumulative_quantity, order.costs, mxf_fee_per_contract=mxf_fee)
+        if delta
+        else ZERO
+    )
     realized = ZERO
     if delta:
         if order.plan.reduce_only:
@@ -68,7 +73,7 @@ def apply_event(engine: 'TradingEngine', event: OrderEvent, *, reconciled: bool 
             entry = next(o for o in state.orders if o.order_id == lot.lot_id)
             remaining = max(0, entry.reservation.quantity - delta)
             stop = dict(state.protection_stops).get(lot.lot_id, entry.plan.stop_price)
-            risk = engine.fees.loss_at_stop(spec, lot.entry_price, stop, remaining, lot.direction) if remaining else ZERO
+            risk = engine.fees.loss_at_stop(spec, lot.entry_price, stop, remaining, lot.direction, mxf_fee_per_contract=mxf_fee) if remaining else ZERO
             entry = replace(entry, released_quantity=entry.released_quantity + delta, reservation=replace(entry.reservation, quantity=remaining, risk=risk))
             state = replace_order(state, entry)
         else:
@@ -105,8 +110,10 @@ def apply_event(engine: 'TradingEngine', event: OrderEvent, *, reconciled: bool 
         total_open = event.cumulative_quantity + pending
         closed = order.released_quantity
         total_open = max(0, total_open - closed)
-        required_risk = engine.fees.loss_at_stop(spec, order.plan.limit_price, order.plan.stop_price, total_open) if total_open else ZERO
-        pending_cash = engine.fees.entry_cash(spec, order.plan.limit_price, pending, order.plan.side) if pending else ZERO
+        required_risk = (
+            engine.fees.loss_at_stop(spec, order.plan.limit_price, order.plan.stop_price, total_open, mxf_fee_per_contract=mxf_fee) if total_open else ZERO
+        )
+        pending_cash = engine.fees.entry_cash(spec, order.plan.limit_price, pending, order.plan.side, mxf_fee_per_contract=mxf_fee) if pending else ZERO
         reservation = replace(reservation, quantity=total_open, cash=pending_cash, risk=required_risk, status=event.status)
     fill_day, fill_count = order.fill_count_day, order.daily_fill_count
     if delta:
