@@ -689,7 +689,7 @@ class HotfixStartupIntegrityTests(unittest.TestCase):
             store = KlineStore(self.path, background_check=True)
             self.assertTrue(store.wait_for_check(timeout=5.0))
         try:
-            self.assertEqual(store.warning_code, 'kline_store_unavailable')
+            self.assertEqual(store.warning_code, 'kline_store_temporarily_unavailable')
             self.assertIsNone(store.recovered_path)
             self.assertEqual([p for p in self.path.parent.iterdir() if '.bad-' in p.name], [])
             with self.assertRaises(DomainError) as raised:
@@ -865,6 +865,520 @@ class HotfixStartupIntegrityTests(unittest.TestCase):
         host._terminal_status = MarketTerminalStatus(True, 2, 50, '', None, HistorySyncState(0, '', False, False, None, ()), '')
         render_status(host)
         self.assertEqual(texts['history_error'], '')
+
+    def test_n3_ui_render_status_shows_temp_unavailable_without_rebuilt_message(self):
+        from types import SimpleNamespace
+        from desktop_app.features.trading.market_terminal_widgets import render_status
+        from desktop_app.strings.catalog import ui_text
+        from quantlab.trading.application.history_sync import HistorySyncState
+        from quantlab.trading.application.market_terminal_service import MarketTerminalStatus
+
+        texts = {'status': '', 'history_error': '', 'messages': []}
+
+        class _Label:
+            def __init__(self, key):
+                self._key = key
+
+            def setText(self, val):
+                texts[self._key] = val
+
+            def text(self):
+                return texts[self._key]
+
+        host = SimpleNamespace(
+            state=SimpleNamespace(
+                market_health=SimpleNamespace(subscription_count=2, subscription_limit=50, instruments=(), stale_or_missing=False),
+                market_connection='CONNECTED',
+            ),
+            status=_Label('status'),
+            history_error=_Label('history_error'),
+            latest_alert='',
+            _last_warning='',
+            show_message=lambda msg: texts['messages'].append(msg),
+            _terminal_status=MarketTerminalStatus(
+                True, 2, 50, '', None, HistorySyncState(0, '', False, False, None, ()), 'kline_store_temporarily_unavailable'
+            ),
+        )
+        render_status(host)
+        self.assertEqual(texts['history_error'], ui_text('terminal.cache_temp_unavailable'))
+        self.assertEqual(texts['messages'], [])
+
+    def test_b1_history_sync_defers_during_checking_and_recovers_including_after_close(self):
+        import threading
+        import time
+        from zoneinfo import ZoneInfo
+        from quantlab.trading.application.history_sync import CHECKING_RETRY_DELAY, HistorySync
+        from quantlab.trading.domain.watch import WatchInstrument, WatchKind, watch_future
+        from quantlab.trading.ports.history import HistoryUsage
+
+        taipei = ZoneInfo('Asia/Taipei')
+        after_close_now = datetime(2026, 10, 30, 13, 55, tzinfo=taipei).astimezone(timezone.utc)
+        stock = WatchInstrument('TWSE:2330', WatchKind.STOCK, 'TSE', '2330', 'TSMC')
+        index = WatchInstrument('INDEX:IX0001', WatchKind.INDEX, 'INDEX', 'IX0001', 'TAIEX')
+        tmfr1 = watch_future('TMFR1')
+
+        class _FakeHistorySession:
+            def __init__(self):
+                self.calls = []
+                self.lock = threading.Lock()
+
+            def usage(self):
+                return HistoryUsage(0, 500 * 1024 * 1024)
+
+            def history(self, instrument, start, end):
+                with self.lock:
+                    self.calls.append((instrument.instrument_id, start, end))
+                return (
+                    LiveBar(
+                        instrument.instrument_id,
+                        start,
+                        start + timedelta(minutes=1),
+                        start.date(),
+                        'REGULAR',
+                        Decimal('100'),
+                        Decimal('101'),
+                        Decimal('99'),
+                        Decimal('100'),
+                        10,
+                        final=True,
+                    ),
+                )
+
+        self._make_crashed_db_with_nonempty_wal(self.path)
+        started = threading.Event()
+        release = threading.Event()
+        real_check = KlineStore._full_check
+
+        def slow_check(store_self):
+            started.set()
+            release.wait(timeout=5.0)
+            return real_check(store_self)
+
+        self.addCleanup(release.set)
+        elapsed = 0.0
+        session = _FakeHistorySession()
+        with unittest.mock.patch.object(KlineStore, '_full_check', autospec=True, side_effect=slow_check):
+            store = KlineStore(self.path, background_check=True)
+            self.addCleanup(store.close)
+            self.assertTrue(started.wait(timeout=2.0))
+
+            sync = HistorySync(
+                store,
+                session,
+                now=lambda: after_close_now,
+                clock=lambda: elapsed,
+                wait=lambda _s: None,
+                autostart=False,
+            )
+            self.addCleanup(sync.close)
+            sync.connected((index,), (stock,))
+            sync.request(tmfr1, after_close_now - timedelta(days=5), after_close_now, 50)
+            sync.after_close((stock,), trading_day=True)
+
+            # Repeated check-defer cycles (more than len(RETRY_DELAYS)) must never send broker calls,
+            # never record errors/failures, and never consume retry attempts.
+            for _ in range(8):
+                while sync.run_next():
+                    pass
+                self.assertEqual(session.calls, [])
+                self.assertEqual(sync.state().history_error, ())
+                self.assertEqual(sync._failed, {})
+                self.assertEqual(sync._attempts, {})
+                self.assertTrue(sync.is_backfilling(stock.instrument_id))
+                self.assertTrue(sync.is_backfilling(index.instrument_id))
+                self.assertTrue(sync.is_backfilling(tmfr1.instrument_id))
+                delay = sync.next_retry_in()
+                self.assertIsNotNone(delay)
+                self.assertAlmostEqual(delay, CHECKING_RETRY_DELAY)
+                elapsed += delay
+
+            release.set()
+            self.assertTrue(store.wait_for_check(timeout=5.0))
+
+        # Once check finishes, every deferred request (including after_close force=True) runs automatically.
+        elapsed += CHECKING_RETRY_DELAY
+        count = 0
+        while sync.run_next():
+            count += 1
+            self.assertLess(count, 200)
+        self.assertEqual(sync.state().history_error, ())
+        self.assertEqual(sync._failed, {})
+        self.assertIsNone(sync.next_retry_in())
+        called_ids = {cid for cid, _, _ in session.calls}
+        self.assertEqual(called_ids, {index.instrument_id, stock.instrument_id, tmfr1.instrument_id})
+        after_close_start = datetime(2026, 10, 30, 9, 0, tzinfo=taipei).astimezone(timezone.utc)
+        after_close_end = datetime(2026, 10, 30, 13, 31, tzinfo=taipei).astimezone(timezone.utc)
+        self.assertIn((stock.instrument_id, after_close_start, after_close_end), session.calls)
+
+        # Also verify real autostart worker thread automatically drains after background check finishes.
+        path2 = Path(self.temp.name) / 'market_b1_autostart' / 'klines.sqlite3'
+        self._make_crashed_db_with_nonempty_wal(path2)
+        started2 = threading.Event()
+        release2 = threading.Event()
+        self.addCleanup(release2.set)
+        session2 = _FakeHistorySession()
+
+        def slow_check2(store_self):
+            started2.set()
+            release2.wait(timeout=5.0)
+            return real_check(store_self)
+
+        with unittest.mock.patch.object(KlineStore, '_full_check', autospec=True, side_effect=slow_check2):
+            store2 = KlineStore(path2, background_check=True)
+            self.addCleanup(store2.close)
+            self.assertTrue(started2.wait(timeout=2.0))
+            sync2 = HistorySync(store2, session2, now=lambda: after_close_now, autostart=True)
+            self.addCleanup(sync2.close)
+            sync2.request(tmfr1, after_close_now - timedelta(days=2), after_close_now, 50)
+            sync2.after_close((stock,), trading_day=True)
+            time.sleep(0.15)
+            self.assertEqual(session2.calls, [])
+            self.assertEqual(sync2.state().history_error, ())
+            release2.set()
+            self.assertTrue(store2.wait_for_check(timeout=5.0))
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and (sync2.is_backfilling(tmfr1.instrument_id) or sync2.is_backfilling(stock.instrument_id)):
+                time.sleep(0.05)
+        self.assertEqual(sync2.state().history_error, ())
+        self.assertEqual({cid for cid, _, _ in session2.calls}, {tmfr1.instrument_id, stock.instrument_id})
+
+    def test_n2_background_recovery_rename_or_reopen_failure_marks_unavailable_and_fails_closed(self):
+        # Case 1: OSError while renaming corrupt DB to .bad-...
+        seed = KlineStore(self.path)
+        seed.upsert(tuple(minute(i) for i in range(3000)))
+        seed._db.close()
+        corrupted = _corrupt_middle(self.path)
+
+        with unittest.mock.patch.object(Path, 'rename', side_effect=OSError('permission denied')):
+            store = KlineStore(self.path, background_check=True)
+            self.addCleanup(store.close)
+            self.assertTrue(store.wait_for_check(timeout=5.0))
+
+        self.assertFalse(store._checking)
+        self.assertTrue(store._db_closed)
+        self.assertEqual(store.warning_code, 'kline_store_unavailable')
+        self.assertIsNone(store.recovered_path)
+        self.assertEqual(self.path.read_bytes(), corrupted)
+        with self.assertRaises(DomainError) as raised:
+            store.last_bar('TWSE:2330')
+        self.assertEqual(raised.exception.code, 'kline_store_unavailable')
+        store.close()
+
+        # Case 2: DomainError while reopening fresh DB after rename succeeded
+        path2 = Path(self.temp.name) / 'market2' / 'klines.sqlite3'
+        seed2 = KlineStore(path2)
+        seed2.upsert(tuple(minute(i) for i in range(3000)))
+        seed2._db.close()
+        corrupted2 = _corrupt_middle(path2)
+
+        real_open = KlineStore._open
+        calls = {'n': 0}
+
+        def fail_on_reopen(store_self, *, allow_background=False):
+            calls['n'] += 1
+            if calls['n'] >= 2:
+                raise DomainError('kline_store_unavailable', 'reopen disk error')
+            return real_open(store_self, allow_background=allow_background)
+
+        with unittest.mock.patch.object(KlineStore, '_open', autospec=True, side_effect=fail_on_reopen):
+            store2 = KlineStore(path2, background_check=True)
+            self.addCleanup(store2.close)
+            self.assertTrue(store2.wait_for_check(timeout=5.0))
+
+        self.assertFalse(store2._checking)
+        self.assertTrue(store2._db_closed)
+        self.assertEqual(store2.warning_code, 'kline_store_unavailable')
+        self.assertIsNotNone(store2.recovered_path)
+        self.assertEqual(store2.recovered_path.read_bytes(), corrupted2)
+        with self.assertRaises(DomainError) as raised2:
+            store2.read('TWSE:2330', minute(0).start, minute(10).start)
+        self.assertEqual(raised2.exception.code, 'kline_store_unavailable')
+
+    def test_n4_try_exclusive_restores_locking_mode_and_timeout_on_database_error(self):
+        class _FailBeginExclusive(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if sql == 'BEGIN EXCLUSIVE':
+                    raise sqlite3.DatabaseError('database disk image is malformed')
+                return super().execute(sql, *args)
+
+        real_connect = sqlite3.connect
+        with unittest.mock.patch.object(sqlite3, 'connect', lambda *a, **k: real_connect(*a, factory=_FailBeginExclusive, **k)):
+            store = KlineStore(self.path)
+        self.addCleanup(store.close)
+        before_timeout = store._db.execute('PRAGMA busy_timeout').fetchone()[0]
+        self.assertGreater(before_timeout, 0)
+        with self.assertRaises(sqlite3.DatabaseError):
+            store._try_exclusive()
+        self.assertEqual(store._db.execute('PRAGMA locking_mode').fetchone()[0].lower(), 'normal')
+        self.assertEqual(store._db.execute('PRAGMA busy_timeout').fetchone()[0], before_timeout)
+
+    def test_n5_close_and_background_thread_exit_close_db_exactly_once(self):
+        import threading
+
+        # Interleaving A: close() finishes setting _closed while thread is still blocked; thread's finally must close _db once.
+        self._make_crashed_db_with_nonempty_wal(self.path)
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def blocked(store_self):
+            started.set()
+            release.wait(timeout=5.0)
+
+        close_count = {'n': 0}
+
+        class _CountingConn(sqlite3.Connection):
+            def close(self):
+                close_count['n'] += 1
+                return super().close()
+
+        real_connect = sqlite3.connect
+        with (
+            unittest.mock.patch.object(sqlite3, 'connect', lambda *a, **k: real_connect(*a, factory=_CountingConn, **k)),
+            unittest.mock.patch.object(KlineStore, '_full_check', autospec=True, side_effect=blocked),
+            unittest.mock.patch.object(kline_store_module, '_CLOSE_INTERRUPT_WAIT_SECONDS', 0.05),
+        ):
+            store = KlineStore(self.path, background_check=True)
+            self.assertTrue(started.wait(timeout=2.0))
+            store.close()
+            self.assertEqual(close_count['n'], 0)  # thread still owns _db until finally
+            release.set()
+            self.assertTrue(store.wait_for_check(timeout=5.0))
+        self.assertTrue(store._db_closed)
+        self.assertEqual(close_count['n'], 1)
+
+        # Interleaving B: thread finishes cleanly before close() runs; close() must close _db once.
+        path2 = Path(self.temp.name) / 'market_n5b' / 'klines.sqlite3'
+        self._make_crashed_db_with_nonempty_wal(path2)
+        close_count['n'] = 0
+        with unittest.mock.patch.object(sqlite3, 'connect', lambda *a, **k: real_connect(*a, factory=_CountingConn, **k)):
+            store2 = KlineStore(path2, background_check=True)
+            self.assertTrue(store2.wait_for_check(timeout=5.0))
+            self.assertEqual(close_count['n'], 0)
+            store2.close()
+            store2.close()  # idempotent
+        self.assertTrue(store2._db_closed)
+        self.assertEqual(close_count['n'], 1)
+
+    def test_n6_market_revision_changes_on_background_check_completion_without_record_open_write(self):
+        import threading
+        from quantlab.trading.application.history_sync import HistorySync
+        from quantlab.trading.application.market_terminal_service import MarketTerminalService
+        from quantlab.trading.ports.history import HistoryUsage
+
+        class _StubSession:
+            connected = False
+
+            def usage(self):
+                return HistoryUsage(0, 1000)
+
+            def history(self, instrument, start, end):
+                return ()
+
+            def subscribe(self, instrument):
+                pass
+
+            def unsubscribe(self, instrument_id):
+                pass
+
+            def drain_ticks(self, limit):
+                return ()
+
+            def drain_tick_losses(self):
+                return ()
+
+            def quote_details(self, instrument_id):
+                return {}
+
+        self._make_crashed_db_with_nonempty_wal(self.path)
+        started = threading.Event()
+        release = threading.Event()
+        real_check = KlineStore._full_check
+        self.addCleanup(release.set)
+
+        def slow_check(store_self):
+            started.set()
+            release.wait(timeout=5.0)
+            return real_check(store_self)
+
+        with (
+            unittest.mock.patch.object(KlineStore, '_full_check', autospec=True, side_effect=slow_check),
+            unittest.mock.patch.object(KlineStore, '_record_open', autospec=True, return_value=True),
+        ):
+            store = KlineStore(self.path, background_check=True)
+            self.addCleanup(store.close)
+            self.assertTrue(started.wait(timeout=2.0))
+            stub = _StubSession()
+            history = HistorySync(store, stub, autostart=False)
+            self.addCleanup(history.close)
+            service = MarketTerminalService(store, history, stub, lambda: ())
+            rev_during = service.market_revision
+            release.set()
+            self.assertTrue(store.wait_for_check(timeout=5.0))
+            rev_after = service.market_revision
+        self.assertNotEqual(rev_after, rev_during)
+        self.assertGreater(rev_after, rev_during)
+
+    def test_m10_h1_executes_wal_checkpoint_truncate_on_passing_check(self):
+        self._make_crashed_db_with_nonempty_wal(self.path)
+        executed = []
+
+        class _SpyConn(sqlite3.Connection):
+            def execute(self, sql, *args):
+                executed.append(sql)
+                return super().execute(sql, *args)
+
+        real_connect = sqlite3.connect
+        with unittest.mock.patch.object(sqlite3, 'connect', lambda *a, **k: real_connect(*a, factory=_SpyConn, **k)):
+            store = KlineStore(self.path)
+            self.addCleanup(store.close)
+        self.assertIn('PRAGMA wal_checkpoint(TRUNCATE)', executed)
+
+    def test_m13_background_check_defers_fallback_full_check_when_record_open_fails(self):
+        import threading
+
+        # Start from a clean, recently checked DB so full=False on open, then fail TOKEN_WRITE in _record_open.
+        seed = KlineStore(self.path)
+        seed.upsert((minute(0),))
+        seed.close()
+
+        started = threading.Event()
+        release = threading.Event()
+        check_thread_ids = []
+        main_tid = threading.get_ident()
+        real_check = KlineStore._full_check
+        self.addCleanup(release.set)
+
+        def tracked_check(store_self):
+            check_thread_ids.append(threading.get_ident())
+            started.set()
+            release.wait(timeout=5.0)
+            return real_check(store_self)
+
+        with _failing_connection(TOKEN_WRITE), unittest.mock.patch.object(KlineStore, '_full_check', autospec=True, side_effect=tracked_check):
+            store = KlineStore(self.path, background_check=True)
+            self.addCleanup(store.close)
+            self.assertEqual(store.warning_code, 'kline_store_checking')
+            self.assertTrue(started.wait(timeout=2.0))
+            self.assertEqual(len(check_thread_ids), 1)
+            self.assertNotEqual(check_thread_ids[0], main_tid)
+            release.set()
+            self.assertTrue(store.wait_for_check(timeout=5.0))
+        self.assertEqual(store.warning_code, '')
+
+    def test_m17_market_terminal_retain_swallows_checking_and_reraises_other_errors(self):
+        from quantlab.trading.application.history_sync import HistorySync
+        from quantlab.trading.application.market_terminal_service import MarketTerminalService
+        from quantlab.trading.ports.history import HistoryUsage
+
+        class _StubStore:
+            def __init__(self, exc):
+                self.exc = exc
+
+            def upsert(self, bars, source='LIVE_TICKS'):
+                raise self.exc
+
+        class _StubSession:
+            connected = False
+
+            def usage(self):
+                return HistoryUsage(0, 1000)
+
+            def history(self, instrument, start, end):
+                return ()
+
+            def subscribe(self, instrument):
+                pass
+
+            def unsubscribe(self, instrument_id):
+                pass
+
+            def drain_ticks(self, limit):
+                return ()
+
+            def drain_tick_losses(self):
+                return ()
+
+            def quote_details(self, instrument_id):
+                return {}
+
+        stub_session = _StubSession()
+        bar = minute(0)
+        checking_store = _StubStore(DomainError('kline_store_checking', 'checking'))
+        hist1 = HistorySync(checking_store, stub_session, autostart=False)
+        self.addCleanup(hist1.close)
+        svc1 = MarketTerminalService(checking_store, hist1, stub_session, lambda: (), now=lambda: bar.end)
+        svc1._retain((bar,))
+        self.assertEqual(svc1._live[bar.instrument_id], (bar,))
+
+        broken_store = _StubStore(DomainError('kline_store_unavailable', 'broken'))
+        hist2 = HistorySync(broken_store, stub_session, autostart=False)
+        self.addCleanup(hist2.close)
+        svc2 = MarketTerminalService(broken_store, hist2, stub_session, lambda: (), now=lambda: bar.end)
+        with self.assertRaises(DomainError) as raised:
+            svc2._retain((bar,))
+        self.assertEqual(raised.exception.code, 'kline_store_unavailable')
+
+    def test_m19_market_terminal_poll_swallows_checking_and_reraises_other_errors(self):
+        from zoneinfo import ZoneInfo
+        from quantlab.trading.application.history_sync import HistorySync
+        from quantlab.trading.application.market_terminal_service import MarketTerminalService
+        from quantlab.trading.domain.watch import FIXED_INDICES
+        from quantlab.trading.ports.history import HistoryUsage
+
+        taipei = ZoneInfo('Asia/Taipei')
+        now = datetime(2026, 10, 30, 13, 40, tzinfo=taipei).astimezone(timezone.utc)
+
+        class _StubStore:
+            def __init__(self, exc):
+                self.exc = exc
+
+            def last_bar(self, instrument_id):
+                raise self.exc
+
+        class _StubSession:
+            connected = True
+
+            def usage(self):
+                return HistoryUsage(0, 1000)
+
+            def history(self, instrument, start, end):
+                return ()
+
+            def subscribe(self, instrument):
+                pass
+
+            def unsubscribe(self, instrument_id):
+                pass
+
+            def drain_ticks(self, limit):
+                return ()
+
+            def drain_tick_losses(self):
+                return ()
+
+            def quote_details(self, instrument_id):
+                return {}
+
+        stub_session = _StubSession()
+        checking_store = _StubStore(DomainError('kline_store_checking', 'checking'))
+        hist1 = HistorySync(checking_store, stub_session, now=lambda: now, autostart=False)
+        self.addCleanup(hist1.close)
+        svc1 = MarketTerminalService(checking_store, hist1, stub_session, lambda: (), now=lambda: now)
+        svc1.active = True
+        svc1.subscriptions[FIXED_INDICES[0].instrument_id] = FIXED_INDICES[0]
+        svc1.poll()  # must not raise and must not latch after_close_day
+        self.assertIsNone(hist1._after_close_day)
+
+        broken_store = _StubStore(DomainError('kline_store_unavailable', 'broken'))
+        hist2 = HistorySync(broken_store, stub_session, now=lambda: now, autostart=False)
+        self.addCleanup(hist2.close)
+        svc2 = MarketTerminalService(broken_store, hist2, stub_session, lambda: (), now=lambda: now)
+        svc2.active = True
+        svc2.subscriptions[FIXED_INDICES[0].instrument_id] = FIXED_INDICES[0]
+        with self.assertRaises(DomainError) as raised:
+            svc2.poll()
+        self.assertEqual(raised.exception.code, 'kline_store_unavailable')
 
 
 if __name__ == '__main__':

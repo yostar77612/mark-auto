@@ -589,6 +589,43 @@ class DailyRouteGuardTests(unittest.TestCase):
         projection.state = replace(projection.state, positions=(SimpleNamespace(instrument_id=future.instrument_id, quantity=1),))
         self.assertTrue(_open(projection))
 
+    def test_route_daily_kline_store_checking_skips_round_without_pausing_and_resumes_next_round(self):
+        from quantlab.trading.application import research_model_execution
+
+        fixture = self.healthy()
+        engine = fixture.engine
+        session = calendar_for_instrument(engine.calendar, fixture.spec).day_session(engine.state.trading_day)
+        fixture.clock.value = session.closes_at + timedelta(minutes=1)
+        self.assertFalse(engine.state.stopped)
+        self.assertFalse(engine.state.automatic.auto_paused)
+        self.assertTrue(engine.state.automatic.daily.authorized_run)
+
+        observed = []
+
+        def checking_then_ready(eng):
+            observed.append(len(observed))
+            if len(observed) == 1:
+                raise DomainError('kline_store_checking', 'K-line store integrity check in progress')
+
+        with patch.object(research_model_execution, 'observe_models', side_effect=checking_then_ready):
+            result_during = route_daily(fixture.runtime, engine, ())
+            self.assertFalse(result_during)
+            self.assertFalse(engine.state.stopped)
+            self.assertFalse(engine.state.automatic.auto_paused)
+            self.assertTrue(engine.state.automatic.daily.authorized_run)
+            snap_during = fixture.bundle.facade.snapshot()
+            self.assertNotEqual(snap_during.automatic.state, 'PAUSED_WAITING_RESUME')
+            self.assertIn('kline_store_checking', snap_during.automatic.reasons)
+
+            # Once the background check finishes, the very next round clears the reason and evaluates normally.
+            route_daily(fixture.runtime, engine, ())
+            self.assertEqual(len(observed), 2)
+            self.assertFalse(engine.state.stopped)
+            self.assertFalse(engine.state.automatic.auto_paused)
+            self.assertTrue(engine.state.automatic.daily.authorized_run)
+            snap_after = fixture.bundle.facade.snapshot()
+            self.assertNotIn('kline_store_checking', snap_after.automatic.reasons)
+
 
 class BuiltDailyRuntimeTests(unittest.TestCase):
     def test_build_runtime_shared_native_fop_callback_reaches_daily_save_without_marketwatch_tmf(self):

@@ -59,6 +59,8 @@ class HistorySyncState:
 # between 09:01 and 09:13 on 2026-11-20, then the same queries returned within 4 s) is retried after these
 # delays before its error is shown; the user's retry button still retries at once.
 RETRY_DELAYS = (30.0, 60.0, 120.0, 240.0, 300.0)
+# Short re-check cadence while KlineStore is running its startup integrity check; never counts toward RETRY_DELAYS.
+CHECKING_RETRY_DELAY = 0.25
 
 
 class HistorySync:
@@ -245,6 +247,28 @@ class HistorySync:
             for item in due:
                 self.request(item.instrument, item.start, item.end, item.priority, force=item.force)
 
+    def _defer_checking(self, item: HistoryRequest) -> None:
+        """Defer a request while KlineStore is running its startup check without consuming retry attempts or recording errors."""
+        with self._condition:
+            instrument_id = item.instrument.instrument_id
+            if item.generation != self._generations.get(instrument_id, 0):
+                return
+            merged = item
+            retained = []
+            for at, old in self._deferred:
+                if old.instrument.instrument_id == instrument_id and old.force == merged.force and old.end >= merged.start and old.start <= merged.end:
+                    merged = replace(
+                        merged,
+                        start=min(old.start, merged.start),
+                        end=max(old.end, merged.end),
+                        priority=min(old.priority, merged.priority),
+                    )
+                else:
+                    retained.append((at, old))
+            retained.append((self.clock() + CHECKING_RETRY_DELAY, merged))
+            self._deferred = retained
+            self._condition.notify_all()
+
     def _schedule_retry(self, item: HistoryRequest) -> bool:
         with self._condition:
             instrument_id = item.instrument.instrument_id
@@ -313,7 +337,9 @@ class HistorySync:
             try:
                 self._sync(item)
             except DomainError as exc:
-                if exc.code != 'history_query_failed' or not self._schedule_retry(item):
+                if exc.code == 'kline_store_checking':
+                    self._defer_checking(item)
+                elif exc.code != 'history_query_failed' or not self._schedule_retry(item):
                     self._errors[item.instrument.instrument_id] = exc.code
                     self._failed[item.instrument.instrument_id] = item
             except (OSError, RuntimeError, ValueError):

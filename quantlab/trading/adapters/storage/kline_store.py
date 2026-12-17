@@ -148,6 +148,9 @@ class KlineStore:
         self._checking = False
         self._closing = False
         self._closed = False
+        self._thread_done = True
+        self._db_closed = True
+        self._check_revision = 0
         self._check_error: DomainError | None = None
         self._check_thread: Thread | None = None
         self._check_done = Event()
@@ -156,9 +159,19 @@ class KlineStore:
             self._open(allow_background=background_check)
         except (sqlite3.DatabaseError, DomainError) as exc:
             if isinstance(exc, sqlite3.OperationalError):
-                self._db.close()
+                self._close_db_once()
                 raise DomainError('kline_store_unavailable', 'cache is temporarily unavailable') from None
             self._preserve_and_reopen()
+
+    def _close_db_once(self) -> None:
+        with self._state_lock:
+            if self._db_closed:
+                return
+            self._db_closed = True
+        try:
+            self._db.close()
+        except sqlite3.Error:
+            pass
 
     def _close_without_checkpoint(self) -> None:
         """Close a corrupt connection without letting SQLite checkpoint WAL frames into the main file."""
@@ -175,7 +188,7 @@ class KlineStore:
                     pass
                 guard = None
         try:
-            self._db.close()
+            self._close_db_once()
         finally:
             if guard is not None:
                 try:
@@ -202,6 +215,8 @@ class KlineStore:
         existed = self.path.exists()
         wal_pending = _wal_bytes(self.path) != 0  # unreadable counts as pending
         self._db = sqlite3.connect(self.path, timeout=2, check_same_thread=False)
+        with self._state_lock:
+            self._db_closed = False
         full = wal_pending or self._full_check_due()
         defer_check = allow_background and existed and full
         if full and not defer_check:
@@ -238,6 +253,7 @@ class KlineStore:
         if defer_check:
             with self._state_lock:
                 self._checking = True
+                self._thread_done = False
                 self.warning_code = 'kline_store_checking'
                 self._check_done.clear()
             self._check_thread = Thread(target=self._run_background_check, name='kline-store-check', daemon=True)
@@ -272,14 +288,25 @@ class KlineStore:
                         if self._closing:
                             return
                         self._check_error = DomainError('kline_store_unavailable', 'cache is temporarily unavailable')
-                        self.warning_code = 'kline_store_unavailable'
+                        self.warning_code = 'kline_store_temporarily_unavailable'
+                        self._check_revision += 1
                         self._checking = False
                     return
                 with self._lock:
                     if self._is_closing():
                         return
-                    self._preserve_and_reopen()
+                    try:
+                        self._preserve_and_reopen()
+                    except (OSError, sqlite3.Error, DomainError):
+                        self._close_db_once()
+                        with self._state_lock:
+                            self._check_error = DomainError('kline_store_unavailable', 'cache recovery failed')
+                            self.warning_code = 'kline_store_unavailable'
+                            self._check_revision += 1
+                            self._checking = False
+                        return
                     with self._state_lock:
+                        self._check_revision += 1
                         self._checking = False
                 return
             with self._lock:
@@ -291,16 +318,15 @@ class KlineStore:
                         return
                     if self.warning_code == 'kline_store_checking':
                         self.warning_code = ''
+                    self._check_revision += 1
                     self._checking = False
         finally:
             with self._state_lock:
-                closing = self._closing
-                self._check_done.set()
+                self._thread_done = True
+                closing = self._closed
             if closing:
-                try:
-                    self._db.close()
-                except sqlite3.Error:
-                    pass
+                self._close_db_once()
+            self._check_done.set()
 
     def _full_check(self) -> None:
         if self._db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
@@ -335,14 +361,22 @@ class KlineStore:
             self._db.execute('PRAGMA locking_mode=EXCLUSIVE')
             self._db.execute('BEGIN EXCLUSIVE')
             return True, old_timeout
-        except sqlite3.OperationalError:
-            self._db.rollback()
+        except sqlite3.Error as exc:
+            try:
+                self._db.rollback()
+            except sqlite3.Error:
+                pass
             try:
                 self._db.execute('PRAGMA locking_mode=NORMAL')
             except sqlite3.Error:
                 pass
-            self._db.execute(f'PRAGMA busy_timeout={old_timeout}')
-            return False, old_timeout
+            try:
+                self._db.execute(f'PRAGMA busy_timeout={old_timeout}')
+            except sqlite3.Error:
+                pass
+            if isinstance(exc, sqlite3.OperationalError):
+                return False, old_timeout
+            raise
 
     def _release_exclusive(self, old_timeout: int) -> None:
         try:
@@ -389,7 +423,7 @@ class KlineStore:
     def revision(self) -> int:
         with self._lock:
             self._require_ready()
-            return self.daily.revision
+            return self.daily.revision + self._check_revision
 
     @property
     def verification_revision(self) -> int:
@@ -612,16 +646,13 @@ class KlineStore:
                     return
                 self._closed = True
                 leave_token = self._checking or self._check_error is not None
-            still_alive = thread is not None and thread.is_alive()
-            if not leave_token and not still_alive:
+                thread_done = self._thread_done
+            if not leave_token and thread_done:
                 try:
                     self._db.rollback()  # closing has always discarded an unfinished transaction
                     self._db.execute('DELETE FROM meta WHERE key=?', (self._token,))
                     self._db.commit()
                 except sqlite3.Error:
                     pass  # the token stays, so the next open runs the full check
-            if not still_alive:
-                try:
-                    self._db.close()
-                except sqlite3.Error:
-                    pass
+            if thread_done:
+                self._close_db_once()

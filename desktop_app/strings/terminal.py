@@ -52,4 +52,5 @@ ENTRIES = (
     # Weekly chart period (2026-11-26), appended to the latest lane.
     (78, 3465, 'terminal.period_1w', '週K'),
     (78, 3626, 'terminal.cache_checking', 'K 線資料檢查中，完成前圖表與下載暫停'),
+    (78, 3627, 'terminal.cache_temp_unavailable', '本機 K 線庫暫時無法使用，原檔未變動，請確認磁碟狀態後重試'),
 )
