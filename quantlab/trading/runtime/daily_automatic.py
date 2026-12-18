@@ -27,6 +27,7 @@ def _open(engine, *, any_market=False):
 
 def route_daily(runtime, engine, batches):
     """Return whether current completed minute strategies may run this pump."""
+    engine.transient_automatic_reason = ''
     try:
         stamp = runtime.owner_stamp()
         daily = engine.state.automatic.daily
@@ -79,5 +80,8 @@ def route_daily(runtime, engine, batches):
         daily_execution.dispatch_daily(engine)
         return not engine.state.automatic.auto_paused
     except DomainError as error:
+        if error.code == 'kline_store_checking':
+            engine.transient_automatic_reason = error.code
+            return False
         automatic.pause_automatic(engine, error.code)
         return False

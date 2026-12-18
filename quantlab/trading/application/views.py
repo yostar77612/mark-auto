@@ -438,11 +438,17 @@ def _account_risk_views(engine: 'TradingEngine', state) -> list:
 
 
 def _automatic_view(engine: 'TradingEngine', state) -> AutomaticView:
-    return AutomaticView(
-        'PAUSED_WAITING_RESUME' if state.automatic.auto_paused else 'WAITING_SESSION' if state.automatic.daily.waiting_session else 'RUNNING',
+    reasons = (
         (*state.automatic.reasons, 'daily_waiting_session')
         if state.automatic.daily.waiting_session and not state.automatic.auto_paused
-        else state.automatic.reasons,
+        else state.automatic.reasons
+    )
+    transient = getattr(engine, 'transient_automatic_reason', '')
+    if transient and not state.automatic.auto_paused and transient not in reasons:
+        reasons = (*reasons, transient)
+    return AutomaticView(
+        'PAUSED_WAITING_RESUME' if state.automatic.auto_paused else 'WAITING_SESSION' if state.automatic.daily.waiting_session else 'RUNNING',
+        reasons,
         state.automatic.evaluations,
         tuple(
             DailyIntentView(

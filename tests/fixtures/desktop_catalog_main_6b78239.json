@@ -3626,7 +3626,10 @@
       "research_model.instrument_label_mxf": "小台近月",
       "research_model.policy_label_ds18_mxf": "研究模型 DS18 小台（當沖，固定 1 口）",
       "research_model.reason_margin_insufficient": "保證金不足：策略可用資金不足 1 口小台保證金（不暫停自動執行）",
-      "research_model.activate_confirm_ds18_mxf": "確認啟用研究模型策略？\n模型：DS18 小台（固定 1 口）\n名稱：{0}（第 {1} 版）\n帳戶：{2}\n資金：{3} 元\n口數：每次固定 1 口小台\n單筆風險：單筆停損可能達資金 9%～17%（上限 18%）\n單日上限：單日虧損上限 25%\n停損：10 倍分鐘中位波幅\n強制平倉：13:35 起強制平倉\n限制：只在永豐模擬下單\n研究紀錄：{4}\n互斥規則：同帳戶只能啟用一個研究模型策略"
+      "research_model.activate_confirm_ds18_mxf": "確認啟用研究模型策略？\n模型：DS18 小台（固定 1 口）\n名稱：{0}（第 {1} 版）\n帳戶：{2}\n資金：{3} 元\n口數：每次固定 1 口小台\n單筆風險：單筆停損可能達資金 9%～17%（上限 18%）\n單日上限：單日虧損上限 25%\n停損：10 倍分鐘中位波幅\n強制平倉：13:35 起強制平倉\n限制：只在永豐模擬下單\n研究紀錄：{4}\n互斥規則：同帳戶只能啟用一個研究模型策略",
+      "terminal.cache_checking": "K 線資料檢查中，完成前圖表與下載暫停",
+      "terminal.cache_temp_unavailable": "本機 K 線庫暫時無法使用，原檔未變動，請確認磁碟狀態後重試",
+      "terminal.cache_recovery_failed": "本機 K 線庫復原失敗，原檔已保留未刪除，請確認磁碟空間與權限後重試"
     }
   },
   "aliases": {
@@ -8581,6 +8584,9 @@
       "research_model.policy_label_ds18_mxf": "研究模型 DS18 小台（當沖，固定 1 口）",
       "research_model.reason_margin_insufficient": "保證金不足：策略可用資金不足 1 口小台保證金（不暫停自動執行）",
       "research_model.activate_confirm_ds18_mxf": "確認啟用研究模型策略？\n模型：DS18 小台（固定 1 口）\n名稱：{0}（第 {1} 版）\n帳戶：{2}\n資金：{3} 元\n口數：每次固定 1 口小台\n單筆風險：單筆停損可能達資金 9%～17%（上限 18%）\n單日上限：單日虧損上限 25%\n停損：10 倍分鐘中位波幅\n強制平倉：13:35 起強制平倉\n限制：只在永豐模擬下單\n研究紀錄：{4}\n互斥規則：同帳戶只能啟用一個研究模型策略",
+      "terminal.cache_checking": "K 線資料檢查中，完成前圖表與下載暫停",
+      "terminal.cache_temp_unavailable": "本機 K 線庫暫時無法使用，原檔未變動，請確認磁碟狀態後重試",
+      "terminal.cache_recovery_failed": "本機 K 線庫復原失敗，原檔已保留未刪除，請確認磁碟空間與權限後重試",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
       "ui.campaign_generator.text_1": "模型研究僅支援官方 ChatGPT 訂閱；不提供本機模型或付費 API 備援",
@@ -13531,7 +13537,10 @@
     "research_model.instrument_label_mxf",
     "research_model.policy_label_ds18_mxf",
     "research_model.reason_margin_insufficient",
-    "research_model.activate_confirm_ds18_mxf"
+    "research_model.activate_confirm_ds18_mxf",
+    "terminal.cache_checking",
+    "terminal.cache_temp_unavailable",
+    "terminal.cache_recovery_failed"
   ],
   "alias_order": [
     "ui.research_controls.text_1",

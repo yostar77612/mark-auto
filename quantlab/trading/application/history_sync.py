@@ -59,6 +59,8 @@ class HistorySyncState:
 # between 09:01 and 09:13 on 2026-11-20, then the same queries returned within 4 s) is retried after these
 # delays before its error is shown; the user's retry button still retries at once.
 RETRY_DELAYS = (30.0, 60.0, 120.0, 240.0, 300.0)
+# Fallback retry interval only when a custom KlineStorePort lacks on_check_done event notification; never touches SDK.
+CHECKING_RETRY_DELAY = 5.0
 
 
 class HistorySync:
@@ -92,6 +94,8 @@ class HistorySync:
         self._errors: dict[str, str] = {}
         self._failed: dict[str, HistoryRequest] = {}
         self._deferred: list[tuple[float, HistoryRequest]] = []
+        self._checking_deferred: list[HistoryRequest] = []
+        self._check_callback_registered = False
         self._attempts: dict[str, int] = {}
         self._running = ''
         self._paused = False
@@ -103,6 +107,7 @@ class HistorySync:
         self._disconnected_at: datetime | None = None
         self._generations: dict[str, int] = {}
         self.on_complete: Callable[[str], None] = lambda instrument_id: None
+        self._register_check_wakeup()
         self._thread = Thread(target=self._work, name='market-history', daemon=True) if autostart else None
         if self._thread is not None:
             self._thread.start()
@@ -148,6 +153,7 @@ class HistorySync:
         with self._condition:
             failed = self._failed.pop(instrument.instrument_id, None)
             deferred = [item for _, item in self._deferred if item.instrument.instrument_id == instrument.instrument_id]
+            deferred.extend(item for item in self._checking_deferred if item.instrument.instrument_id == instrument.instrument_id)
             self._forget_retries(instrument.instrument_id)
         failed = failed or (deferred[0] if deferred else None)
         if failed is not None:
@@ -231,11 +237,39 @@ class HistorySync:
             self._running == instrument_id
             or any(item.instrument.instrument_id == instrument_id for item in self._queue)
             or any(item.instrument.instrument_id == instrument_id for _, item in self._deferred)
+            or any(item.instrument.instrument_id == instrument_id for item in self._checking_deferred)
         )
 
     def _forget_retries(self, instrument_id: str) -> None:
         self._attempts.pop(instrument_id, None)
         self._deferred = [(due, item) for due, item in self._deferred if item.instrument.instrument_id != instrument_id]
+        self._checking_deferred = [item for item in self._checking_deferred if item.instrument.instrument_id != instrument_id]
+
+    def _store_checking(self) -> bool:
+        return getattr(self.store, 'warning_code', '') == 'kline_store_checking'
+
+    def _register_check_wakeup(self) -> None:
+        if self._check_callback_registered:
+            return
+        subscribe = getattr(self.store, 'on_check_done', None)
+        if callable(subscribe) and self._store_checking():
+            self._check_callback_registered = True
+            subscribe(self._on_store_check_done)
+
+    def _on_store_check_done(self) -> None:
+        with self._condition:
+            self._check_callback_registered = False
+            self._promote_checking_deferred()
+            self._condition.notify_all()
+
+    def _promote_checking_deferred(self) -> None:
+        if not self._checking_deferred or self._store_checking():
+            return
+        ready = self._checking_deferred
+        self._checking_deferred = []
+        for item in ready:
+            if item.generation == self._generations.get(item.instrument.instrument_id, 0):
+                self.request(item.instrument, item.start, item.end, item.priority, force=item.force)
 
     def _promote_due_retries(self) -> None:
         now = self.clock()
@@ -244,6 +278,48 @@ class HistorySync:
             self._deferred = [(at, item) for at, item in self._deferred if at > now]
             for item in due:
                 self.request(item.instrument, item.start, item.end, item.priority, force=item.force)
+
+    def _defer_checking(self, item: HistoryRequest) -> None:
+        """Defer a request while KlineStore is running its startup check without consuming retry attempts or recording errors."""
+        with self._condition:
+            instrument_id = item.instrument.instrument_id
+            if item.generation != self._generations.get(instrument_id, 0):
+                return
+            if callable(getattr(self.store, 'on_check_done', None)):
+                merged = item
+                retained: list[HistoryRequest] = []
+                for old in self._checking_deferred:
+                    if old.instrument.instrument_id == instrument_id and old.force == merged.force and old.end >= merged.start and old.start <= merged.end:
+                        merged = replace(
+                            merged,
+                            start=min(old.start, merged.start),
+                            end=max(old.end, merged.end),
+                            priority=min(old.priority, merged.priority),
+                        )
+                    else:
+                        retained.append(old)
+                retained.append(merged)
+                self._checking_deferred = retained
+                self._register_check_wakeup()
+                if not self._store_checking():
+                    self._promote_checking_deferred()
+                self._condition.notify_all()
+                return
+            merged = item
+            retained_timed: list[tuple[float, HistoryRequest]] = []
+            for at, old in self._deferred:
+                if old.instrument.instrument_id == instrument_id and old.force == merged.force and old.end >= merged.start and old.start <= merged.end:
+                    merged = replace(
+                        merged,
+                        start=min(old.start, merged.start),
+                        end=max(old.end, merged.end),
+                        priority=min(old.priority, merged.priority),
+                    )
+                else:
+                    retained_timed.append((at, old))
+            retained_timed.append((self.clock() + CHECKING_RETRY_DELAY, merged))
+            self._deferred = retained_timed
+            self._condition.notify_all()
 
     def _schedule_retry(self, item: HistoryRequest) -> bool:
         with self._condition:
@@ -261,11 +337,20 @@ class HistorySync:
         while True:
             with self._condition:
                 while not self._stopped.is_set():
+                    self._promote_checking_deferred()
                     self._promote_due_retries()
-                    if self._queue and not self._paused:
+                    checking = self._store_checking()
+                    if self._queue and not self._paused and not checking:
                         break
+                    if checking:
+                        self._register_check_wakeup()
+                        if not self._store_checking():
+                            continue
                     wake = min((due for due, _ in self._deferred), default=None)
-                    self._condition.wait(None if wake is None else max(0.05, wake - self.clock()))
+                    timeout = None if wake is None else max(0.05, wake - self.clock())
+                    if checking and self._queue and not self._paused and not callable(getattr(self.store, 'on_check_done', None)):
+                        timeout = CHECKING_RETRY_DELAY if timeout is None else min(timeout, CHECKING_RETRY_DELAY)
+                    self._condition.wait(timeout)
                 if self._stopped.is_set():
                     return
             self.run_next()
@@ -290,20 +375,21 @@ class HistorySync:
         self._requests.append(now)
 
     def _available(self) -> bool:
+        day = self.now().astimezone(_TAIPEI).date()
+        if self.store.queried_bars(day) >= self.settings.daily_bar_limit:
+            return False
         try:
             self._usage = self.session.usage()
         except (OSError, RuntimeError, ValueError):
             # Usage is an external optional SDK operation; absence is explicitly allowed.
             self._usage = None
         usage = self._usage
-        day = self.now().astimezone(_TAIPEI).date()
-        return (
-            usage is None or Decimal(usage.limit_bytes - usage.used_bytes) >= usage.limit_bytes * self.settings.quota_reserve_ratio
-        ) and self.store.queried_bars(day) < self.settings.daily_bar_limit
+        return usage is None or Decimal(usage.limit_bytes - usage.used_bytes) >= usage.limit_bytes * self.settings.quota_reserve_ratio
 
     def run_next(self) -> bool:
         with self._serial:
             with self._condition:
+                self._promote_checking_deferred()
                 self._promote_due_retries()
                 if self._stopped.is_set() or self._paused or not self._queue:
                     return False
@@ -313,7 +399,9 @@ class HistorySync:
             try:
                 self._sync(item)
             except DomainError as exc:
-                if exc.code != 'history_query_failed' or not self._schedule_retry(item):
+                if exc.code == 'kline_store_checking':
+                    self._defer_checking(item)
+                elif exc.code != 'history_query_failed' or not self._schedule_retry(item):
                     self._errors[item.instrument.instrument_id] = exc.code
                     self._failed[item.instrument.instrument_id] = item
             except (OSError, RuntimeError, ValueError):
@@ -328,6 +416,8 @@ class HistorySync:
             return True
 
     def _sync(self, item: HistoryRequest) -> None:
+        if self._store_checking():
+            raise DomainError('kline_store_checking', 'K-line store integrity check in progress')
         local = self.now().astimezone(_TAIPEI)
         intraday = local.weekday() < 5 and time(9) <= local.time() < time(13, 30)
         ranges = ((item.start, item.end),) if item.force and not intraday else self.store.missing_ranges(item.instrument.instrument_id, item.start, item.end)

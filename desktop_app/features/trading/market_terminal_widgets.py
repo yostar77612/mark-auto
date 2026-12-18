@@ -223,8 +223,16 @@ def render_status(host):
     )
     if host.latest_alert:
         host.status.setText(host.status.text() + ' · ' + ui_text('alert.latest').format(host.latest_alert))
-    if status and (status.warning_code == 'history_quota_low' or status.history_state.paused):
+    if status and status.warning_code == 'kline_store_checking':
+        host.history_error.setText(ui_text('terminal.cache_checking'))
+    elif status and status.warning_code == 'kline_store_temporarily_unavailable':
+        host.history_error.setText(ui_text('terminal.cache_temp_unavailable'))
+    elif status and status.warning_code == 'kline_store_recovery_failed':
+        host.history_error.setText(ui_text('terminal.cache_recovery_failed'))
+    elif status and (status.warning_code == 'history_quota_low' or status.history_state.paused):
         host.history_error.setText(ui_text('terminal.quota_paused'))
+    elif host._last_warning in ('kline_store_checking', 'kline_store_temporarily_unavailable', 'kline_store_recovery_failed'):
+        host.history_error.setText('')
     if status and status.warning_code == 'kline_store_unavailable' and host._last_warning != status.warning_code:
         host.show_message(ui_text('terminal.cache_rebuilt'))
     host._last_warning = status.warning_code if status else ''
