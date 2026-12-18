@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 from threading import Event, Lock, RLock, Thread
 from time import monotonic
+from typing import Callable
 from uuid import uuid4
 
 from .daily_stock_store import DailyStockStorage
@@ -153,6 +154,7 @@ class KlineStore:
         self._check_revision = 0
         self._check_error: DomainError | None = None
         self._check_thread: Thread | None = None
+        self._check_callbacks: list[Callable[[], None]] = []
         self._check_done = Event()
         self._check_done.set()
         try:
@@ -274,6 +276,17 @@ class KlineStore:
         """Wait until any background integrity check finishes; True when no check is pending."""
         return self._check_done.wait(timeout=timeout)
 
+    def on_check_done(self, callback: Callable[[], None]) -> None:
+        """Register a one-shot callback invoked once an in-flight background check completes."""
+        with self._state_lock:
+            if not self._checking:
+                fire = True
+            else:
+                self._check_callbacks.append(callback)
+                fire = False
+        if fire:
+            callback()
+
     def _run_background_check(self) -> None:
         try:
             if self._is_closing():
@@ -301,7 +314,7 @@ class KlineStore:
                         self._close_db_once()
                         with self._state_lock:
                             self._check_error = DomainError('kline_store_unavailable', 'cache recovery failed')
-                            self.warning_code = 'kline_store_unavailable'
+                            self.warning_code = 'kline_store_recovery_failed'
                             self._check_revision += 1
                             self._checking = False
                         return
@@ -324,9 +337,16 @@ class KlineStore:
             with self._state_lock:
                 self._thread_done = True
                 closing = self._closed
+                callbacks = tuple(self._check_callbacks)
+                self._check_callbacks.clear()
             if closing:
                 self._close_db_once()
             self._check_done.set()
+            for callback in callbacks:
+                try:
+                    callback()
+                except Exception:
+                    pass
 
     def _full_check(self) -> None:
         if self._db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:

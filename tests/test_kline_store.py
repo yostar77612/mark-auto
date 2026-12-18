@@ -903,11 +903,46 @@ class HotfixStartupIntegrityTests(unittest.TestCase):
         self.assertEqual(texts['history_error'], ui_text('terminal.cache_temp_unavailable'))
         self.assertEqual(texts['messages'], [])
 
+    def test_n2_ui_render_status_shows_recovery_failed_without_rebuilt_message(self):
+        from types import SimpleNamespace
+        from desktop_app.features.trading.market_terminal_widgets import render_status
+        from desktop_app.strings.catalog import ui_text
+        from quantlab.trading.application.history_sync import HistorySyncState
+        from quantlab.trading.application.market_terminal_service import MarketTerminalStatus
+
+        texts = {'status': '', 'history_error': '', 'messages': []}
+
+        class _Label:
+            def __init__(self, key):
+                self._key = key
+
+            def setText(self, val):
+                texts[self._key] = val
+
+            def text(self):
+                return texts[self._key]
+
+        host = SimpleNamespace(
+            state=SimpleNamespace(
+                market_health=SimpleNamespace(subscription_count=2, subscription_limit=50, instruments=(), stale_or_missing=False),
+                market_connection='CONNECTED',
+            ),
+            status=_Label('status'),
+            history_error=_Label('history_error'),
+            latest_alert='',
+            _last_warning='',
+            show_message=lambda msg: texts['messages'].append(msg),
+            _terminal_status=MarketTerminalStatus(True, 2, 50, '', None, HistorySyncState(0, '', False, False, None, ()), 'kline_store_recovery_failed'),
+        )
+        render_status(host)
+        self.assertEqual(texts['history_error'], ui_text('terminal.cache_recovery_failed'))
+        self.assertEqual(texts['messages'], [])
+
     def test_b1_history_sync_defers_during_checking_and_recovers_including_after_close(self):
         import threading
         import time
         from zoneinfo import ZoneInfo
-        from quantlab.trading.application.history_sync import CHECKING_RETRY_DELAY, HistorySync
+        from quantlab.trading.application.history_sync import HistorySync
         from quantlab.trading.domain.watch import WatchInstrument, WatchKind, watch_future
         from quantlab.trading.ports.history import HistoryUsage
 
@@ -920,9 +955,12 @@ class HotfixStartupIntegrityTests(unittest.TestCase):
         class _FakeHistorySession:
             def __init__(self):
                 self.calls = []
+                self.usage_calls = 0
                 self.lock = threading.Lock()
 
             def usage(self):
+                with self.lock:
+                    self.usage_calls += 1
                 return HistoryUsage(0, 500 * 1024 * 1024)
 
             def history(self, instrument, start, end):
@@ -975,32 +1013,28 @@ class HotfixStartupIntegrityTests(unittest.TestCase):
             sync.request(tmfr1, after_close_now - timedelta(days=5), after_close_now, 50)
             sync.after_close((stock,), trading_day=True)
 
-            # Repeated check-defer cycles (more than len(RETRY_DELAYS)) must never send broker calls,
-            # never record errors/failures, and never consume retry attempts.
-            for _ in range(8):
-                while sync.run_next():
-                    pass
-                self.assertEqual(session.calls, [])
-                self.assertEqual(sync.state().history_error, ())
-                self.assertEqual(sync._failed, {})
-                self.assertEqual(sync._attempts, {})
-                self.assertTrue(sync.is_backfilling(stock.instrument_id))
-                self.assertTrue(sync.is_backfilling(index.instrument_id))
-                self.assertTrue(sync.is_backfilling(tmfr1.instrument_id))
-                delay = sync.next_retry_in()
-                self.assertIsNotNone(delay)
-                self.assertAlmostEqual(delay, CHECKING_RETRY_DELAY)
-                elapsed += delay
+            # Driving run_next while checking defers into event-driven waiting with zero SDK usage() or history() calls.
+            while sync.run_next():
+                pass
+            self.assertEqual(session.usage_calls, 0)
+            self.assertEqual(session.calls, [])
+            self.assertEqual(sync.state().history_error, ())
+            self.assertEqual(sync._failed, {})
+            self.assertEqual(sync._attempts, {})
+            self.assertIsNone(sync.next_retry_in())
+            self.assertTrue(sync.is_backfilling(stock.instrument_id))
+            self.assertTrue(sync.is_backfilling(index.instrument_id))
+            self.assertTrue(sync.is_backfilling(tmfr1.instrument_id))
 
             release.set()
             self.assertTrue(store.wait_for_check(timeout=5.0))
 
-        # Once check finishes, every deferred request (including after_close force=True) runs automatically.
-        elapsed += CHECKING_RETRY_DELAY
+        # Check completion callback automatically re-enqueues every deferred item (including after_close force=True).
         count = 0
         while sync.run_next():
             count += 1
             self.assertLess(count, 200)
+        self.assertGreater(session.usage_calls, 0)
         self.assertEqual(sync.state().history_error, ())
         self.assertEqual(sync._failed, {})
         self.assertIsNone(sync.next_retry_in())
@@ -1010,13 +1044,15 @@ class HotfixStartupIntegrityTests(unittest.TestCase):
         after_close_end = datetime(2026, 10, 30, 13, 31, tzinfo=taipei).astimezone(timezone.utc)
         self.assertIn((stock.instrument_id, after_close_start, after_close_end), session.calls)
 
-        # Also verify real autostart worker thread automatically drains after background check finishes.
+        # Also verify real autostart worker thread makes ZERO SDK usage()/history() calls while checking
+        # (even across multiple force=True items and 0.4s wait) and wakes on check completion event.
         path2 = Path(self.temp.name) / 'market_b1_autostart' / 'klines.sqlite3'
         self._make_crashed_db_with_nonempty_wal(path2)
         started2 = threading.Event()
         release2 = threading.Event()
         self.addCleanup(release2.set)
         session2 = _FakeHistorySession()
+        other = WatchInstrument('TWSE:2317', WatchKind.STOCK, 'TSE', '2317', 'Hon Hai')
 
         def slow_check2(store_self):
             started2.set()
@@ -1029,18 +1065,176 @@ class HotfixStartupIntegrityTests(unittest.TestCase):
             self.assertTrue(started2.wait(timeout=2.0))
             sync2 = HistorySync(store2, session2, now=lambda: after_close_now, autostart=True)
             self.addCleanup(sync2.close)
-            sync2.request(tmfr1, after_close_now - timedelta(days=2), after_close_now, 50)
-            sync2.after_close((stock,), trading_day=True)
-            time.sleep(0.15)
+            sync2.request(tmfr1, after_close_now - timedelta(days=2), after_close_now, 50, force=True)
+            sync2.after_close((stock, other), trading_day=True)
+            time.sleep(0.4)
+            self.assertEqual(session2.usage_calls, 0)
             self.assertEqual(session2.calls, [])
             self.assertEqual(sync2.state().history_error, ())
             release2.set()
             self.assertTrue(store2.wait_for_check(timeout=5.0))
             deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and (sync2.is_backfilling(tmfr1.instrument_id) or sync2.is_backfilling(stock.instrument_id)):
+            while time.monotonic() < deadline and (
+                sync2.is_backfilling(tmfr1.instrument_id) or sync2.is_backfilling(stock.instrument_id) or sync2.is_backfilling(other.instrument_id)
+            ):
                 time.sleep(0.05)
         self.assertEqual(sync2.state().history_error, ())
-        self.assertEqual({cid for cid, _, _ in session2.calls}, {tmfr1.instrument_id, stock.instrument_id})
+        self.assertEqual({cid for cid, _, _ in session2.calls}, {tmfr1.instrument_id, stock.instrument_id, other.instrument_id})
+
+    def test_b2_stub_store_without_on_check_done_never_calls_sdk_usage_for_force_or_normal(self):
+        from zoneinfo import ZoneInfo
+        from quantlab.trading.application.history_sync import CHECKING_RETRY_DELAY, HistorySync
+        from quantlab.trading.domain.watch import WatchInstrument, WatchKind
+        from quantlab.trading.ports.history import HistoryUsage
+
+        taipei = ZoneInfo('Asia/Taipei')
+        after_close_now = datetime(2026, 10, 30, 13, 55, tzinfo=taipei).astimezone(timezone.utc)
+        stock = WatchInstrument('TWSE:2330', WatchKind.STOCK, 'TSE', '2330', 'TSMC')
+        other = WatchInstrument('TWSE:2317', WatchKind.STOCK, 'TSE', '2317', 'Hon Hai')
+
+        class _CheckingStubStore:
+            def __init__(self):
+                self.checking = True
+
+            def missing_ranges(self, instrument_id, start, end):
+                if self.checking:
+                    raise DomainError('kline_store_checking', 'checking')
+                return ((start, end),)
+
+            def queried_bars(self, day):
+                if self.checking:
+                    raise DomainError('kline_store_checking', 'checking')
+                return 0
+
+            def record_queried_bars(self, day, count):
+                pass
+
+            def upsert(self, bars, source='SHIOAJI_KBARS'):
+                pass
+
+            def mark_coverage(self, instrument_id, start, end):
+                pass
+
+        class _CountingSession:
+            def __init__(self):
+                self.usage_calls = 0
+                self.history_calls = []
+
+            def usage(self):
+                self.usage_calls += 1
+                return HistoryUsage(0, 500 * 1024 * 1024)
+
+            def history(self, instrument, start, end):
+                self.history_calls.append(instrument.instrument_id)
+                return ()
+
+        store = _CheckingStubStore()
+        session = _CountingSession()
+        elapsed = 0.0
+        sync = HistorySync(store, session, now=lambda: after_close_now, clock=lambda: elapsed, wait=lambda _s: None, autostart=False)
+        self.addCleanup(sync.close)
+        sync.after_close((stock,), trading_day=True)  # force=True
+        sync.request(other, after_close_now - timedelta(hours=1), after_close_now, 1, force=False)
+
+        while sync.run_next():
+            pass
+        self.assertEqual(session.usage_calls, 0)
+        self.assertEqual(session.history_calls, [])
+        self.assertGreaterEqual(CHECKING_RETRY_DELAY, 5.0)
+        self.assertAlmostEqual(sync.next_retry_in(), CHECKING_RETRY_DELAY)
+
+        store.checking = False
+        elapsed += CHECKING_RETRY_DELAY
+        while sync.run_next():
+            pass
+        self.assertEqual(set(session.history_calls), {stock.instrument_id, other.instrument_id})
+
+    def test_m32_defer_checking_respects_generation_and_watch_removed_never_retries(self):
+        import threading
+        from zoneinfo import ZoneInfo
+        from quantlab.trading.application.history_sync import HistorySync
+        from quantlab.trading.domain.watch import WatchInstrument, WatchKind
+        from quantlab.trading.ports.history import HistoryUsage
+
+        taipei = ZoneInfo('Asia/Taipei')
+        now = datetime(2026, 10, 30, 13, 55, tzinfo=taipei).astimezone(timezone.utc)
+        removed = WatchInstrument('TWSE:2330', WatchKind.STOCK, 'TSE', '2330', 'TSMC')
+        kept = WatchInstrument('TWSE:2317', WatchKind.STOCK, 'TSE', '2317', 'Hon Hai')
+
+        class _Session:
+            def __init__(self):
+                self.calls = []
+
+            def usage(self):
+                return HistoryUsage(0, 500 * 1024 * 1024)
+
+            def history(self, instrument, start, end):
+                self.calls.append(instrument.instrument_id)
+                return ()
+
+        # Case 1: end-to-end with real KlineStore — removing an instrument during checking prevents re-request after check completes.
+        self._make_crashed_db_with_nonempty_wal(self.path)
+        started = threading.Event()
+        release = threading.Event()
+        real_check = KlineStore._full_check
+        self.addCleanup(release.set)
+
+        def slow_check(store_self):
+            started.set()
+            release.wait(timeout=5.0)
+            return real_check(store_self)
+
+        session = _Session()
+        with unittest.mock.patch.object(KlineStore, '_full_check', autospec=True, side_effect=slow_check):
+            store = KlineStore(self.path, background_check=True)
+            self.addCleanup(store.close)
+            self.assertTrue(started.wait(timeout=2.0))
+            sync = HistorySync(store, session, now=lambda: now, autostart=False)
+            self.addCleanup(sync.close)
+            sync.request(removed, now - timedelta(hours=1), now, 0)
+            sync.request(kept, now - timedelta(hours=1), now, 1)
+            while sync.run_next():
+                pass
+            self.assertTrue(sync.is_backfilling(removed.instrument_id))
+            self.assertTrue(sync.watch_removed(removed.instrument_id))
+            self.assertFalse(sync.is_backfilling(removed.instrument_id))
+            release.set()
+            self.assertTrue(store.wait_for_check(timeout=5.0))
+        while sync.run_next():
+            pass
+        self.assertEqual(session.calls, [kept.instrument_id])
+
+        # Case 2 (direct M32 mutation killer): watch_removed fires while _sync is in-flight right before _defer_checking runs.
+        session2 = _Session()
+        holder: dict[str, HistorySync] = {}
+
+        class _RaceStubStore:
+            def missing_ranges(self, instrument_id, start, end):
+                holder['sync'].watch_removed(instrument_id)
+                raise DomainError('kline_store_checking', 'checking')
+
+            def queried_bars(self, day):
+                return 0
+
+            def record_queried_bars(self, day, count):
+                pass
+
+            def upsert(self, bars, source='SHIOAJI_KBARS'):
+                pass
+
+            def mark_coverage(self, instrument_id, start, end):
+                pass
+
+        sync2 = HistorySync(_RaceStubStore(), session2, now=lambda: now, autostart=False)
+        self.addCleanup(sync2.close)
+        holder['sync'] = sync2
+        sync2.request(removed, now - timedelta(hours=1), now, 0)
+        self.assertTrue(sync2.run_next())
+        # Must NOT have been re-queued into _deferred or _checking_deferred because generation was bumped by watch_removed.
+        self.assertFalse(sync2.is_backfilling(removed.instrument_id))
+        self.assertIsNone(sync2.next_retry_in())
+        self.assertEqual(sync2._checking_deferred, [])
+        self.assertEqual(sync2._deferred, [])
 
     def test_n2_background_recovery_rename_or_reopen_failure_marks_unavailable_and_fails_closed(self):
         # Case 1: OSError while renaming corrupt DB to .bad-...
@@ -1056,7 +1250,7 @@ class HotfixStartupIntegrityTests(unittest.TestCase):
 
         self.assertFalse(store._checking)
         self.assertTrue(store._db_closed)
-        self.assertEqual(store.warning_code, 'kline_store_unavailable')
+        self.assertEqual(store.warning_code, 'kline_store_recovery_failed')
         self.assertIsNone(store.recovered_path)
         self.assertEqual(self.path.read_bytes(), corrupted)
         with self.assertRaises(DomainError) as raised:
@@ -1087,7 +1281,7 @@ class HotfixStartupIntegrityTests(unittest.TestCase):
 
         self.assertFalse(store2._checking)
         self.assertTrue(store2._db_closed)
-        self.assertEqual(store2.warning_code, 'kline_store_unavailable')
+        self.assertEqual(store2.warning_code, 'kline_store_recovery_failed')
         self.assertIsNotNone(store2.recovered_path)
         self.assertEqual(store2.recovered_path.read_bytes(), corrupted2)
         with self.assertRaises(DomainError) as raised2:

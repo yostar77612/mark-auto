@@ -123,6 +123,7 @@ V2_ERROR_TEXT = {
     'kline_store_unavailable': ErrorText('本機 K 線庫無法使用。', '原檔已保留，已建立新檔；可重新更新歷史。'),
     'kline_store_checking': ErrorText('K 線資料檢查中，完成前圖表與下載暫停。', '請稍候，檢查完成後圖表與歷史下載會自動恢復。'),
     'kline_store_temporarily_unavailable': ErrorText('本機 K 線庫暫時無法使用。', '原檔未變動，請確認磁碟或檔案鎖定狀態後重試。'),
+    'kline_store_recovery_failed': ErrorText('本機 K 線庫復原失敗，暫時無法使用。', '原檔已保留未刪除，請確認磁碟空間與檔案權限後重試。'),
     'market_daily_unavailable': ErrorText('全市場日 K 檔無法使用，帶量突破新高暫不判斷。', '族群與報價不受影響；請檢查磁碟空間與寫入權限後重新啟動程式。'),
     'alert_invalid_params': ErrorText('警示參數不正確。', '依欄位提示修正後再建立。'),
     'alert_store_unavailable': ErrorText('警示檔案無法使用。', '保留原檔，檢查工作區寫入權限後重試。'),

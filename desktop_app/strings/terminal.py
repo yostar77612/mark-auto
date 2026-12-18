@@ -53,4 +53,5 @@ ENTRIES = (
     (78, 3465, 'terminal.period_1w', '週K'),
     (78, 3626, 'terminal.cache_checking', 'K 線資料檢查中，完成前圖表與下載暫停'),
     (78, 3627, 'terminal.cache_temp_unavailable', '本機 K 線庫暫時無法使用，原檔未變動，請確認磁碟狀態後重試'),
+    (78, 3628, 'terminal.cache_recovery_failed', '本機 K 線庫復原失敗，原檔已保留未刪除，請確認磁碟空間與權限後重試'),
 )
