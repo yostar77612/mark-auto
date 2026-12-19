@@ -23,4 +23,5 @@ ENTRIES = (
     (0, 1356, 'desktop.main.startup_failed', 'MarkAuto 無法啟動'),
     (78, 3629, 'desktop.v2.already_starting', 'MarkAuto 已在啟動中，請稍候'),
     (78, 3630, 'desktop.v2.engine_startup_failed', '無法啟動交易引擎，原資料已保留。請確認沒有其他 MarkAuto 視窗正在執行，稍候再重新開啟。'),
+    (78, 3631, 'desktop.v2.already_closing', 'MarkAuto 正在關閉，請稍後再開啟'),
 )

@@ -3631,7 +3631,8 @@
       "terminal.cache_temp_unavailable": "本機 K 線庫暫時無法使用，原檔未變動，請確認磁碟狀態後重試",
       "terminal.cache_recovery_failed": "本機 K 線庫復原失敗，原檔已保留未刪除，請確認磁碟空間與權限後重試",
       "desktop.v2.already_starting": "MarkAuto 已在啟動中，請稍候",
-      "desktop.v2.engine_startup_failed": "無法啟動交易引擎，原資料已保留。請確認沒有其他 MarkAuto 視窗正在執行，稍候再重新開啟。"
+      "desktop.v2.engine_startup_failed": "無法啟動交易引擎，原資料已保留。請確認沒有其他 MarkAuto 視窗正在執行，稍候再重新開啟。",
+      "desktop.v2.already_closing": "MarkAuto 正在關閉，請稍後再開啟"
     }
   },
   "aliases": {
@@ -8591,6 +8592,7 @@
       "terminal.cache_recovery_failed": "本機 K 線庫復原失敗，原檔已保留未刪除，請確認磁碟空間與權限後重試",
       "desktop.v2.already_starting": "MarkAuto 已在啟動中，請稍候",
       "desktop.v2.engine_startup_failed": "無法啟動交易引擎，原資料已保留。請確認沒有其他 MarkAuto 視窗正在執行，稍候再重新開啟。",
+      "desktop.v2.already_closing": "MarkAuto 正在關閉，請稍後再開啟",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
       "ui.campaign_generator.text_1": "模型研究僅支援官方 ChatGPT 訂閱；不提供本機模型或付費 API 備援",
@@ -13546,7 +13548,8 @@
     "terminal.cache_temp_unavailable",
     "terminal.cache_recovery_failed",
     "desktop.v2.already_starting",
-    "desktop.v2.engine_startup_failed"
+    "desktop.v2.engine_startup_failed",
+    "desktop.v2.already_closing"
   ],
   "alias_order": [
     "ui.research_controls.text_1",

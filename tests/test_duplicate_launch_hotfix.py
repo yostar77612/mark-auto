@@ -347,6 +347,264 @@ os._exit(9)
             self.assertEqual(desktop.main(['--smoke-test', str(smoke_report), '--smoke-isolated']), 0)
             legacy_gui.assert_called_once()
 
+    def test_d1_second_launch_while_first_is_closing_shows_closing_notice_and_exits_zero(self):
+        ready_file = self.root / 'closing-ready.txt'
+        stop_file = self.root / 'closing-stop.txt'
+
+        # First process exits _run_window, enters finally -> mark_closing() -> waits inside _close_window_engines.
+        first_script = '''
+import sys, time
+from pathlib import Path
+import trading_runtime
+
+root = Path(sys.argv[1])
+ready = Path(sys.argv[2])
+stop = Path(sys.argv[3])
+
+trading_runtime._run_window = lambda *a, **k: 0
+
+def slow_close(previous):
+    ready.write_text('closing', encoding='utf-8')
+    while not stop.exists():
+        time.sleep(0.02)
+
+trading_runtime._close_window_engines = slow_close
+raise SystemExit(trading_runtime.run_window(root))
+'''
+        first = subprocess.Popen(
+            [source_python(), '-c', first_script, str(self.root), str(ready_file), str(stop_file)],
+            cwd=ROOT,
+            env=_child_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self._spawned.append(first)
+        deadline = time.monotonic() + 15
+        while not ready_file.exists() and time.monotonic() < deadline and first.poll() is None:
+            time.sleep(0.05)
+        self.assertTrue(ready_file.exists(), f'first instance did not reach closing phase: rc={first.poll()}')
+
+        info_messages: list[tuple] = []
+        with (
+            patch.object(trading_runtime, '_run_window', side_effect=AssertionError('must not enter _run_window')),
+            patch.object(trading_runtime, 'ensure_engine', side_effect=AssertionError('must not spawn engine')),
+            patch('PySide6.QtWidgets.QMessageBox.information', side_effect=lambda *a, **k: info_messages.append(a)),
+            patch('PySide6.QtWidgets.QMessageBox.critical', side_effect=AssertionError('must not show error dialog')),
+        ):
+            rc = trading_runtime.run_window(self.root)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(info_messages), 1)
+        self.assertEqual(info_messages[0][2], ui_text('desktop.v2.already_closing'))
+        self.assertIn('MarkAuto 正在關閉，請稍後再開啟', info_messages[0][2])
+
+        stop_file.write_text('stop', encoding='utf-8')
+        self.assertEqual(first.wait(timeout=15), 0)
+
+    def test_m6a_production_run_window_attaches_window_to_active_instance(self):
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication(['test'])
+        events: list[tuple[str, object]] = []
+        fake_window = Mock()
+        fake_window.show.side_effect = lambda: events.append(('show', fake_window))
+        fake_window.close = Mock()
+
+        fake_alerts = Mock()
+        fake_alerts.panel = SimpleNamespace(select_sector=None, latest_changed=SimpleNamespace(connect=Mock()))
+        fake_research = SimpleNamespace(session=SimpleNamespace(window=None, _released=True))
+
+        fake_contexts = Mock()
+        fake_contexts.selected_context = 'local'
+        fake_contexts.selected_account = 'local-stock'
+        fake_contexts.open_context.return_value = Mock()
+
+        fake_facade = Mock()
+        fake_facade.snapshot.return_value = Mock()
+        fake_facade.alerts = Mock()
+
+        def fake_attach(inst, window):
+            events.append(('attach_window', window))
+
+        def fake_exec():
+            events.append(('exec', None))
+            return 0
+
+        with (
+            patch.object(trading_runtime, 'WindowsAppMutex', return_value=Mock(close=Mock())),
+            patch.object(trading_runtime, 'RuntimeContextManager', return_value=fake_contexts),
+            patch.object(trading_runtime, 'CompositeFacade', return_value=fake_facade),
+            patch.object(trading_runtime, '_presentation_options', return_value={}),
+            patch.object(trading_runtime._V2SingleInstance, 'attach_window', autospec=True, side_effect=fake_attach) as attach_spy,
+            patch('quantlab.autostart.installed_autostart', return_value=None),
+            patch('quantlab.autostart.repair_autostart', return_value=''),
+            patch('desktop_app.features.trading.TradingWindow', return_value=fake_window),
+            patch('desktop_app.features.trading.market_terminal.MarketTerminalWidget', return_value=Mock()),
+            patch('desktop_app.features.trading.market_alerts_ui.AlertPanelController', return_value=fake_alerts),
+            patch('desktop_app.features.trading.sector_board.SectorBoardWidget', return_value=Mock()),
+            patch('desktop_app.components.charts.CandlestickChart', return_value=Mock()),
+            patch('desktop_app.shell.theme._apply_trading_page_theme'),
+            patch('desktop_app.research_session.ResearchSession', return_value=fake_research.session),
+            patch('desktop_app.research_session.UnifiedResearch', return_value=fake_research),
+            patch.object(app, 'exec', side_effect=fake_exec),
+        ):
+            rc = trading_runtime.run_window(self.root)
+
+        self.assertEqual(rc, 0)
+        attach_spy.assert_called_once()
+        self.assertIs(attach_spy.call_args.args[1], fake_window)
+        self.assertEqual(events, [('show', fake_window), ('attach_window', fake_window), ('exec', None)])
+
+    def test_m7_activation_server_only_triggers_on_exact_activate_payload(self):
+        from PySide6.QtNetwork import QLocalSocket
+        from PySide6.QtWidgets import QApplication, QWidget
+
+        app = QApplication.instance() or QApplication(['test'])
+        window = QWidget()
+        self.addCleanup(window.close)
+        instance = trading_runtime._V2SingleInstance(self.root)
+        self.assertTrue(instance.acquire())
+        self.addCleanup(instance.close)
+        instance.attach_window(window)
+
+        def send_payload(raw: bytes) -> bytes:
+            client = QLocalSocket()
+            client.connectToServer(instance.server_name)
+            deadline = time.monotonic() + 2.0
+            while client.state() != QLocalSocket.LocalSocketState.ConnectedState and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.005)
+            self.assertEqual(client.state(), QLocalSocket.LocalSocketState.ConnectedState)
+            if raw:
+                client.write(raw)
+                client.flush()
+            reply = b''
+            end = time.monotonic() + 0.6
+            while time.monotonic() < end:
+                app.processEvents()
+                if client.bytesAvailable():
+                    reply += bytes(client.readAll())
+                if client.state() == QLocalSocket.LocalSocketState.UnconnectedState:
+                    break
+                time.sleep(0.005)
+            client.disconnectFromServer()
+            app.processEvents()
+            return reply
+
+        with patch.object(instance, '_activate_window') as activate_spy:
+            for bad in (b'PING\n', b'ACTIVATED\n', b'ACTIVATE_NOW\n', b'activate\n'):
+                with self.subTest(payload=bad):
+                    reply = send_payload(bad)
+                    self.assertNotEqual(reply.strip(), b'ACTIVATED')
+                    self.assertEqual(instance.activations, 0)
+                    activate_spy.assert_not_called()
+
+            reply = send_payload(b'ACTIVATE\n')
+            self.assertEqual(reply.strip(), b'ACTIVATED')
+            self.assertEqual(instance.activations, 1)
+            activate_spy.assert_called_once_with()
+
+    def test_m9_startup_failure_text_maps_known_codes_startup_failed_unknown_and_oserror(self):
+        from quantlab.trading.application.errors import ERROR_TABLE
+
+        for code in ('startup_workspace_incompatible', 'startup_workspace_busy', 'capability_missing'):
+            with self.subTest(code=code):
+                expected = ERROR_TABLE[code].explanation + ' ' + ERROR_TABLE[code].action
+                self.assertEqual(trading_runtime._startup_failure_text(DomainError(code)), expected)
+
+        fallback = ui_text('desktop.v2.engine_startup_failed')
+        for exc in (DomainError('startup_failed'), DomainError('unknown_code_not_in_table'), OSError('disk full')):
+            with self.subTest(exc=repr(exc)):
+                shown = trading_runtime._startup_failure_text(exc)
+                self.assertEqual(shown, fallback)
+                self.assertNotIn('重新安裝相容版本', shown)
+
+    def test_m10_activate_window_restores_minimized_with_show_normal_and_shows_otherwise(self):
+        instance = trading_runtime._V2SingleInstance(self.root)
+
+        minimized = Mock()
+        minimized.isMinimized.return_value = True
+        minimized.winId.return_value = 0
+        instance._window = minimized
+        with patch.object(trading_runtime, '_force_foreground_window'):
+            instance._activate_window()
+        minimized.showNormal.assert_called_once_with()
+        minimized.show.assert_not_called()
+        minimized.raise_.assert_called_once_with()
+        minimized.activateWindow.assert_called_once_with()
+
+        normal = Mock()
+        normal.isMinimized.return_value = False
+        normal.winId.return_value = 0
+        instance._window = normal
+        with patch.object(trading_runtime, '_force_foreground_window'):
+            instance._activate_window()
+        normal.show.assert_called_once_with()
+        normal.showNormal.assert_not_called()
+        normal.raise_.assert_called_once_with()
+        normal.activateWindow.assert_called_once_with()
+
+    def test_m13_windows_foreground_handoff_calls_allow_and_set_foreground_window_and_noop_on_non_windows(self):
+        import ctypes
+
+        # 1) Windows: AllowSetForegroundWindow(pid / ASFW_ANY) and SetForegroundWindow(winId).
+        fake_user32 = Mock()
+        with (
+            patch.object(trading_runtime.sys, 'platform', 'win32'),
+            patch.object(ctypes, 'WinDLL', return_value=fake_user32, create=True) as windll,
+        ):
+            trading_runtime._allow_foreground_handoff(4321)
+            windll.assert_called_with('user32', use_last_error=True)
+            fake_user32.AllowSetForegroundWindow.assert_called_with(4321)
+
+            fake_user32.AllowSetForegroundWindow.reset_mock()
+            trading_runtime._allow_foreground_handoff(None)
+            fake_user32.AllowSetForegroundWindow.assert_called_with(trading_runtime._ASFW_ANY)
+
+            # _activate_window calls raise_, activateWindow, and SetForegroundWindow(winId).
+            win = Mock()
+            win.isMinimized.return_value = False
+            win.winId.return_value = 98765
+            instance = trading_runtime._V2SingleInstance(self.root)
+            instance._window = win
+            instance._activate_window()
+            win.raise_.assert_called_once_with()
+            win.activateWindow.assert_called_once_with()
+            fake_user32.SetForegroundWindow.assert_called_once_with(98765)
+
+            # Failure in SetForegroundWindow must be ignored gracefully.
+            fake_user32.SetForegroundWindow.side_effect = OSError('foreground denied')
+            instance._activate_window()
+
+        # 2) activate_existing calls _allow_foreground_handoff(owner_pid) strictly BEFORE writing b'ACTIVATE\n'.
+        order: list[str] = []
+        fake_socket = Mock()
+        fake_socket.waitForConnected.return_value = True
+        fake_socket.write.side_effect = lambda data: order.append(f'write:{data.strip().decode()}')
+        fake_socket.bytesToWrite.return_value = 0
+        fake_socket.bytesAvailable.return_value = 10
+        fake_socket.readAll.return_value = b'ACTIVATED\n'
+
+        instance2 = trading_runtime._V2SingleInstance(self.root)
+        instance2.owner_pid = 54321
+        with (
+            patch('PySide6.QtNetwork.QLocalSocket', return_value=fake_socket),
+            patch.object(trading_runtime, '_allow_foreground_handoff', side_effect=lambda pid: order.append(f'allow:{pid}')),
+        ):
+            self.assertTrue(instance2.activate_existing())
+        self.assertEqual(order, ['allow:54321', 'write:ACTIVATE'])
+
+        # 3) Non-Windows: neither helper touches WinDLL.
+        with (
+            patch.object(trading_runtime.sys, 'platform', 'linux'),
+            patch.object(ctypes, 'WinDLL', create=True) as windll_linux,
+        ):
+            trading_runtime._allow_foreground_handoff(4321)
+            win2 = Mock()
+            win2.winId.return_value = 98765
+            trading_runtime._force_foreground_window(win2)
+            windll_linux.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

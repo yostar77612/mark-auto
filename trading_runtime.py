@@ -24,7 +24,44 @@ from quantlab.trading.runtime.ipc import IpcFacade, read_session
 
 _CLOSE_GRACE_SECONDS = 5.0
 _FALLBACK_CLOSE_GRACE_SECONDS = 2.0
+_ASFW_ANY = 0xFFFFFFFF  # Windows AllowSetForegroundWindow(ASFW_ANY)
 _ACTIVE_INSTANCE: '_V2SingleInstance | None' = None
+
+
+def _allow_foreground_handoff(pid: int | None = None) -> None:
+    """Grant foreground activation permission to the existing v2 process on Windows."""
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+        user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+        target = pid if (isinstance(pid, int) and pid > 0) else _ASFW_ANY
+        user32.AllowSetForegroundWindow(target)
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
+def _force_foreground_window(window) -> None:
+    """Reinforce Qt raise_/activateWindow on Windows via SetForegroundWindow(winId); ignore failures."""
+    if sys.platform != 'win32':
+        return
+    try:
+        hwnd = int(window.winId())
+        if hwnd <= 0:
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.SetForegroundWindow(hwnd)
+    except (OSError, AttributeError, TypeError, ValueError):
+        pass
 
 
 class _V2SingleInstance:
@@ -34,11 +71,13 @@ class _V2SingleInstance:
         normalized = os.path.normcase(str(root.resolve()))
         key = sha256(normalized.encode('utf-8')).hexdigest()[:24]
         self.lock_path = Path(tempfile.gettempdir()) / f'markauto-v2-window-{key}.lock'
+        self.closing_path = Path(tempfile.gettempdir()) / f'markauto-v2-window-{key}.closing'
         self.server_name = f'markauto-v2-window-{key}'
         self._lock = None
         self._server = None
         self._window = None
         self._acquired = False
+        self.owner_pid: int | None = None
         self.activations = 0
 
     def acquire(self) -> bool:
@@ -48,10 +87,44 @@ class _V2SingleInstance:
         lock = QLockFile(str(self.lock_path))
         lock.setStaleLockTime(0)  # Qt verifies OS PID liveness; a crashed process never leaves a blocking stale lock.
         if not lock.tryLock(0):
+            try:
+                info = lock.getLockInfo()
+                pid = info[0] if isinstance(info, tuple) and info else 0
+                self.owner_pid = int(pid) if isinstance(pid, int) and pid > 0 else None
+            except Exception:
+                self.owner_pid = None
             return False
         self._lock = lock
         self._acquired = True
+        self.owner_pid = os.getpid()
+        try:
+            self.closing_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         return True
+
+    def mark_closing(self) -> None:
+        """Record that this instance is closing (after Qt event loop exits, while shutting down engines)."""
+        if self._server is not None:
+            try:
+                self._server.close()
+            finally:
+                self._server = None
+        if self._acquired:
+            try:
+                self.closing_path.write_text(str(os.getpid()), encoding='utf-8')
+            except OSError:
+                pass
+
+    def is_closing(self) -> bool:
+        """Return True when the live lock holder has entered its shutdown phase."""
+        try:
+            recorded = self.closing_path.read_text(encoding='utf-8').strip()
+        except OSError:
+            return False
+        if not recorded:
+            return False
+        return self.owner_pid is None or recorded == str(self.owner_pid)
 
     def attach_window(self, window) -> None:
         from PySide6.QtNetwork import QLocalServer
@@ -94,6 +167,7 @@ class _V2SingleInstance:
             window.show()
         window.raise_()
         window.activateWindow()
+        _force_foreground_window(window)
 
     def activate_existing(self, timeout_ms: int = 1500) -> bool:
         from PySide6.QtNetwork import QLocalSocket
@@ -103,6 +177,7 @@ class _V2SingleInstance:
         if not socket.waitForConnected(timeout_ms):
             return False
         try:
+            _allow_foreground_handoff(self.owner_pid)
             socket.write(b'ACTIVATE\n')
             socket.flush()
             if socket.bytesToWrite() > 0 and not socket.waitForBytesWritten(timeout_ms):
@@ -126,6 +201,10 @@ class _V2SingleInstance:
                 QLocalServer.removeServer(self.server_name)
             except Exception:
                 pass
+            try:
+                self.closing_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         if self._lock is not None:
             try:
                 self._lock.unlock()
@@ -136,14 +215,15 @@ class _V2SingleInstance:
 
 
 def _notify_or_activate_existing(instance: _V2SingleInstance) -> bool:
-    """Bring the existing v2 window to the foreground, or inform the user it is still starting."""
+    """Bring the existing v2 window to the foreground, or inform the user it is starting or closing."""
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName('MarkAuto')
     if instance.activate_existing():
         return True
-    QMessageBox.information(None, ui_text('v2.title'), ui_text('desktop.v2.already_starting'))
+    notice_key = 'desktop.v2.already_closing' if instance.is_closing() else 'desktop.v2.already_starting'
+    QMessageBox.information(None, ui_text('v2.title'), ui_text(notice_key))
     return False
 
 
@@ -339,6 +419,7 @@ def run_window(
                         research_bootstrap=research_bootstrap,
                     )
                 finally:
+                    instance.mark_closing()
                     try:
                         _close_window_engines(previous)
                     except (DomainError, OSError) as exc:
