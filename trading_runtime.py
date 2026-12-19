@@ -1,11 +1,13 @@
 """Desktop composition root for v2 process launch and legacy navigation."""
 
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 import logging
 import os
 import subprocess
 import sys
+import tempfile
 from time import monotonic, sleep
 
 from desktop_app.strings.catalog import ui_text
@@ -18,6 +20,302 @@ from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime.context_client import RuntimeContextManager
 from quantlab.trading.runtime.context_client import _STARTED as _STARTED, ensure_engine as ensure_engine, shutdown as shutdown
 from quantlab.trading.runtime.ipc import IpcFacade, read_session
+
+
+_CLOSE_GRACE_SECONDS = 5.0
+_FALLBACK_CLOSE_GRACE_SECONDS = 2.0
+_ASFW_ANY = 0xFFFFFFFF  # Windows AllowSetForegroundWindow(ASFW_ANY)
+_ACTIVE_INSTANCE: '_V2SingleInstance | None' = None
+
+
+def _allow_foreground_handoff(pid: int | None = None) -> None:
+    """Grant foreground activation permission to the existing v2 process on Windows."""
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+        user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+        target = pid if (isinstance(pid, int) and pid > 0) else _ASFW_ANY
+        user32.AllowSetForegroundWindow(target)
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
+def _force_foreground_window(window) -> None:
+    """Reinforce Qt raise_/activateWindow on Windows via SetForegroundWindow(winId); ignore failures."""
+    if sys.platform != 'win32':
+        return
+    try:
+        hwnd = int(window.winId())
+        if hwnd <= 0:
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.SetForegroundWindow(hwnd)
+    except (OSError, AttributeError, TypeError, ValueError):
+        pass
+
+
+class _V2SingleInstance:
+    """OS-backed single-instance lock and local-socket activation for the v2 desktop window."""
+
+    def __init__(self, root: Path):
+        normalized = os.path.normcase(str(root.resolve()))
+        key = sha256(normalized.encode('utf-8')).hexdigest()[:24]
+        self.lock_path = Path(tempfile.gettempdir()) / f'markauto-v2-window-{key}.lock'
+        self.closing_path = Path(tempfile.gettempdir()) / f'markauto-v2-window-{key}.closing'
+        self.server_name = f'markauto-v2-window-{key}'
+        self._lock = None
+        self._server = None
+        self._window = None
+        self._acquired = False
+        self.owner_pid: int | None = None
+        self.activations = 0
+
+    def acquire(self) -> bool:
+        from PySide6.QtCore import QLockFile
+
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock = QLockFile(str(self.lock_path))
+        lock.setStaleLockTime(0)  # Qt verifies OS PID liveness; a crashed process never leaves a blocking stale lock.
+        if not lock.tryLock(0):
+            try:
+                info = lock.getLockInfo()
+                pid = info[0] if isinstance(info, tuple) and info else 0
+                self.owner_pid = int(pid) if isinstance(pid, int) and pid > 0 else None
+            except Exception:
+                self.owner_pid = None
+            return False
+        self._lock = lock
+        self._acquired = True
+        self.owner_pid = os.getpid()
+        try:
+            self.closing_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return True
+
+    def mark_closing(self) -> None:
+        """Record that this instance is closing (after Qt event loop exits, while shutting down engines)."""
+        if self._server is not None:
+            try:
+                self._server.close()
+            finally:
+                self._server = None
+        if self._acquired:
+            try:
+                self.closing_path.write_text(str(os.getpid()), encoding='utf-8')
+            except OSError:
+                pass
+
+    def is_closing(self) -> bool:
+        """Return True when the live lock holder has entered its shutdown phase."""
+        try:
+            recorded = self.closing_path.read_text(encoding='utf-8').strip()
+        except OSError:
+            return False
+        if not recorded:
+            return False
+        return self.owner_pid is None or recorded == str(self.owner_pid)
+
+    def attach_window(self, window) -> None:
+        from PySide6.QtNetwork import QLocalServer
+
+        self._window = window
+        QLocalServer.removeServer(self.server_name)
+        server = QLocalServer(window)
+        if not server.listen(self.server_name):
+            logging.getLogger(__name__).warning('Single-instance activation server could not listen on %s', self.server_name)
+            return
+        server.newConnection.connect(self._on_activation_connection)
+        self._server = server
+
+    def _on_activation_connection(self) -> None:
+        while self._server is not None and self._server.hasPendingConnections():
+            socket = self._server.nextPendingConnection()
+            if socket is None:
+                continue
+            try:
+                if not socket.bytesAvailable():
+                    socket.waitForReadyRead(500)
+                if bytes(socket.readAll()).strip() == b'ACTIVATE':
+                    self.activations += 1
+                    self._activate_window()
+                    socket.write(b'ACTIVATED\n')
+                    socket.flush()
+                    if socket.bytesToWrite() > 0:
+                        socket.waitForBytesWritten(500)
+            finally:
+                socket.disconnectFromServer()
+                socket.deleteLater()
+
+    def _activate_window(self) -> None:
+        window = self._window
+        if window is None:
+            return
+        if window.isMinimized():
+            window.showNormal()
+        else:
+            window.show()
+        window.raise_()
+        window.activateWindow()
+        _force_foreground_window(window)
+
+    def activate_existing(self, timeout_ms: int = 1500) -> bool:
+        from PySide6.QtNetwork import QLocalSocket
+
+        socket = QLocalSocket()
+        socket.connectToServer(self.server_name)
+        if not socket.waitForConnected(timeout_ms):
+            return False
+        try:
+            _allow_foreground_handoff(self.owner_pid)
+            socket.write(b'ACTIVATE\n')
+            socket.flush()
+            if socket.bytesToWrite() > 0 and not socket.waitForBytesWritten(timeout_ms):
+                return False
+            if not socket.bytesAvailable() and not socket.waitForReadyRead(timeout_ms):
+                return False
+            return bytes(socket.readAll()).strip() == b'ACTIVATED'
+        finally:
+            socket.disconnectFromServer()
+
+    def close(self) -> None:
+        if self._server is not None:
+            try:
+                self._server.close()
+            finally:
+                self._server = None
+        if self._acquired:
+            try:
+                from PySide6.QtNetwork import QLocalServer
+
+                QLocalServer.removeServer(self.server_name)
+            except Exception:
+                pass
+            try:
+                self.closing_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if self._lock is not None:
+            try:
+                self._lock.unlock()
+            finally:
+                self._lock = None
+        self._window = None
+        self._acquired = False
+
+
+def _notify_or_activate_existing(instance: _V2SingleInstance) -> bool:
+    """Bring the existing v2 window to the foreground, or inform the user it is starting or closing."""
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setApplicationName('MarkAuto')
+    if instance.activate_existing():
+        return True
+    notice_key = 'desktop.v2.already_closing' if instance.is_closing() else 'desktop.v2.already_starting'
+    QMessageBox.information(None, ui_text('v2.title'), ui_text(notice_key))
+    return False
+
+
+def _send_graceful_shutdown(root: Path, process: subprocess.Popen) -> None:
+    args = getattr(process, 'args', ())
+    if isinstance(args, (list, tuple)) and '--trading-environment' in args and '--trading-account' in args:
+        environment = Environment(args[args.index('--trading-environment') + 1])
+        account_ref = args[args.index('--trading-account') + 1]
+    else:
+        environment, account_ref = Environment.LOCAL, 'local-stock'
+    facade = IpcFacade(root, environment=environment, account_ref=account_ref)
+    try:
+        for _ in range(3):
+            state = facade.snapshot()
+            if state.engine_state == 'CLOSED':
+                break
+            receipt = facade.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, state.version))
+            if receipt.accepted:
+                break
+            if receipt.code != 'state_conflict':
+                raise DomainError(receipt.code)
+        else:
+            raise DomainError('state_conflict', 'owned engine shutdown remained stale')
+    except FileNotFoundError:
+        pass
+
+
+def _reclaim_owned_engines(previous: dict, *, grace_seconds: float = _CLOSE_GRACE_SECONDS) -> None:
+    """Gracefully stop children launched by this desktop; terminate only that exact Popen as a last resort.
+
+    Never searches for or terminates processes by name, and never signals a foreign session endpoint.
+    """
+    logger = logging.getLogger(__name__)
+    deadline = monotonic() + max(0.0, grace_seconds)
+    for root, process in tuple(_STARTED.items()):
+        if previous.get(root) is process:
+            continue
+        try:
+            while process.poll() is None:
+                try:
+                    session = read_session(root)
+                except FileNotFoundError:
+                    if monotonic() >= deadline:
+                        break
+                    sleep(0.02)
+                    continue
+                if session.process_id != process.pid:
+                    # Endpoint belongs to a different process: treat it as not ours and never signal it.
+                    logger.warning(
+                        'Session endpoint at %s belongs to foreign PID %s (not owned child %s); leaving foreign endpoint untouched',
+                        root,
+                        session.process_id,
+                        process.pid,
+                    )
+                    remaining = max(0.0, deadline - monotonic())
+                    if remaining > 0:
+                        try:
+                            process.wait(timeout=remaining)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    break
+                try:
+                    _send_graceful_shutdown(root, process)
+                except (DomainError, OSError, EOFError, ValueError) as exc:
+                    logger.warning('Graceful shutdown for owned engine %s did not confirm (%s)', process.pid, type(exc).__name__)
+                remaining = max(0.0, deadline - monotonic())
+                if process.poll() is None and remaining > 0:
+                    try:
+                        process.wait(timeout=remaining)
+                    except subprocess.TimeoutExpired:
+                        pass
+                break
+            if process.poll() is None:
+                logger.warning(
+                    'Terminating owned engine PID %s as last resort after graceful shutdown allowance expired',
+                    process.pid,
+                )
+                try:
+                    process.terminate()
+                    process.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    logger.error('Last-resort termination of owned engine PID %s failed (%s)', process.pid, type(exc).__name__)
+        finally:
+            if process.poll() is not None and _STARTED.get(root) is process:
+                _STARTED.pop(root, None)
+
+
+def _startup_failure_text(exc: BaseException) -> str:
+    if isinstance(exc, DomainError) and exc.code != 'startup_failed' and exc.code in ERROR_TABLE:
+        error = ERROR_TABLE[exc.code]
+        return error.explanation + ' ' + error.action
+    return ui_text('desktop.v2.engine_startup_failed')
 
 
 def _close_window_engines(previous: dict) -> None:
@@ -97,22 +395,41 @@ def run_window(
 ) -> int:
     # UI and independent engine each own a handle to the existing installer
     # presence guard. Closing one lifetime must not expose the other's files.
+    global _ACTIVE_INSTANCE
     from quantlab.update_install import cancel_pending_install, launch_pending_install, pending_install
 
+    result = 1
     try:
         with closing(WindowsAppMutex()):
+            instance = _V2SingleInstance(root or default_root())
+            if not instance.acquire():
+                _notify_or_activate_existing(instance)
+                return 0
+            previous_instance = _ACTIVE_INSTANCE
+            _ACTIVE_INSTANCE = instance
             previous = dict(_STARTED)
             try:
-                result = _run_window(
-                    root,
-                    environment=environment,
-                    account_ref=account_ref,
-                    profile_path=profile_path,
-                    contexts_path=contexts_path,
-                    research_bootstrap=research_bootstrap,
-                )
+                try:
+                    result = _run_window(
+                        root,
+                        environment=environment,
+                        account_ref=account_ref,
+                        profile_path=profile_path,
+                        contexts_path=contexts_path,
+                        research_bootstrap=research_bootstrap,
+                    )
+                finally:
+                    instance.mark_closing()
+                    try:
+                        _close_window_engines(previous)
+                    except (DomainError, OSError) as exc:
+                        if pending_install():
+                            raise
+                        _reclaim_owned_engines(previous, grace_seconds=_FALLBACK_CLOSE_GRACE_SECONDS)
+                        logging.getLogger(__name__).warning('Recovered unconfirmed owned engines on window close (%s)', type(exc).__name__)
             finally:
-                _close_window_engines(previous)
+                _ACTIVE_INSTANCE = previous_instance
+                instance.close()
     except (DomainError, OSError):
         if not pending_install():
             raise
@@ -233,6 +550,7 @@ def _run_window(
     autostart_error = repair_autostart()
     if autostart_error:
         QMessageBox.warning(None, 'MarkAuto', error_message(autostart_error))
+    startup_previous = dict(_STARTED)
     try:
         contexts = RuntimeContextManager(root or default_root(), contexts_path)
         selected, account = contexts.selected_context, account_ref or contexts.selected_account
@@ -245,8 +563,8 @@ def _run_window(
         contexts.persist_selection(selected, account)
         facade = CompositeFacade(contexts, selected, current)
     except (OSError, ValueError) as exc:
-        error = ERROR_TABLE.get(exc.code if isinstance(exc, DomainError) else 'startup_failed', ERROR_TABLE['startup_failed'])
-        QMessageBox.critical(None, ui_text('v2.title'), error.explanation + ' ' + error.action)
+        _reclaim_owned_engines(startup_previous, grace_seconds=_CLOSE_GRACE_SECONDS)
+        QMessageBox.critical(None, ui_text('v2.title'), _startup_failure_text(exc))
         return 1
     initial = facade.snapshot()
     layout_store = LayoutStore(
@@ -325,6 +643,8 @@ def _run_window(
     app.aboutToQuit.connect(alerts.stop)
     alerts.start()
     window.show()
+    if _ACTIVE_INSTANCE is not None:
+        _ACTIVE_INSTANCE.attach_window(window)
     result = app.exec()
     # The normal close path already joins original workers and reconciles. An
     # externally requested event-loop exit must not unlock a still-busy session.
