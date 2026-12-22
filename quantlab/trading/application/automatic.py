@@ -455,7 +455,10 @@ def _force_lot(engine, lot, window) -> None:
         return  # A cancel receipt is not terminal cancellation evidence.
     if previous is not None and 'order_result_unknown' in engine.state.automatic.reasons:
         return
-    automatic = claims.claim_force_attempt(engine.state.automatic, lot.lot_id, window, now)
+    entry_filled = next((order.filled for order in engine.state.orders if order.order_id == lot.lot_id), 0)
+    closed = sum(order.filled for order in engine.state.orders if order.plan.exit_lot_id == lot.lot_id)
+    # The recorded fills themselves explain the position, so it is not a report that is still missing.
+    automatic = claims.claim_force_attempt(engine.state.automatic, lot.lot_id, window, now, entry_filled_later=entry_filled - closed == lot.quantity)
     if automatic is None:
         return
     _store(engine, 'automatic_force_claimed', automatic)

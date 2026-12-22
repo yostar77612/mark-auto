@@ -543,6 +543,21 @@ class Ds18IntradayExecutionTests(unittest.TestCase):
         self.assertEqual(next(row.status for row in fx.engine.state.orders if row.order_id == entry.order_id), OrderStatus.PARTIALLY_FILLED)
         self.assertFalse(fx.engine.storage_failed)
 
+    def test_a_position_the_recorded_fills_do_not_explain_gets_no_second_forced_exit(self):
+        fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)
+        fx.set_time(due + timedelta(seconds=1), price=D('19940'))
+        automatic.pump_automatic(fx.engine)
+        _fill_order(fx, _ds18_orders(fx, rec, reduce_only=True)[0].order_id, 1, D('19941'))
+        fx.set_time(due + timedelta(seconds=3), price=D('19940'))
+        with fx.engine.lock:
+            lots = tuple(replace(lot, quantity=1, sellable_quantity=1) if lot.lot_id == entry.order_id else lot for lot in fx.engine.state.positions)
+            fx.engine._persist('fixture_unexplained_quantity', replace(fx.engine.state, positions=lots))
+        fx.set_time(due + timedelta(seconds=40), price=D('19940'), adopt=False)
+        automatic.pump_automatic(fx.engine)
+        self.assertEqual(len(_ds18_orders(fx, rec, reduce_only=True)), 1)
+        attempt = fx.engine.state.automatic.forced_attempts[0]
+        self.assertEqual((attempt.attempt, attempt.status), (1, OrderStatus.FILLED), 'not even claimed; the submission check would refuse it as well')
+
     def test_an_entry_fill_after_the_forced_exit_is_closed_as_well(self):
         fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)
         fx.set_time(due + timedelta(seconds=1), price=D('19940'))
