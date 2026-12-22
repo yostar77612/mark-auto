@@ -254,6 +254,19 @@ class AutomaticEngineTests(unittest.TestCase):
         self.assertFalse(any(row.quantity for row in self.engine.state.positions if row.lot_id == lot.lot_id))
         self.assertFalse(self.engine.storage_failed)
 
+    def test_a_position_valued_before_its_first_quote_can_be_reconciled_once_the_quote_is_there(self):
+        self.open_and_fill()
+        quotes = dict(self.engine.quotes)
+        self.engine.quotes.clear()
+        automatic.pump_automatic(self.engine)
+        self.assertIn('stale_quote', self.engine.state.issues)
+        with self.assertRaises(DomainError):
+            automatic.reconcile_automatic(self.engine)
+        self.assertIn('stale_quote', self.engine.state.issues, 'the quote is still missing')
+        self.engine.quotes.update(quotes)
+        automatic.reconcile_automatic(self.engine)
+        self.assertNotIn('stale_quote', self.engine.state.issues)
+
     def test_forming_bar_cannot_reach_native_sdk_or_claim_an_evaluation(self):
         self.deploy()
         self.start()

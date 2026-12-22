@@ -659,6 +659,32 @@ class TerminalServiceTests(unittest.TestCase):
         self.store._check_error = None
         self.assertEqual({view.health.history_error for view in self.service.views()}, {''})
 
+    def test_the_minute_a_subscription_began_in_is_never_a_complete_bar(self):
+        def trade(second):
+            at = NOW + timedelta(seconds=second)
+            self.now = at
+            self.session.pending.append(Tick(STOCK.instrument_id, Decimal(100 + second), 1, at, at, at.date()))
+            self.service.poll()
+
+        for polled_between in (True, False):
+            with self.subTest(polled_between=polled_between):
+                self.now = NOW - timedelta(minutes=1)
+                self.connect()
+                self.service.select(STOCK.instrument_id)
+                trade(0)
+                self.now = NOW + timedelta(seconds=20)
+                self.service.select(OTHER.instrument_id)
+                if polled_between:
+                    self.service.poll()
+                self.now = NOW + timedelta(seconds=40)
+                self.service.select(STOCK.instrument_id)
+                trade(45)
+                self.assertTrue(self.service._minutes[STOCK.instrument_id].bar.incomplete)
+                trade(60)
+                self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
+                self.assertFalse(self.service._minutes[STOCK.instrument_id].bar.incomplete, 'the next whole minute is complete')
+                self.service._minutes.clear()
+
 
 class TerminalEngineReaderTests(unittest.TestCase):
     """OPT-1 P11: the shared tail reader against this engine, round by round (the engine every chart read reaches while the market connection is on)."""
