@@ -146,8 +146,20 @@ class AutomaticRuntimeTests(unittest.TestCase):
         self.assertTrue(self.engine.state.automatic.auto_paused)
         self.application.resume_automatic.assert_not_called()
 
-    def test_a_failed_market_poll_is_a_gap_that_discards_queued_bars_and_keeps_protection(self):
+    def test_a_failed_market_poll_pauses_first_then_keeps_the_complete_bars_and_protection(self):
+        """The futures stream delivers each minute once: losing it here would leave a hole after the resume."""
         self.enqueue()
+        self.runtime.market_gap()
+        self.runtime.pump()
+        self.application.on_completed_bars.assert_called_once_with(self.engine, (self.bar(),))
+        self.assertEqual(self.events, ['pause:automatic_market_gap', 'evaluate', 'protective'])
+        self.events.clear()
+        self.runtime.pump()
+        self.assertNotIn('pause:automatic_market_gap', self.events)
+
+    def test_a_market_gap_never_keeps_bars_of_an_obsolete_owner(self):
+        self.enqueue()
+        self.manual.stamp = ('generation', 4, ('account',), self.shared)
         self.runtime.market_gap()
         self.runtime.pump()
         self.application.on_completed_bars.assert_not_called()

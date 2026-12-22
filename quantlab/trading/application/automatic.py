@@ -277,7 +277,12 @@ def _history(engine, instrument_id, interval, buckets=()) -> dict[str, tuple[Com
 
 
 def remember_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> dict[str, tuple[LiveBar, ...]]:
-    """One same-day cache; conflicting final deliveries remain unavailable."""
+    """One same-day cache; conflicting final deliveries remain unavailable.
+
+    The display also delivers instruments no strategy can trade, such as the indices; they are not evidence here.
+    """
+    tradable = {spec.instrument_id for spec in engine.catalog.instruments}
+    bars = tuple(bar for bar in bars if bar.instrument_id in tradable)
     cache = getattr(engine, 'automatic_minute_bars', {})
     for instrument_id in {bar.instrument_id for bar in bars}:
         current = tuple(bar for bar in cache.get(instrument_id, ()) if bar.trade_date == engine.state.trading_day)

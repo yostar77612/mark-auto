@@ -59,7 +59,7 @@ def public_bundle(fixture):
     bundle.transitioning = False
     bundle.facade = LocalFacade(fixture.engine)
     bundle.market_terminal = TapeTerminal()
-    bundle.alerts = SimpleNamespace(poll_scanner=lambda: None)
+    bundle.alerts = SimpleNamespace(poll=lambda: ())
     bundle.manual_runtime.adapter = fixture.case.adapter
     runtime = AutomaticRuntime(bundle)
     bundle.automatic_runtime = runtime
@@ -83,6 +83,19 @@ class DailyRuntimeTests(unittest.TestCase):
         self.bundle.market_terminal.tape.append((instrument_id, bars, fixture.clock.now()))
         self.bundle.poll_market()
         self.bundle.pump()
+
+    def test_a_complete_minute_of_a_display_only_instrument_keeps_the_daily_run_authorized(self):
+        """The indices are always subscribed; their first finished minute must not revoke a daily strategy."""
+        fixture = self.fixture
+        fixture.deploy()
+        fixture.start()
+        run = fixture.engine.state.automatic.daily.authorized_run
+        bar = replace(fixture.minutes()[0], instrument_id='INDEX:IX0001')
+        fixture.refresh(fixture.clock.now() + timedelta(seconds=5))
+        self.deliver((bar,))
+        self.assertTrue(run)
+        self.assertEqual(fixture.engine.state.automatic.daily.authorized_run, run)
+        self.assertFalse(fixture.engine.state.automatic.auto_paused)
 
     def deploy_future_with_normal_five_minute_exit(self):
         fixture, engine = self.fixture, self.fixture.engine

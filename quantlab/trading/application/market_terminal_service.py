@@ -309,7 +309,9 @@ class MarketTerminalService:
 
     def poll(self) -> None:
         self._poll()
-        self.failure_code = ''
+        if self.failure_code:
+            self.failure_code = ''
+            self._revision += 1
 
     def poll_failed(self, code: str) -> None:
         """The aborted poll may have drained ticks it never applied, so neither the minutes it
@@ -336,6 +338,8 @@ class MarketTerminalService:
                 self._accept(tick, tick.instrument_id in lost)
                 self._gap.discard(tick.instrument_id)
             now = self.now()
+            # Ticks stop at the unsubscribe, so such a minute can never be a complete bar.
+            self._minutes = {key: state for key, state in self._minutes.items() if key in self.subscriptions}
             for key, state in tuple(self._minutes.items()):
                 final = finalize_minute(state, now=now)
                 if final.bar.final and not state.bar.final:

@@ -240,17 +240,29 @@ class _FailureLog:
 
     def __init__(self, stage: str):
         self.stage = stage
-        self.last: tuple[str, str] | None = None
-        self.logged_at = 0.0
+        self.logged: dict[tuple[str, str], float] = {}
 
     def record(self, error: Exception) -> None:
         # Types and places only: a message may carry broker or account details.
         kind = f'{type(error).__name__}({error.code})' if isinstance(error, DomainError) else type(error).__name__
         places = ' < '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in reversed(traceback.extract_tb(error.__traceback__)[-4:]))
-        if (kind, places) == self.last and monotonic() - self.logged_at < _REPEATED_FAILURE_LOG_SECONDS:
+        now = monotonic()
+        if now - self.logged.get((kind, places), -_REPEATED_FAILURE_LOG_SECONDS) < _REPEATED_FAILURE_LOG_SECONDS:
             return
-        self.last, self.logged_at = (kind, places), monotonic()
+        self.logged = {key: at for key, at in self.logged.items() if now - at < _REPEATED_FAILURE_LOG_SECONDS}
+        self.logged[kind, places] = now
         logger.error('%s failed with %s at %s', self.stage, kind, places)
+
+
+def _heartbeat(bundle: RuntimeBundle, stopped: Event) -> None:
+    faults = _FailureLog('journal heartbeat')
+    while not stopped.wait(5):
+        try:
+            bundle.heartbeat(faults.record)
+        except Exception as error:
+            faults.record(error)
+            target = bundle.engine if bundle.engine is not None else bundle.facade
+            target.storage_failed = True
 
 
 def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
@@ -276,7 +288,7 @@ def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
             if market_code:
                 bundle.market_failed(market_code)
             if alert_failed:
-                bundle.alerts.scan_failed()
+                bundle.alerts.poll_failed()
             bundle.pump()
         except DomainError:
             # The coordinator journals typed issues. Unknown broker state
@@ -378,17 +390,7 @@ def _serve(
         raise
     stopped = Event()
 
-    def heartbeat() -> None:
-        faults = _FailureLog('journal heartbeat')
-        while not stopped.wait(5):
-            try:
-                bundle.heartbeat()
-            except Exception as error:
-                faults.record(error)
-                target = bundle.engine if bundle.engine is not None else bundle.facade
-                target.storage_failed = True
-
-    watcher = Thread(target=heartbeat, name='markauto-ownership-heartbeat', daemon=True)
+    watcher = Thread(target=_heartbeat, args=(bundle, stopped), name='markauto-ownership-heartbeat', daemon=True)
     watcher.start()
 
     coordinator = Thread(target=_coordinate, args=(bundle, stopped), name='markauto-broker-coordinator', daemon=True)

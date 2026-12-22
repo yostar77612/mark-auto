@@ -1,6 +1,8 @@
 """Compose local alerts with the market session, tick stream and durable history."""
 
 from datetime import datetime, timedelta
+from functools import partial
+from typing import Callable
 from zoneinfo import ZoneInfo
 from threading import RLock
 
@@ -29,6 +31,12 @@ class RuntimeAlerts:
         self.service.watchlist = self.market.watchlist
         self.observer = AlertTickObserver(self.service, self._facts, self._history, self._backfilling)
         self._scanner: ShioajiScannerStream | None = None
+        self._pending: list[Callable[[], object]] = []
+        self._warning_before_failure: str | None = None
+
+    def _shown(self, instrument_id):
+        """The reader may leave an instrument between the market poll and the alert stage."""
+        return instrument_id in (*self.service.fixed_indices, *self.market.watchlist, self.market.selected)
 
     def _facts(self, instrument_id):
         return next(view for view in self.market.views() if view.instrument_id == instrument_id)
@@ -108,12 +116,19 @@ class RuntimeAlerts:
         with self.lock:
             self.service.record_event(event)
 
-    def poll_scanner(self):
+    def poll(self):
+        """Evaluate what the market poll handed over, then the scanner. A fault loses this round of alerts only."""
         with self.lock:
-            return self.service.poll_scanner()
+            pending, self._pending = self._pending, []
+            emitted = tuple(event for evaluate in pending for event in evaluate()) + self.service.poll_scanner()
+            if self._warning_before_failure is not None:
+                self.service.warning, self._warning_before_failure = self._warning_before_failure, None
+            return emitted
 
-    def scan_failed(self):
+    def poll_failed(self):
         with self.lock:
+            if self._warning_before_failure is None:
+                self._warning_before_failure = self.service.warning
             self.service.warning = 'alert.scanner_gap'
 
     def save_watchlist(self, save, requested):
@@ -122,23 +137,30 @@ class RuntimeAlerts:
             self.service.watchlist = requested
 
     def on_tick(self, tick: Tick, bars: tuple[LiveBar, ...]):
+        """Called inside the market poll, so it only takes the facts: a rule or its storage must never fail that poll."""
         with self.lock:
-            if self._backfilling(tick.instrument_id):
-                return ()
-            return self.observer.on_tick(tick, bars)
+            self._pending.append(partial(self._observe_tick, tick, bars))
+
+    def on_bars(self, instrument_id: str, bars: tuple[LiveBar, ...], now: datetime, trade_date):
+        with self.lock:
+            self._pending.append(partial(self._observe_bars, instrument_id, bars, now, trade_date))
+
+    def _observe_tick(self, tick: Tick, bars: tuple[LiveBar, ...]):
+        if self._backfilling(tick.instrument_id) or not self._shown(tick.instrument_id):
+            return ()
+        return self.observer.on_tick(tick, bars)
 
     def history_completed(self, instrument_id: str):
         with self.lock:
             self.observer.reset(instrument_id)
 
-    def on_bars(self, instrument_id: str, bars: tuple[LiveBar, ...], now: datetime, trade_date):
-        with self.lock:
-            if not self.market.session.connected or self._backfilling(instrument_id):
-                return ()
-            # Session-end final bars remain eligible after the clock closes.
-            if self._facts(instrument_id).health.freshness not in ('LIVE', 'CLOSED'):
-                return ()
-            return self.observer.on_bars(instrument_id, bars, now, trade_date)
+    def _observe_bars(self, instrument_id: str, bars: tuple[LiveBar, ...], now: datetime, trade_date):
+        if not self.market.session.connected or self._backfilling(instrument_id) or not self._shown(instrument_id):
+            return ()
+        # Session-end final bars remain eligible after the clock closes.
+        if self._facts(instrument_id).health.freshness not in ('LIVE', 'CLOSED'):
+            return ()
+        return self.observer.on_bars(instrument_id, bars, now, trade_date)
 
     def connected(self, session):
         with self.lock:
@@ -168,6 +190,7 @@ class RuntimeAlerts:
     def disconnected(self):
         with self.lock:
             self._detach_scanner()
+            self._pending = []
             self.observer = AlertTickObserver(self.service, self._facts, self._history, self._backfilling)
 
 

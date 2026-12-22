@@ -37,7 +37,6 @@ class AlertTickObserver:
 
     def _new_day(self, tick: Tick):
         key, day = tick.instrument_id, tick.trade_date
-        self._days[key] = day
         seed = tuple(bar for bar in self.history(key) if bar.end <= tick.source_at and bar.final)
         self._seeds[key] = seed
         before = tuple(bar for bar in seed if bar.trade_date < day)
@@ -48,6 +47,7 @@ class AlertTickObserver:
         self._previous[key] = (None, max((bar.high for bar in today), default=None), min((bar.low for bar in today), default=None))
         self._ends = {pair: end for pair, end in self._ends.items() if pair[0] != key}
         self._minute_ends.pop(key, None)
+        self._days[key] = day  # last: a failed history read must start over with the next tick
 
     def on_tick(self, tick: Tick, memory: tuple[LiveBar, ...]):
         key = tick.instrument_id

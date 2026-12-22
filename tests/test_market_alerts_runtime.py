@@ -66,6 +66,7 @@ class FakeMarket:
     def __init__(self, trace):
         self.trace = trace
         self.watchlist = (ID,)
+        self.selected = ID
         self.time = BASE
         self.freshness = 'LIVE'
         self.backfill_id = ''
@@ -124,6 +125,11 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         self.market.time = stamp
         tick = Tick(instrument_id, D(price), 1, stamp, stamp, stamp.date())
         self.market.on_tick(tick, bars)
+        self.alerts.poll()
+
+    def heartbeat(self, rows, now):
+        self.market.on_bars(ID, rows, now, now.date())
+        self.alerts.poll()
 
     def snapshot(self):
         return self.alerts.execute(AlertCommand())
@@ -148,7 +154,7 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         self.tick(105, instrument_id='INDEX:IX0001', seconds=2)
         self.assertEqual('INDEX:IX0001', self.snapshot().events[-1].instrument_id)
         session.facade.callback(NS(scanner=NS(id='trade_surge'), exchange='TSE', quote=NS(code='2317', close='102', datetime=BASE)))
-        events = self.alerts.poll_scanner()
+        events = self.alerts.poll()
         self.assertEqual(1, len(events))
         self.assertEqual('market', events[0].rule_id)
         self.assertEqual(OTHER, events[0].instrument_id)
@@ -165,7 +171,7 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         self.assertEqual((OTHER,), self.alerts.service.watchlist)
         for code in ('2330', '2317'):
             session.facade.callback(NS(scanner=NS(id='burst'), exchange='TSE', quote=NS(code=code, close='102', datetime=BASE)))
-        self.assertEqual((OTHER,), tuple(event.instrument_id for event in self.alerts.poll_scanner()))
+        self.assertEqual((OTHER,), tuple(event.instrument_id for event in self.alerts.poll()))
         self.assertEqual([(OTHER,)], self.market.saved)
 
     def test_scanner_subscriptions_stop_before_logout_and_reconnect_enabled_only(self):
@@ -217,10 +223,10 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         now = BASE + timedelta(minutes=1)
         # Complete-bar signals are valid at session-end even when tick freshness is CLOSED.
         self.market.freshness = 'CLOSED'
-        self.market.on_bars(ID, (first, replace(forming, final=True)), now, now.date())
+        self.heartbeat((first, replace(forming, final=True)), now)
         self.assertEqual(1, len(self.snapshot().events))
         self.assertEqual(now, self.snapshot().events[0].occurred_at)
-        self.market.on_bars(ID, (first, replace(forming, final=True)), now, now.date())
+        self.heartbeat((first, replace(forming, final=True)), now)
         self.assertEqual(1, len(self.snapshot().events))
         self.assertIn('prior-bars', self.trace)
 
@@ -232,14 +238,14 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         now = BASE + timedelta(minutes=1)
         bars = (first, replace(forming, final=True))
         self.market.session.connected = False
-        self.market.on_bars(ID, bars, now, now.date())
+        self.heartbeat(bars, now)
         self.market.session.connected = True
         self.market.freshness = 'STOPPED'
-        self.market.on_bars(ID, bars, now, now.date())
+        self.heartbeat(bars, now)
         self.market.freshness, self.market.backfill_id = 'LIVE', ID
-        self.market.on_bars(ID, bars, now, now.date())
+        self.heartbeat(bars, now)
         self.market.backfill_id = ''
-        self.market.on_bars(ID, (first, replace(forming, final=True, incomplete=True)), now, now.date())
+        self.heartbeat((first, replace(forming, final=True, incomplete=True)), now)
         self.assertEqual((), self.snapshot().events)
 
     def test_queued_backfill_suppresses_ticks_without_seeding_incomplete_history(self):
@@ -264,13 +270,52 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         # Official history appears entirely between poll ticks.
         self.market.bars = (candle(at=BASE - timedelta(days=3), high=105, low=95),)
         self.market.history.on_complete(ID)
-        self.alerts.poll_scanner()
+        self.alerts.poll()
         self.assertEqual(1, self.market.reads)
         self.assertIn('prior-history-complete', self.trace)
         self.tick(106, seconds=1)
         self.assertEqual(2, self.market.reads)
         self.assertEqual(1, len(self.snapshot().events))
         self.assertEqual(D(106), self.snapshot().events[0].value)
+
+    def test_a_failing_rule_never_reaches_the_market_poll_and_only_loses_that_round(self):
+        self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
+        self.tick(99)
+        append = self.alerts.service.store.append_event
+        self.alerts.service.store.append_event = lambda event: (_ for _ in ()).throw(PermissionError('locked'))
+        with self.assertRaises(PermissionError):
+            self.tick(101, seconds=1)
+        self.assertEqual('prior-tick', self.trace[-1])
+        self.alerts.service.store.append_event = append
+        self.alerts.poll()
+        self.assertEqual((), self.snapshot().events)
+        self.tick(99, seconds=61)
+        self.tick(101, seconds=62)
+        self.assertEqual(1, len(self.snapshot().events))
+
+    def test_one_failed_history_read_does_not_disable_an_instrument_for_the_day(self):
+        self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
+        read, self.market.store.read = self.market.store.read, lambda *args: (_ for _ in ()).throw(OSError('locked'))
+        with self.assertRaises(OSError):
+            self.tick(99)
+        self.market.store.read = read
+        self.tick(99, seconds=1)
+        self.tick(101, seconds=2)
+        self.assertEqual(1, len(self.snapshot().events))
+
+    def test_an_instrument_that_left_the_screen_is_skipped(self):
+        stamp = BASE + timedelta(seconds=1)
+        self.market.on_tick(Tick('TWSE:9999', D(5), 1, stamp, stamp, stamp.date()), ())
+        self.market.on_bars('TWSE:9999', (candle(),), stamp, stamp.date())
+        self.assertEqual((), self.alerts.poll())
+
+    def test_a_scan_failure_warning_clears_with_the_next_good_round_and_keeps_an_older_warning(self):
+        self.alerts.service.warning = 'alert.rules_corrupt'
+        self.alerts.poll_failed()
+        self.alerts.poll_failed()
+        self.assertEqual('alert.scanner_gap', self.snapshot().warning)
+        self.alerts.poll()
+        self.assertEqual('alert.rules_corrupt', self.snapshot().warning)
 
     def test_reconnect_does_not_compare_new_ticks_against_previous_session_price(self):
         self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))

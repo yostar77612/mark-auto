@@ -7,7 +7,7 @@ from decimal import Decimal
 import stat
 from threading import RLock, Thread, current_thread
 from time import monotonic
-from typing import Protocol
+from typing import Callable, Protocol
 from uuid import uuid4
 
 from quantlab.trading.adapters.storage.ledger import Ledger
@@ -631,7 +631,7 @@ class RuntimeBundle:
                 with self.lock:
                     self.connection_threads.discard(current_thread())
 
-    def heartbeat(self) -> None:
+    def heartbeat(self, report: Callable[[Exception], None] = lambda error: None) -> None:
         with self.lock:
             journals = self.journals
         now = datetime.now(timezone.utc)
@@ -642,7 +642,8 @@ class RuntimeBundle:
                         self.engine.fence()
                 else:
                     journal.heartbeat(now)
-            except Exception:
+            except Exception as error:
+                report(error)
                 if self.engine is not None and journal is self.engine.journal:
                     self.engine.storage_failed = True
                 elif self.launch.environment is Environment.LOCAL and self.engine is not None:
@@ -656,7 +657,7 @@ class RuntimeBundle:
 
     def poll_alerts(self) -> None:
         if self.alerts is not None and not self.closing:
-            self.alerts.poll_scanner()
+            self.alerts.poll()
 
     def market_failed(self, code: str) -> None:
         """A failed display poll may have lost ticks: show it, and let no automatic strategy use the bars around it."""

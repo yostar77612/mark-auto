@@ -430,6 +430,29 @@ class TerminalServiceTests(unittest.TestCase):
         self.assertEqual(complete, {NOW + timedelta(minutes=2)})
         self.assertEqual(self.service.views()[-1].health.history_error, '')
 
+    def test_recovery_from_a_failed_poll_changes_the_revision_so_the_screen_repaints(self):
+        self.connect()
+        self.service.poll_failed('operation_failed')
+        revision = self.service.market_revision
+        self.service.poll()
+        self.assertEqual(self.service.market_revision, revision + 1)
+        self.service.poll()
+        self.assertEqual(self.service.market_revision, revision + 1)
+
+    def test_a_minute_of_an_instrument_no_longer_subscribed_is_dropped(self):
+        """Its ticks stopped midway: it is no complete bar, and nobody on the screen can receive it."""
+        closed = []
+        self.connect()
+        self.service.on_bars = lambda key, bars, now, day: closed.append(key)
+        self.service.select(STOCK.instrument_id)
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('11'), 2, NOW, NOW, NOW.date())]
+        self.service.poll()
+        self.service.select(OTHER.instrument_id)
+        self.now += timedelta(minutes=2)
+        self.service.poll()
+        self.assertEqual(closed, [])
+        self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
+
 
 class TerminalEngineReaderTests(unittest.TestCase):
     """OPT-1 P11: the shared tail reader against this engine, round by round (the engine every chart read reaches while the market connection is on)."""

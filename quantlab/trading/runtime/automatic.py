@@ -43,6 +43,7 @@ class AutomaticRuntime:
         self.queue_lock = Lock()
         self.queue = deque()
         self.overflow = False
+        self.gap = False
         self.terminal = None
         self.future_stamp = None
         self.future_minutes = {}
@@ -111,10 +112,10 @@ class AutomaticRuntime:
                 self.queue.append(batch)
 
     def market_gap(self):
-        """Bars may be missing: drop the queue, so the next pump pauses entries and keeps protective exits."""
+        """The display poll failed: the next pump pauses entries. Queued bars are complete and stay, because the
+        futures stream delivers each minute once and a later resume must not find a hole."""
         with self.queue_lock:
-            self.overflow = True
-            self.queue.clear()
+            self.gap = True
 
     def handles(self, command):
         return isinstance(command, UiCommand) and command.action in AUTOMATIC_ACTIONS
@@ -161,7 +162,9 @@ class AutomaticRuntime:
                 state = self.future_minutes.get(loss.instrument_id)
                 if state is not None and first < state.bar.end and last >= state.bar.start:
                     self.future_minutes[loss.instrument_id] = replace(state, bar=replace(state.bar, incomplete=True))
-                self.market_gap()
+                with self.queue_lock:
+                    self.overflow = True
+                    self.queue.clear()
             for tick in stream.drain_ticks(stream.limit):
                 if tick.instrument_id not in selected:
                     continue
@@ -371,9 +374,9 @@ class AutomaticRuntime:
         from quantlab.trading.application import automatic
 
         with self.queue_lock:
-            batches, overflow = tuple(self.queue), self.overflow
+            batches, overflow, gap = tuple(self.queue), self.overflow, self.gap
             self.queue.clear()
-            self.overflow = False
+            self.overflow = self.gap = False
         bundle = self.bundle
         engine, owner = bundle.engine, bundle.sinopac_connection
         if engine is None or not any(row.parameters is not None for row in engine.state.strategies):
@@ -392,6 +395,12 @@ class AutomaticRuntime:
             stamp = manual.stamp if manual is not None else None
             if overflow or any(old_engine is not engine or old_owner is not owner or old_stamp != stamp for old_engine, old_owner, old_stamp, _ in batches):
                 automatic.pause_automatic(engine, 'automatic_market_gap')
+                automatic.pump_automatic(engine)
+                return
+            if gap:
+                automatic.pause_automatic(engine, 'automatic_market_gap')
+                for _, _, _, bars in batches:
+                    automatic.on_completed_bars(engine, bars)  # paused: remembers the bars, evaluates nothing
                 automatic.pump_automatic(engine)
                 return
             from quantlab.trading.application.daily_execution import records
