@@ -783,7 +783,7 @@ class RequiredMxfFeeTests(unittest.TestCase):
                 if not isinstance(node, ast.Call):
                     continue
                 direct = isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) in ('engine.fees', 'self.fees')
-                handed_on = isinstance(node.func, ast.Name) and node.func.id == 'liquidation_value'
+                handed_on = isinstance(node.func, ast.Name) and node.func.id in ('liquidation_value', 'RiskService')
                 if not (direct and node.func.attr not in ('slippage', 'futures_fee_for')) and not handed_on:
                     continue
                 found += 1
