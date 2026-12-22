@@ -11,11 +11,14 @@ from unittest.mock import patch
 
 from quantlab.trading.adapters.simulated.broker import FaultPlan
 from quantlab.trading.adapters.storage.ledger import Ledger
+from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.contracts import SettingsForm, StrategyForm, UiAction, UiCommand
+from quantlab.trading.application.errors import ERROR_TABLE
 from quantlab.trading.application.events import poll_events, reconcile
 from quantlab.trading.application.execution import ExecutionService
 from quantlab.trading.application.facade import LocalFacade
-from quantlab.trading.application.workflows import fill_local_pending, mark_risk, step
+from quantlab.trading.application.state import AppState
+from quantlab.trading.application.workflows import cancel_entries, fill_local_pending, mark_risk, step
 from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderPlan, OrderStatus, Side
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.contracts import BrokerPosition
@@ -24,6 +27,14 @@ from quantlab.trading.runtime.build import create_engine
 
 D = Decimal
 WORKSPACE = Path(__file__).resolve().parents[2]
+EARLY_WARNING = 2 * 1024 * 1024  # half of the 4 MiB a journal event may hold
+NEARLY_FULL = 3 * 1024 * 1024  # new entries stop here
+
+
+def grow_snapshot(engine, size):
+    """Pad the durable state with one inert broker event id, as years of history would."""
+    padding = 'x' * (size - len(dumps(engine.state)))
+    engine._persist('fixture_history', replace(engine.state, event_ids=(*engine.state.event_ids, padding)))
 
 
 class ApplicationLifecycleTests(unittest.TestCase):
@@ -557,6 +568,82 @@ class ApplicationLifecycleTests(unittest.TestCase):
             create_engine(self.root / 'platform')
         self.assertEqual(caught.exception.code, 'journal_failed')
 
+    def test_nearly_full_journal_refuses_a_new_entry_before_writing_and_never_latches(self) -> None:
+        reference = self.deploy()
+        broker, text = self.engine.gateways['local-stock'], ERROR_TABLE['journal_failed'].explanation
+        self.assertNotIn(text, self.facade.snapshot().issues)
+        grow_snapshot(self.engine, NEARLY_FULL)
+        before = self.engine.state, self.engine.reservations(), broker.submission_count
+        with self.assertRaises(DomainError) as caught:
+            self.submit(reference, key='late')
+        self.assertEqual(caught.exception.code, 'journal_failed')
+        self.assertEqual((self.engine.state, self.engine.reservations(), broker.submission_count), before)
+        self.assertFalse(self.engine.storage_failed)
+        # Visible before the next signal is lost, but derived: nothing for the user to clear.
+        self.assertIn(text, self.facade.snapshot().issues)
+        self.assertEqual(self.engine.state.issues, ())
+        self.restart()
+        self.assertIn(text, self.facade.snapshot().issues)
+        self.command(UiAction.RECONCILE)
+        self.command(UiAction.RESUME)
+        with self.assertRaises(DomainError) as caught:
+            self.submit(reference, key='late')
+        self.assertEqual(caught.exception.code, 'journal_failed')
+        self.engine._persist('fixture_history_removed', replace(self.engine.state, event_ids=()))
+        self.assertNotIn(text, self.facade.snapshot().issues)
+        self.submit(reference, key='late')
+        self.assertEqual(self.engine.state.orders[-1].status, OrderStatus.ACCEPTED)
+
+    def test_nearly_full_journal_still_exits_cancels_reports_and_reconciles(self) -> None:
+        held, working = self.deploy(), self.deploy(Market.INDEX_FUTURE)
+        entry, plan = self.submit(held, key='held')
+        fill_local_pending(self.engine)
+        for _ in range(3):
+            step(self.engine, self.engine.history)
+        self.command(UiAction.RESUME)
+        waiting, _ = self.submit(working, key='open')
+        grow_snapshot(self.engine, NEARLY_FULL)
+        self.assertEqual(self.engine.submit(plan, self.engine.strategy(held).policy, 'held'), entry)  # an exact retry is not a new entry
+        lot = next(p for p in self.engine.state.positions if p.lot_id == entry)
+        cancel_entries(self.engine)
+        self.assertEqual(next(o.status for o in self.engine.state.orders if o.order_id == waiting), OrderStatus.CANCELED)
+        closing = self.engine.exit_lot(lot.lot_id)
+        fill_local_pending(self.engine)
+        self.assertEqual(next(o.status for o in self.engine.state.orders if o.order_id == closing), OrderStatus.FILLED)
+        self.assertFalse(any(p.quantity for p in self.engine.state.positions))
+        self.restart()
+        self.assertFalse(self.engine.state.reconciled)
+        self.command(UiAction.RECONCILE)
+        self.assertTrue(self.engine.state.reconciled)
+        self.assertFalse(self.engine.storage_failed)
+
+    def test_snapshot_size_is_logged_once_per_crossing(self) -> None:
+        with self.assertLogs('quantlab.trading.application.engine', 'WARNING') as logs:
+            grow_snapshot(self.engine, EARLY_WARNING)
+            self.engine._persist('unchanged_size', self.engine.state)
+            self.assertEqual(len(logs.output), 1)
+            grow_snapshot(self.engine, NEARLY_FULL)
+            self.engine._persist('unchanged_size', self.engine.state)
+            self.assertEqual(len(logs.output), 2)
+            self.engine._persist('fixture_history_removed', replace(self.engine.state, event_ids=()))
+            self.assertEqual(len(logs.output), 2)
+            grow_snapshot(self.engine, EARLY_WARNING)
+            self.assertEqual(len(logs.output), 3)
+        self.assertNotIn(ERROR_TABLE['journal_failed'].explanation, self.facade.snapshot().issues)  # entries still work here
+        with self.assertLogs('quantlab.trading.application.engine', 'WARNING') as logs:
+            self.restart()
+        self.assertEqual(len(logs.output), 1)
+
+    def test_state_that_could_not_be_read_back_is_refused_before_it_is_written(self) -> None:
+        expected = self.engine.state.version
+        with self.assertRaises(DomainError) as caught:
+            self.engine._persist('oversized_collection', replace(self.engine.state, event_ids=tuple(map(str, range(10001)))))
+        self.assertEqual(caught.exception.code, 'validation_failed')
+        self.assertTrue(self.engine.storage_failed)
+        self.restart()
+        self.assertEqual(self.engine.state.version, expected + 1)
+        self.assertEqual(self.engine.state.event_ids, ())
+
 
 class DashboardApplicationTests(unittest.TestCase):
     """One application table owns daily metrics and position valuation wiring."""
@@ -841,6 +928,22 @@ class LedgerCompressionTests(unittest.TestCase):
         db.close()
         with self.assertRaises(DomainError):
             Ledger(self.path, 'compression', self.NOW + timedelta(minutes=5))
+
+
+class CodecCollectionLimitTests(unittest.TestCase):
+    """Encoding refuses exactly the collections decoding refuses, wherever they are nested."""
+
+    def test_the_largest_decodable_collections_still_round_trip(self):
+        largest = tuple(str(n) for n in range(10000))
+        for value in (largest, frozenset(largest), (largest, largest), AppState(event_ids=largest)):
+            self.assertEqual(loads(dumps(value)), value)
+
+    def test_one_more_item_is_refused_at_every_level(self):
+        over = tuple(str(n) for n in range(10001))
+        for value in (over, frozenset(over), (('nested', over),), AppState(event_ids=over), AppState(event_hashes=tuple((n, n) for n in over))):
+            with self.subTest(type(value).__name__), self.assertRaises(DomainError) as caught:
+                dumps(value)
+            self.assertEqual((caught.exception.code, caught.exception.detail), ('validation_failed', 'wire collection'))
 
 
 class LedgerReplayEndsTests(unittest.TestCase):

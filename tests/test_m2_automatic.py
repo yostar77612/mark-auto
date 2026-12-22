@@ -41,6 +41,8 @@ class MemoryEngine:
         self.catalog = Catalog((instrument(), instrument(Market.INDEX_FUTURE)))
         self.configuration = SimpleNamespace(environment=SIM)
         self.storage_failed = False
+        self.snapshot_bytes = 0
+        self.journal_nearly_full = False
         self.history = {}
         self.events = []
         self.gateways = {

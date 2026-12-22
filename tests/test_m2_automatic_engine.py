@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import test_manual_trading as manual
+from test_trading_application import NEARLY_FULL, grow_snapshot
 from test_trading_execution_environments import _test_maintenance
 
 from quantlab.trading.application import automatic
@@ -209,6 +210,38 @@ class AutomaticEngineTests(unittest.TestCase):
         self.assertIsNotNone(closed)
         self.assertEqual(self.placed(), before + 1)
         self.assertTrue(self.engine.state.orders[-1].plan.reduce_only)
+
+    def test_nearly_full_journal_pauses_automatic_entries_with_a_visible_reason(self):
+        self.deploy()
+        self.start()
+        self.at(9, 1)
+        grow_snapshot(self.engine, NEARLY_FULL)
+        before = self.placed(), self.engine.state.orders, self.engine.reservations()
+        automatic.on_completed_bars(self.engine, (self.bar(),))
+        self.assertEqual((self.placed(), self.engine.state.orders, self.engine.reservations()), before)
+        self.assertTrue(self.engine.state.automatic.auto_paused)
+        self.assertEqual(self.engine.state.automatic.reasons, ('journal_failed',))
+        self.assertFalse(self.engine.storage_failed)
+        self.assertNotIn('journal_failed', self.engine.state.issues)
+
+    def test_nearly_full_journal_never_blocks_a_forced_exit_its_retry_or_its_fill(self):
+        _, lot = self.open_and_fill(intraday=True)
+        grow_snapshot(self.engine, NEARLY_FULL)
+        self.at(13, 35)
+        before = self.placed()
+        automatic.pump_automatic(self.engine)
+        self.assertEqual(self.placed(), before + 1)
+        self.at(13, 35, 30)
+        automatic.pump_automatic(self.engine)
+        self.refresh()
+        self.assertEqual(self.engine.state.orders[-1].status, OrderStatus.CANCELED)
+        automatic.pump_automatic(self.engine)
+        self.assertEqual(self.placed(), before + 2, self.engine.state.automatic)
+        self.case.native.fill(self.case.native.trades[-1], 1, D('25000'))
+        self.refresh()
+        self.assertEqual(self.engine.state.orders[-1].status, OrderStatus.FILLED)
+        self.assertFalse(any(row.quantity for row in self.engine.state.positions if row.lot_id == lot.lot_id))
+        self.assertFalse(self.engine.storage_failed)
 
     def test_forming_bar_cannot_reach_native_sdk_or_claim_an_evaluation(self):
         self.deploy()

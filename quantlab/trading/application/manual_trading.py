@@ -282,6 +282,8 @@ class ManualTradingService:
         if form.quantity % spec.lot_size:
             raise DomainError('risk_rejected', 'whole lots/contracts only')
         reduce_only = bool(form.exit_lot_id)
+        if not reduce_only and engine.journal_nearly_full:
+            raise DomainError('journal_failed', 'remaining snapshot space is kept for exits')
         plan = OrderPlan(
             uuid4().hex,
             form.scope.account_ref,
