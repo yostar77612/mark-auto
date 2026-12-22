@@ -29,7 +29,7 @@ def current_reservations(engine: 'TradingEngine') -> tuple[Reservation, ...]:
             from quantlab.trading.domain.strategy import effective_strategy_spec
 
             spec = effective_strategy_spec(spec)
-        mxf_fee = getattr(engine, 'mxf_fee_per_contract', None)
+        mxf_fee = engine.mxf_fee_per_contract
         risk = sum(
             (
                 engine.fees.loss_at_stop(

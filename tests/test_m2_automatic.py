@@ -19,7 +19,7 @@ from quantlab.trading.application.preflight import PreflightFacts, build_preflig
 from quantlab.trading.application.state import AppState, LocalOrder, StrategyRecord, replace_order
 from quantlab.trading.domain.auto_cycle import EvaluationCursor
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
-from quantlab.trading.domain.costs import FeeSchedule
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.models import Environment, HoldingKind, HoldingPolicy, Market, OrderPlan, OrderStatus, PositionLot, Quote, Reservation, Side
 from quantlab.trading.domain.risk import AccountDailyBaseline
@@ -61,6 +61,7 @@ class MemoryEngine:
         )
         self.record = self.make_record()
         self.state = replace(self.state, strategies=(self.record,))
+        self.mxf_fee_per_contract = DEFAULT_MXF_FEE_PER_CONTRACT
         self.fees = FeeSchedule(
             buy_rate=D('0'),
             sell_rate=D('0'),

@@ -680,7 +680,7 @@ def _assert_fixed_contract_margin(
     engine: 'TradingEngine', record: StrategyRecord, live_spec: InstrumentSpec, price: Decimal, side: Side, quantity: int
 ) -> None:
     """Refuse fixed-contract entry without pausing automatic execution when strategy margin/cash cannot cover 1 lot."""
-    required_cash = engine.fees.entry_cash(live_spec, price, quantity, side, mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None))
+    required_cash = engine.fees.entry_cash(live_spec, price, quantity, side, mxf_fee_per_contract=engine.mxf_fee_per_contract)
     pending_cash = sum(
         (
             r.cash

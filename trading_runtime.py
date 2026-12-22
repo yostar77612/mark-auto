@@ -228,13 +228,13 @@ def _notify_or_activate_existing(instance: _V2SingleInstance) -> bool:
 
 
 def _send_graceful_shutdown(root: Path, process: subprocess.Popen) -> None:
-    args = getattr(process, 'args', ())
-    if isinstance(args, (list, tuple)) and '--trading-environment' in args and '--trading-account' in args:
-        environment = Environment(args[args.index('--trading-environment') + 1])
-        account_ref = args[args.index('--trading-account') + 1]
-    else:
-        environment, account_ref = Environment.LOCAL, 'local-stock'
-    facade = IpcFacade(root, environment=environment, account_ref=account_ref)
+    """Ask one owned engine to stop, retrying a stale version at most three times; the caller confirms the exit."""
+    args = process.args  # ensure_engine always launches with both scope options
+    facade = IpcFacade(
+        root,
+        environment=Environment(args[args.index('--trading-environment') + 1]),
+        account_ref=args[args.index('--trading-account') + 1],
+    )
     try:
         for _ in range(3):
             state = facade.snapshot()
@@ -248,6 +248,8 @@ def _send_graceful_shutdown(root: Path, process: subprocess.Popen) -> None:
         else:
             raise DomainError('state_conflict', 'owned engine shutdown remained stale')
     except FileNotFoundError:
+        # A concurrent normal close may remove the endpoint first.
+        # The original Popen must still confirm its own exit.
         pass
 
 
@@ -323,7 +325,10 @@ def _close_window_engines(previous: dict) -> None:
 
     Discovered/reused hosts have no new Popen handle and remain independent.
     A shutdown receipt is only an acknowledgement: success requires zero exit
-    from the original retained process. Never terminate or search by name.
+    from the original retained process. This function never terminates a child:
+    it raises and leaves the unconfirmed ones retained. Unless an update install
+    is pending, run_window then calls _reclaim_owned_engines, which as a last
+    resort terminates only this process's own Popen, never a process by name.
     """
     started = monotonic()
     deadline = started + 5
@@ -344,28 +349,7 @@ def _close_window_engines(previous: dict) -> None:
                     continue
                 if session.process_id != process.pid:
                     raise DomainError('startup_workspace_busy', 'owned engine endpoint identity changed')
-                args = process.args
-                facade = IpcFacade(
-                    root,
-                    environment=Environment(args[args.index('--trading-environment') + 1]),
-                    account_ref=args[args.index('--trading-account') + 1],
-                )
-                try:
-                    for _ in range(3):
-                        state = facade.snapshot()
-                        if state.engine_state == 'CLOSED':
-                            break
-                        receipt = facade.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, state.version))
-                        if receipt.accepted:
-                            break
-                        if receipt.code != 'state_conflict':
-                            raise DomainError(receipt.code)
-                    else:
-                        raise DomainError('state_conflict', 'owned engine shutdown remained stale')
-                except FileNotFoundError:
-                    # A concurrent normal close may remove the endpoint first.
-                    # The original Popen must still confirm its own zero exit.
-                    pass
+                _send_graceful_shutdown(root, process)
                 break
             if process.wait(timeout=max(0, deadline - monotonic())) != 0:
                 raise DomainError('operation_failed', 'owned engine exited abnormally')

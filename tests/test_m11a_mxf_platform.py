@@ -758,5 +758,22 @@ class M11aBrokerPanelMxfFeeUiTests(unittest.TestCase):
         self.assertEqual(self.panel.status.text(), ui_text('m2.connection.invalid'))
 
 
+class RequiredMxfFeeTests(unittest.TestCase):
+    def test_a_missing_fee_is_an_error_and_never_silently_becomes_the_default(self):
+        """The engine always carries the owner's MXF fee; a misspelt or missing one must not price trades at 40."""
+        import test_m2_automatic as memory
+        from quantlab.trading.application.coordinator import fit_risk_budget
+
+        engine = memory.MemoryEngine()
+        engine.reservations = lambda: ()
+        engine.mxf_fee_per_contract = Decimal('55')
+        spec = engine.catalog.instruments[1]
+        args = engine, engine.record, spec, Decimal('20000'), Decimal('19990'), 1
+        fit_risk_budget(*args)
+        del engine.mxf_fee_per_contract
+        with self.assertRaises(AttributeError):
+            fit_risk_budget(*args)
+
+
 if __name__ == '__main__':
     unittest.main()
