@@ -500,7 +500,10 @@ class IntegrityCheckFlagTests(unittest.TestCase):
             ('instrument_ids', ()),
             ('minute_extent', ('TWSE:2330',)),
         ):
-            for error, reported in ((sqlite3.OperationalError('disk I/O error'), StoreUnavailable), (sqlite3.DatabaseError('malformed'), OSError)):
+            silent = sqlite3.OperationalError('disk I/O error')
+            silent.sqlite_errorcode = sqlite3.SQLITE_IOERR
+            undecodable = sqlite3.OperationalError('Could not decode to UTF-8 column')  # raised by Python: it has no SQLite code
+            for error, reported in ((silent, StoreUnavailable), (undecodable, OSError), (sqlite3.DatabaseError('malformed'), OSError)):
                 broken = SimpleNamespace(execute=Mock(side_effect=error))
                 with self.subTest(name, error=error), patch.object(self.store, '_db', broken), self.assertRaises(OSError) as raised:
                     getattr(self.store, name)(*arguments)

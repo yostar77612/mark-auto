@@ -129,9 +129,10 @@ def _disk_io() -> Iterator[None]:
     """
     try:
         yield
-    except sqlite3.OperationalError as error:
-        raise StoreUnavailable('K-line store did not answer') from error
     except sqlite3.Error as error:
+        # Python also raises OperationalError for a text it cannot decode. That is damaged content, and has no SQLite code.
+        if isinstance(error, sqlite3.OperationalError) and getattr(error, 'sqlite_errorcode', None) is not None:
+            raise StoreUnavailable('K-line store did not answer') from error
         raise OSError('K-line store I/O failed') from error
 
 

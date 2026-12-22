@@ -592,9 +592,10 @@ class TerminalServiceTests(unittest.TestCase):
         self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
 
     @contextmanager
-    def failing_database(self, error=sqlite3.OperationalError('disk I/O error')):
-        """Every use of the database fails; the test moves the clock."""
-        clock = SimpleNamespace(value=1000.0, tries=0)
+    def failing_database(self):
+        """Every use of the database fails as SQLite reports it; the test moves the clock."""
+        clock, error = SimpleNamespace(value=1000.0, tries=0), sqlite3.OperationalError('disk I/O error')
+        error.sqlite_errorcode = sqlite3.SQLITE_IOERR
 
         def execute(*args):
             clock.tries += 1
@@ -655,6 +656,19 @@ class TerminalServiceTests(unittest.TestCase):
             self.assertEqual(disk.tries, 2)
 
     def test_a_damaged_page_costs_only_the_stock_it_belongs_to(self):
+        self.damage_costs_one_stock(lambda content, page, size: content.__setitem__(slice(page, page + size), bytes(size)))
+
+    def test_a_single_damaged_letter_costs_only_the_stock_it_belongs_to(self):
+        """SQLite reads such a row without complaint; Python fails to decode it and calls that an OperationalError too."""
+
+        def flip(content, page, size):
+            letter = content.index(b'DAY', content.index(STOCK.instrument_id.encode(), page))
+            self.assertLess(letter, page + size)
+            content[letter] |= 0x80
+
+        self.damage_costs_one_stock(flip)
+
+    def damage_costs_one_stock(self, damage):
         path = Path(self.temp.name) / 'klines.sqlite3'
         minutes = [NOW - timedelta(minutes=index) for index in range(1, 2001)]
         for key in (STOCK.instrument_id, OTHER.instrument_id):
@@ -662,9 +676,9 @@ class TerminalServiceTests(unittest.TestCase):
         self.store.close()
         content = bytearray(path.read_bytes())
         size = int.from_bytes(content[16:18], 'big')
-        pages = [at for at in range(size, len(content), size) if content[at : at + size].count(STOCK.instrument_id.encode()) > 5]
-        damaged = pages[len(pages) // 2]
-        content[damaged : damaged + size] = bytes(size)
+        rows = (STOCK.instrument_id.encode(), b'DAY')  # both words: a page of the table, not of its index
+        pages = [at for at in range(size, len(content), size) if all(content[at : at + size].count(word) > 5 for word in rows)]
+        damage(content, pages[len(pages) // 2], size)
         path.write_bytes(content)
         self.store = self.service.store = KlineStore(path)
         self.assertTrue(self.store.wait_for_check(10))

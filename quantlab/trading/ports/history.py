@@ -46,9 +46,10 @@ class MarketSessionPort(HistorySessionPort, Protocol):
 
 
 class StoreUnavailable(OSError):
-    """The bar store as a whole did not answer: locked, failing or gone. Any other read would wait just as long.
+    """The bar store did not answer: locked, failing or gone. The next read is expected to wait just as long.
 
-    A plain OSError means that only what was read is damaged.
+    A plain OSError means that only what was read is damaged. A disk that fails on one sector alone cannot be told from
+    one that fails altogether; it is treated like the latter, because each try keeps the callers' locks for seconds.
     """
 
 
