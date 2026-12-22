@@ -304,7 +304,7 @@ class DailySignalProjectionTests(unittest.TestCase):
     def test_actual_automatic_pump_contains_ordinary_preparation_errors_without_poisoning_journal(self):
         self.engine.daily_signal_cached_only = True
         bundle = self.bundle()
-        bundle.sinopac_connection = SimpleNamespace(lock=RLock())
+        bundle.sinopac_connection = SimpleNamespace(lock=RLock(), settings_error='')
         bundle.manual_runtime = SimpleNamespace(stamp=None)
         runtime = AutomaticRuntime(bundle)
         runtime.owner_stamp = self.engine.automatic_owner_stamp  # Existing explicit synthetic host proof.
