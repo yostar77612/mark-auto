@@ -1,22 +1,34 @@
 """Automatic runtime cache/queue ownership; fake ports never perform native queries."""
 
-from dataclasses import replace
+import unittest
+from json import dumps as dumps_json
 from collections import deque
-from datetime import timedelta
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from threading import Event, Lock, RLock, Thread
 from types import SimpleNamespace
-import unittest
 from unittest.mock import Mock, patch
 
-from test_trading_adapters import MutableClock, instrument
-from test_trading_sdk_facade import QuoteType, QuoteVersion
 import test_m2_preflight_runtime as preflight_fixtures
 import test_manual_runtime_integration as native_fixtures
+from test_trading_adapters import MutableClock, instrument
+from test_trading_sdk_facade import QuoteType, QuoteVersion
+
 import quantlab.trading.application as application_package
+from quantlab.research_core.adapters import settings_store
+from quantlab.trading.application import automatic as automatic_application
+from quantlab.trading.application.account_risk import seed_account_baseline
+from quantlab.trading.application.codec import dumps, loads
+from quantlab.trading.application.contextnavigation import CompositeFacade
+from quantlab.trading.application.manual_contracts import ManualOrderForm
+from quantlab.trading.application.workflows import run_research
+from quantlab.trading.runtime.build import synthetic_history
+from quantlab.trading.runtime.preflight import sinopac_preflight_facts
 from quantlab.trading.application.automatic_state import AutomaticState, pause
 from quantlab.trading.application.contracts import StrategyForm, UiAction, UiCommand
-from quantlab.trading.application.preflight import PreflightFacts
+from quantlab.trading.application.preflight import PreflightFacts, record_preflight
 from quantlab.trading.application.sinopac_contracts import SinopacAccountView, SinopacConnectionView
 from quantlab.trading.application.state import AppState, StrategyRecord
 from quantlab.trading.domain.live_bars import LiveBar
@@ -27,6 +39,10 @@ from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation, UnmappedBrokerOrder
 from quantlab.trading.ports.tick_stream import TickLoss
 from quantlab.trading.runtime.automatic import AutomaticRuntime
+from quantlab.trading.runtime.context_client import ContextIpcFacade, RuntimeContextManager
+from quantlab.trading.runtime.ipc import IpcFacade
+from quantlab.trading.runtime.protocol import Request
+from quantlab.trading.runtime.server import _coordinate, _dispatch
 
 SIM = Environment.BROKER_SIMULATION
 
@@ -49,6 +65,7 @@ class AutomaticRuntimeTests(unittest.TestCase):
             selected=('account',),
             shared=self.shared,
             query_ready=True,
+            settings_error='',
         )
         self.observation = ManualAccountObservation('account', SIM, (), (), (), self.clock.now())
         typed = SimpleNamespace(parameters=StrategyParameters('5m', Decimal('.03'), Decimal('10000')), form=SimpleNamespace(account_ref='account'))
@@ -145,6 +162,25 @@ class AutomaticRuntimeTests(unittest.TestCase):
         self.runtime.pump()
         self.assertTrue(self.engine.state.automatic.auto_paused)
         self.application.resume_automatic.assert_not_called()
+
+    def test_a_failed_market_poll_pauses_first_then_keeps_the_complete_bars_and_protection(self):
+        """The futures stream delivers each minute once: losing it here would leave a hole after the resume."""
+        self.enqueue()
+        self.runtime.market_gap()
+        self.runtime.pump()
+        self.application.on_completed_bars.assert_called_once_with(self.engine, (self.bar(),))
+        self.assertEqual(self.events, ['pause:automatic_market_gap', 'evaluate', 'protective'])
+        self.events.clear()
+        self.runtime.pump()
+        self.assertNotIn('pause:automatic_market_gap', self.events)
+
+    def test_a_market_gap_never_keeps_bars_of_an_obsolete_owner(self):
+        self.enqueue()
+        self.manual.stamp = ('generation', 4, ('account',), self.shared)
+        self.runtime.market_gap()
+        self.runtime.pump()
+        self.application.on_completed_bars.assert_not_called()
+        self.assertEqual(self.events, ['pause:automatic_market_gap', 'protective'])
 
     def test_oversized_batch_is_a_gap(self):
         with patch('quantlab.trading.runtime.automatic.MAX_BATCH_BARS', 1):
@@ -268,6 +304,7 @@ class AutomaticRuntimeTests(unittest.TestCase):
             connected=True,
             environment=SIM,
             subscriptions={'subscription': (self.future.instrument_id,)},
+            subscribed_at={self.future.instrument_id: self.clock.now()},
             bindings={self.future.instrument_id: SimpleNamespace(spec=self.future)},
         )
         self.manual.adapter = adapter
@@ -294,6 +331,36 @@ class AutomaticRuntimeTests(unittest.TestCase):
         self.assertEqual(len(self.runtime.queue), 2)
         self.runtime.pump_futures(adapter)
         self.assertEqual(len(self.runtime.queue), 2)
+
+    def test_the_minute_a_futures_subscription_or_a_new_session_began_in_never_reaches_a_strategy(self):
+        start = self.clock.now()
+        self.clock.value = start + timedelta(seconds=40)
+        adapter = self.futures()
+        for second, stamp in ((40, None), (100, ('next-generation', 4, ('account',), self.shared))):
+            with self.subTest(second=second):
+                self.manual.stamp = stamp or self.manual.stamp
+                self.clock.value = start + timedelta(seconds=second)
+                self.tick_queue.ticks.append(self.tick(self.clock.now()))
+                self.runtime.pump_futures(adapter)
+                self.assertTrue(self.runtime.future_minutes[self.future.instrument_id].bar.incomplete)
+                self.assertEqual(len(self.runtime.queue), 0)
+        self.clock.value = start + timedelta(seconds=121)
+        self.tick_queue.ticks.append(self.tick(self.clock.now()))
+        self.runtime.pump_futures(adapter)
+        self.clock.value = start + timedelta(seconds=181)
+        self.runtime.pump_futures(adapter)
+        self.assertEqual([batch[-1][0].start for batch in self.runtime.queue], [start + timedelta(minutes=2)], 'the first whole minute is delivered')
+
+    def test_a_new_futures_session_subscribed_before_the_open_keeps_the_whole_opening_minute(self):
+        start = self.clock.now()
+        self.runtime.pump_futures(self.futures())
+        self.clock.value = start + timedelta(seconds=59)
+        adapter = self.futures()  # a second login; the first pump comes after the minute began
+        self.manual.stamp = ('next-generation', 4, ('account',), self.shared)
+        self.clock.value = start + timedelta(seconds=61)
+        self.tick_queue.ticks.append(self.tick(start + timedelta(seconds=60)))
+        self.runtime.pump_futures(adapter)
+        self.assertFalse(self.runtime.future_minutes[self.future.instrument_id].bar.incomplete)
 
     def test_futures_without_selected_subscription_connection_or_typed_strategy_never_drains(self):
         adapter = self.futures()
@@ -823,6 +890,255 @@ class NativeAutomaticRuntimeTests(unittest.TestCase):
         self.assertEqual((bar.instrument_id, bar.end, bar.final, bar.incomplete), (fixture.spec.instrument_id, start + timedelta(minutes=1), True, False))
         self.assertNotIn(fixture.spec.instrument_id, bundle.market_terminal._minutes)
         self.assertEqual(tuple(fixture.native._seen), before)
+
+
+class HeldSettingsFileTests(unittest.TestCase):
+    """An open automatic position on the real runtime, while another program holds or has damaged a settings file.
+
+    What counts is the order that reaches the fake SDK, not that some function was called.
+    """
+
+    MAINTENANCE, SETTINGS = 'stock_maintenance.json', 'settings.json'
+
+    def open_position(self, *, intraday=False):
+        case = self.case = native_fixtures.ManualRuntimeIntegrationTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.bundle, self.native, self.clock = case.bundle, case.native, case.clock
+        owner = self.bundle.sinopac_connection
+        owner.shared.facade._module.QuoteType, owner.shared.facade._module.QuoteVersion = QuoteType, QuoteVersion
+        owner.publish(accounts=(SinopacAccountView(case.alias, '***fixture', case.spec.market, True, True),))
+        self.bid = 24999
+
+        def snapshots(contracts, timeout=30000, cb=None):
+            stamp = int(self.clock.now().timestamp() * 1_000_000_000)
+            return [SimpleNamespace(ts=stamp, buy_price=self.bid, sell_price=self.bid + 1, close=self.bid + 1)]
+
+        self.native.snapshots = snapshots
+        resources = case.resources
+        case.spec = spec = replace(case.spec, effective_at=resources.calendar.sessions[0].opens_at)
+        case.resources = replace(
+            resources,
+            catalog=type(resources.catalog)((spec,)),
+            bindings=tuple(replace(row, spec=spec) for row in resources.bindings),
+            capabilities=tuple(replace(row, expires_at=self.clock.now() + timedelta(hours=12)) for row in resources.capabilities),
+            margin_source='BROKER_VERIFIED_FIXTURE',
+        )
+        case.ready()
+        preview = case.request(native_fixtures.Operation.COMMAND, case.command(UiAction.TEST_SIM_ORDER)).state.manual.preview
+        order = ManualOrderForm(
+            preview.scope,
+            preview.request_id,
+            preview.instrument_id,
+            preview.side,
+            preview.quantity,
+            preview.limit_price,
+            preview.stop_price,
+            preview.purpose,
+            True,
+            preview.preview_id,
+        )
+        self.assertTrue(case.request(native_fixtures.Operation.COMMAND, case.command(UiAction.TEST_SIM_ORDER, manual_order=order)).receipt.accepted)
+        self.query()
+        engine = self.engine = self.bundle.engine
+        engine.research_runner, engine.history = None, synthetic_history(engine.catalog, engine.calendar)
+        self.entry_check, engine.automatic_entry_check = engine.automatic_entry_check, lambda: None
+        kind = HoldingKind.INTRADAY if intraday else HoldingKind.CUSTOM
+        form = StrategyForm(
+            'held-file',
+            spec.market,
+            kind,
+            0,
+            0 if intraday else 10,
+            Side.BUY,
+            spec.instrument_id,
+            case.alias,
+            SIM,
+            Decimal('40000'),
+            Decimal('.02'),
+            'BUY_AND_HOLD',
+        )
+        reference = engine.create_strategy(form, StrategyParameters('1m', Decimal('.001'), Decimal('40000')))
+        with engine.lock:
+            engine.validate_strategy(reference)
+            run_research(engine, reference, engine.history[spec.instrument_id])
+            engine.deploy(reference)
+            for account in engine.gateways:
+                engine._persist('fixture_zero_baseline', replace(engine.state, account_daily_baselines=seed_account_baseline(engine, account)))
+                record_preflight(engine, account, sinopac_preflight_facts(self.bundle, account))
+        self.at(9)
+        automatic_application.resume_automatic(engine)
+        self.at(9, 1)
+        end = self.clock.now()
+        self.bundle.automatic_runtime._enqueue(
+            (LiveBar(spec.instrument_id, end - timedelta(minutes=1), end, end.date(), 'DAY', *([Decimal('25000')] * 4), 1000, final=True),)
+        )
+        before = self.placed()
+        self.trade()
+        self.assertEqual(self.placed(), before + 1, engine.state.automatic)
+        self.native.fill(self.native.trades[-1], 1, Decimal('25000'))
+        self.query()
+        self.assertEqual([lot.quantity for lot in engine.state.positions], [1])
+
+    def at(self, hour, minute=0, second=0):
+        session = self.engine.calendar.day_session(self.engine.state.trading_day)
+        self.clock.value = session.opens_at.replace(hour=hour, minute=minute, second=second)
+        self.query()
+
+    def query(self):
+        self.bundle.poll_ports()
+
+    def trade(self):
+        _coordinate(self.bundle, native_fixtures.Rounds(lambda: None))
+
+    def placed(self):
+        return sum(call[0] == 'place_order' for call in self.native._seen)
+
+    def fall_through_the_stop(self):
+        self.at(10)
+        self.bid = 24900
+        self.clock.value += timedelta(seconds=1)
+        self.query()
+
+    def damage(self, name):
+        path = self.bundle.launch.root / name
+        content = path.read_bytes() if path.exists() else settings_store._json_bytes({'schema_version': settings_store.STATE_VERSION, 'settings': {}})
+        path.write_text('{', encoding='utf-8')
+        return lambda: path.write_bytes(content)
+
+    def screen(self):
+        return self.bundle.snapshot(self.case.alias)
+
+    def test_exits_are_sent_and_entries_refused_while_the_maintenance_file_is_unreadable(self):
+        for intraday in (False, True):
+            with self.subTest(intraday=intraday):
+                self.open_position(intraday=intraday)
+                self.at(13, 35) if intraday else self.fall_through_the_stop()
+                before = self.placed()
+                with self.assertLogs('quantlab.trading.runtime.sinopac_settings', 'ERROR') as logs:
+                    repair = self.damage(self.MAINTENANCE)
+                    for _ in range(3):
+                        self.trade()
+                        self.query()
+                        state = self.screen()
+                self.assertEqual(self.placed(), before + 1)
+                self.assertTrue(self.engine.state.orders[-1].plan.reduce_only)
+                self.assertFalse(self.engine.storage_failed)
+                if not intraday:  # the forced exit window pauses in any case
+                    self.assertFalse(self.engine.state.automatic.auto_paused, 'a pause would hold back the exits a rule decides')
+                    self.assertIn('settings_unavailable', state.automatic.reasons)
+                self.assertEqual(len(logs.output), 1, 'one line for one lasting fault')
+                self.assertIn(self.MAINTENANCE, logs.output[0])
+                with self.assertRaises(DomainError) as refused:
+                    self.entry_check()
+                self.assertEqual(refused.exception.code, 'settings_unavailable')
+                resume = UiCommand(UiAction.AUTO_RESUME, state.version, environment=SIM, account_ref=self.case.alias)
+                self.assertEqual(self.bundle.automatic_runtime.execute(resume).code, 'settings_unavailable')
+                repair()
+                self.query()
+                self.trade()
+                with self.assertRaises(DomainError) as answered:
+                    self.entry_check()
+                self.assertEqual(answered.exception.code, 'api_key_expiry_unknown', 'the answer comes from the file again')
+                if not intraday:
+                    self.assertTrue(self.bundle.automatic_runtime.execute(replace(resume, expected_version=self.screen().version)).accepted)
+                    self.assertEqual(self.screen().automatic.reasons, ())
+
+    def test_a_settings_file_held_for_a_moment_delays_no_exit(self):
+        read, holds = settings_store._read_json, []
+
+        def held(path):
+            if holds and Path(path).name == self.SETTINGS:
+                holds.pop()
+                raise PermissionError('fixture')
+            return read(path)
+
+        self.open_position()
+        self.fall_through_the_stop()
+        before = self.placed()
+        with patch.object(settings_store, '_read_json', held):
+            holds.extend(range(1000))
+            self.trade()
+            self.assertEqual((self.placed(), self.engine.storage_failed), (before, False), 'held for longer: refused, not latched')
+            holds[:] = []
+            self.query()
+            holds.extend((1, 2))
+            self.trade()
+        self.assertEqual((holds, self.placed()), ([], before + 1))
+
+    def test_a_damaged_account_file_refuses_exits_visibly_until_it_is_repaired(self):
+        """The file proves which broker account an alias means, so no order leaves without it."""
+        self.open_position()
+        self.fall_through_the_stop()
+        before = self.placed()
+        with self.assertLogs('quantlab.trading.runtime.sinopac_settings', 'ERROR') as logs:
+            repair = self.damage(self.SETTINGS)
+            for _ in range(3):
+                self.trade()
+                self.query()
+        self.assertEqual((self.placed(), self.engine.storage_failed, len(logs.output)), (before, False, 1))
+        state = self.screen()
+        self.assertIn('settings_unavailable', state.manual.reasons)
+        self.assertIn('settings_unavailable', state.automatic.reasons)
+        repair()
+        self.query()
+        self.trade()
+        self.assertEqual(self.placed(), before + 1)
+        resume = UiCommand(UiAction.AUTO_RESUME, self.screen().version, environment=SIM, account_ref=self.case.alias)
+        self.bundle.automatic_runtime.execute(resume)
+        self.assertNotIn('settings_unavailable', self.screen().automatic.reasons)
+
+    def test_the_window_refreshes_and_stops_while_a_settings_file_is_unavailable(self):
+        """The window lists the accounts from the same file in its own process, before every request to the engine."""
+        for name in (self.MAINTENANCE, self.SETTINGS):
+            with self.subTest(name):
+                self.open_position()
+                owner, root = self.bundle.sinopac_connection, self.bundle.launch.root
+                owner.preferences.save(owner.configuration, owner.selected)
+                row = {'label': 'x', 'account_ref': 'local-stock', 'profile_path': None}
+                contexts = [
+                    {**row, 'context_id': 'local', 'root': str(root / 'local'), 'environment': 'LOCAL'},
+                    {**row, 'context_id': 'simulation', 'root': str(root), 'environment': SIM.value, 'account_ref': 'sinopac-pending', 'sinopac': True},
+                ]
+                registry = root / 'contexts-v2.json'
+                registry.write_text(
+                    dumps_json({'schema_version': 1, 'selected_context': 'simulation', 'selected_account': self.case.alias, 'contexts': contexts}),
+                    encoding='utf-8',
+                )
+
+                def request(facade, operation, *, command=None, quotes=None, **optional):
+                    deadline = datetime.now(timezone.utc) + timedelta(seconds=9)
+                    asked = Request('window', facade.environment, facade.account_ref, deadline, operation, command, quotes, **optional)
+                    answer = loads(dumps(_dispatch(self.bundle, loads(dumps(asked)))))
+                    if answer.code:
+                        raise DomainError(answer.code)
+                    return answer
+
+                with patch.object(IpcFacade, 'request', request), patch('quantlab.trading.runtime.context_client.ensure_engine', side_effect=AssertionError):
+                    manager = RuntimeContextManager(root, registry)
+                    entry = manager._entries['simulation']
+                    facade = CompositeFacade(
+                        manager, 'simulation', ContextIpcFacade(replace(entry.launch, account_ref=self.case.alias), entry.expected_configuration())
+                    )
+                    facade.snapshot()
+                    with self.assertLogs('quantlab.trading.runtime.sinopac_settings', 'ERROR') as logs:
+                        self.damage(name)
+                        for _ in range(3):
+                            state = facade.snapshot()
+                        receipt = facade.execute(UiCommand(UiAction.STOP_NEW, state.version, context_id=state.context_id, context_epoch=state.context_epoch))
+                    self.assertTrue(receipt.accepted)
+                    self.assertTrue(self.engine.state.stopped)
+                    self.assertLessEqual(len(logs.output), 3, 'one line for each reader, not for each refresh')
+
+    def test_a_refused_write_of_the_connection_state_does_not_latch_the_trading_round(self):
+        self.open_position()
+        self.bundle.sinopac_connection.shared.callback_errors = 1  # makes the next snapshot publish a change
+        refused = patch.object(settings_store, 'atomic_write', side_effect=PermissionError('fixture'))
+        with refused, self.assertLogs('quantlab.trading.runtime.sinopac_settings', 'ERROR') as logs:
+            for _ in range(3):
+                self.trade()
+        self.assertFalse(self.engine.storage_failed)
+        self.assertEqual(len(logs.output), 1, 'the reads in between succeed, but the write is still the same fault')
 
 
 class FakeTickQueue:

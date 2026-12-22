@@ -1,7 +1,7 @@
 """Durable company-action and two-filled-leg futures lifecycle behavior."""
 
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 import unittest
 from unittest.mock import patch
@@ -228,6 +228,53 @@ class DurableLifecycleTests(unittest.TestCase):
         self.assertEqual(len(self.engine.state.rolls), 1)
         self.assertFalse(any(o.plan.instrument_id == target.instrument_id for o in self.engine.state.orders))
         self.assertEqual(self.engine.state.rolls[0].status, 'CLOSE_SUBMITTED')
+
+    def test_missing_quotes_stop_a_roll_with_a_typed_issue_and_never_send_an_order(self) -> None:
+        original, _ = self.roll_position()
+        orders = self.engine.state.orders
+        del self.engine.quotes[original.instrument_id]
+        run_lifecycle(self.engine)
+        self.assertIn('stale_quote', self.engine.state.issues)
+        self.assertEqual((self.engine.state.rolls, self.engine.state.orders), ((), orders))
+        self.assertFalse(self.engine.storage_failed)
+
+    def test_a_roll_waits_for_the_next_contract_quote_and_then_completes(self) -> None:
+        _, target = self.roll_position()
+        run_lifecycle(self.engine)
+        fill_local_pending(self.engine)
+        orders = self.engine.state.orders
+        quote = self.engine.quotes.pop(target.instrument_id)
+        for _ in range(2):
+            run_lifecycle(self.engine)
+        self.assertEqual((self.engine.state.rolls[0].status, self.engine.state.rolls[0].error), ('CLOSE_FILLED', ''))
+        self.assertEqual(self.engine.state.orders, orders)
+        version = self.engine.state.version
+        # A paused feed keeps its last quote, which is just as unusable as none.
+        self.engine.quotes[target.instrument_id] = replace(
+            quote, source_at=quote.source_at - timedelta(minutes=5), received_at=quote.received_at - timedelta(minutes=5)
+        )
+        for _ in range(3):
+            run_lifecycle(self.engine)
+        self.assertEqual((self.engine.state.rolls[0].status, self.engine.state.version), ('CLOSE_FILLED', version), 'waiting writes nothing')
+        self.engine.quotes[target.instrument_id] = quote
+        self.drive_roll()
+        self.assertEqual(self.engine.state.rolls[0].status, 'COMPLETED')
+
+    def test_a_prepared_close_waits_for_its_quote_instead_of_freezing(self) -> None:
+        original, _ = self.roll_position()
+        submit = self.engine.submit
+        with patch.object(self.engine, 'submit', side_effect=InterruptedError('fixture')), self.assertRaises(InterruptedError):
+            run_lifecycle(self.engine)
+        self.assertEqual(self.engine.state.rolls[0].status, 'CLOSE_PREPARED')
+        self.assertEqual(self.engine.submit, submit)
+        orders = self.engine.state.orders
+        quote = self.engine.quotes.pop(original.instrument_id)
+        run_lifecycle(self.engine)
+        self.assertEqual((self.engine.state.rolls[0].status, self.engine.state.rolls[0].error), ('CLOSE_PREPARED', ''))
+        self.assertEqual(self.engine.state.orders, orders)
+        self.engine.quotes[original.instrument_id] = quote
+        self.drive_roll()
+        self.assertEqual(self.engine.state.rolls[0].status, 'COMPLETED')
 
     def test_unknown_roll_close_survives_restart_and_requires_query_before_progress(self) -> None:
         original, target = self.roll_position()

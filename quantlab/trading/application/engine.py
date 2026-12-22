@@ -610,9 +610,7 @@ class TradingEngine:
             synchronize_session(self)
             if not plan.reduce_only and manual_request is None:
                 if self.configuration.environment is not Environment.LOCAL:
-                    if self.automatic_entry_check is None:
-                        raise DomainError('calendar_coverage_missing', 'automatic entry maintenance has not been configured')
-                    self.automatic_entry_check()
+                    self.assert_automatic_maintenance()
             if not plan.reduce_only and manual_request is None and not automatic:
                 assert_daily_baseline(self)
             from .scope import refresh_scope
@@ -853,6 +851,18 @@ class TradingEngine:
                     assert_daily_dispatch(self, plan, key)
                 return execution.commit(self.state, plan, policy, reservation, key, lambda: self.fence(), request_hash=digest)
 
+    def assert_automatic_maintenance(self) -> None:
+        if self.automatic_entry_check is None:
+            raise DomainError('calendar_coverage_missing', 'automatic entry maintenance has not been configured')
+        self.automatic_entry_check()
+
+    def require_quote(self, instrument_id: str) -> Quote:
+        """A feed that has not delivered yet refuses the decision; it is not a programming error."""
+        quote = self.quotes.get(instrument_id)
+        if quote is None:
+            raise DomainError('stale_quote', 'no verified quote')
+        return quote
+
     def _check_exit(self, plan: OrderPlan) -> None:
         if any(row.account_ref == plan.account_ref and row.instrument_id == plan.instrument_id for row in self.state.reconciliation):
             raise DomainError('reconciliation_required', 'position/order direction or quantity requires explicit reconciliation')
@@ -904,7 +914,7 @@ class TradingEngine:
             if result.requires_attention and result.reason not in self.state.issues:
                 self._persist('exit_blocked', replace(self.state, stopped=True, issues=tuple(sorted(set((*self.state.issues, result.reason))))))
             return None
-        quote = self.quotes[lot.instrument_id]
+        quote = self.require_quote(lot.instrument_id)
         side = Side.SELL if lot.direction is Side.BUY else Side.BUY
         price = quote.bid if side is Side.SELL else quote.ask
         plan = OrderPlan(

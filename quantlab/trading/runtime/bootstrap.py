@@ -7,7 +7,7 @@ from decimal import Decimal
 import stat
 from threading import RLock, Thread, current_thread
 from time import monotonic
-from typing import Protocol
+from typing import Callable, Protocol
 from uuid import uuid4
 
 from quantlab.trading.adapters.storage.ledger import Ledger
@@ -631,7 +631,7 @@ class RuntimeBundle:
                 with self.lock:
                     self.connection_threads.discard(current_thread())
 
-    def heartbeat(self) -> None:
+    def heartbeat(self, report: Callable[[Exception], None] = lambda error: None) -> None:
         with self.lock:
             journals = self.journals
         now = datetime.now(timezone.utc)
@@ -642,7 +642,8 @@ class RuntimeBundle:
                         self.engine.fence()
                 else:
                     journal.heartbeat(now)
-            except Exception:
+            except Exception as error:
+                report(error)
                 if self.engine is not None and journal is self.engine.journal:
                     self.engine.storage_failed = True
                 elif self.launch.environment is Environment.LOCAL and self.engine is not None:
@@ -650,10 +651,21 @@ class RuntimeBundle:
                 else:
                     self._control_failure()
 
-    def pump(self) -> None:
+    def poll_market(self) -> None:
         if self.market_terminal is not None and not self.closing:
             self.market_terminal.poll()
-            self.alerts.poll_scanner()
+
+    def poll_alerts(self) -> None:
+        if self.alerts is not None and not self.closing:
+            self.alerts.poll()
+
+    def market_failed(self, code: str) -> None:
+        """A failed display poll may have lost ticks: show it, and let no automatic strategy use the bars around it."""
+        self.market_terminal.poll_failed(code)
+        if self.automatic_runtime is not None:
+            self.automatic_runtime.market_gap()
+
+    def pump(self) -> None:
         with self.lock:
             self._expire_connection()
             engine = self.engine
@@ -735,6 +747,11 @@ class RuntimeBundle:
             if self.closing or engine.state.engine_closed:
                 return
             cache.poll(selected, cancelled=lambda: self.closing or engine.state.engine_closed)
+
+    def broker_query_failed(self) -> None:
+        """Withdraw the cached account facts. The legacy gateway caches already expire and report their own errors."""
+        if self.manual_runtime is not None:
+            self.manual_runtime.query_failed()
 
     def research_minutes(self, strategy, settings, *, calendar, deadline, cancel_event=None):
         from .minute_research_host import run_minute_research

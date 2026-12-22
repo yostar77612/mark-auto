@@ -19,6 +19,7 @@ class MarketDataContext(Protocol):
     clock: Clock
     bindings: dict[str, InstrumentBinding]
     subscriptions: dict[str, tuple[str, ...]]
+    subscribed_at: dict[str, datetime]
     subscription_counter: int
     subscription_limit: int
     session_resolver: TradeDateResolver | None
@@ -70,10 +71,13 @@ def subscribe(context: MarketDataContext, instrument_ids: tuple[str, ...]) -> Su
         for contract in subscribed:
             context.client.unsubscribe(contract, quote_type='tick', version=context.quote_version)
         raise DomainError('capability_missing', 'subscription failed; partial subscriptions removed') from None
+    now = context.clock.now()  # after the SDK calls: a trade before their return may be missing
+    context.subscribed_at.update({instrument_id: now for instrument_id in instrument_ids if instrument_id not in active})
+    # The trading loop reads both without a lock, so the start is written before the group becomes visible.
     context.subscription_counter += 1
     subscription_id = f'shioaji-sub-{context.subscription_counter}'
     context.subscriptions[subscription_id] = instrument_ids
-    return SubscriptionReceipt(subscription_id, instrument_ids, True, context.clock.now())
+    return SubscriptionReceipt(subscription_id, instrument_ids, True, now)
 
 
 def unsubscribe(context: MarketDataContext, subscription_id: str) -> None:

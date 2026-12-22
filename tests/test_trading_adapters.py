@@ -565,14 +565,34 @@ class ShioajiContractTests(unittest.TestCase):
             self.assertEqual(result.code, expected)
             self.assertNotIn('private', str(result))
 
+    def test_a_subscription_becomes_visible_only_with_its_start(self) -> None:
+        """The trading loop reads both without a lock; a contract without a start would end its cycle."""
+        adapter, seen = self.adapter(), []
+
+        class Watched(dict):
+            def __setitem__(self, key, group):
+                seen.append(set(group) <= set(adapter.subscribed_at))
+                super().__setitem__(key, group)
+
+        adapter.subscriptions = Watched()
+        adapter.subscribe((self.spec.instrument_id,))
+        self.assertEqual(seen, [True])
+
     def test_subscription_ownership_is_refcounted_bounded_and_ids_never_reused(self) -> None:
         from unittest.mock import Mock
 
         adapter = self.adapter()
-        self.client.subscribe, self.client.unsubscribe = Mock(), Mock()
+        started = self.clock.now()
+
+        def slow(*args, **values):
+            self.clock.value = started + timedelta(seconds=3)  # trades before the SDK call returns may be missing
+
+        self.client.subscribe, self.client.unsubscribe = Mock(side_effect=slow), Mock()
         first = adapter.subscribe((self.spec.instrument_id,))
+        self.clock.value = started + timedelta(minutes=2)
         second = adapter.subscribe((self.spec.instrument_id,))
         self.assertEqual(self.client.subscribe.call_count, 1)
+        self.assertEqual(adapter.subscribed_at, {self.spec.instrument_id: started + timedelta(seconds=3)}, 'a shared subscription keeps its start')
         adapter.unsubscribe(first.subscription_id)
         self.client.unsubscribe.assert_not_called()
         third = adapter.subscribe((self.spec.instrument_id,))
@@ -581,6 +601,9 @@ class ShioajiContractTests(unittest.TestCase):
         self.client.unsubscribe.assert_not_called()
         adapter.unsubscribe(third.subscription_id)
         self.assertEqual(self.client.unsubscribe.call_count, 1)
+        started = self.clock.now()
+        adapter.unsubscribe(adapter.subscribe((self.spec.instrument_id,)).subscription_id)
+        self.assertEqual(adapter.subscribed_at, {self.spec.instrument_id: started + timedelta(seconds=3)})
         for _ in range(20):
             adapter.subscribe((self.spec.instrument_id,))
         with self.assertRaises(DomainError):

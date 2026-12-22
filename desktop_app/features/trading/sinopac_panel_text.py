@@ -30,6 +30,7 @@ def reason_text(code):
         'market_sdk_missing': market_connection_guidance('market_sdk_missing'),
         'connection_timeout': ui_text('m2.connection.timeout'),
         'session_lost': ui_text('m2.connection.session_lost'),
+        'settings_unavailable': ui_text('m2.connection.settings_unavailable'),
         'logout_unconfirmed': ui_text('m2.connection.logout_unconfirmed'),
         'certificate_not_configured': ui_text('m2.connection.ca_not_configured'),
         'certificate_failed': ui_text('m2.connection.certificate_failed'),

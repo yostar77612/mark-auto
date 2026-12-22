@@ -1,10 +1,12 @@
 """Actual daily research, retained SIM owner and native SDK execution boundaries."""
 
 from dataclasses import replace
-from datetime import timedelta
+from contextlib import contextmanager
+from datetime import timedelta, timezone
 from decimal import Decimal
 import json
 import unittest
+from unittest.mock import Mock, patch
 
 import test_m2_automatic_engine as native_fixtures
 from official_daily_fixtures import FakeOfficialDailySource, fake_official_history, install_fake_official_source, publish_fake_daily_close
@@ -20,9 +22,11 @@ from quantlab.trading.application.workflows import run_research
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
 from quantlab.trading.domain.auto_cycle import complete_buckets
 from quantlab.trading.domain.live_bars import LiveBar
-from quantlab.trading.domain.models import Environment, HoldingKind, Market, Side
+from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderStatus, Side
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.strategy import CompletedBar, StrategyParameters
+from quantlab.trading.ports.contracts import BrokerOrder
+from quantlab.trading.runtime.daily_automatic import route_daily
 from quantlab.trading.runtime.preflight import sinopac_preflight_facts
 
 D = Decimal
@@ -484,6 +488,221 @@ class DailyNativeTests(unittest.TestCase):
         self.assertEqual(fixture.placed(), before + 1)
         self.assertEqual(next(row.phase for row in fixture.engine.state.automatic.daily.intents if row.key == intent.key), 'DISPATCHED')
         self.assertEqual(fixture.case.native.financial_queries, 0)
+
+    def restart(self, fixture):
+        """Replay the journal into a new engine and rebind the same authenticated owner."""
+        old = fixture.engine
+        engine = TradingEngine(
+            old.journal,
+            fixture.clock,
+            old.calendar,
+            old.catalog,
+            old.gateways,
+            configuration=old.configuration,
+            ownership_clock=fixture.clock.now,
+            source_profile=old.profile,
+            fees=old.fees,
+            historical_bars=old.history,
+            daily_signal_source=old.daily_signal_source,
+        )
+        for name in (
+            'manual_markets',
+            'automatic_observation_validator',
+            'automatic_entry_validator',
+            'automatic_submission_guard',
+            'automatic_owner_stamp',
+            'automatic_entry_check',
+        ):
+            setattr(engine, name, getattr(old, name))
+        engine.quotes.update(old.quotes)  # the fixture's quote tape continues from its last tick
+        fixture.engine = fixture.base.engine = fixture.bundle.engine = fixture.case.service.engine = engine
+
+    def exit_claim_interrupted_before_its_order(self):
+        """A real saved EXIT whose process died between the durable claim and the order row."""
+        fixture = self.fixture = DailyNativeFixture(self.addCleanup, stock=False)
+        fixture.deploy(entry_amount=D('40000'), entry_below=D('25005'), exit_below=D('24999'))
+        fixture.start()
+        fixture.close()
+        fixture.next_day()
+        dispatch_daily(fixture.engine)
+        fixture.case.native.fill(fixture.case.native.trades[-1], 1, D('25000'))
+        fixture.adopt(fixture.clock.now())
+        day = fixture.engine.state.trading_day
+        fixture.close(day=day, price=D('24998'))
+        calendar = calendar_for_instrument(fixture.engine.calendar, fixture.spec)
+        session = calendar.day_session(calendar.advance(day, 1))
+        fixture.next_day(session=session, futures_price=D('25010'))
+        old = fixture.engine
+        old.journal = CrashAfterDailyClaim(old.journal)
+        with self.assertRaises(InjectedCrash):
+            dispatch_daily(old)
+        self.restart(fixture)
+        fixture.refresh(fixture.clock.now() + timedelta(seconds=5), futures_price=D('25010'))
+        return fixture, session
+
+    def exit_intent(self):
+        return next(row for row in self.fixture.engine.state.automatic.daily.intents if row.action == 'EXIT')
+
+    def test_interrupted_exit_claim_is_settled_by_reconcile_and_never_sent_again(self):
+        fixture, _ = self.exit_claim_interrupted_before_its_order()
+        before = fixture.placed()
+        self.assertEqual(self.exit_intent().phase, 'UNKNOWN')
+
+        automatic.reconcile_automatic(fixture.engine)
+
+        self.assertEqual((self.exit_intent().phase, self.exit_intent().order_id, self.exit_intent().code), ('KNOWN_NO_ORDER', '', ''))
+        self.assertTrue(fixture.engine.state.automatic.auto_paused)
+        automatic.resume_automatic(fixture.engine)
+        dispatch_daily(fixture.engine)
+        self.assertEqual(fixture.placed(), before)
+
+    def test_the_current_owner_and_ledger_lease_are_required_to_settle_a_daily_claim(self):
+        fixture, _ = self.exit_claim_interrupted_before_its_order()
+        engine = fixture.engine
+        guard, fence = engine.automatic_submission_guard, engine.fence
+
+        def refuse(*args, **kwargs):
+            raise DomainError('state_conflict')
+
+        for name in ('automatic_submission_guard', 'fence'):
+            with self.subTest(name):
+                setattr(engine, name, refuse)
+                with self.assertRaises(DomainError):
+                    automatic.reconcile_automatic(engine)
+                self.assertIn('UNKNOWN', {row.phase for row in engine.state.automatic.daily.intents if row.action == 'EXIT'})
+                engine.automatic_submission_guard, engine.fence = guard, fence
+
+        held, settled, persist = [], [], engine._persist
+
+        @contextmanager
+        def watched(*args, **kwargs):
+            with guard(*args, **kwargs):
+                held.append(True)
+                try:
+                    yield
+                finally:
+                    held.pop()
+
+        def record(kind, state):
+            if kind == 'daily_exit_never_sent':
+                settled.append(bool(held))
+            persist(kind, state)
+
+        engine.automatic_submission_guard = watched
+        with patch.object(engine, '_persist', record):
+            automatic.reconcile_automatic(engine)
+        self.assertEqual(settled, [True], 'the owner must be held while the claim is settled')
+
+    def test_interrupted_exit_claim_stays_unknown_when_the_broker_side_is_not_conclusive(self):
+        fixture, session = self.exit_claim_interrupted_before_its_order()
+        engine, before = fixture.engine, fixture.placed()
+        observations = engine.manual_observations
+        reference = fixture.account_ref
+        held = replace(observations[reference], positions=())
+        for reason, rows, moment in (
+            ('position differs from the ledger', {**observations, reference: held}, fixture.clock.now()),
+            ('the session of the claim is over', observations, session.closes_at),
+        ):
+            with self.subTest(reason=reason):
+                fixture.clock.value = moment
+                engine.manual_observations = {key: replace(row, as_of=moment) for key, row in rows.items()}
+                with self.assertRaises(DomainError) as caught:
+                    automatic.reconcile_automatic(engine)
+                self.assertEqual(caught.exception.code, 'daily_signal_unresolved')
+                self.assertEqual(self.exit_intent().phase, 'UNKNOWN')
+                self.assertEqual(fixture.placed(), before)
+
+    def assert_exit_stays_unresolved(self, fixture, before):
+        with self.assertRaises(DomainError) as caught:
+            automatic.reconcile_automatic(fixture.engine)
+        self.assertEqual(caught.exception.code, 'daily_signal_unresolved')
+        self.assertEqual(self.exit_intent().phase, 'UNKNOWN')
+        self.assertEqual(fixture.placed(), before)
+
+    def test_an_exit_order_row_anywhere_in_the_journal_keeps_the_daily_claim_unresolved(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                fixture, _ = self.exit_claim_interrupted_before_its_order()
+                engine, intent = fixture.engine, self.exit_intent()
+                key = intent.key
+                if legacy:
+                    end = intent.cursor.bar_end
+                    key = key.replace(end.astimezone(timezone.utc).isoformat(), end.astimezone(timezone(timedelta(hours=8))).isoformat())
+                    self.assertNotEqual(key, intent.key)
+                state = engine.state
+                sent = replace(state.orders[-1], order_id='lost-exit', key=key)
+                engine._persist('fixture_order', replace(state, orders=(*state.orders, sent)))
+                engine._persist('fixture_removed', replace(engine.state, orders=state.orders))
+                self.assert_exit_stays_unresolved(fixture, fixture.placed())
+
+    def test_a_broker_list_with_an_unexplained_exit_or_without_todays_known_order_is_not_conclusive(self):
+        fixture, session = self.exit_claim_interrupted_before_its_order()
+        engine, before, reference = fixture.engine, fixture.placed(), fixture.account_ref
+        observations, state = engine.manual_observations, engine.state
+        entry = state.orders[-1]
+        plan = replace(entry.plan, side=Side.SELL)
+        stranger = BrokerOrder('broker-only', plan, 0, D('0'), OrderStatus.CANCELED, 'broker-only-ref', fixture.clock.now())
+        engine.manual_observations = {**observations, reference: replace(observations[reference], orders=(*observations[reference].orders, stranger))}
+        self.assert_exit_stays_unresolved(fixture, before)
+        engine.manual_observations = observations
+        today = replace(
+            entry,
+            order_id='today',
+            key='manual-today',
+            broker_ref='known-ref',
+            plan=replace(entry.plan, decision_at=session.opens_at, deadline=session.opens_at + timedelta(seconds=30)),
+            status=OrderStatus.CANCELED,
+            filled=0,
+        )
+        engine._persist('fixture_today', replace(state, orders=(*state.orders, today)))
+        self.assert_exit_stays_unresolved(fixture, before)
+
+    def test_interrupted_entry_claim_is_not_settled_by_reconcile(self):
+        fixture = self.ready_next_day()
+        old = fixture.engine
+        old.journal = CrashAfterDailyClaim(old.journal)
+        with self.assertRaises(InjectedCrash):
+            dispatch_daily(old)
+        self.restart(fixture)
+        fixture.refresh(fixture.clock.now() + timedelta(seconds=5), stock_price=D('12'))
+        with self.assertRaises(DomainError) as caught:
+            automatic.reconcile_automatic(fixture.engine)
+        self.assertEqual(caught.exception.code, 'daily_signal_unresolved')
+        self.assertEqual(fixture.engine.state.automatic.daily.intents[0].phase, 'UNKNOWN')
+
+    def test_a_saved_daily_entry_waits_for_the_maintenance_file_and_is_then_sent(self):
+        fixture = self.ready_next_day()
+        engine, owner = fixture.engine, fixture.bundle.sinopac_connection
+        check, before = engine.automatic_entry_check, fixture.placed()
+        owner.settings_error = 'settings_unavailable'
+        engine.automatic_entry_check = Mock(side_effect=DomainError('settings_unavailable'))
+        for _ in range(2):
+            route_daily(fixture.runtime, engine, ())
+        self.assertEqual((engine.state.automatic.daily.intents[0].phase, fixture.placed()), ('READY', before))
+        self.assertFalse(engine.state.automatic.auto_paused)
+        self.assertEqual(engine.transient_automatic_reason, 'settings_unavailable', 'shown to the owner')
+        owner.settings_error, engine.automatic_entry_check = '', check
+        route_daily(fixture.runtime, engine, ())
+        self.assertEqual((fixture.placed(), engine.transient_automatic_reason), (before + 1, ''))
+
+    def test_daily_exit_without_a_quote_is_refused_before_it_is_claimed(self):
+        fixture = self.fixture = DailyNativeFixture(self.addCleanup, stock=False)
+        fixture.deploy(entry_amount=D('40000'), entry_below=D('25005'), exit_below=D('24999'))
+        fixture.start()
+        fixture.close()
+        fixture.next_day()
+        dispatch_daily(fixture.engine)
+        fixture.case.native.fill(fixture.case.native.trades[-1], 1, D('25000'))
+        fixture.adopt(fixture.clock.now())
+        day = fixture.engine.state.trading_day
+        fixture.close(day=day, price=D('24998'))
+        calendar = calendar_for_instrument(fixture.engine.calendar, fixture.spec)
+        fixture.next_day(session=calendar.day_session(calendar.advance(day, 1)), futures_price=D('25010'))
+        del fixture.engine.quotes[fixture.spec.instrument_id]
+        dispatch_daily(fixture.engine)
+        self.assertEqual(self.exit_intent().phase, 'READY')
+        self.assertIn('stale_quote', fixture.engine.state.automatic.reasons)
+        self.assertFalse(fixture.engine.storage_failed)
 
     def test_daily_observe_dispatch_and_continuation_reject_live_before_native_call(self):
         fixture = self.fixture

@@ -261,8 +261,11 @@ def assert_daily_dispatch(engine, plan, key):
         raise DomainError('daily_signal_invalidated')
 
 
-def reconcile_daily(engine):
-    """Known durable reports can resolve a claim; missing reports never prove no send."""
+def reconcile_daily(engine, *, unsent=frozenset()):
+    """Known durable reports can resolve a claim; missing reports alone never prove no send.
+
+    unsent names exit claims the caller has proven were never submitted and will settle itself.
+    """
     _simulation(engine)
     if any(row.cursor.interval == '1d' and row.phase == 'INTERRUPTED' for row in engine.state.automatic.evaluations):
         from .daily_recovery import recover_daily_evaluations
@@ -276,7 +279,7 @@ def reconcile_daily(engine):
         if order is not None and order.status not in (OrderStatus.SUBMITTING, OrderStatus.UNKNOWN, OrderStatus.CANCEL_PENDING):
             daily = pending.record_result(daily, intent.key, known=True, order_id=order.order_id, observed=True)
     _store(engine, 'daily_dispatch_reconciled', daily)
-    if any(row.phase in ('CLAIMED', 'UNKNOWN') for row in daily.intents):
+    if any(row.phase in ('CLAIMED', 'UNKNOWN') and row.key not in unsent for row in daily.intents):
         raise DomainError('daily_signal_unresolved')
 
 
@@ -301,6 +304,8 @@ def dispatch_daily(engine):
                 automatic._assert_entry_window(engine)
                 if engine.state.stopped:
                     raise DomainError('automatic_paused')
+                if intent.action == 'ENTRY':
+                    engine.assert_automatic_maintenance()  # submit asks again; a refusal there would use up the claimed signal
                 claimed = pending.claim_dispatch(
                     engine.state.automatic.daily,
                     intent.key,
@@ -314,6 +319,8 @@ def dispatch_daily(engine):
                 if error.code == 'daily_signal_invalidated':
                     _store(engine, 'daily_signal_invalidated', pending.invalidate(engine.state.automatic.daily, intent.key))
                     continue
+                if intent.action == 'ENTRY' and error.code == 'settings_unavailable':
+                    continue  # it stays READY for the next round, and a pause would hold back the saved exits
                 automatic.pause_automatic(engine, error.code)
                 return
             _store(engine, 'daily_dispatch_claimed', claimed)

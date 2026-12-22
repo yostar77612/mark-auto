@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from .engine import TradingEngine
 
 UNCERTAIN = frozenset((OrderStatus.SUBMITTING, OrderStatus.UNKNOWN, OrderStatus.CANCEL_PENDING))
+LOSS_LIMIT_ISSUES = frozenset(('daily_baseline_required', 'account_daily_loss_limit', 'research_model_daily_loss_limit'))
 
 
 def _assert_simulation(engine: 'TradingEngine') -> None:
@@ -64,12 +65,21 @@ def _accounts(engine) -> tuple[str, ...]:
     return tuple(sorted({row.form.account_ref for row in engine.state.strategies if row.parameters is not None}))
 
 
+def _assert_reconciled_ledger(engine, tolerated) -> None:
+    if (
+        engine.storage_failed
+        or engine.state.engine_closed
+        or not engine.state.reconciled
+        or set(engine.state.issues) - tolerated
+        or engine.state.reconciliation
+    ):
+        raise DomainError('reconciliation_required', 'automatic execution requires a healthy reconciled ledger')
+
+
 def _healthy(engine) -> None:
     # The native manual ledger has dated per-account baselines. Its legacy
     # aggregate marker is preserved, never cleared or replaced with invented PnL.
-    issues = tuple(code for code in engine.state.issues if code != 'daily_baseline_required')
-    if engine.storage_failed or engine.state.engine_closed or not engine.state.reconciled or issues or engine.state.reconciliation:
-        raise DomainError('reconciliation_required', 'automatic execution requires a healthy reconciled ledger')
+    _assert_reconciled_ledger(engine, {'daily_baseline_required'})
     if engine.state.trading_day in engine.state.daily_locks:
         raise DomainError('risk_rejected')
     if any(job.status != 'APPLIED' for job in engine.state.corporate_actions) or any(job.status == 'FROZEN' for job in engine.state.rolls):
@@ -233,6 +243,17 @@ def _owned_automatic_order(engine, order, force_keys) -> bool:
         raise
 
 
+def _revalue_positions(engine) -> None:
+    """A restart values open positions before their first quote and recorded that as an issue nothing removed.
+
+    Value them again: the issue stays only while a quote is really missing. The engine stays stopped either way.
+    """
+    if 'stale_quote' in engine.state.issues:
+        engine._persist('automatic_valuation_retried', replace(engine.state, issues=tuple(code for code in engine.state.issues if code != 'stale_quote')))
+        observe_account_limits(engine)
+        observe_research_model_limits(engine)
+
+
 def reconcile_automatic(engine: 'TradingEngine') -> None:
     """Use the runtime worker's accepted cache; reconciliation never resumes trading."""
     with engine.lock:
@@ -244,20 +265,30 @@ def reconcile_automatic(engine: 'TradingEngine') -> None:
         if any(not row.outcome_known for row in engine.state.manual_requests):
             raise DomainError('reconciliation_required', 'a manual operation still has an unresolved outcome')
         from .daily_execution import prepare_daily_baseline, reconcile_daily, records
+        from .daily_resolution import release_unsent_exits, unsent_exit_claims
 
+        _revalue_positions(engine)
+        unsent = unsent_exit_claims(engine)
         if records(engine):
             prepare_daily_baseline(engine)
-        reconcile_daily(engine)
+        reconcile_daily(engine, unsent=unsent)
         force_keys = {row.key for row in engine.state.automatic.forced_attempts}
         owned_result = any(_owned_automatic_order(engine, row, force_keys) for row in engine.state.orders)
         _sync_results(engine, observed=True)
         unresolved = any(row.phase != 'COMPLETED' or row.order_result in UNCERTAIN for row in engine.state.automatic.evaluations)
-        unresolved = unresolved or any(row.status in UNCERTAIN for row in engine.state.automatic.forced_attempts)
-        if owned_result and not unresolved and 'outcome_unknown' in engine.state.issues:
+        unresolved = unresolved or any(row.status in UNCERTAIN and row.key not in unsent for row in engine.state.automatic.forced_attempts)
+        confirmed = owned_result and not unresolved and 'outcome_unknown' in engine.state.issues
+        if unsent:
+            # A latched loss limit forbids new risk; it neither casts doubt on this proof nor on a protective exit.
+            _assert_reconciled_ledger(engine, LOSS_LIMIT_ISSUES | ({'outcome_unknown'} if confirmed else set()))
+            release_unsent_exits(engine, unsent)
+        if confirmed:
             engine._persist(
                 'automatic_outcome_confirmed', replace(engine.state, issues=tuple(code for code in engine.state.issues if code != 'outcome_unknown'))
             )
         _healthy(engine)
+        if any(row.status in UNCERTAIN for row in engine.state.automatic.forced_attempts):
+            raise DomainError('order_result_unknown', 'a forced exit could not be proven sent or unsent')
         pause_automatic(engine, 'reconciled_waiting_resume')
 
 
@@ -274,7 +305,12 @@ def _history(engine, instrument_id, interval, buckets=()) -> dict[str, tuple[Com
 
 
 def remember_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> dict[str, tuple[LiveBar, ...]]:
-    """One same-day cache; conflicting final deliveries remain unavailable."""
+    """One same-day cache; conflicting final deliveries remain unavailable.
+
+    The display also delivers instruments no strategy can trade, such as the indices; they are not evidence here.
+    """
+    tradable = {spec.instrument_id for spec in engine.catalog.instruments}
+    bars = tuple(bar for bar in bars if bar.instrument_id in tradable)
     cache = getattr(engine, 'automatic_minute_bars', {})
     for instrument_id in {bar.instrument_id for bar in bars}:
         current = tuple(bar for bar in cache.get(instrument_id, ()) if bar.trade_date == engine.state.trading_day)

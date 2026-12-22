@@ -93,6 +93,7 @@ class ShioajiAdapter:
         self.account_sequences: dict[str, int] = {account_ref: 0 for account_ref in self.accounts}
         self.event_log: list[OrderEvent] = []
         self.subscriptions: dict[str, tuple[str, ...]] = {}
+        self.subscribed_at: dict[str, datetime] = {}
         self.subscription_counter = 0
         # Legacy injected account-only clients keep their original surface.
         # The pinned facade is the explicit capability for SDK tick callbacks.

@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+import sqlite3
 from multiprocessing import Pipe
 from multiprocessing.connection import answer_challenge, deliver_challenge
 from tempfile import TemporaryDirectory
@@ -31,13 +32,26 @@ from quantlab.trading.runtime.bootstrap import build_runtime
 from quantlab.trading.runtime.build import synthetic_calendar
 from quantlab.trading.runtime.config import RuntimeLaunch
 from quantlab.trading.runtime.protocol import Operation, Request
-from quantlab.trading.runtime.server import _BoundedAuthentication, _dispatch, _Handlers
+from quantlab.trading.runtime.server import _BoundedAuthentication, _coordinate, _dispatch, _FailureLog, _Handlers, _heartbeat, _poll_broker
 from quantlab.trading.runtime.sinopac_resources import ContractPriceLimits, SinopacResources
 import test_manual_trading as fixtures
 from test_trading_adapters import MutableClock, instrument
 from test_trading_sdk_facade import Unit
 
 D = Decimal
+
+
+class Rounds:
+    """A stop event that lets a worker loop run a fixed number of rounds, with one action before each."""
+
+    def __init__(self, *actions):
+        self.actions = list(actions)
+
+    def wait(self, _seconds):
+        if not self.actions:
+            return True
+        self.actions.pop(0)()
+        return False
 
 
 class ManualRuntimeIntegrationTests(unittest.TestCase):
@@ -382,6 +396,157 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
             handlers.join()
             server.close()
         self.assertFalse(handlers.threads)
+
+
+class EngineWorkerLoopTests(unittest.TestCase):
+    """The engine's worker loops outlive any fault, and every fault reaches the log and the screen."""
+
+    def setUp(self):
+        self.case = ManualRuntimeIntegrationTests()
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+        self.case.ready()
+        self.bundle = self.case.bundle
+        self.manual = self.bundle.manual_runtime
+
+    def test_an_unexpected_query_fault_is_shown_halts_the_book_and_recovers_without_a_restart(self):
+        adapter, observe = self.manual.adapter, self.manual.adapter.observe_manual
+        seen = []
+
+        def fail():
+            adapter.observe_manual = lambda *args: (_ for _ in ()).throw(ValueError('private broker detail'))
+
+        def inspect_then_repair():
+            state = self.case.state()
+            seen.append((self.manual.error, state.manual.halted, 'operation_failed' in state.manual.reasons, state.manual.can_submit))
+            seen.append((self.bundle.engine.state.reconciled, self.bundle.engine.manual_observations, self.bundle.engine.storage_failed))
+            adapter.observe_manual = observe
+
+        with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
+            _poll_broker(self.bundle, Rounds(fail, lambda: None, inspect_then_repair))
+
+        self.assertEqual(seen, [('operation_failed', True, True, False), (False, {}, False)])
+        self.assertEqual(self.manual.error, '')
+        self.assertTrue(self.bundle.engine.state.reconciled)
+        self.assertEqual(len(logs.output), 1, 'the same fault must not fill the log on every round')
+        self.assertIn('ValueError', logs.output[0])
+        self.assertNotIn('private broker detail', logs.output[0])
+
+    def test_a_damaged_settings_file_no_longer_ends_the_query_worker(self):
+        owner = self.bundle.sinopac_connection
+        for store, meanwhile in ((owner.maintenance.store, ('', True)), (owner.preferences.store, ('settings_unavailable', False))):
+            with self.subTest(store.path.name):
+                original = store.path.read_bytes() if store.path.exists() else None
+
+                def damage(path=store.path):
+                    path.write_text('{', encoding='utf-8')
+
+                def repair(path=store.path, content=original):
+                    path.write_bytes(content) if content is not None else path.unlink()
+
+                seen = []
+                look = lambda: seen.append((self.manual.error, self.bundle.engine.state.reconciled))
+                _poll_broker(self.bundle, Rounds(damage, look, repair, look))
+                self.assertEqual(seen[0], meanwhile, 'account facts need the account file only')
+                self.assertEqual((self.manual.error, self.bundle.engine.state.reconciled), ('', True))
+
+    def coordinate(self, *, market=None, alerts=None, trading=None, rounds=3):
+        """Run real coordinator rounds with a fault in one stage; return what each trading round saw."""
+        automatic, seen = self.bundle.automatic_runtime, []
+        automatic.gap = False
+
+        def raising(fault):
+            def call():
+                raise fault()
+
+            return call
+
+        def pump():
+            seen.append(automatic.gap)
+            automatic.gap = False
+            if trading is not None:
+                raise trading()
+
+        with (
+            patch.object(self.bundle.market_terminal, 'poll', raising(market) if market is not None else self.bundle.market_terminal.poll),
+            patch.object(self.bundle.alerts, 'poll', raising(alerts) if alerts is not None else self.bundle.alerts.poll),
+            patch.object(automatic, 'pump', pump),
+        ):
+            _coordinate(self.bundle, Rounds(*[lambda: None] * rounds))
+        return seen
+
+    def test_a_market_fault_is_a_visible_gap_but_never_stops_or_latches_trading(self):
+        for fault, expected in (
+            (lambda: ValueError('private market detail'), 'operation_failed'),
+            (lambda: sqlite3.OperationalError('database is locked'), 'operation_failed'),
+            (lambda: DomainError('kline_store_unavailable'), 'kline_store_unavailable'),
+        ):
+            with self.subTest(fault=fault()), self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
+                self.assertEqual(self.coordinate(market=fault), [True, True, True])
+                self.assertFalse(self.bundle.engine.storage_failed)
+                self.assertEqual({view.health.history_error for view in self.bundle.market_terminal.views()}, {expected})
+                self.assertEqual(len(logs.output), 1)
+                self.assertNotIn('private market detail', logs.output[0])
+        self.assertEqual(self.coordinate(), [False, False, False])
+        self.assertEqual({view.health.history_error for view in self.bundle.market_terminal.views()}, {''})
+
+    def test_an_alert_fault_is_shown_without_a_market_gap_and_trading_continues(self):
+        with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
+            self.assertEqual(self.coordinate(alerts=lambda: ValueError('fixture')), [False, False, False])
+        self.assertIn('alert scan', logs.output[0])
+        self.assertFalse(self.bundle.engine.storage_failed)
+        self.assertEqual(self.bundle.alerts.service.warning, 'alert.scanner_gap')
+
+    def test_a_trading_fault_still_latches_the_journal_and_a_typed_issue_does_not(self):
+        self.assertEqual(self.coordinate(trading=lambda: DomainError('risk_rejected')), [False, False, False])
+        self.assertFalse(self.bundle.engine.storage_failed)
+        with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
+            self.assertEqual(self.coordinate(trading=lambda: ValueError('fixture')), [False])
+        self.assertTrue(self.bundle.engine.storage_failed)
+        self.assertIn('trading cycle', logs.output[0])
+
+    def test_a_gap_that_cannot_be_applied_stops_trading_instead_of_being_ignored(self):
+        with (
+            patch.object(self.bundle.market_terminal, 'poll_failed', side_effect=RuntimeError('fixture')),
+            self.assertLogs('quantlab.trading.runtime.server', 'ERROR'),
+        ):
+            self.assertEqual(self.coordinate(market=lambda: ValueError('fixture')), [])
+        self.assertTrue(self.bundle.engine.storage_failed)
+
+    def test_nothing_is_polled_for_display_while_the_engine_is_closing(self):
+        self.bundle.closing = True
+        self.addCleanup(setattr, self.bundle, 'closing', False)
+        with (
+            patch.object(self.bundle.market_terminal, 'poll', side_effect=AssertionError('closing')),
+            patch.object(self.bundle.alerts, 'poll', side_effect=AssertionError('closing')),
+        ):
+            self.bundle.poll_market()
+            self.bundle.poll_alerts()
+
+    def test_a_heartbeat_fault_latches_the_journal_and_is_logged_wherever_it_is_caught(self):
+        for target, name in ((self.bundle, 'heartbeat'), (self.bundle.engine, 'fence')):
+            with self.subTest(target=name):
+                self.bundle.engine.storage_failed = False
+                with (
+                    patch.object(target, name, side_effect=OSError('private path')),
+                    self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs,
+                ):
+                    _heartbeat(self.bundle, Rounds(lambda: None, lambda: None))
+                self.assertTrue(self.bundle.engine.storage_failed)
+                self.assertEqual(len(logs.output), 1)
+                self.assertNotIn('private path', logs.output[0])
+        self.bundle.engine.storage_failed = False
+
+    def test_two_alternating_faults_are_logged_once_each(self):
+        faults = _FailureLog('stage')
+        with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
+            for _ in range(50):
+                for error in (ValueError('a'), KeyError('b')):
+                    try:
+                        raise error
+                    except (ValueError, KeyError) as caught:
+                        faults.record(caught.with_traceback(None))
+        self.assertEqual(len(logs.output), 2)
 
 
 class ManualAggregateRuntimeTests(ManualRuntimeIntegrationTests):

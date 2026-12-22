@@ -397,6 +397,115 @@ class TerminalServiceTests(unittest.TestCase):
         self.service.poll()
         self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
 
+    def test_a_failed_poll_is_shown_and_no_minute_that_may_miss_its_lost_ticks_becomes_a_bar(self):
+        def tick(seconds, price):
+            at = NOW + timedelta(seconds=seconds)
+            return Tick(STOCK.instrument_id, Decimal(price), 2, at, at, NOW.date())
+
+        delivered = []
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.session.pending = [tick(0, '11')]
+        self.service.poll()
+        # The second poll drains three ticks and dies on the first: 99 and 98 are gone for good.
+        self.service.on_tick = lambda *args: (_ for _ in ()).throw(ValueError('fixture'))
+        self.session.pending = [tick(10, '12'), tick(20, '99'), tick(65, '98')]
+        self.now = NOW + timedelta(seconds=66)
+        with self.assertRaises(ValueError):
+            self.service.poll()
+        self.service.poll_failed('operation_failed')
+        revision = self.service.market_revision
+        self.service.poll_failed('operation_failed')
+        self.assertEqual(self.service.market_revision, revision)
+        self.assertEqual((self.service.views()[-1].health.history_error, self.service.views()[-1].health.incomplete), ('operation_failed', True))
+
+        self.service.on_tick = lambda tick, bars: delivered.extend(bars)
+        for seconds, price in ((70, '13'), (130, '14'), (190, '15')):
+            self.now = NOW + timedelta(seconds=seconds)
+            self.session.pending = [tick(seconds, price)]
+            self.service.poll()
+        # Both minutes touched by the lost ticks stay unavailable; the first untouched one is stored again.
+        self.assertEqual([row.start for row in self.store.read(STOCK.instrument_id, NOW, NOW + timedelta(hours=1))], [NOW + timedelta(minutes=2)])
+        complete = {row.start for row in delivered if row.final and not row.incomplete}
+        self.assertEqual(complete, {NOW + timedelta(minutes=2)})
+        self.assertEqual(self.service.views()[-1].health.history_error, '')
+
+    def test_recovery_from_a_failed_poll_changes_the_revision_so_the_screen_repaints(self):
+        self.connect()
+        self.service.poll_failed('operation_failed')
+        revision = self.service.market_revision
+        self.service.poll()
+        self.assertEqual(self.service.market_revision, revision + 1)
+        self.service.poll()
+        self.assertEqual(self.service.market_revision, revision + 1)
+
+    def test_a_minute_of_an_instrument_no_longer_subscribed_is_dropped(self):
+        """Its ticks stopped midway: it is no complete bar, and nobody on the screen can receive it."""
+        closed = []
+        self.connect()
+        self.service.on_bars = lambda key, bars, now, day: closed.append(key)
+        self.service.select(STOCK.instrument_id)
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('11'), 2, NOW, NOW, NOW.date())]
+        self.service.poll()
+        self.service.select(OTHER.instrument_id)
+        self.now += timedelta(minutes=2)
+        self.service.poll()
+        self.assertEqual(closed, [])
+        self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
+
+    def test_the_minute_a_subscription_began_in_is_never_a_complete_bar(self):
+        def trade(second):
+            at = NOW + timedelta(seconds=second)
+            self.now = at
+            self.session.pending.append(Tick(STOCK.instrument_id, Decimal(100 + second), 1, at, at, at.date()))
+            self.service.poll()
+
+        for polled_between in (True, False):
+            with self.subTest(polled_between=polled_between):
+                self.now = NOW - timedelta(minutes=1)
+                self.connect()
+                self.service.select(STOCK.instrument_id)
+                trade(0)
+                self.now = NOW + timedelta(seconds=20)
+                self.service.select(OTHER.instrument_id)
+                if polled_between:
+                    self.service.poll()
+                self.now = NOW + timedelta(seconds=40)
+                self.service.select(STOCK.instrument_id)
+                trade(45)
+                self.assertTrue(self.service._minutes[STOCK.instrument_id].bar.incomplete)
+                trade(60)
+                self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
+                self.assertFalse(self.service._minutes[STOCK.instrument_id].bar.incomplete, 'the next whole minute is complete')
+                self.service._minutes.clear()
+
+    def test_leaving_and_returning_between_two_polls_leaves_no_complete_bar(self):
+        self.now = NOW - timedelta(minutes=1)
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.now = NOW + timedelta(seconds=1)
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('100'), 1, self.now, self.now, self.now.date())]
+        self.service.poll()
+        self.now = NOW + timedelta(seconds=20)
+        self.service.select(OTHER.instrument_id)
+        self.service.select(STOCK.instrument_id)
+        self.now = NOW + timedelta(seconds=61)
+        self.service.poll()  # and no later trade of that minute reveals the hole
+        self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
+
+    def test_leaving_and_returning_after_a_finished_minute_shows_no_gap(self):
+        self.now = NOW - timedelta(minutes=1)
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.now = NOW
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('100'), 1, NOW, NOW, NOW.date())]
+        self.service.poll()
+        self.now = NOW + timedelta(seconds=61)
+        self.service.poll()
+        self.service.select(OTHER.instrument_id)
+        self.service.select(STOCK.instrument_id)
+        self.assertFalse(self.service.views()[-1].health.incomplete)
+
 
 class TerminalEngineReaderTests(unittest.TestCase):
     """OPT-1 P11: the shared tail reader against this engine, round by round (the engine every chart read reaches while the market connection is on)."""

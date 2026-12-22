@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import unittest
+from unittest.mock import patch
 
 import test_research_model_strategies as m8a
 from quantlab.trading.application import automatic, daily_execution
@@ -19,6 +20,7 @@ from quantlab.trading.application.automatic_state import (
 )
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.context import Catalog
+from quantlab.trading.application.engine import TradingEngine
 from quantlab.trading.application.manual_book import manual_daily_pnl
 from quantlab.trading.application.preflight import engine_preflight_facts
 from quantlab.trading.application.reconciliation_views import differences
@@ -41,11 +43,12 @@ from quantlab.trading.domain.intraday_models import (
     run_ds18,
 )
 from quantlab.trading.domain.live_bars import LiveBar
-from quantlab.trading.domain.models import AccountSnapshot, Environment, HoldingKind, Market, OrderPlan, Side
+from quantlab.trading.domain.models import AccountSnapshot, Environment, HoldingKind, Market, OrderPlan, OrderStatus, Side
 from quantlab.trading.domain.research_strategies import NORMAL_MINUTES, TAIPEI
 from quantlab.trading.domain.strategy import StrategyParameters
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.contracts import RemoteSnapshot
+from quantlab.trading.ports.manual import UnmappedBrokerOrder
 
 D = Decimal
 UTC = timezone.utc
@@ -440,6 +443,307 @@ class Ds18IntradayExecutionTests(unittest.TestCase):
         self.assertEqual(daily_execution.records(fx2.engine), ())
         observe_models(fx2.engine)
         self.assertEqual(fx2.engine.state.automatic.daily.intents, ())
+
+    def _open_afternoon_short(self):
+        fx, rec, today = self._setup_active_ds18(allocation=D('1000000'), contracts=5)
+        inst = fx.front_spec.instrument_id
+        fx.set_time(datetime(today.year, today.month, today.day, 11, 16, tzinfo=TAIPEI).astimezone(UTC), price=D('19955'))
+        automatic.on_completed_bars(fx.engine, tuple(_ds18_day_bars(inst, today, up_to_min=150, morning_long=False, afternoon_short=True)))
+        entry = _ds18_orders(fx, rec, reduce_only=False)[0]
+        _fill_order(fx, entry.order_id, entry.plan.quantity, D('19955'))
+        due = datetime(today.year, today.month, today.day, 13, 35, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(due - timedelta(seconds=30), price=D('19950'))
+        return fx, rec, next(lot for lot in fx.engine.state.positions if lot.quantity), due
+
+    def _open_morning_long(self):
+        fx, rec, today = self._setup_active_ds18(allocation=D('1000000'), contracts=5)
+        inst = fx.front_spec.instrument_id
+        fx.set_time(datetime(today.year, today.month, today.day, 9, 31, tzinfo=TAIPEI).astimezone(UTC), price=D('20120'))
+        automatic.on_completed_bars(fx.engine, tuple(_ds18_day_bars(inst, today, up_to_min=45, morning_long=True)))
+        entry = _ds18_orders(fx, rec, reduce_only=False)[0]
+        _fill_order(fx, entry.order_id, entry.plan.quantity, D('20121'))
+        fx.set_time(datetime(today.year, today.month, today.day, 9, 32, tzinfo=TAIPEI).astimezone(UTC), price=D('20130'))
+        due = datetime(today.year, today.month, today.day, 13, 35, tzinfo=TAIPEI).astimezone(UTC)
+        return fx, rec, next(lot for lot in fx.engine.state.positions if lot.quantity), due
+
+    def test_forced_exit_without_any_quote_is_a_known_miss_that_retries_inside_the_window(self):
+        fx, rec, lot, due = self._open_morning_long()
+        fx.set_time(due + timedelta(seconds=5), price=D('20140'))
+        del fx.engine.quotes[lot.instrument_id]
+        with self.assertRaises(DomainError) as refused:
+            fx.engine.exit_lot(lot.lot_id, protective=True)
+        self.assertEqual(refused.exception.code, 'stale_quote')
+
+        automatic.pump_automatic(fx.engine)
+
+        attempt = fx.engine.state.automatic.forced_attempts[0]
+        self.assertEqual((attempt.attempt, attempt.status, attempt.order_id), (1, OrderStatus.REJECTED, ''))
+        self.assertIn('stale_quote', fx.engine.state.automatic.reasons)
+        self.assertFalse(fx.engine.storage_failed)
+        self.assertEqual(_ds18_orders(fx, rec, reduce_only=True), [])
+
+        # A quote returned, but the existing 30 second retry spacing still applies.
+        fx.set_time(due + timedelta(seconds=20), price=D('20140'))
+        automatic.pump_automatic(fx.engine)
+        self.assertEqual(_ds18_orders(fx, rec, reduce_only=True), [])
+        fx.set_time(due + timedelta(seconds=40), price=D('20140'))
+        automatic.pump_automatic(fx.engine)
+        exits = _ds18_orders(fx, rec, reduce_only=True)
+        self.assertEqual([(row.plan.exit_lot_id, row.plan.quantity) for row in exits], [(lot.lot_id, lot.quantity)])
+        self.assertEqual(fx.engine.state.automatic.forced_attempts[0].attempt, 2)
+
+
+class InjectedCrash(BaseException):
+    """Process death right after a durable append."""
+
+
+class CrashAfterForceClaim:
+    def __init__(self, journal):
+        self.journal, self.crashed = journal, False
+
+    def append(self, kind, payload, now, *, expected_sequence):
+        event = self.journal.append(kind, payload, now, expected_sequence=expected_sequence)
+        if kind == 'automatic_force_claimed' and not self.crashed:
+            self.crashed = True
+            raise InjectedCrash()
+        return event
+
+    def replay(self):
+        return self.journal.replay()
+
+    def heartbeat(self, now):
+        return self.journal.heartbeat(now)
+
+
+class Ds18UnsentForcedExitTests(unittest.TestCase):
+    """A forced exit claimed in the ledger whose order was never written must not strand the position."""
+
+    def setUp(self):
+        self.crash_and_restart(Ds18IntradayExecutionTests._open_morning_long)
+
+    def crash_and_restart(self, open_lot):
+        cycle = Ds18IntradayExecutionTests()
+        self.addCleanup(cycle.doCleanups)
+        self.fx, self.rec, self.lot, self.due = open_lot(cycle)
+        old = self.fx.engine
+        old.journal = CrashAfterForceClaim(old.journal)
+        self.fx.set_time(self.due + timedelta(seconds=5), price=D('20140'))
+        with self.assertRaises(InjectedCrash):
+            automatic.pump_automatic(old)
+        engine = TradingEngine(
+            old.journal,
+            self.fx.clock,
+            old.calendar,
+            old.catalog,
+            old.gateways,
+            configuration=old.configuration,
+            fees=old.fees,
+            source_profile=old.profile,
+        )
+        for name in (
+            'manual_markets',
+            'automatic_observation_validator',
+            'automatic_entry_validator',
+            'automatic_submission_guard',
+            'automatic_owner_stamp',
+            'automatic_entry_check',
+            'research_model_source',
+        ):
+            setattr(engine, name, getattr(old, name))
+        fx = self.fx
+        fx.engine = fx.base.engine = fx.bundle.engine = fx.case.service.engine = engine
+        self.engine = engine
+        self.placed = fx.base.placed()
+        fx.set_time(self.due + timedelta(seconds=40), price=D('20140'))
+
+    def attempt(self):
+        return self.engine.state.automatic.forced_attempts[0]
+
+    def observe(self, **changes):
+        self.engine.manual_observations = {
+            reference: replace(row, **{name: change(getattr(row, name)) for name, change in changes.items()})
+            for reference, row in self.engine.manual_observations.items()
+        }
+
+    def unexplained_exit(self):
+        """A broker order on the closing side that the ledger cannot explain."""
+        known = self.engine.manual_observations[self.lot.account_ref].orders[-1]
+        plan = replace(known.plan, side=Side.SELL if self.lot.direction is Side.BUY else Side.BUY)
+        return replace(known, local_order_id='broker-only', broker_order_ref='broker-only-ref', plan=plan, status=OrderStatus.CANCELED, cumulative_quantity=0)
+
+    def test_reconcile_proves_the_exit_was_never_sent_and_the_normal_window_sends_it_once(self):
+        self.assertEqual((self.attempt().status, self.attempt().order_id), (OrderStatus.UNKNOWN, ''))
+        automatic.pump_automatic(self.engine)
+        self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
+        self.assertEqual(self.fx.base.placed(), self.placed)
+
+        automatic.reconcile_automatic(self.engine)
+
+        self.assertEqual((self.attempt().attempt, self.attempt().status, self.attempt().order_id), (1, OrderStatus.REJECTED, ''))
+        self.assertEqual(self.fx.base.placed(), self.placed)
+        self.assertTrue(self.engine.state.automatic.auto_paused)
+        automatic.pump_automatic(self.engine)
+        automatic.pump_automatic(self.engine)
+        exits = _ds18_orders(self.fx, self.rec, reduce_only=True)
+        self.assertEqual([(row.plan.exit_lot_id, row.plan.quantity) for row in exits], [(self.lot.lot_id, self.lot.quantity)])
+        self.assertEqual(self.fx.base.placed(), self.placed + 1)
+        self.assertEqual(self.attempt().attempt, 2)
+
+    def test_released_claim_still_obeys_the_retry_cutoff(self):
+        self.fx.set_time(self.due + timedelta(minutes=8, seconds=1), price=D('20140'))
+        automatic.reconcile_automatic(self.engine)
+        self.assertEqual(self.attempt().status, OrderStatus.REJECTED)
+        automatic.pump_automatic(self.engine)
+        self.assertEqual(self.fx.base.placed(), self.placed)
+        self.assertEqual(self.attempt().attempt, 1)
+
+    def test_any_unconfirmed_broker_fact_keeps_the_claim_unknown_and_sends_nothing(self):
+        observations = self.engine.manual_observations
+        cases = {
+            'the broker list no longer covers the session of the claim': dict(
+                orders=lambda rows: tuple(row for row in rows if row.local_order_id != self.lot.lot_id)
+            ),
+            'an unexplained order on the closing side': dict(orders=lambda rows: (*rows, self.unexplained_exit())),
+            'fewer contracts held than the ledger': dict(
+                positions=lambda rows: tuple(replace(row, quantity=row.quantity - 1, sellable_quantity=row.quantity - 1) for row in rows)
+            ),
+            'no position at the broker': dict(positions=lambda rows: ()),
+            'an observation older than the claim': dict(as_of=lambda moment: self.attempt().attempted_at),
+        }
+        for reason, changes in cases.items():
+            with self.subTest(reason=reason):
+                self.engine.manual_observations = observations
+                self.fx.clock.value = self.attempt().attempted_at + timedelta(seconds=29) if 'as_of' in changes else self.due + timedelta(seconds=40)
+                self.observe(**changes)
+                with self.assertRaises(DomainError) as refused:
+                    automatic.reconcile_automatic(self.engine)
+                self.assertEqual(refused.exception.code, 'order_result_unknown')
+                self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
+                automatic.pump_automatic(self.engine)
+                self.assertEqual(self.fx.base.placed(), self.placed)
+                with self.assertRaises(DomainError):
+                    automatic.resume_automatic(self.engine)
+
+    def test_incomplete_reconciliation_refuses_before_any_conclusion(self):
+        observations, state = self.engine.manual_observations, self.engine.state
+        unmapped = UnmappedBrokerOrder('broker-only-ref', ())
+        for reason, prepare in {
+            'stale': lambda: self.observe(as_of=lambda moment: moment - timedelta(seconds=31)),
+            'unmapped': lambda: self.observe(unmapped=lambda rows: (unmapped,)),
+            'missing': lambda: setattr(self.engine, 'manual_observations', {}),
+            'unreconciled': lambda: self.engine._persist('fixture', replace(self.engine.state, reconciled=False)),
+            'issue': lambda: self.engine._persist('fixture', replace(self.engine.state, issues=('state_conflict',))),
+        }.items():
+            with self.subTest(reason=reason):
+                self.engine.manual_observations = observations
+                self.engine._persist('fixture', replace(state, version=self.engine.state.version))
+                prepare()
+                with self.assertRaises(DomainError):
+                    automatic.reconcile_automatic(self.engine)
+                self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
+                self.assertEqual(self.fx.base.placed(), self.placed)
+
+    def test_a_truncated_journal_or_a_proof_slower_than_the_observation_is_no_proof(self):
+        journal, replay = self.engine.journal, self.engine.journal.replay
+
+        def slow():
+            self.fx.clock.value += timedelta(seconds=31)
+            return replay()
+
+        for reason, read, code in (('truncated', lambda: replay()[1:], 'order_result_unknown'), ('slow', slow, 'manual_account_observation_required')):
+            with self.subTest(reason=reason), patch.object(journal, 'replay', read):
+                with self.assertRaises(DomainError) as refused:
+                    automatic.reconcile_automatic(self.engine)
+                self.assertEqual(refused.exception.code, code)
+                self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
+                self.assertEqual(self.fx.base.placed(), self.placed)
+
+    def test_an_order_anywhere_in_the_journal_history_keeps_the_claim_unknown(self):
+        entry = next(row for row in self.engine.state.orders if row.order_id == self.lot.lot_id)
+        sent = replace(entry, order_id='lost-exit', key=self.attempt().key)
+        state = self.engine.state
+        self.engine._persist('fixture_order', replace(state, orders=(*state.orders, sent)))
+        self.engine._persist('fixture_removed', replace(self.engine.state, orders=state.orders))
+        with self.assertRaises(DomainError):
+            automatic.reconcile_automatic(self.engine)
+        self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
+        self.assertEqual(self.fx.base.placed(), self.placed)
+
+    def test_a_latched_loss_day_still_settles_the_claim_and_sends_the_exit(self):
+        """A losing day is exactly when the position must not stay overnight; only new risk stays forbidden."""
+        for latch, code in (
+            (dict(daily_locks=(self.engine.state.trading_day,)), 'risk_rejected'),
+            (dict(issues=('account_daily_loss_limit',)), 'reconciliation_required'),
+        ):
+            with self.subTest(latch=latch):
+                self.crash_and_restart(Ds18IntradayExecutionTests._open_morning_long)
+                self.engine._persist('fixture_latch', replace(self.engine.state, **latch))
+                with self.assertRaises(DomainError) as refused:
+                    automatic.reconcile_automatic(self.engine)
+                self.assertEqual(refused.exception.code, code)
+                self.assertEqual(self.attempt().status, OrderStatus.REJECTED)
+                automatic.pump_automatic(self.engine)
+                self.assertEqual(self.fx.base.placed(), self.placed + 1)
+
+    def test_a_short_position_is_closed_by_one_buy_and_an_unexplained_buy_keeps_it_unknown(self):
+        self.crash_and_restart(Ds18IntradayExecutionTests._open_afternoon_short)
+        self.assertIs(self.lot.direction, Side.SELL)
+        observations = self.engine.manual_observations
+        self.observe(orders=lambda rows: (*rows, self.unexplained_exit()))
+        with self.assertRaises(DomainError):
+            automatic.reconcile_automatic(self.engine)
+        self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
+        self.engine.manual_observations = observations
+        automatic.reconcile_automatic(self.engine)
+        automatic.pump_automatic(self.engine)
+        exits = _ds18_orders(self.fx, self.rec, reduce_only=True)
+        self.assertEqual([(row.plan.side, row.plan.quantity) for row in exits], [(Side.BUY, self.lot.quantity)])
+
+    def test_the_current_owner_and_ledger_lease_are_required_to_settle(self):
+        guard, fence = self.engine.automatic_submission_guard, self.engine.fence
+
+        def refuse(*args, **kwargs):
+            raise DomainError('state_conflict')
+
+        for name, replacement, code in (
+            ('automatic_submission_guard', refuse, 'state_conflict'),
+            ('automatic_submission_guard', None, 'capability_missing'),
+            ('fence', refuse, 'state_conflict'),
+        ):
+            with self.subTest(name=name, replacement=replacement):
+                setattr(self.engine, name, replacement)
+                with self.assertRaises(DomainError) as refused:
+                    automatic.reconcile_automatic(self.engine)
+                self.assertEqual(refused.exception.code, code)
+                self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
+                self.engine.automatic_submission_guard, self.engine.fence = guard, fence
+
+    def test_an_unknown_outcome_issue_stays_until_the_claim_itself_is_settled(self):
+        self.engine._persist('fixture', replace(self.engine.state, issues=('outcome_unknown',)))
+        guard, self.engine.automatic_submission_guard = self.engine.automatic_submission_guard, None
+        with self.assertRaises(DomainError):
+            automatic.reconcile_automatic(self.engine)
+        self.assertIn('outcome_unknown', self.engine.state.issues)
+        self.engine.automatic_submission_guard = guard
+        automatic.reconcile_automatic(self.engine)
+        self.assertNotIn('outcome_unknown', self.engine.state.issues)
+        self.assertEqual(self.attempt().status, OrderStatus.REJECTED)
+
+    def test_a_restart_that_valued_the_position_before_its_first_quote_can_still_reconcile_and_resume(self):
+        quotes = dict(self.engine.quotes)
+        self.engine.quotes.clear()
+        automatic.pump_automatic(self.engine)
+        self.assertIn('stale_quote', self.engine.state.issues)
+        with self.assertRaises(DomainError):
+            automatic.reconcile_automatic(self.engine)
+        self.assertIn('stale_quote', self.engine.state.issues)
+        self.engine.quotes.update(quotes)
+        automatic.reconcile_automatic(self.engine)
+        self.assertNotIn('stale_quote', self.engine.state.issues)
+        self.assertTrue(self.engine.state.stopped)
+        self.assertEqual(self.attempt().status, OrderStatus.REJECTED)
+        automatic.resume_automatic(self.engine)
+        self.assertFalse(self.engine.state.automatic.auto_paused)
 
 
 class Ds18RiskIsolationSafetyAndCodecTests(unittest.TestCase):

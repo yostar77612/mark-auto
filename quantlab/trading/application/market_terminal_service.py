@@ -89,6 +89,9 @@ class MarketTerminalService:
         self._has_connected = False
         self._last_connected = False
         self._await_tick: set[str] = set()
+        self._gap: set[str] = set()
+        self._subscribed_at: dict[str, datetime] = {}
+        self.failure_code = ''
         self._ticks: dict[str, Tick] = {}
         self._tape: dict[str, deque[TapeEntry]] = {}
         self._tape_totals: dict[str, list[int]] = {}
@@ -180,7 +183,7 @@ class MarketTerminalService:
             self.history.disconnected()
             self._last_connected = False
             self._await_tick.update(self._ticks)
-            self._minutes = {key: replace(state, bar=replace(state.bar, incomplete=True)) for key, state in self._minutes.items()}
+            self._interrupt_minutes()
             self.subscriptions.clear()
             self.temporary_id = ''
             self._bidask_id = ''
@@ -246,6 +249,10 @@ class MarketTerminalService:
             return False
         self.session.subscribe(item)
         self.subscriptions[item.instrument_id] = item
+        self._subscribed_at[item.instrument_id] = self.now()
+        left = self._minutes.get(item.instrument_id)
+        if left is not None and not left.bar.final:  # unsubscribed for a moment; perhaps no later trade reveals that some are missing
+            self._minutes[item.instrument_id] = replace(left, bar=replace(left.bar, incomplete=True))
         return True
 
     def _temporary(self, item: WatchInstrument) -> bool:
@@ -306,16 +313,38 @@ class MarketTerminalService:
             self._revision += 1
 
     def poll(self) -> None:
+        self._poll()
+        if self.failure_code:
+            self.failure_code = ''
+            self._revision += 1
+
+    def poll_failed(self, code: str) -> None:
+        """The aborted poll may have drained ticks it never applied, so neither the minutes it
+        was building nor the next minute of any subscribed instrument can be called complete."""
+        with self.lock:
+            if code != self.failure_code:
+                self._revision += 1  # a fault that repeats twice a second must not make every chart read again
+            self.failure_code = code
+            self._interrupt_minutes()
+            self._gap = set(self.subscriptions)
+
+    def _interrupt_minutes(self) -> None:
+        self._minutes = {key: replace(state, bar=replace(state.bar, incomplete=True)) for key, state in self._minutes.items()}
+
+    def _poll(self) -> None:
         if not self.session.connected:
             if self._last_connected:
                 self.disconnected()
             return
         with self.lock:
             self.history.resume_if_new_day()
-            lost = {item.instrument_id for item in self.session.drain_tick_losses()}
+            lost = {item.instrument_id for item in self.session.drain_tick_losses()} | self._gap
             for tick in self.session.drain_ticks(self.settings.queue_limit):
                 self._accept(tick, tick.instrument_id in lost)
+                self._gap.discard(tick.instrument_id)
             now = self.now()
+            # Ticks stop at the unsubscribe, so such a minute can never be a complete bar.
+            self._minutes = {key: state for key, state in self._minutes.items() if key in self.subscriptions}
             for key, state in tuple(self._minutes.items()):
                 final = finalize_minute(state, now=now)
                 if final.bar.final and not state.bar.final:
@@ -350,6 +379,8 @@ class MarketTerminalService:
     def _accept(self, tick: Tick, incomplete: bool) -> None:
         if tick.instrument_id not in self.subscriptions:
             return
+        # The trades of this minute from before the subscription are missing.
+        incomplete = incomplete or tick.source_at.replace(second=0, microsecond=0) < self._subscribed_at[tick.instrument_id]
         update = compose_minute(self._minutes.get(tick.instrument_id), tick, incomplete=incomplete)
         self._minutes[tick.instrument_id] = update.state
         if not update.accepted:
@@ -515,7 +546,7 @@ class MarketTerminalService:
                     now,
                     self.session.connected and key not in self._await_tick,
                     self.settings,
-                    'kline_store_checking' if checking else errors.get(key, ''),
+                    'kline_store_checking' if checking else errors.get(key, '') or self.failure_code,
                     details,
                 )
                 if key in self._minutes and self._minutes[key].bar.incomplete:

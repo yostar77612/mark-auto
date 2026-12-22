@@ -284,6 +284,7 @@ class M11aDomainProductAndCalendarTests(unittest.TestCase):
             connected=True,
             environment=Environment.BROKER_SIMULATION,
             subscriptions={'sub-1': (mxf.instrument_id,)},
+            subscribed_at={mxf.instrument_id: t0.replace(second=0)},
             bindings={mxf.instrument_id: InstrumentBinding(mxf, 'MXFK6')},
         )
         engine = SimpleNamespace(
