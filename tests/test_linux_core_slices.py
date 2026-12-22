@@ -16,10 +16,11 @@ from tools import run_test_group as group
 
 
 OVERFLOW_FIXTURE = 'test_e1_minute'
+SECOND_OVERFLOW_FIXTURE = 'test_ds18_engine'
 
 
 class LinuxOverflowSliceTests(unittest.TestCase):
-    """The third Linux slice is an explicit list of whole modules; every other module keeps the side it had."""
+    """Both overflow slices are explicit lists of whole modules; every other module keeps the side it had."""
 
     EXPECTED = frozenset(
         {
@@ -28,35 +29,61 @@ class LinuxOverflowSliceTests(unittest.TestCase):
             'test_desktop_smoke_terminal',
             'test_desktop_unified_research',
             'test_e1_minute',
-            'test_import_graph',
             'test_live_market_service',
-            'test_m2_daily_retention',
             'test_m2_daily_runtime',
             'test_m2_manual_daily_baseline',
-            'test_observer_symbol_pins',
-            'test_official_daily_large_pump',
             'test_smoke_timeout_diagnostics',
             'test_trading_application',
             'test_trading_e1_host_tool',
             'test_ui_snapshot',
         }
     )
+    EXPECTED_SECOND = frozenset(
+        {
+            'test_acceptance_process',
+            'test_ds18_engine',
+            'test_duplicate_launch_hotfix',
+            'test_e1_qualification',
+            'test_idea_research',
+            'test_import_graph',
+            'test_layout_items',
+            'test_m11b_ds18_mxf',
+            'test_m2_automatic_engine',
+            'test_m2_daily_native',
+            'test_m2_daily_retention',
+            'test_m3_integration',
+            'test_market_terminal_ui',
+            'test_market_watch_ui',
+            'test_minute_research_host',
+            'test_observer_symbol_pins',
+            'test_official_daily_large_pump',
+            'test_page_services_r1',
+            'test_research_analysis',
+            'test_research_model_strategies',
+            'test_research_strategy_board',
+            'test_trading_lifecycle',
+            'test_wf_wizard',
+        }
+    )
 
     def test_the_overflow_modules_are_pinned_and_real(self):
-        self.assertEqual(group.LINUX_CORE_SLICES, ('desktop-trading', 'paper-remaining', 'overflow'))
-        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v2')
+        self.assertEqual(group.LINUX_CORE_SLICES, ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2'))
+        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v3')
         self.assertEqual(group.LINUX_OVERFLOW_MODULES, self.EXPECTED)
+        self.assertEqual(group.LINUX_SECOND_OVERFLOW_MODULES, self.EXPECTED_SECOND)
+        self.assertFalse(self.EXPECTED & self.EXPECTED_SECOND)
         tests = Path(__file__).resolve().parent
-        for module in self.EXPECTED:
-            self.assertTrue((tests / (module + '.py')).is_file(), module)
-            self.assertEqual(group.linux_core_slice_for_module(module), 'overflow', module)
-            self.assertNotIn(module, group.RESEARCH_MODULES)
+        for name, modules in (('overflow', self.EXPECTED), ('overflow-2', self.EXPECTED_SECOND)):
+            for module in modules:
+                self.assertTrue((tests / (module + '.py')).is_file(), module)
+                self.assertEqual(group.linux_core_slice_for_module(module), name, module)
+                self.assertNotIn(module, group.RESEARCH_MODULES)
 
     def test_every_other_module_keeps_its_two_slice_side_and_windows_shards_are_unchanged(self):
         tests = Path(__file__).resolve().parent
         for path in sorted(tests.glob('test_*.py')):
             module = path.stem
-            if module in group.RESEARCH_MODULES or module in self.EXPECTED:
+            if module in group.RESEARCH_MODULES or module in self.EXPECTED | self.EXPECTED_SECOND:
                 continue
             shard = group.core_shard_for_module(module)
             self.assertEqual(group.linux_core_slice_for_module(module), 'desktop-trading' if shard in ('desktop', 'trading') else 'paper-remaining', module)
@@ -71,8 +98,9 @@ class LinuxCoreSliceTests(unittest.TestCase):
     @staticmethod
     def write_suite(root, **keywords):
         core_fixture.CoreShardRunnerTests().write_suite(root, **keywords)
-        # one synthetic module on the overflow list, with the same fixture body as the others
-        (root / (OVERFLOW_FIXTURE + '.py')).write_text((root / 'test_paper.py').read_text(encoding='utf-8'), encoding='utf-8')
+        # one synthetic module on each overflow list, with the same fixture body as the others
+        for name in (OVERFLOW_FIXTURE, SECOND_OVERFLOW_FIXTURE):
+            (root / (name + '.py')).write_text((root / 'test_paper.py').read_text(encoding='utf-8'), encoding='utf-8')
 
     def run_slice(self, root, name, drift=None):
         code = "import sys\nfrom tools import run_test_group as g\ng.sys.platform='linux'\n"
@@ -97,7 +125,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
         )
         return result, json.loads(output.read_text(encoding='utf-8'))
 
-    def test_actual_three_job_union_preserves_modules_order_fixtures_and_native_results(self):
+    def test_actual_four_job_union_preserves_modules_order_fixtures_and_native_results(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.write_suite(root)
@@ -106,6 +134,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
                 ('desktop-trading', ('test_desktop_synthetic', 'test_trading_synthetic')),
                 ('paper-remaining', ('test_future_synthetic', 'test_paper')),
                 ('overflow', (OVERFLOW_FIXTURE,)),
+                ('overflow-2', (SECOND_OVERFLOW_FIXTURE,)),
             ):
                 result, report = self.run_slice(root, name)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -114,7 +143,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
                     self.assertEqual(report[key], expected)
                 self.assertEqual(report['tests_run'], len(expected))
                 self.assertTrue(report['run_completed'])
-                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v2')
+                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v3')
                 self.assertEqual(report['local_identity_before'], report['local_identity_after'])
                 self.assertEqual(report['source_sha256_after'], report['core_slice_context']['source_sha256'])
                 self.assertEqual(report['core_slice_context']['run_attempt'], '2')

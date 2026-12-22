@@ -221,10 +221,12 @@ jobs:
           - {python: '3.11', group: core, core_slice: desktop-trading}
           - {python: '3.11', group: core, core_slice: paper-remaining}
           - {python: '3.11', group: core, core_slice: overflow}
+          - {python: '3.11', group: core, core_slice: overflow-2}
           - {python: '3.11', group: research}
           - {python: '3.12', group: core, core_slice: desktop-trading}
           - {python: '3.12', group: core, core_slice: paper-remaining}
           - {python: '3.12', group: core, core_slice: overflow}
+          - {python: '3.12', group: core, core_slice: overflow-2}
           - {python: '3.12', group: research}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -383,6 +385,7 @@ jobs:
           - {group: core, core_slice: desktop-trading}
           - {group: core, core_slice: paper-remaining}
           - {group: core, core_slice: overflow}
+          - {group: core, core_slice: overflow-2}
           - {group: research}
     env:
       QT_QPA_PLATFORM: offscreen

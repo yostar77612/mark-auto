@@ -105,14 +105,20 @@ LEGACY_DESKTOP_MODULES = frozenset(
         'test_ui_redesign_data_results',
     }
 )
-LINUX_CORE_SLICES = ('desktop-trading', 'paper-remaining', 'overflow')
-LINUX_CORE_PLAN = 'linux-core-whole-modules-v2'
+LINUX_CORE_SLICES = ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2')
+LINUX_CORE_PLAN = 'linux-core-whole-modules-v3'
 # With two Linux slices each job needed 8-10 minutes on a fast runner and more than 15 on a slow one (the same job
 # ranged from 8.8 to over 15 minutes across runs of identical code, and per-module times scaled together, so it is
 # the runner, not a test): paper-remaining and UI paper-remaining were cancelled by the unchanged 900 s job cap in most
 # recent runs, main included. A third slice takes sixteen whole modules from both sides (about 335 s of tests each on
 # a fast runner, so even a 1.7x slower runner stays near 12 minutes). Every other module keeps the side it had; the
 # Windows shards are untouched. No test limit or timeout changes.
+# linux-core-whole-modules-v3: the core tests grew to about 1400-1430 s at median runner speed (15 main runs per slice,
+# offline 3.11/3.12 and UI 3.12) and new modules land in paper-remaining (597 s). The slowest runner seen was 1.42x the
+# median, so three even slices would still need about 765 s of the 900 s cap. The cancelled overflow job (run
+# 47240313183) also spent 317 s in apt-get, which normally takes about 10 s: its 523 s of tests had all passed. A fourth
+# slice takes 23 whole modules (18 from paper-remaining, four from overflow, one from desktop-trading) and leaves
+# 333-370 s of tests in each. The Windows shards are untouched. No test limit or timeout changes.
 LINUX_OVERFLOW_MODULES = frozenset(
     {
         'test_analysis_recovery_ui',
@@ -120,17 +126,40 @@ LINUX_OVERFLOW_MODULES = frozenset(
         'test_desktop_smoke_terminal',
         'test_desktop_unified_research',
         'test_e1_minute',
-        'test_import_graph',
         'test_live_market_service',
-        'test_m2_daily_retention',
         'test_m2_daily_runtime',
         'test_m2_manual_daily_baseline',
-        'test_observer_symbol_pins',
-        'test_official_daily_large_pump',
         'test_smoke_timeout_diagnostics',
         'test_trading_application',
         'test_trading_e1_host_tool',
         'test_ui_snapshot',
+    }
+)
+LINUX_SECOND_OVERFLOW_MODULES = frozenset(
+    {
+        'test_acceptance_process',
+        'test_ds18_engine',
+        'test_duplicate_launch_hotfix',
+        'test_e1_qualification',
+        'test_idea_research',
+        'test_import_graph',
+        'test_layout_items',
+        'test_m11b_ds18_mxf',
+        'test_m2_automatic_engine',
+        'test_m2_daily_native',
+        'test_m2_daily_retention',
+        'test_m3_integration',
+        'test_market_terminal_ui',
+        'test_market_watch_ui',
+        'test_minute_research_host',
+        'test_observer_symbol_pins',
+        'test_official_daily_large_pump',
+        'test_page_services_r1',
+        'test_research_analysis',
+        'test_research_model_strategies',
+        'test_research_strategy_board',
+        'test_trading_lifecycle',
+        'test_wf_wizard',
     }
 )
 
@@ -151,6 +180,8 @@ def linux_core_slice_for_module(module):
     shard = core_shard_for_module(module)
     if module in LINUX_OVERFLOW_MODULES:
         return 'overflow'
+    if module in LINUX_SECOND_OVERFLOW_MODULES:
+        return 'overflow-2'
     return 'desktop-trading' if shard in ('desktop', 'trading') else 'paper-remaining'
 
 
