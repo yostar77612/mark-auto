@@ -4,7 +4,7 @@ No SDK or credential resolver is imported here. Opening a broker context starts
 its disconnected host; connecting is a separate, explicit UI command.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 import os
@@ -13,6 +13,7 @@ import re
 import stat
 import subprocess
 import sys
+from typing import TYPE_CHECKING
 from threading import RLock
 import time
 from uuid import uuid4
@@ -22,6 +23,9 @@ from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError, identity
 from .config import RuntimeLaunch, RuntimeProfile, load_profile, read_runtime_document
 from .ipc import IpcFacade, read_session
+
+if TYPE_CHECKING:
+    from .sinopac_settings import SinopacSettingsStore
 
 _STARTED: dict[Path, subprocess.Popen] = {}
 # How long a newly started engine may take to publish its session while it is still running. Opening the K-line cache
@@ -164,14 +168,12 @@ class _Entry:
     launch: RuntimeLaunch
     profile: RuntimeProfile | None = None
     error: str = ''
+    settings: 'SinopacSettingsStore | None' = field(default=None, compare=False, repr=False)  # kept: it remembers the last known names
 
     def accounts(self) -> tuple[str, ...]:
-        if self.launch.sinopac:
-            from .sinopac_settings import SinopacSettingsStore
-
-            store = SinopacSettingsStore(self.launch.root)
-            _, selected = store.load()
-            return tuple(dict.fromkeys((*selected, *(row['alias'] for row in store.known_accounts())))) or (self.launch.account_ref,)
+        if self.settings is not None:
+            aliases = (row['alias'] for row in self.settings.known_accounts())
+            return tuple(dict.fromkeys((*self.settings.known_selection(), *aliases))) or (self.launch.account_ref,)
         if self.profile:
             config = self.profile.configuration
             return tuple(ref for ref in (config.stock_account_ref, config.futures_account_ref) if ref)
@@ -235,7 +237,12 @@ class RuntimeContextManager:
                 if strict:
                     raise
                 error = exc.code
-        return _Entry(context_id, label or (profile.profile_alias if profile else ''), launch, profile, error)
+        settings = None
+        if launch.sinopac:
+            from .sinopac_settings import SinopacSettingsStore
+
+            settings = SinopacSettingsStore(launch.root)
+        return _Entry(context_id, label or (profile.profile_alias if profile else ''), launch, profile, error, settings)
 
     def _load(self) -> None:
         body = read_runtime_document(self.registry_path)

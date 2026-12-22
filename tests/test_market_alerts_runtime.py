@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, RLock, Thread
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import Mock, patch
 
 from quantlab.trading.application.alert_contracts import AlertCommand, AlertOperation, AlertRuleData
 from quantlab.trading.application.contracts import MarketHealthView, MarketWatchView
@@ -418,6 +419,23 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         self.market.store.read = read
         self.tick(99, seconds=1)
         self.tick(101, seconds=2)
+        self.assertEqual(1, len(self.snapshot().events))
+
+    def test_an_unreadable_history_is_not_read_again_with_every_tick(self):
+        """A year of minutes takes a quarter of a second to fail, on the thread that also sends protective exits."""
+        self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
+        read, clock = self.market.store.read, [1000.0]
+        self.market.store.read = Mock(side_effect=DomainError('kline_store_unavailable'))
+        with patch('quantlab.trading.runtime.market_alerts.monotonic', lambda: clock[0]):
+            for second in range(4):
+                with self.assertRaises(DomainError) as refused:
+                    self.tick(99, seconds=second)
+                self.assertEqual(refused.exception.code, 'kline_store_unavailable')
+            self.assertEqual(self.market.store.read.call_count, 1)
+            self.market.store.read = read
+            clock[0] += 10
+            self.tick(99, seconds=5)
+            self.tick(101, seconds=6)
         self.assertEqual(1, len(self.snapshot().events))
 
     def test_an_instrument_that_left_the_screen_is_skipped(self):
