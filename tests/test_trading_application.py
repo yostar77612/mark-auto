@@ -1,5 +1,6 @@
 """End-to-end v2 application acceptance against durable local exchange faults."""
 
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -533,6 +534,29 @@ class ApplicationLifecycleTests(unittest.TestCase):
         self.assertEqual(self.engine.gateways['local-stock'].submission_count, 0)
         self.assertEqual(len(self.engine.gateways['local-stock'].remote_state.orders), 1)
 
+    def test_startup_verifies_the_whole_journal_without_keeping_every_snapshot(self) -> None:
+        import sqlite3
+
+        self.deploy()
+        expected, original = self.engine.state, Ledger.replay
+
+        def replay(ledger):  # The simulated exchange keeps its own small ledger and still replays it.
+            self.assertNotEqual(ledger.path.name, 'trading-v2.sqlite', 'startup must not keep every snapshot')
+            return original(ledger)
+
+        with patch.object(Ledger, 'replay', replay):
+            self.restart()
+        self.assertEqual(self.engine.state.strategies, expected.strategies)
+        self.assertEqual(self.engine.state.version, expected.version + 1)
+        self.close_engine()
+        # Neither the first nor the last event: only reading the complete chain can notice this row.
+        with closing(sqlite3.connect(self.root / 'platform' / 'trading-v2.sqlite')) as db:
+            db.execute("UPDATE events SET kind='forged' WHERE seq=3")
+            db.commit()
+        with self.assertRaises(DomainError) as caught:
+            create_engine(self.root / 'platform')
+        self.assertEqual(caught.exception.code, 'journal_failed')
+
 
 class DashboardApplicationTests(unittest.TestCase):
     """One application table owns daily metrics and position valuation wiring."""
@@ -817,6 +841,78 @@ class LedgerCompressionTests(unittest.TestCase):
         db.close()
         with self.assertRaises(DomainError):
             Ledger(self.path, 'compression', self.NOW + timedelta(minutes=5))
+
+
+class LedgerReplayEndsTests(unittest.TestCase):
+    """`replay_ends` keeps two events but refuses exactly what `replay` refuses."""
+
+    NOW = datetime(2026, 11, 8, 1, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+
+    def ledger(self, name, payloads):
+        ledger = Ledger(Path(self.directory.name).resolve() / f'{name}.sqlite', 'ends', self.NOW)
+        self.addCleanup(ledger.close)
+        for index, payload in enumerate(payloads):
+            ledger.append(f'kind-{index}', payload, self.NOW, expected_sequence=index)
+        return ledger
+
+    def test_returns_the_first_and_last_event_of_the_replayed_chain(self):
+        for count, positions in ((0, ()), (1, (0,)), (2, (0, 1)), (5, (0, 4))):
+            with self.subTest(count=count):
+                ledger = self.ledger(f'ends-{count}', [f'{{"n":{n}}}' for n in range(count)])
+                events = ledger.replay()
+                self.assertEqual(len(events), count)
+                self.assertEqual(ledger.replay_ends(), tuple(events[index] for index in positions))
+
+    def test_refuses_and_accepts_the_same_corruptions_as_replay(self):
+        plain = [f'{{"n":{n}}}' for n in range(5)]
+        large = [f'{{"n":{n},"pad":"{"ab" * 1000}"}}' for n in range(5)]
+        refused = {
+            'middle payload': (plain, ("UPDATE events SET payload='{\"n\":9}' WHERE seq=3",)),
+            'middle kind': (plain, ("UPDATE events SET kind='forged' WHERE seq=3",)),
+            'middle digest': (plain, (f"UPDATE events SET digest='{'0' * 64}' WHERE seq=3",)),
+            'broken link': (plain, (f"UPDATE events SET previous_hash='{'0' * 64}' WHERE seq=3",)),
+            'corrupt compressed payload': (large, ("UPDATE events SET payload=CAST(substr(payload, 1, 20) AS BLOB) WHERE seq=3",)),
+            'unknown payload encoding': (large, ("UPDATE events SET payload=x'58585858' WHERE seq=3",)),
+            'deleted middle row': (plain, ('DELETE FROM events WHERE seq=3',)),
+            'deleted first row': (plain, ('DELETE FROM events WHERE seq=1',)),
+            'missing sequence': (plain, ('UPDATE events SET seq=6 WHERE seq=5',)),
+            'swapped rows': (
+                plain,
+                ('UPDATE events SET seq=99 WHERE seq=2', 'UPDATE events SET seq=2 WHERE seq=3', 'UPDATE events SET seq=3 WHERE seq=99'),
+            ),
+        }
+        for name, (payloads, statements) in refused.items():
+            with self.subTest(name):
+                ledger = self.ledger(name.replace(' ', '-'), payloads)
+                for statement in statements:
+                    self.assertEqual(ledger._db.execute(statement).rowcount, 1)
+                for read in (ledger.replay, ledger.replay_ends):
+                    with self.assertRaises(DomainError) as caught:
+                        read()
+                    self.assertEqual((caught.exception.code, caught.exception.detail), ('journal_failed', 'journal integrity mismatch'))
+        # A shorter chain is still a valid chain; the ledger never claimed to detect a removed tail.
+        ledger = self.ledger('truncated-tail', plain)
+        ledger._db.execute('DELETE FROM events WHERE seq>3')
+        self.assertEqual([event.sequence for event in ledger.replay()], [1, 2, 3])
+        self.assertEqual([event.sequence for event in ledger.replay_ends()], [1, 3])
+
+    def test_memory_does_not_grow_with_the_number_of_events(self):
+        import tracemalloc
+
+        size, count = 256 * 1024, 60
+        ledger = self.ledger('memory', [f'{n:08d}' + 'x' * (size - 8) for n in range(count)])
+        tracemalloc.start()
+        try:
+            first, last = ledger.replay_ends()
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual((first.sequence, last.sequence), (1, count))
+        self.assertLess(peak, 12 * size, 'only the outer events and the row being verified may be alive')
 
 
 if __name__ == '__main__':

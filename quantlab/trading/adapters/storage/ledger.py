@@ -1,8 +1,11 @@
 """Append-only hash chained state events and fenced single writer in SQLite."""
 
+from collections import deque
+from collections.abc import Iterator
 from datetime import datetime
 from contextlib import closing
 from hashlib import sha256
+from itertools import islice
 from pathlib import Path
 import sqlite3
 import zlib
@@ -137,20 +140,27 @@ class Ledger:
             self._db.rollback()
             raise
 
-    def replay(self) -> tuple[StoredEvent, ...]:
-        result = []
-        previous = '0' * 64
+    def _verified(self) -> Iterator[StoredEvent]:
+        """Each event once its own payload, sequence and link are proved; the chain is proved only when exhausted."""
+        sequence, previous = 0, '0' * 64
         for row in self._db.execute('SELECT seq,kind,payload,previous_hash,digest FROM events ORDER BY seq'):
+            sequence += 1
             try:
                 item = StoredEvent(row[0], row[1], unpack(row[2]), row[3], row[4])
             except (ValueError, zlib.error):
                 raise DomainError('journal_failed', 'journal integrity mismatch') from None
             expected = sha256(f'{item.sequence}\n{item.kind}\n{previous}\n{item.payload}'.encode()).hexdigest()
-            if item.sequence != len(result) + 1 or item.previous_hash != previous or item.digest != expected:
+            if item.sequence != sequence or item.previous_hash != previous or item.digest != expected:
                 raise DomainError('journal_failed', 'journal integrity mismatch')
-            result.append(item)
             previous = item.digest
-        return tuple(result)
+            yield item
+
+    def replay(self) -> tuple[StoredEvent, ...]:
+        return tuple(self._verified())
+
+    def replay_ends(self) -> tuple[StoredEvent, ...]:
+        events = self._verified()
+        return (*islice(events, 1), *deque(events, maxlen=1))
 
     def backup(self, destination: Path) -> None:
         if not destination.is_absolute() or destination.exists() or destination == self.path:
