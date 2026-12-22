@@ -187,7 +187,13 @@ class AutomaticProtectiveTests(unittest.TestCase):
     def test_margin_source_renewal_preserves_retained_contract_flags_and_changes_without_margin_value_change(self):
         binding = self.manual.adapter.bindings[self.lot.instrument_id]
         resource = SimpleNamespace(
-            calendar=self.engine.calendar, fees=self.engine.fees, bindings=(binding,), capabilities=(), limits=(), margin_source='BROKER_VERIFIED_SIM_MARGIN'
+            calendar=self.engine.calendar,
+            fees=self.engine.fees,
+            mxf_fee_per_contract=self.engine.mxf_fee_per_contract,
+            bindings=(binding,),
+            capabilities=(),
+            limits=(),
+            margin_source='BROKER_VERIFIED_SIM_MARGIN',
         )
         self.engine.automatic_capabilities = dict(self.manual.adapter.capabilities)
         self.engine.unverified_automatic_margins = frozenset(('retained-old-contract', self.lot.instrument_id))

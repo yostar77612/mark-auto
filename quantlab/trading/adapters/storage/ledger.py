@@ -169,11 +169,13 @@ class Ledger:
             other.execute('PRAGMA wal_checkpoint(TRUNCATE)')
 
     def close(self) -> None:
-        try:
-            self._db.execute('DELETE FROM owner WHERE scope=? AND owner=? AND generation=?', (self.scope, self.fence.owner, self.fence.generation))
-        finally:
-            self._db.close()
+        with self._writing:  # a heartbeat may still be inside; closing the connection under it would crash the process
+            try:
+                self._db.execute('DELETE FROM owner WHERE scope=? AND owner=? AND generation=?', (self.scope, self.fence.owner, self.fence.generation))
+            finally:
+                self._db.close()
 
     def abandon(self) -> None:
         """Crash simulation: leave lease intact, close handle only."""
-        self._db.close()
+        with self._writing:
+            self._db.close()

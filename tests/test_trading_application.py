@@ -1044,6 +1044,36 @@ class LedgerReplayEndsTests(unittest.TestCase):
         self.assertEqual(faults, [])
         self.assertEqual([event.sequence for event in ledger.replay()], [1])
 
+    def test_closing_waits_for_a_heartbeat_and_releases_the_lease(self):
+        """Closing the connection under a running statement ends the process with an access violation."""
+        ledger = Ledger(Path(self.directory.name).resolve() / 'closing.sqlite', 'ends', self.NOW)
+        validate, beating, finish, faults = ledger._validate, Event(), Event(), []
+
+        def slow(now):
+            validate(now)
+            beating.set()
+            finish.wait(5)
+
+        def run(action):
+            try:
+                action()
+            except Exception as error:
+                faults.append(error)
+
+        ledger._validate = slow
+        heartbeat = Thread(target=run, args=(lambda: ledger.heartbeat(self.NOW),))
+        closing = Thread(target=run, args=(ledger.close,))
+        heartbeat.start()
+        self.assertTrue(beating.wait(5))
+        closing.start()
+        closing.join(0.2)
+        self.assertTrue(closing.is_alive(), 'the heartbeat is still inside')
+        finish.set()
+        heartbeat.join(5)
+        closing.join(5)
+        self.assertEqual(faults, [])
+        Ledger(ledger.path, ledger.scope, self.NOW).close()  # a lease left behind would refuse this for thirty seconds
+
     def test_returns_the_first_and_last_event_of_the_replayed_chain(self):
         for count, positions in ((0, ()), (1, (0,)), (2, (0, 1)), (5, (0, 4))):
             with self.subTest(count=count):
