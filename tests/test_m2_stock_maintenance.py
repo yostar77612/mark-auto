@@ -267,6 +267,7 @@ class AutomaticMaintenanceCompositionTests(unittest.TestCase):
         case.ready()  # unknown expiry does not block explicit manual book operations
         owner, engine = case.bundle.sinopac_connection, case.bundle.engine
         self.assertTrue(callable(engine.automatic_entry_check))
+        self.assertEqual((engine.official_expiries['202612'], engine.official_expiries['202709']), (date(2026, 12, 16), date(2027, 9, 16)))
         months = {day.strftime('%Y%m'): day for day in engine.calendar.days}
         recorded = {
             'data_version': 'synthetic-maintenance-only',

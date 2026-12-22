@@ -816,6 +816,7 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
                 current_owned = _owned_lots(engine, record)
                 has_pending = any(o.plan.strategy_id == record.strategy_id and not o.plan.reduce_only and o.status in ACTIVE for o in engine.state.orders)
                 enters = not exits_only and not engine.journal_nearly_full and record.state == 'ACTIVE' and instrument_id == entry_id
+                enters = enters and engine.expiry_conflict(instrument_id) is None
                 if enters and not current_owned and not has_pending:
                     window = force_exit_window(HoldingKind.INTRADAY, spec.market, session)
                     if window is not None and engine.clock.now() >= window.due_at:

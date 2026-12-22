@@ -19,6 +19,7 @@ from quantlab.trading.application.engine import TradingEngine
 from quantlab.trading.application.events import cursor
 from quantlab.trading.application.preflight import record_preflight
 from quantlab.trading.application.research import entry_signal, exit_signal
+from quantlab.trading.application.sessions import synchronize_session
 from quantlab.trading.application.workflows import run_research
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
 from quantlab.trading.domain.auto_cycle import complete_buckets
@@ -552,28 +553,56 @@ class DailyNativeTests(unittest.TestCase):
     def exit_intent(self):
         return next(row for row in self.fixture.engine.state.automatic.daily.intents if row.action == 'EXIT')
 
+    def exit_beside_a_ready_entry(self, *, entry_first):
+        """The saved EXIT of one strategy and the READY ENTRY of a second one, due on the same day."""
+        fixture, _ = self.saved_exit_on_its_day()
+        engine = fixture.engine
+        exit_intent = self.exit_intent()
+        strategy = next(row for row in engine.state.strategies if row.strategy_id == exit_intent.cursor.strategy_id)
+        used = next(row for row in engine.state.automatic.daily.intents if row.action == 'ENTRY')
+        times = {name: getattr(exit_intent, name) for name in ('created_at', 'target_trade_date', 'not_before', 'deadline')}
+        waiting = replace(used, cursor=replace(exit_intent.cursor, strategy_id='second'), phase='READY', order_id='', code='', **times)
+        intents = (waiting, exit_intent) if entry_first else (exit_intent, waiting)
+        automatic_state = replace(engine.state.automatic, daily=replace(engine.state.automatic.daily, intents=intents))
+        with engine.lock:
+            second = replace(strategy, strategy_id='second')
+            engine._persist('fixture_second_entry', replace(engine.state, strategies=(*engine.state.strategies, second), automatic=automatic_state))
+        return fixture
+
+    def assert_only_the_exit_is_sent(self, fixture, entry):
+        engine, before = fixture.engine, fixture.placed()
+        dispatch_daily(engine)
+        self.assertEqual(fixture.placed(), before + 1)
+        self.assertTrue(engine.state.orders[-1].plan.reduce_only)
+        self.assertFalse(engine.state.automatic.auto_paused)
+        self.assertEqual({row.action: (row.phase, row.code) for row in engine.state.automatic.daily.intents}, {'ENTRY': entry, 'EXIT': ('DISPATCHED', '')})
+
     def test_a_saved_exit_is_sent_while_an_entry_waits_for_the_maintenance_file(self):
         for entry_first in (True, False):
             with self.subTest(entry_first=entry_first):
-                fixture, _ = self.saved_exit_on_its_day()
-                engine = fixture.engine
-                exit_intent = self.exit_intent()
-                strategy = next(row for row in engine.state.strategies if row.strategy_id == exit_intent.cursor.strategy_id)
-                used = next(row for row in engine.state.automatic.daily.intents if row.action == 'ENTRY')
-                times = {name: getattr(exit_intent, name) for name in ('created_at', 'target_trade_date', 'not_before', 'deadline')}
-                waiting = replace(used, cursor=replace(exit_intent.cursor, strategy_id='second'), phase='READY', order_id='', code='', **times)
-                intents = (waiting, exit_intent) if entry_first else (exit_intent, waiting)
-                automatic_state = replace(engine.state.automatic, daily=replace(engine.state.automatic.daily, intents=intents))
-                with engine.lock:
-                    second = replace(strategy, strategy_id='second')
-                    engine._persist('fixture_second_entry', replace(engine.state, strategies=(*engine.state.strategies, second), automatic=automatic_state))
-                engine.automatic_entry_check = Mock(side_effect=DomainError('settings_unavailable'))
-                before = fixture.placed()
-                dispatch_daily(engine)
-                self.assertEqual(fixture.placed(), before + 1)
-                self.assertTrue(engine.state.orders[-1].plan.reduce_only)
-                self.assertFalse(engine.state.automatic.auto_paused)
-                self.assertEqual({row.action: row.phase for row in engine.state.automatic.daily.intents}, {'ENTRY': 'READY', 'EXIT': 'DISPATCHED'})
+                fixture = self.exit_beside_a_ready_entry(entry_first=entry_first)
+                fixture.engine.automatic_entry_check = Mock(side_effect=DomainError('settings_unavailable'))
+                self.assert_only_the_exit_is_sent(fixture, ('READY', ''))
+
+    def test_a_contract_with_another_official_expiry_drops_the_saved_entry_and_sends_the_saved_exit(self):
+        for entry_first in (True, False):
+            with self.subTest(entry_first=entry_first):
+                fixture = self.exit_beside_a_ready_entry(entry_first=entry_first)
+                fixture.engine.official_expiries = {fixture.spec.delivery_month: fixture.spec.expiry + timedelta(days=1)}
+                self.assert_only_the_exit_is_sent(fixture, ('INVALIDATED', 'contract_expiry_mismatch'))
+
+    def test_a_new_calendar_version_keeps_the_book_and_retires_only_the_saved_signals(self):
+        """An update between a close and the next session: positions stay protected, the saved EXIT is decided again at the next close."""
+        fixture, _ = self.saved_exit_on_its_day()
+        engine, before = fixture.engine, fixture.placed()
+        held, orders, issues = engine.state.positions, engine.state.orders, engine.state.issues
+        engine.calendar = replace(engine.calendar, version='the-next-year-v1')
+        synchronize_session(engine)
+        dispatch_daily(engine)
+        self.assertEqual((engine.state.positions, engine.state.orders, engine.state.issues, fixture.placed()), (held, orders, issues, before))
+        self.assertEqual((self.exit_intent().phase, self.exit_intent().code), ('INVALIDATED', 'daily_signal_invalidated'))
+        self.assertIsNotNone(engine.exit_lot(next(lot.lot_id for lot in held if lot.quantity), protective=True))
+        self.assertEqual(fixture.placed(), before + 1)
 
     def test_interrupted_exit_claim_is_settled_by_reconcile_and_never_sent_again(self):
         fixture, _ = self.exit_claim_interrupted_before_its_order()

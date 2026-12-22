@@ -46,6 +46,12 @@ def official_expiries(path=None) -> ExpiryCoverage | None:
         return None
 
 
+def official_expiry_dates() -> dict[str, date]:
+    """Last trading day by contract month. Unreadable data gives none: the coverage check already stops every futures entry then."""
+    coverage = official_expiries()
+    return dict(coverage.months) if coverage is not None else {}
+
+
 class StockMaintenanceStore:
     def __init__(self, root):
         self.store = EngineSettingsFile(root / 'stock_maintenance.json')

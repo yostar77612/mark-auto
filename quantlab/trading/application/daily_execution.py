@@ -308,6 +308,8 @@ def dispatch_daily(engine):
                 if engine.state.stopped:
                     raise DomainError('automatic_paused')
                 if intent.action == 'ENTRY':
+                    if engine.expiry_conflict(intent.instrument_id) is not None:
+                        raise DomainError('contract_expiry_mismatch')
                     engine.assert_automatic_maintenance()  # submit asks again; a refusal there would use up the claimed signal
                 claimed = pending.claim_dispatch(
                     engine.state.automatic.daily,
@@ -319,8 +321,8 @@ def dispatch_daily(engine):
                     environment=engine.configuration.environment,
                 )
             except DomainError as error:
-                if error.code == 'daily_signal_invalidated':
-                    _store(engine, 'daily_signal_invalidated', pending.invalidate(engine.state.automatic.daily, intent.key))
+                if error.code in ('daily_signal_invalidated', 'contract_expiry_mismatch'):
+                    _store(engine, 'daily_signal_invalidated', pending.invalidate(engine.state.automatic.daily, intent.key, error.code))
                     continue
                 if intent.action == 'ENTRY' and error.code == 'settings_unavailable':
                     continue  # it stays READY for the next round, and a pause would hold back the saved exits

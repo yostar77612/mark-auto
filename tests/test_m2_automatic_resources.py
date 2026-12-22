@@ -236,6 +236,6 @@ class AutomaticResourcesTests(unittest.TestCase):
 
     def test_future_projection_cannot_extend_beyond_actual_close_or_verified_days(self):
         resolver = self.resolver()
-        for stamp in (datetime(2026, 11, 2, 5, 45, 1, tzinfo=timezone.utc), datetime(2027, 1, 4, 1, tzinfo=timezone.utc)):
+        for stamp in (datetime(2026, 11, 2, 5, 45, 1, tzinfo=timezone.utc), datetime(2028, 1, 3, 1, tzinfo=timezone.utc)):
             with self.subTest(stamp=stamp), self.assertRaises(DomainError):
                 resolver.session_at('TMF:202611', stamp)

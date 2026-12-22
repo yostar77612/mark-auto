@@ -193,6 +193,32 @@ class AutomaticEngineTests(unittest.TestCase):
         self.assertEqual(len(self.engine.state.automatic.evaluations), 1)
         self.assertEqual(self.case.native.financial_queries, 0)
 
+    def test_a_contract_with_another_official_expiry_gets_no_automatic_entry(self):
+        record, spec = self.deploy(), self.case.spec
+        self.start()
+        self.at(9, 1)
+        before = self.placed()
+        self.engine.official_expiries = {spec.delivery_month: spec.expiry + timedelta(days=1)}
+        automatic.on_completed_bars(self.engine, (self.bar(),))
+        self.assertEqual(self.placed(), before)
+        self.assertFalse(self.engine.state.automatic.auto_paused or self.engine.state.stopped, 'a pause would hold back the exits of other strategies')
+        with self.assertRaises(DomainError) as refused:
+            self.engine.submit(self.direct_plan(record), record.policy, 'direct-despite-the-conflict')
+        self.assertEqual(refused.exception.code, 'contract_expiry_mismatch')
+        self.assertEqual(self.placed(), before)
+        self.engine.official_expiries = {spec.delivery_month: spec.expiry}
+        self.at(9, 2)
+        automatic.on_completed_bars(self.engine, (self.bar(),))
+        self.assertEqual(self.placed(), before + 1, 'agreeing dates change nothing')
+
+    def test_a_position_in_a_contract_with_another_official_expiry_is_still_closed(self):
+        _, lot = self.open_and_fill()
+        self.engine.official_expiries = {self.case.spec.delivery_month: self.case.spec.expiry + timedelta(days=1)}
+        before = self.placed()
+        self.assertIsNotNone(self.engine.exit_lot(lot.lot_id, protective=True))
+        self.assertEqual(self.placed(), before + 1)
+        self.assertTrue(self.engine.state.orders[-1].plan.reduce_only)
+
     def test_unknown_maintenance_blocks_typed_automatic_new_risk_without_native_submission(self):
         record = self.deploy()
         self.start()

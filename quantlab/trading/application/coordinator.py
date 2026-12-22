@@ -165,6 +165,8 @@ def _entry_decision(
         from quantlab.trading.domain.strategy import resolve_tmf_near
 
         spec = resolve_tmf_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day)
+    if engine.expiry_conflict(spec.instrument_id) is not None:
+        return  # an error here would pause the exits of every strategy; the view names both dates
     decision_at = as_of or engine.clock.now()
     bars = (
         tuple(b for b in history.get(spec.instrument_id, ()) if b.available_at <= decision_at)
