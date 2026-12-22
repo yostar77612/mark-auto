@@ -39,6 +39,7 @@ class RuntimeAlerts:
         self._pending: dict[str, list[Callable[[], tuple]]] = {}  # by instrument, oldest first; '' is the scanner
         self._warning_before_failure: str | None = None
         self._history_retry_at: dict[str, float] = {}
+        self._history_was_read = False  # in this round
         self._views: dict[str, MarketWatchView] | None = None  # the quote table of the round, built when a rule first asks
 
     def _facts(self, instrument_id):
@@ -52,6 +53,7 @@ class RuntimeAlerts:
             raise DomainError('kline_store_unavailable', 'unreadable history, asked again later')
         now = self.market.now()
         with self.market.store_access():  # a refusal here costs nothing and is not remembered
+            self._history_was_read = True
             try:
                 return self.market.store.read(instrument_id, now - timedelta(days=self.market.history.settings.daily_lookback_days), now)
             except (DomainError, OSError) as error:
@@ -136,12 +138,16 @@ class RuntimeAlerts:
 
         A fault ends the round and costs that instrument its waiting facts; the others wait for the next round. A lasting
         fault therefore neither silences the others nor lets the facts pile up.
+
+        A round also ends after it has read the history of one instrument. That takes seconds, happens for every watched
+        instrument when the market opens, and this thread sends the protective exits between two rounds.
         """
         with self.lock:
             self._pending.setdefault('', [self.service.poll_scanner])
             self._views = None
+            self._history_was_read = False
             emitted = []
-            while self._pending:
+            while self._pending and not self._history_was_read:
                 for evaluate in self._pending.pop(next(iter(self._pending))):
                     emitted.extend(evaluate())
             if self._warning_before_failure is not None:

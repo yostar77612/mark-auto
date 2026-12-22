@@ -476,6 +476,23 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
                 self.tick(99, seconds=1)
                 self.assertEqual(self.market.store.read.call_count, 1)
 
+    def test_one_round_reads_the_history_of_one_instrument_and_loses_no_alert(self):
+        """The first trade of a day reads a year of minutes. Sixteen of them in one round kept protective exits waiting for half a minute."""
+        keys = (ID, OTHER, 'INDEX:IX0001')
+        self.market.watchlist = (ID, OTHER)
+        for key in keys:
+            self.add(AlertRule('r' + key[-4:], AlertKind.PRICE_CROSS, instrument_id=key))
+        self.market.store.read = Mock(side_effect=self.market.store.read)
+        for second, price in ((0, 99), (1, 101)):
+            self.market.time = BASE + timedelta(seconds=second)
+            for key in keys:
+                self.market.on_tick(Tick(key, D(price), 1, self.market.time, self.market.time, BASE.date()), ())
+        progress = []
+        for _ in range(4):
+            self.alerts.poll()
+            progress.append((self.market.store.read.call_count, len(self.snapshot().events)))
+        self.assertEqual(progress, [(1, 1), (2, 2), (3, 3), (3, 3)])
+
     def test_the_quote_table_is_built_once_for_a_whole_round(self):
         """Building it reads the bars of every row; it was built for every single tick."""
         self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
