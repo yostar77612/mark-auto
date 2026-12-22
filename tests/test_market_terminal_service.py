@@ -812,6 +812,19 @@ class TerminalServiceTests(unittest.TestCase):
         self.service.poll()  # and no later trade of that minute reveals the hole
         self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
 
+    def test_leaving_and_returning_after_a_finished_minute_shows_no_gap(self):
+        self.now = NOW - timedelta(minutes=1)
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.now = NOW
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('100'), 1, NOW, NOW, NOW.date())]
+        self.service.poll()
+        self.now = NOW + timedelta(seconds=61)
+        self.service.poll()
+        self.service.select(OTHER.instrument_id)
+        self.service.select(STOCK.instrument_id)
+        self.assertFalse(self.service.views()[-1].health.incomplete)
+
 
 class TerminalEngineReaderTests(unittest.TestCase):
     """OPT-1 P11: the shared tail reader against this engine, round by round (the engine every chart read reaches while the market connection is on)."""

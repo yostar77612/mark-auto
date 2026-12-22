@@ -565,6 +565,19 @@ class ShioajiContractTests(unittest.TestCase):
             self.assertEqual(result.code, expected)
             self.assertNotIn('private', str(result))
 
+    def test_a_subscription_becomes_visible_only_with_its_start(self) -> None:
+        """The trading loop reads both without a lock; a contract without a start would end its cycle."""
+        adapter, seen = self.adapter(), []
+
+        class Watched(dict):
+            def __setitem__(self, key, group):
+                seen.append(set(group) <= set(adapter.subscribed_at))
+                super().__setitem__(key, group)
+
+        adapter.subscriptions = Watched()
+        adapter.subscribe((self.spec.instrument_id,))
+        self.assertEqual(seen, [True])
+
     def test_subscription_ownership_is_refcounted_bounded_and_ids_never_reused(self) -> None:
         from unittest.mock import Mock
 

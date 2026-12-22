@@ -49,6 +49,7 @@ Known limits, unchanged by this fix:
 | Alerts (rules and scanner) | the waiting facts of the failing instrument are lost, nothing else; the others wait for the next round. The lock order is alerts first, market second: what the market calls under its own lock (ticks, bars, a watchlist edit) never waits for the alert lock. The market poll only hands ticks and bars over; rules, their history reads and their storage run in the alert stage | the existing scanner gap warning, until the next good round |
 | Trading cycle | unchanged: an unknown exception latches `storage_failed`. A gap that cannot be applied counts as a trading fault | unchanged |
 | Broker query | cached account facts are withdrawn, the book halts with `operation_failed`, the next round tries again | the manual trading reasons |
+| Engine settings files (`settings.json`, `stock_maintenance.json`) | read in every trading round, and another program may hold one for a moment: a typed refusal at the file boundary. Entries pause with `validation_failed`, protective exits go on | the pause reason and the manual trading reasons |
 | Journal heartbeat | unchanged: `storage_failed` | unchanged, and now logged |
 
 Broad `except` exists only at the outermost level of these loops. Each distinct fault is logged once per ten minutes with its type and code location, never its message, because a message may carry broker or account details.

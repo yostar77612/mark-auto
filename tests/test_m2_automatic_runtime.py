@@ -1,18 +1,20 @@
 """Automatic runtime cache/queue ownership; fake ports never perform native queries."""
 
-from dataclasses import replace
+import unittest
 from collections import deque
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
+from pathlib import Path
 from threading import Event, Lock, RLock, Thread
 from types import SimpleNamespace
-import unittest
 from unittest.mock import Mock, patch
 
-from test_trading_adapters import MutableClock, instrument
-from test_trading_sdk_facade import QuoteType, QuoteVersion
 import test_m2_preflight_runtime as preflight_fixtures
 import test_manual_runtime_integration as native_fixtures
+from test_trading_adapters import MutableClock, instrument
+from test_trading_sdk_facade import QuoteType, QuoteVersion
+
 import quantlab.trading.application as application_package
 from quantlab.trading.application.automatic_state import AutomaticState, pause
 from quantlab.trading.application.contracts import StrategyForm, UiAction, UiCommand
@@ -27,6 +29,7 @@ from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation, UnmappedBrokerOrder
 from quantlab.trading.ports.tick_stream import TickLoss
 from quantlab.trading.runtime.automatic import AutomaticRuntime
+from quantlab.trading.runtime.server import _coordinate
 
 SIM = Environment.BROKER_SIMULATION
 
@@ -333,6 +336,17 @@ class AutomaticRuntimeTests(unittest.TestCase):
         self.clock.value = start + timedelta(seconds=181)
         self.runtime.pump_futures(adapter)
         self.assertEqual([batch[-1][0].start for batch in self.runtime.queue], [start + timedelta(minutes=2)], 'the first whole minute is delivered')
+
+    def test_a_new_futures_session_subscribed_before_the_open_keeps_the_whole_opening_minute(self):
+        start = self.clock.now()
+        self.runtime.pump_futures(self.futures())
+        self.clock.value = start + timedelta(seconds=59)
+        adapter = self.futures()  # a second login; the first pump comes after the minute began
+        self.manual.stamp = ('next-generation', 4, ('account',), self.shared)
+        self.clock.value = start + timedelta(seconds=61)
+        self.tick_queue.ticks.append(self.tick(start + timedelta(seconds=60)))
+        self.runtime.pump_futures(adapter)
+        self.assertFalse(self.runtime.future_minutes[self.future.instrument_id].bar.incomplete)
 
     def test_futures_without_selected_subscription_connection_or_typed_strategy_never_drains(self):
         adapter = self.futures()
@@ -778,6 +792,43 @@ class NativeAutomaticRuntimeTests(unittest.TestCase):
         with engine.lock:
             engine._persist('automatic_runtime_fixture', replace(engine.state, strategies=(record,)))
         return fixture, engine, bundle
+
+    def test_an_unreadable_settings_file_pauses_entries_and_never_stops_protection(self):
+        """The trading round reads both files; antivirus or a backup may hold one for a moment."""
+        from quantlab.research_core.adapters import settings_store
+
+        read = settings_store._read_json
+        for name in ('stock_maintenance.json', 'settings.json'):
+            for damaged in (True, False):
+                with self.subTest(name=name, damaged=damaged):
+                    fixture, engine, bundle = self.native_fixture()
+                    path = bundle.launch.root / name
+                    content = (
+                        path.read_bytes() if path.exists() else settings_store._json_bytes({'schema_version': settings_store.STATE_VERSION, 'settings': {}})
+                    )
+                    path.write_bytes(content)
+                    held, protected = [], []
+
+                    def fail():
+                        path.write_text('{', encoding='utf-8') if damaged else held.append(True)
+
+                    def repair():
+                        self.assertIn('validation_failed', engine.state.automatic.reasons)
+                        held.clear()
+                        path.write_bytes(content)
+
+                    def refuse(target):
+                        if held and Path(target).name == name:
+                            raise PermissionError('fixture')
+                        return read(target)
+
+                    with (
+                        patch.object(settings_store, '_read_json', refuse),
+                        patch('quantlab.trading.application.automatic.pump_automatic', side_effect=lambda value: protected.append(not value.storage_failed)),
+                    ):
+                        _coordinate(bundle, native_fixtures.Rounds(fail, repair, lambda: None))
+                    self.assertEqual(protected, [True, True, True])
+                    self.assertFalse(engine.storage_failed)
 
     def test_key_loss_observed_by_second_connection_blocks_automatic_entry_and_protection(self):
         from quantlab.trading.runtime.sinopac_aliases import KEY_FILE

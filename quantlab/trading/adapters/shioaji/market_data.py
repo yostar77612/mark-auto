@@ -73,6 +73,7 @@ def subscribe(context: MarketDataContext, instrument_ids: tuple[str, ...]) -> Su
         raise DomainError('capability_missing', 'subscription failed; partial subscriptions removed') from None
     now = context.clock.now()  # after the SDK calls: a trade before their return may be missing
     context.subscribed_at.update({instrument_id: now for instrument_id in instrument_ids if instrument_id not in active})
+    # The trading loop reads both without a lock, so the start is written before the group becomes visible.
     context.subscription_counter += 1
     subscription_id = f'shioaji-sub-{context.subscription_counter}'
     context.subscriptions[subscription_id] = instrument_ids
