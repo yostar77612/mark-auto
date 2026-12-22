@@ -378,7 +378,7 @@ def on_completed_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> Non
                                 _exit_decision(
                                     engine, lot, history, intraday_timer=False, evaluate_signal=True, as_of=bar.end, decision_key=key + ':exit:' + lot.lot_id
                                 )
-                        if not exits_only and record.state == 'ACTIVE' and instrument_id == entry_id:
+                        if not exits_only and not engine.journal_nearly_full and record.state == 'ACTIVE' and instrument_id == entry_id:
                             _entry_decision(engine, record, history, decision_key=key, as_of=bar.end)
                     except DomainError as error:
                         if engine.storage_failed:
@@ -397,7 +397,7 @@ def on_completed_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> Non
                             code=code,
                         ),
                     )
-                    if result in UNCERTAIN or code:
+                    if result in UNCERTAIN or code and code != 'journal_failed':  # the entry itself used up the space kept for exits
                         pause_automatic(engine, code or 'order_result_unknown')
                         return
 

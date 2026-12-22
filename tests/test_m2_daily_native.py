@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import test_m2_automatic_engine as native_fixtures
+from test_trading_application import NEARLY_FULL, failing_append, grow_snapshot
 from official_daily_fixtures import FakeOfficialDailySource, fake_official_history, install_fake_official_source, publish_fake_daily_close
 from quantlab.trading.application import automatic
 from quantlab.trading.application.daily_execution import continue_daily_session, dispatch_daily, observe_daily
@@ -50,6 +51,9 @@ class CrashAfterDailyClaim:
 
     def replay(self):
         return self.journal.replay()
+
+    def replay_ends(self):
+        return self.journal.replay_ends()
 
     def heartbeat(self, now):
         return self.journal.heartbeat(now)
@@ -669,6 +673,36 @@ class DailyNativeTests(unittest.TestCase):
             automatic.reconcile_automatic(fixture.engine)
         self.assertEqual(caught.exception.code, 'daily_signal_unresolved')
         self.assertEqual(fixture.engine.state.automatic.daily.intents[0].phase, 'UNKNOWN')
+
+    def test_a_nearly_full_journal_drops_a_daily_entry_without_pausing_the_run(self):
+        fixture = self.ready_next_day()
+        grow_snapshot(fixture.engine, NEARLY_FULL)
+        before = fixture.placed()
+        dispatch_daily(fixture.engine)
+        intent = fixture.engine.state.automatic.daily.intents[0]
+        self.assertEqual((intent.phase, intent.code, intent.order_id), ('INVALIDATED', 'journal_failed', ''))
+        self.assertEqual(fixture.placed(), before)
+        self.assertFalse(fixture.engine.state.automatic.auto_paused)
+
+    def test_a_daily_entry_that_uses_up_the_last_free_space_does_not_pause_the_run(self):
+        fixture = self.ready_next_day()
+        before = fixture.placed()
+        with patch.object(fixture.engine, 'assert_journal_room', side_effect=DomainError('journal_failed')):
+            dispatch_daily(fixture.engine)
+        intent = fixture.engine.state.automatic.daily.intents[0]
+        self.assertEqual((intent.phase, intent.code), ('KNOWN_NO_ORDER', 'journal_failed'))
+        self.assertEqual(fixture.placed(), before)
+        self.assertFalse(fixture.engine.state.automatic.auto_paused)
+
+    def test_a_failed_journal_write_leaves_the_daily_entry_unknown_and_pauses(self):
+        fixture = self.ready_next_day()
+        before = fixture.placed()
+        with failing_append(fixture.engine, 'order_submitting'):
+            dispatch_daily(fixture.engine)
+        self.assertEqual(fixture.placed(), before)
+        self.assertEqual(fixture.engine.state.automatic.daily.intents[0].phase, 'UNKNOWN')
+        self.assertTrue(fixture.engine.state.automatic.auto_paused)
+        self.assertTrue(fixture.engine.storage_failed)
 
     def test_a_saved_daily_entry_waits_for_the_maintenance_file_and_is_then_sent(self):
         fixture = self.ready_next_day()

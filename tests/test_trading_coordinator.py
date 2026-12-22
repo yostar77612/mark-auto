@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import test_trading_adapters as fixtures
+from test_trading_application import NEARLY_FULL, failing_append, grow_snapshot
 from test_trading_execution_environments import LocalEnvironmentPort, _test_maintenance
 from quantlab.trading.adapters.simulated import FaultPlan, SimulatedBroker
 from quantlab.trading.adapters.storage.ledger import Ledger
@@ -226,6 +227,25 @@ class SharedCoordinatorTests(unittest.TestCase):
                 run_cycle(engine, history, allow_entries=False)
                 self.assertEqual(engine.state.positions[0].quantity, 1)
                 self.assertEqual((engine.clock.now(), engine.state.trading_day), before)
+
+    def test_a_nearly_full_journal_skips_entries_without_stopping_the_cycle(self):
+        with laboratory() as (engine, broker, port, spec, history):
+            grow_snapshot(engine, NEARLY_FULL)
+            run_cycle(engine, history)
+            self.assertEqual((port.received, engine.state.issues, engine.state.stopped), ([], (), False))
+
+    def test_an_entry_that_uses_up_the_last_free_space_does_not_stop_the_engine(self):
+        with laboratory() as (engine, broker, port, spec, history):
+            with patch.object(engine, 'assert_journal_room', side_effect=DomainError('journal_failed')) as asked:
+                run_cycle(engine, history)
+            self.assertEqual(asked.call_count, 1)
+            self.assertEqual((port.received, engine.state.issues, engine.state.stopped), ([], (), False))
+
+    def test_a_failed_journal_write_is_never_taken_for_a_lack_of_space(self):
+        with laboratory() as (engine, broker, port, spec, history):
+            with failing_append(engine, 'order_submitting'), self.assertRaises(DomainError):
+                run_cycle(engine, history)
+            self.assertEqual((port.received, engine.storage_failed, engine.state.stopped), ([], True, True))
 
     def test_intraday_mid_session_keeps_position_then_explicit_close_window_exits(self):
         with laboratory(kind=HoldingKind.INTRADAY) as (engine, broker, port, spec, history):

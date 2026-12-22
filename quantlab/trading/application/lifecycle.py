@@ -290,6 +290,7 @@ def _research_destination(engine: 'TradingEngine', job: RollJob) -> tuple[RollJo
         engine.validate_strategy(reference)
     target = engine.strategy(reference)
     if target.state == 'RULE_VALID':
+        engine.assert_journal_room(len(json.dumps(source.research_blob)))  # expect a result of the same size before computing it
         bars = tuple(b for b in engine.history.get(job.new_instrument_id, ()) if b.available_at < engine.clock.now())
         run_research(engine, reference, bars)
     if engine.strategy(reference).state != 'ACTIVE':
@@ -329,7 +330,8 @@ def _prepare_open(engine: 'TradingEngine', job: RollJob) -> RollJob:
 def _progress_open(engine: 'TradingEngine', job: RollJob) -> RollJob:
     order = next((o for o in engine.state.orders if o.key == 'roll-open:' + job.job_id), None)
     if order is None:
-        if engine.state.stopped or not engine.state.reconciled or not _fresh_quote(engine, job.new_instrument_id):
+        blocked = engine.state.stopped or not engine.state.reconciled or engine.journal_nearly_full
+        if blocked or not _fresh_quote(engine, job.new_instrument_id):
             return job
         job = _prepare_open(engine, job)
         engine.submit(job.open_plan, job.source_lot.policy, 'roll-open:' + job.job_id)
@@ -376,6 +378,6 @@ def run_lifecycle(engine: 'TradingEngine') -> None:
                 job = _progress_open(engine, job)
                 _roll_job(engine, job, 'roll_open_observed')
         except DomainError as exc:
-            if not engine.storage_failed:
+            if not engine.storage_failed and exc.code != 'journal_failed':  # too little snapshot space is waited for, too
                 _roll_job(engine, replace(job, status='FROZEN', error=exc.code), 'roll_frozen')
                 _issue(engine, exc.code)

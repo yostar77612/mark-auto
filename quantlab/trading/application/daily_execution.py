@@ -297,6 +297,9 @@ def dispatch_daily(engine):
         for intent in tuple(daily.intents):
             if intent.phase != 'READY' or engine.clock.now() < intent.not_before:
                 continue
+            if intent.action == 'ENTRY' and engine.journal_nearly_full:
+                _store(engine, 'daily_signal_invalidated', pending.invalidate(engine.state.automatic.daily, intent.key, 'journal_failed'))
+                continue
             try:
                 record = _matching_record(engine, intent)
                 calendar = calendar_for_instrument(engine.calendar, engine.catalog.resolve(intent.instrument_id))
@@ -351,6 +354,8 @@ def dispatch_daily(engine):
                     code=code or ('outcome_unknown' if unknown else ''),
                 ),
             )
+            if code == 'journal_failed' and intent.action == 'ENTRY' and not unknown:
+                continue  # the entry itself used up the space kept for exits
             if unknown or code:
                 if code == 'research_model_size_zero' and is_research_model_record(record) and not unknown:
                     engine.update_strategy(replace(record, recent_signal='research_model_size_zero'), 'strategy_signal_evaluated')

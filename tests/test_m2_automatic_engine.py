@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import test_manual_trading as manual
+from test_trading_application import NEARLY_FULL, failing_append, grow_snapshot
 from test_trading_execution_environments import _test_maintenance
 
 from quantlab.trading.application import automatic
@@ -18,6 +19,7 @@ from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.events import cursor
 from quantlab.trading.application.manual_contracts import ManualBookForm, ManualOrderForm
 from quantlab.trading.application.engine import TradingEngine
+from quantlab.trading.application.errors import ERROR_TABLE
 from quantlab.trading.application.facade import LocalFacade
 from quantlab.trading.application.preflight import PreflightFacts, record_preflight
 from quantlab.trading.application.sinopac_contracts import SinopacAccountView, SinopacConnectionView
@@ -210,6 +212,57 @@ class AutomaticEngineTests(unittest.TestCase):
         self.assertIsNotNone(closed)
         self.assertEqual(self.placed(), before + 1)
         self.assertTrue(self.engine.state.orders[-1].plan.reduce_only)
+
+    def test_nearly_full_journal_skips_automatic_entries_visibly_without_pausing(self):
+        self.deploy()
+        self.start()
+        self.at(9, 1)
+        grow_snapshot(self.engine, NEARLY_FULL)
+        before = self.placed(), self.engine.state.orders, self.engine.reservations()
+        automatic.on_completed_bars(self.engine, (self.bar(),))
+        self.assertEqual((self.placed(), self.engine.state.orders, self.engine.reservations()), before)
+        self.assertFalse(self.engine.state.automatic.auto_paused)
+        self.assertFalse(self.engine.storage_failed)
+        self.assertNotIn('journal_failed', self.engine.state.issues)
+        self.assertIn(ERROR_TABLE['journal_failed'].explanation, LocalFacade(self.engine).snapshot().issues)
+
+    def test_an_entry_that_uses_up_the_last_free_space_is_dropped_without_pausing(self):
+        self.deploy()
+        self.start()
+        self.at(9, 1)
+        before = self.placed()
+        with patch.object(self.engine, 'assert_journal_room', side_effect=DomainError('journal_failed')) as asked:
+            automatic.on_completed_bars(self.engine, (self.bar(),))
+        self.assertEqual((asked.call_count, self.placed()), (1, before))
+        self.assertFalse(self.engine.state.automatic.auto_paused)
+
+    def test_a_failed_journal_write_is_never_taken_for_a_lack_of_space(self):
+        self.deploy()
+        self.start()
+        self.at(9, 1)
+        before = self.placed()
+        with failing_append(self.engine, 'order_submitting'), self.assertRaises(DomainError):
+            automatic.on_completed_bars(self.engine, (self.bar(),))
+        self.assertEqual((self.placed(), self.engine.storage_failed, self.engine.state.stopped), (before, True, True))
+
+    def test_nearly_full_journal_never_blocks_a_forced_exit_its_retry_or_its_fill(self):
+        _, lot = self.open_and_fill(intraday=True)
+        grow_snapshot(self.engine, NEARLY_FULL)
+        self.at(13, 35)
+        before = self.placed()
+        automatic.pump_automatic(self.engine)
+        self.assertEqual(self.placed(), before + 1)
+        self.at(13, 35, 30)
+        automatic.pump_automatic(self.engine)
+        self.refresh()
+        self.assertEqual(self.engine.state.orders[-1].status, OrderStatus.CANCELED)
+        automatic.pump_automatic(self.engine)
+        self.assertEqual(self.placed(), before + 2, self.engine.state.automatic)
+        self.case.native.fill(self.case.native.trades[-1], 1, D('25000'))
+        self.refresh()
+        self.assertEqual(self.engine.state.orders[-1].status, OrderStatus.FILLED)
+        self.assertFalse(any(row.quantity for row in self.engine.state.positions if row.lot_id == lot.lot_id))
+        self.assertFalse(self.engine.storage_failed)
 
     def test_a_position_valued_before_its_first_quote_can_be_reconciled_once_the_quote_is_there(self):
         self.open_and_fill()

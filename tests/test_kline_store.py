@@ -5,15 +5,18 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 import unittest.mock
 
 from quantlab.trading.adapters.storage import kline_store as kline_store_module
 from quantlab.trading.adapters.storage.kline_store import KlineStore
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.ports.history import StoreUnavailable
 
 START = datetime(2026, 10, 30, 1, tzinfo=timezone.utc)
 
@@ -142,6 +145,17 @@ class KlineStoreTests(unittest.TestCase):
         with closing(KlineStore(self.path)) as fresh:
             for code in codes:
                 self.assertEqual(self.store.read_cached('TWSE:' + code, START, START + hour), fresh.read('TWSE:' + code, START, START + hour))
+
+    def test_cached_reads_follow_rows_written_by_another_connection(self):
+        window = START, START + timedelta(hours=1)
+        self.store.upsert((minute(0), minute(1)), source='LIVE_TICKS')
+        for number, (read, more) in enumerate(((self.store.read_cached, ()), (self.store.read_watched, (('TWSE:2330',),)))):
+            with self.subTest(read.__name__):
+                self.assertEqual(read('TWSE:2330', *window, *more), self.store.read('TWSE:2330', *window))
+                with closing(KlineStore(self.path)) as other:
+                    other.upsert((minute(0, close=str(50 + number)), minute(2 + number)))
+                bars = read('TWSE:2330', *window, *more)
+                self.assertEqual((len(bars), bars[0].close), (3 + number, Decimal(50 + number)))
 
     def test_official_history_overwrites_live_and_live_cannot_overwrite_official(self):
         self.store.upsert((minute(close='11'),), source='LIVE_TICKS')
@@ -472,6 +486,28 @@ class IntegrityCheckFlagTests(unittest.TestCase):
         third.close()
         self.others.remove(third)
         self.assertEqual(self.reopen(), 1)
+
+    def test_every_read_reports_a_failing_database_as_a_disk_error(self):
+        """The application layer may not know sqlite3, so another type would pass every handler there."""
+        self.store.upsert((minute(),))
+        window = minute().start - timedelta(days=1), minute().end
+        for name, arguments in (
+            ('read', ('TWSE:2330', *window)),
+            ('read_cached', ('TWSE:2330', *window)),
+            ('read_watched', ('TWSE:2330', *window, ('TWSE:2330',))),
+            ('read_daily', ('TWSE:2330', *window)),
+            ('last_bar', ('TWSE:2330',)),
+            ('instrument_ids', ()),
+            ('minute_extent', ('TWSE:2330',)),
+        ):
+            silent = sqlite3.OperationalError('disk I/O error')
+            silent.sqlite_errorcode = sqlite3.SQLITE_IOERR
+            undecodable = sqlite3.OperationalError('Could not decode to UTF-8 column')  # raised by Python: it has no SQLite code
+            for error, reported in ((silent, StoreUnavailable), (undecodable, OSError), (sqlite3.DatabaseError('malformed'), OSError)):
+                broken = SimpleNamespace(execute=Mock(side_effect=error))
+                with self.subTest(name, error=error), patch.object(self.store, '_db', broken), self.assertRaises(OSError) as raised:
+                    getattr(self.store, name)(*arguments)
+                self.assertIs(type(raised.exception), reported)
 
     def test_a_locked_full_check_is_still_temporarily_unavailable_without_recovery(self):
         self.store._db.close()  # the left-over token forces the full check

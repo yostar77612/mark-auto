@@ -23,7 +23,7 @@ from quantlab.trading.adapters.shioaji.sdk_facade import ShioajiSDKFacade
 from quantlab.trading.adapters.shioaji.shared_session import SharedSDKSession
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.context import Catalog
-from quantlab.trading.application.contracts import UiAction, UiCommand
+from quantlab.trading.application.contracts import UiAction, UiCommand, UiReceipt
 from quantlab.trading.application.manual_contracts import ManualBookForm, ManualOrderForm, ManualMutationForm
 from quantlab.trading.domain.costs import FeeSchedule
 from quantlab.trading.domain.models import CapabilitySnapshot, Environment, Market, Side
@@ -369,6 +369,141 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
             adopt.assert_not_called()
         self.assertTrue(self.state().manual.halted)
         self.assertFalse(any(row[0] == 'place_order' for row in self.native._seen))
+
+    def test_a_broken_kline_store_hides_neither_the_book_nor_the_receipt_of_a_stop(self):
+        self.ready()
+        self.bundle.market_terminal.active = True
+        self.bundle.kline_store._check_error = DomainError('kline_store_unavailable', 'fixture')
+        self.addCleanup(setattr, self.bundle.kline_store, '_check_error', None)
+        state = self.state()
+        self.assertEqual(next(row.allocation for row in state.accounts if row.account_ref == self.alias), D('40000'))
+        self.assertEqual({view.health.history_error for view in state.market_watch}, {'kline_store_unavailable'})
+        response = self.request(Operation.COMMAND, self.command(UiAction.STOP_NEW))
+        self.assertTrue(response.receipt.accepted, response.receipt)
+        self.assertTrue(self.bundle.engine.state.stopped)
+
+    def test_an_unexpected_fault_is_answered_and_a_command_is_never_called_a_plain_failure(self):
+        key = b'offline-owned-manual-pipe-auth-key'
+        for operation, command, fault, code in (
+            (Operation.SNAPSHOT, None, KeyError('private detail'), 'operation_failed'),
+            (Operation.SNAPSHOT, None, OSError('private detail'), 'operation_failed'),
+            (Operation.COMMAND, UiCommand(UiAction.STOP_NEW, 0), KeyError('private detail'), 'outcome_unknown'),
+            (Operation.COMMAND, UiCommand(UiAction.STOP_NEW, 0), OSError('private detail'), 'outcome_unknown'),
+        ):
+            with self.subTest(operation=operation, fault=fault):
+                handlers = _Handlers(self.bundle, key)
+                server, client = Pipe(duplex=True)
+                self.addCleanup(server.close)
+                self.addCleanup(client.close)
+                request = Request(
+                    uuid4().hex,
+                    Environment.BROKER_SIMULATION,
+                    self.alias,
+                    datetime.now(timezone.utc) + timedelta(seconds=10),
+                    operation,
+                    command,
+                )
+                with (
+                    patch('quantlab.trading.runtime.server._dispatch', side_effect=fault),
+                    self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs,
+                ):
+                    handlers.start(server)
+                    authentication = _BoundedAuthentication(client)
+                    answer_challenge(authentication, key)
+                    deliver_challenge(authentication, key)
+                    client.send_bytes(dumps(request).encode('utf-8'))
+                    self.assertTrue(client.poll(2), 'owned authenticated response deadline')
+                    response = loads(client.recv_bytes().decode('utf-8'))
+                    handlers.join()
+                self.assertEqual((response.request_id, response.code, response.receipt), (request.request_id, code, None))
+                self.assertIn(type(fault).__name__, logs.output[0])
+                self.assertNotIn('private detail', logs.output[0])
+
+    def test_an_executed_command_keeps_its_receipt_when_the_state_cannot_be_composed(self):
+        self.ready()
+        command = self.command(UiAction.STOP_NEW)
+        for fault in (DomainError('official_stock_invalid'), OSError('disk'), KeyError('defect')):
+            with self.subTest(fault=fault):
+                request = Request(
+                    uuid4().hex, Environment.BROKER_SIMULATION, self.alias, datetime.now(timezone.utc) + timedelta(seconds=10), Operation.COMMAND, command
+                )
+                sent = []
+                connection = SimpleNamespace(
+                    poll=lambda seconds: True, recv_bytes=lambda limit, body=dumps(request): body.encode('utf-8'), send_bytes=sent.append
+                )
+                receipt = UiReceipt(True, 'ok', '')
+                with (
+                    patch.object(self.bundle, 'execute', return_value=receipt),
+                    patch.object(self.bundle, 'snapshot', side_effect=fault),
+                    self.assertLogs('quantlab.trading.runtime.server', 'ERROR'),
+                ):
+                    _Handlers(self.bundle, b'unused')._request(connection)
+                response = loads(sent[0].decode('utf-8'))
+                self.assertEqual((response.request_id, response.code, response.receipt, response.state), (request.request_id, '', receipt, None))
+
+    def test_a_command_refused_for_another_account_keeps_its_receipt_too(self):
+        self.ready()
+        command = replace(self.command(UiAction.STOP_NEW), account_ref='another-account')
+        request = Request(
+            uuid4().hex, Environment.BROKER_SIMULATION, self.alias, datetime.now(timezone.utc) + timedelta(seconds=10), Operation.COMMAND, command
+        )
+        sent, receipt = [], UiReceipt(False, 'state_conflict', '')
+        connection = SimpleNamespace(poll=lambda seconds: True, recv_bytes=lambda limit: dumps(request).encode('utf-8'), send_bytes=sent.append)
+        with (
+            patch.object(self.bundle.manual_runtime, 'handles', return_value=True),
+            patch('quantlab.trading.runtime.server.refusal_command', return_value=command),
+            patch.object(self.bundle, 'execute', return_value=receipt),
+            patch.object(self.bundle, 'snapshot', side_effect=OSError('disk')),
+            self.assertLogs('quantlab.trading.runtime.server', 'ERROR'),
+        ):
+            _Handlers(self.bundle, b'unused')._request(connection)
+        self.assertEqual(loads(sent[0].decode('utf-8')).receipt, receipt)
+
+    def test_an_executed_command_keeps_its_receipt_when_the_state_cannot_be_sent(self):
+        self.ready()
+        request = Request(
+            uuid4().hex,
+            Environment.BROKER_SIMULATION,
+            self.alias,
+            datetime.now(timezone.utc) + timedelta(seconds=10),
+            Operation.COMMAND,
+            self.command(UiAction.STOP_NEW),
+        )
+        sent, receipt = [], UiReceipt(True, 'ok', '')
+        connection = SimpleNamespace(poll=lambda seconds: True, recv_bytes=lambda limit: dumps(request).encode('utf-8'), send_bytes=sent.append)
+        too_large = replace(self.bundle.snapshot(self.alias), issues=tuple('issue' for _ in range(10001)))
+        with (
+            patch.object(self.bundle, 'execute', return_value=receipt),
+            patch.object(self.bundle, 'snapshot', return_value=too_large),
+            self.assertLogs('quantlab.trading.runtime.server', 'ERROR'),
+        ):
+            _Handlers(self.bundle, b'unused')._request(connection)
+        response = loads(sent[0].decode('utf-8'))
+        self.assertEqual((response.request_id, response.code, response.receipt, response.state), (request.request_id, '', receipt, None))
+
+    def test_refused_requests_and_probes_are_not_logged_as_faults(self):
+        def broken(limit):
+            raise EOFError
+
+        expired = Request(uuid4().hex, Environment.BROKER_SIMULATION, self.alias, datetime.now(timezone.utc) - timedelta(seconds=10), Operation.SNAPSHOT)
+        for receive in (lambda limit: dumps(expired).encode('utf-8'), lambda limit: b'probe', broken):
+            sent = []
+            with self.assertNoLogs('quantlab.trading.runtime.server'):
+                _Handlers(self.bundle, b'unused')._request(SimpleNamespace(poll=lambda seconds: True, recv_bytes=receive, send_bytes=sent.append))
+            self.assertTrue(loads(sent[0].decode('utf-8')).code)
+
+    def test_a_logged_fault_names_the_innermost_place(self):
+        def deep(level):
+            if not level:
+                raise ValueError('fixture')
+            deep(level - 1)
+
+        with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
+            try:
+                deep(9)
+            except ValueError as error:
+                _FailureLog('fixture').record(error)
+        self.assertIn(f'at {Path(__file__).name}:{deep.__code__.co_firstlineno + 2} < ', logs.output[0])
 
     def test_authenticated_pipe_uses_real_handler_and_releases_owned_connection(self):
         self.ready()

@@ -25,6 +25,7 @@ from quantlab.trading.ports.manual import ManualPriceLimit
 from quantlab.trading.runtime.build import synthetic_calendar
 from test_live_order_guard import GuardJournal
 from test_trading_adapters import MutableClock, instrument
+from test_trading_application import NEARLY_FULL, grow_snapshot
 from test_trading_sdk_facade import StrictSDK, Unit, contract
 
 D = Decimal
@@ -364,6 +365,42 @@ class ManualCoreTests(unittest.TestCase):
         self.observe()
         self.assertEqual(self.engine.state.positions[-1].quantity, 0)
         self.assertEqual(self.engine.state.strategies, ())
+
+    def test_nearly_full_journal_refuses_manual_entries_but_still_cancels(self):
+        self.confirm_test()
+        working, _ = self.normal('working')
+        self.assertTrue(self.service.execute(self.command(UiAction.SUBMIT_MANUAL, manual_order=working)).accepted)
+        self.observe()
+        late, _ = self.normal('late', limit_price=D('24990'), stop_price=D('24940'))
+        grow_snapshot(self.engine, NEARLY_FULL)
+        before, orders = len(self.native.trades), self.engine.state.orders
+        state = self.engine.state
+        preview = self.service.execute(self.command(UiAction.PREVIEW_MANUAL, manual_order=replace(late, confirmed=False, preview_id='')))
+        self.assertEqual((preview.accepted, preview.code), (False, 'journal_failed'))
+        self.assertIs(self.engine.state, state)
+        # An order previewed just before the limit is sealed as rejected, never admitted.
+        receipt = self.service.execute(self.command(UiAction.SUBMIT_MANUAL, manual_order=late))
+        self.assertEqual((receipt.accepted, receipt.code), (False, 'journal_failed'))
+        self.assertEqual((len(self.native.trades), self.engine.state.orders), (before, orders))
+        self.assertEqual((self.engine.state.manual_requests[-1].status, self.engine.state.manual_requests[-1].outcome_known), ('REJECTED', True))
+        self.assertFalse(self.engine.storage_failed)
+        mutation = ManualMutationForm(self.scope, 'cancel-working', orders[-1].order_id, confirmed=True)
+        self.assertTrue(self.service.execute(self.command(UiAction.CANCEL_MANUAL, manual_mutation=mutation)).accepted)
+        self.observe()
+        self.assertEqual(self.engine.state.orders[-1].status, OrderStatus.CANCELED)
+
+    def test_nearly_full_journal_still_flattens_a_manual_position(self):
+        self.confirm_test()
+        form, _ = self.normal()
+        self.assertTrue(self.service.execute(self.command(UiAction.SUBMIT_MANUAL, manual_order=form)).accepted)
+        self.native.fill(self.native.trades[-1], 1, D('25000'))
+        self.observe()
+        grow_snapshot(self.engine, NEARLY_FULL)
+        receipt = self.service.execute(self.command(UiAction.FLATTEN, target_id=self.engine.state.positions[-1].lot_id))
+        self.assertTrue(receipt.accepted, receipt)
+        self.native.fill(self.native.trades[-1], 1, D('24999'))
+        self.observe()
+        self.assertEqual(self.engine.state.positions[-1].quantity, 0)
 
     def test_quantity_price_risk_and_scope_rejections_never_reach_sdk(self):
         self.confirm_test()

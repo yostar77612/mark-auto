@@ -6,9 +6,10 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
+import logging
 from typing import Callable
 
-from .codec import dumps, loads
+from .codec import MAX_BYTES, MAX_ITEMS, dumps, loads
 from .context import AccountGateway, Catalog, ExecutionConfiguration, LocalSimulationControl, ResearchRunner
 from .concurrency import WriterLock
 from .contracts import StrategyForm
@@ -40,6 +41,14 @@ from quantlab.trading.ports.storage import Journal
 from quantlab.trading.ports.daily_signals import OfficialDailySignalSource
 
 ZERO = Decimal('0')
+logger = logging.getLogger(__name__)
+
+# History in AppState only grows, and a snapshot above MAX_BYTES cannot be journaled, not even the receipt of an order
+# that was already sent. Measured growth per exit with its broker events is 2.4 KB, or 4.2 KB for a manual one, so
+# stopping new entries at three quarters leaves 1 MiB for at least 240 exits. The worst case, a forced exit canceled and
+# sent again every 30 seconds until its cutoff, takes 17 orders per position.
+SNAPSHOT_WARNING_BYTES = MAX_BYTES // 2
+SNAPSHOT_ENTRY_LIMIT_BYTES = MAX_BYTES * 3 // 4
 
 
 class TradingEngine:
@@ -96,6 +105,7 @@ class TradingEngine:
         self.recent_quote_sequences: dict[str, int] = {}
         self.latencies: deque[float] = deque(maxlen=10000)
         self.storage_failed = False
+        self.snapshot_bytes = 0
         self.fees = fees if fees is not None else FeeSchedule()
         decimal_value(mxf_fee_per_contract, 'MXF fee', nonnegative=True)
         self.mxf_fee_per_contract = mxf_fee_per_contract
@@ -105,10 +115,10 @@ class TradingEngine:
             environment=self.configuration.environment,
             account_ref=self.configuration.stock_account_ref or self.configuration.futures_account_ref,
         )
-        events = self.journal.replay()  # Sequence and hash chain are verified for every event here.
-        # Every event is a full state snapshot and only the last one is restored, so decoding all of them wastes
-        # seconds on a long journal. The first and the last event still get the full state checks below.
-        for event in (events[0], events[-1]) if events else ():
+        # The journal still verifies the sequence and hash chain of every event. Each event is a full state snapshot and
+        # only the last one is restored, so keeping them all wastes seconds and memory on a long journal. The first and
+        # the last event get the full state checks below.
+        for event in self.journal.replay_ends():
             restored = loads(event.payload)
             if not isinstance(restored, AppState) or restored.version != event.sequence:
                 raise DomainError('journal_failed', 'state event sequence mismatch')
@@ -162,7 +172,8 @@ class TradingEngine:
     def _persist(self, kind: str, proposed: AppState) -> None:
         value = replace(proposed, version=self.state.version + 1, events=(*self.state.events[-199:], kind))
         try:
-            event = self.journal.append(kind, dumps(value), self.ownership_clock(), expected_sequence=self.state.version)
+            payload = dumps(value)
+            event = self.journal.append(kind, payload, self.ownership_clock(), expected_sequence=self.state.version)
         except Exception as exc:
             self.storage_failed = True
             self.state = replace(self.state, stopped=True, reconciled=False, issues=tuple(sorted(set((*self.state.issues, 'journal_failed')))))
@@ -172,6 +183,23 @@ class TradingEngine:
         if event.sequence != value.version:
             raise DomainError('journal_failed', 'journal sequence mismatch')
         self.state = value
+        previous, self.snapshot_bytes = self.snapshot_bytes, len(payload)  # dumps() is pure ASCII: characters are bytes
+        for limit in (SNAPSHOT_WARNING_BYTES, SNAPSHOT_ENTRY_LIMIT_BYTES):
+            if previous < limit <= self.snapshot_bytes:
+                logger.warning('State snapshot is %d of at most %d bytes; new entries stop at %d', self.snapshot_bytes, MAX_BYTES, SNAPSHOT_ENTRY_LIMIT_BYTES)
+
+    @property
+    def journal_nearly_full(self) -> bool:
+        """The remaining snapshot space is kept for exits, cancels, receipts and reconciliation.
+
+        Automatic entries are skipped, not refused: a refusal pauses the run, and with it every other strategy's exit.
+        """
+        longest = max(len(self.state.event_ids), len(self.state.event_hashes), len(self.state.orders), len(self.state.manual_requests))
+        return self.snapshot_bytes >= SNAPSHOT_ENTRY_LIMIT_BYTES or longest >= MAX_ITEMS * 3 // 4
+
+    def assert_journal_room(self, added: int = 0) -> None:
+        if self.journal_nearly_full or self.snapshot_bytes + added >= SNAPSHOT_ENTRY_LIMIT_BYTES:
+            raise DomainError('journal_failed', 'remaining snapshot space is kept for exits')
 
     def fence(self) -> None:
         if self.storage_failed:
@@ -265,6 +293,7 @@ class TradingEngine:
 
     @decimal_operation
     def create_strategy(self, form: StrategyForm, parameters: StrategyParameters | None = None) -> str:
+        self.assert_journal_room()
         if parameters is not None and not isinstance(parameters, StrategyParameters):
             raise DomainError('strategy_parameters_invalid', 'typed execution parameters required')
         if (
@@ -603,6 +632,8 @@ class TradingEngine:
                 return prior.order_id
             if plan.state_version != self.state.version:
                 raise DomainError('state_conflict', 'order was prepared against another state')
+            if not plan.reduce_only:
+                self.assert_journal_room()
             from .sessions import synchronize_session, assert_daily_baseline
             from .manual_book import manual_plan_request, manual_risk_context
 

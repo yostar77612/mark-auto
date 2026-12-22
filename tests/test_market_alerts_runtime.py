@@ -1,5 +1,6 @@
 """Runtime alert composition with fake sessions, live ticks and session-end bars."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
@@ -8,6 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, RLock, Thread
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import Mock, patch
 
 from quantlab.trading.application.alert_contracts import AlertCommand, AlertOperation, AlertRuleData
 from quantlab.trading.application.contracts import MarketHealthView, MarketWatchView
@@ -83,7 +85,7 @@ class FakeMarket:
             on_complete=lambda key: self.trace.append('prior-history-complete'),
         )
         self.store = NS(read=self.read)
-        self.reads = 0
+        self.reads = self.accesses = 0
         self.on_tick = lambda tick, bars: self.trace.append('prior-tick')
         self.on_bars = lambda *args: self.trace.append('prior-bars')
         self.save_watchlist = self.save
@@ -94,6 +96,11 @@ class FakeMarket:
     def read(self, instrument_id, start, end):
         self.reads += 1
         return tuple(bar for bar in self.bars if bar.instrument_id == instrument_id and start <= bar.start < end)
+
+    @contextmanager
+    def store_access(self):
+        self.accesses += 1
+        yield
 
     def views(self):
         return tuple(
@@ -213,7 +220,7 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         self.tick(106, seconds=1)
         self.assertEqual(1, len(self.snapshot().events))
         self.assertEqual(AlertKind.PREV_DAY_BREAK, self.snapshot().events[0].kind)
-        self.assertEqual(1, self.market.reads)
+        self.assertEqual((1, 1), (self.market.reads, self.market.accesses), 'the read is spared while the store is left alone')
 
     def test_final_heartbeat_uses_current_clock_and_works_after_session_close(self):
         self.add(AlertRule('r', AlertKind.FAST_MOVE, instrument_id=ID, params={'minutes': 1}))
@@ -412,6 +419,23 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         self.market.store.read = read
         self.tick(99, seconds=1)
         self.tick(101, seconds=2)
+        self.assertEqual(1, len(self.snapshot().events))
+
+    def test_an_unreadable_history_is_not_read_again_with_every_tick(self):
+        """A year of minutes takes a quarter of a second to fail, on the thread that also sends protective exits."""
+        self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
+        read, clock = self.market.store.read, [1000.0]
+        self.market.store.read = Mock(side_effect=DomainError('kline_store_unavailable'))
+        with patch('quantlab.trading.runtime.market_alerts.monotonic', lambda: clock[0]):
+            for second in range(4):
+                with self.assertRaises(DomainError) as refused:
+                    self.tick(99, seconds=second)
+                self.assertEqual(refused.exception.code, 'kline_store_unavailable')
+            self.assertEqual(self.market.store.read.call_count, 1)
+            self.market.store.read = read
+            clock[0] += 10
+            self.tick(99, seconds=5)
+            self.tick(101, seconds=6)
         self.assertEqual(1, len(self.snapshot().events))
 
     def test_an_instrument_that_left_the_screen_is_skipped(self):

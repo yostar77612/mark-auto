@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import unittest
 from unittest.mock import patch
 
+from test_trading_application import failing_append
 import test_research_model_strategies as m8a
 from quantlab.trading.application import automatic, daily_execution
 from quantlab.trading.application.account_risk import observe_account_limits
@@ -511,6 +513,9 @@ class CrashAfterForceClaim:
     def replay(self):
         return self.journal.replay()
 
+    def replay_ends(self):
+        return self.journal.replay_ends()
+
     def heartbeat(self, now):
         return self.journal.heartbeat(now)
 
@@ -747,6 +752,29 @@ class Ds18UnsentForcedExitTests(unittest.TestCase):
 
 
 class Ds18RiskIsolationSafetyAndCodecTests(unittest.TestCase):
+    def test_too_little_journal_space_skips_the_entry_and_a_failed_write_does_not(self):
+        for name, crowd in (
+            ('already full', lambda engine: patch.object(type(engine), 'journal_nearly_full', True)),
+            ('used up by this entry', lambda engine: patch.object(engine, 'assert_journal_room', side_effect=DomainError('journal_failed'))),
+            ('failed write', lambda engine: failing_append(engine, 'order_submitting')),
+        ):
+            with self.subTest(name):
+                fx = m8a._ModelFixture(self.addCleanup)
+                today = fx.engine.state.trading_day
+                fx.set_time(datetime(today.year, today.month, today.day, 9, 25, tzinfo=TAIPEI).astimezone(UTC), price=D('20120'))
+                rec = _deploy_ds18(fx, allocation=D('1000000'), contracts=5)
+                automatic.resume_automatic(fx.engine)
+                bars = _ds18_day_bars(fx.front_spec.instrument_id, today, up_to_min=45, morning_long=True)
+                fx.set_time(datetime(today.year, today.month, today.day, 9, 31, tzinfo=TAIPEI).astimezone(UTC), price=D('20120'))
+                failed = name == 'failed write'
+                with crowd(fx.engine), self.assertRaises(DomainError) if failed else nullcontext():
+                    automatic.on_completed_bars(fx.engine, tuple(bars))
+                self.assertEqual(_ds18_orders(fx, rec, reduce_only=False), [])
+                self.assertFalse(fx.engine.state.automatic.auto_paused)
+                self.assertEqual((fx.engine.storage_failed, fx.engine.state.stopped), (failed, failed))
+                if name == 'already full':
+                    self.assertEqual(fx.engine.state.automatic.intraday_decisions, (), 'not even a decision is written')
+
     def test_plan5_risk_isolation_10pct_lock_and_reconciliation(self):
         fx = m8a._ModelFixture(self.addCleanup)
         today = fx.engine.state.trading_day

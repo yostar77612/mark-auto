@@ -34,7 +34,7 @@ def memory_engine(**kwargs):
     calendar, catalog = synthetic_calendar(), synthetic_catalog()
     clock = SimulationClock(calendar.sessions[0].opens_at + timedelta(minutes=5))
     journal = Mock()
-    journal.replay.return_value = ()
+    journal.replay_ends.return_value = ()
     journal.append.side_effect = lambda kind, payload, now, expected_sequence: StoredEvent(expected_sequence + 1, kind, payload, '', '')
     return TradingEngine(journal, clock, calendar, catalog, {}, **kwargs)
 
@@ -137,6 +137,7 @@ class LiveMarketWiringTests(unittest.TestCase):
         def journal():
             value = Mock()
             value.replay.return_value = ()
+            value.replay_ends.return_value = ()
             value.append.side_effect = lambda kind, payload, now, expected_sequence: StoredEvent(expected_sequence + 1, kind, payload, '', '')
             return value
 

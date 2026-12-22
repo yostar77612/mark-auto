@@ -5,6 +5,7 @@ from functools import partial
 from typing import Callable
 from zoneinfo import ZoneInfo
 from threading import RLock
+from time import monotonic
 
 from quantlab.trading.adapters.shioaji.scanner_stream import ShioajiScannerStream
 from quantlab.trading.adapters.storage.alert_store import JsonAlertStore
@@ -13,6 +14,9 @@ from quantlab.trading.application.alert_observer import AlertTickObserver
 from quantlab.trading.application.alert_service import AlertService
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.ticks import Tick
+from quantlab.trading.domain.validation import DomainError
+
+_HISTORY_RETRY_SECONDS = 10.0
 
 
 class RuntimeAlerts:
@@ -33,14 +37,23 @@ class RuntimeAlerts:
         self._scanner: ShioajiScannerStream | None = None
         self._pending: dict[str, list[Callable[[], tuple]]] = {}  # by instrument, oldest first; '' is the scanner
         self._warning_before_failure: str | None = None
+        self._history_retry_at: dict[str, float] = {}
 
     def _facts(self, instrument_id):
         """None for an instrument the screen no longer shows; an edit can remove it at any moment."""
         return next((view for view in self.market.views() if view.instrument_id == instrument_id), None)
 
     def _history(self, instrument_id):
+        if monotonic() < self._history_retry_at.get(instrument_id, 0.0):
+            raise DomainError('kline_store_unavailable', 'unreadable history, asked again later')
         now = self.market.now()
-        return self.market.store.read(instrument_id, now - timedelta(days=self.market.history.settings.daily_lookback_days), now)
+        try:
+            with self.market.store_access():
+                return self.market.store.read(instrument_id, now - timedelta(days=self.market.history.settings.daily_lookback_days), now)
+        except DomainError:
+            # A damaged year takes long to fail, and this thread also sends protective exits.
+            self._history_retry_at[instrument_id] = monotonic() + _HISTORY_RETRY_SECONDS
+            raise
 
     def _backfilling(self, instrument_id):
         return self.market.history.is_backfilling(instrument_id)
@@ -178,15 +191,11 @@ class RuntimeAlerts:
             try:
                 self._scanner = ShioajiScannerStream(session.facade, session.sdk_module)
             except (session.sdk_module.ShioajiError, OSError):
-                from quantlab.trading.domain.validation import DomainError
-
                 raise DomainError('market_data_not_connected', 'scanner callback registration') from None
             self.service.set_scanner(self._scanner)
             self.service.watchlist = self.market.watchlist
 
     def _detach_scanner(self):
-        from quantlab.trading.domain.validation import DomainError
-
         scanner, self._scanner = self._scanner, None
         try:
             if scanner is not None:

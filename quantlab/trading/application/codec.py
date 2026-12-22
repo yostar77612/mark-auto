@@ -9,6 +9,7 @@ import json
 from quantlab.trading.domain.validation import DomainError
 
 MAX_BYTES = 4 * 1024 * 1024
+MAX_ITEMS = 10000
 _TYPES: dict[str, type] = {}
 
 
@@ -38,6 +39,9 @@ def _encode(value: object, depth: int = 0) -> object:
     if type(value) is date:
         return {'@': 'date', 'value': value.isoformat()}
     if isinstance(value, (tuple, frozenset)):
+        # Refused here as well as in _decode: a journal event must never be written that cannot be read back.
+        if len(value) > MAX_ITEMS:
+            raise DomainError('validation_failed', 'wire collection')
         sequence = sorted(value, key=str) if isinstance(value, frozenset) else value
         return {'@': 'set' if isinstance(value, frozenset) else 'tuple', 'value': [_encode(v, depth + 1) for v in sequence]}
     if is_dataclass(value) and not isinstance(value, type):
@@ -113,7 +117,7 @@ def _decode(value: object, depth: int = 0) -> object:
             return result
         if kind == 'date':
             return date.fromisoformat(raw)
-        if type(raw) is not list or len(raw) > 10000:
+        if type(raw) is not list or len(raw) > MAX_ITEMS:
             raise DomainError('validation_failed', 'wire collection')
         items = tuple(_decode(v, depth + 1) for v in raw)
         return frozenset(items) if kind == 'set' else items

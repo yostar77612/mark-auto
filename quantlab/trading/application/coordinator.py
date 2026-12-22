@@ -66,7 +66,8 @@ def _attempt(engine: 'TradingEngine', operation: Callable[[], object]) -> None:
     except DomainError as exc:
         if engine.storage_failed:
             raise
-        _attention(engine, exc.code)
+        if exc.code != 'journal_failed':  # an entry without snapshot space is dropped; exits never need to ask for it
+            _attention(engine, exc.code)
 
 
 def _intraday_due(engine: 'TradingEngine', lot: 'PositionLot') -> bool:
@@ -232,7 +233,14 @@ def run_cycle(engine: 'TradingEngine', history: dict[str, tuple['CompletedBar', 
                 _attempt(engine, lambda lot=lot: _exit_decision(engine, lot, history))
         if not engine.state.daily_baseline_required:
             _attempt(engine, lambda: mark_risk(engine))
-        if not allow_entries or engine.state.stopped or not engine.state.reconciled or engine.state.issues or engine.state.reconciliation:
+        if (
+            not allow_entries
+            or engine.journal_nearly_full
+            or engine.state.stopped
+            or not engine.state.reconciled
+            or engine.state.issues
+            or engine.state.reconciliation
+        ):
             return
         if any(o.status.value in ('SUBMITTING', 'UNKNOWN', 'CANCEL_PENDING') for o in engine.state.orders):
             return
