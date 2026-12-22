@@ -3,7 +3,8 @@
 No fixed Pillow exists yet; every version up to 13.0.0 is affected. Only the developer Streamlit UI needs Pillow, the
 desktop product does not contain it, and nothing in the audited runtime uses ImageMath, the affected part. This check
 fails, and the audit with it, once one of these facts changes or the exception expires. Then pin the fixed version in
-requirements-ui-pillow.lock and quantlab.yml, and delete the exception together with this file.
+requirements-ui-pillow.lock, quantlab.yml and tests/test_ui_pillow_compat.py, and delete the exception in quantlab.yml
+together with this file, its tests and its row in docs/analysis/08_REFACTOR_INVENTORY.md.
 """
 
 from datetime import date, datetime, timezone
@@ -26,7 +27,8 @@ def refusal(runtime: Path, newest: str, today: date) -> str:
         return f'Pillow {newest} is released: upgrade and remove the exception'
     if today > EXPIRES:
         return f'the exception expired on {EXPIRES}'
-    users = [str(path) for path in runtime.rglob('*.py') if path.relative_to(runtime).parts[0] != 'PIL' and b'ImageMath' in path.read_bytes()]
+    affected = runtime / 'PIL' / 'ImageMath.py'
+    users = [str(path) for path in runtime.rglob('*.py') if path != affected and b'ImageMath' in path.read_bytes()]
     return f'ImageMath is used by {users}' if users else ''
 
 
