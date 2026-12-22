@@ -6,6 +6,9 @@ from datetime import date
 from .calendar import TradingCalendar
 from .validation import DomainError, identity, trading_date
 
+# New entries stop below 30 verified days, so the reminder has to come earlier.
+CALENDAR_REMINDER_DAYS = 40
+
 
 @dataclass(frozen=True)
 class KeyExpiryStatus:
@@ -79,7 +82,7 @@ def maintenance_check(
         reminders.append('api_key_renewal_due')
     if len(horizon) < 30 or calendar.days[0] > today:
         issues.append('calendar_coverage_missing')
-    if today.month == 12:
+    if len(future) < CALENDAR_REMINDER_DAYS:
         reminders.append('calendar_annual_update_due')
     if futures_required:
         required = {day.strftime('%Y%m') for day in (today, *horizon)}

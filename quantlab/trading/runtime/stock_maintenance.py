@@ -36,6 +36,16 @@ class StockMaintenanceSettings:
         )
 
 
+def official_expiries(path=None) -> ExpiryCoverage | None:
+    """Every month TAIFEX has settled or scheduled; None when the data cannot be read."""
+    try:
+        data = load_expiries() if path is None else load_expiries(path)
+        rows = (*data['expiries'], *data['scheduled_expiries'])
+        return ExpiryCoverage(data['data_version'], tuple(sorted((row['contract_month'], date.fromisoformat(row['expiry_date'])) for row in rows)))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 class StockMaintenanceStore:
     def __init__(self, root):
         self.store = EngineSettingsFile(root / 'stock_maintenance.json')
@@ -115,11 +125,6 @@ class StockMaintenanceStore:
         return key_expiry_status(self.key_expiry(key_ref), today)
 
     def pre_open(self, calendar, today, key_ref, *, expiries_path=None, futures_required=True):
-        try:
-            data = load_expiries() if expiries_path is None else load_expiries(expiries_path)
-            expiries = ExpiryCoverage(
-                data['data_version'], tuple(sorted((row['contract_month'], date.fromisoformat(row['expiry_date'])) for row in data['expiries']))
-            )
-        except (OSError, ValueError, TypeError):
-            expiries = None
-        return maintenance_check(calendar, today, expires_on=self.key_expiry(key_ref), expiries=expiries, futures_required=futures_required)
+        return maintenance_check(
+            calendar, today, expires_on=self.key_expiry(key_ref), expiries=official_expiries(expiries_path), futures_required=futures_required
+        )
