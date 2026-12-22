@@ -537,6 +537,8 @@ jobs:
             os: ubuntu-latest
             requirements: requirements-ui.lock
             python: '3.12'
+            # Temporary and owner-approved; tools/check_pillow_exception.py ends it. No other advisory may be listed.
+            exception: --ignore-vuln CVE-2026-137940
           - profile: qt-linux311
             os: ubuntu-latest
             requirements: requirements-qt-ci.lock
@@ -572,10 +574,13 @@ jobs:
       - name: Resolve hash-locked Ruff tooling closure
         if: matrix.profile == 'ruff'
         run: python -m pip install --ignore-installed --target audit-runtime --require-hashes -r requirements-ruff.lock
+      - name: Refuse the temporary Pillow exception once it expired or a newer Pillow exists
+        if: matrix.profile == 'ui'
+        run: python tools/check_pillow_exception.py audit-runtime
       - name: Install verified PyPA audit release
         run: python -m pip install pip-audit==2.10.1
       - name: Fail on known runtime vulnerabilities or audit errors
-        run: python -m pip_audit --path audit-runtime --cache-dir "${{ runner.temp }}/pip-audit-cache" --progress-spinner off --strict
+        run: python -m pip_audit --path audit-runtime --cache-dir "${{ runner.temp }}/pip-audit-cache" --progress-spinner off --strict ${{ matrix.exception }}
   guest-execution-diagnostic:
     name: KVM execution diagnostic (infrastructure only)
     runs-on: ubuntu-latest

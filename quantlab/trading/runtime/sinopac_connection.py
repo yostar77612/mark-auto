@@ -45,6 +45,7 @@ class SinopacConnection:
         from .stock_maintenance import StockMaintenanceStore
 
         self.maintenance = StockMaintenanceStore(root)
+        self.settings_error = ''
         self.preferences = SinopacSettingsStore(root)
         self.configuration, self.selected = self.preferences.load()
         costs = self.maintenance.load()
@@ -113,10 +114,17 @@ class SinopacConnection:
         with self.lock:
             today = self.clock.now().astimezone(ZoneInfo('Asia/Taipei')).date()
             futures_required = not self.selected or any(account.market is not Market.STOCK for account in self.accounts if account.alias in self.selected)
-            maintenance = self.maintenance.pre_open(
-                _maintenance_fallback_calendar(built_in_calendar), today, self.configuration.key_ref, futures_required=futures_required
-            )
-            self._publish_maintenance(maintenance)
+            try:
+                self._publish_maintenance(
+                    self.maintenance.pre_open(
+                        _maintenance_fallback_calendar(built_in_calendar), today, self.configuration.key_ref, futures_required=futures_required
+                    )
+                )
+                self.settings_error = ''
+            except DomainError as error:
+                # Key dates and fees decide about new entries, which ask for them again. Exits pass through here as well,
+                # so the last verified facts stay.
+                self.settings_error = error.code
             if not self.closed and self.worker is not None and self.worker.is_alive() and monotonic() >= self.deadline:
                 from .sinopac_transition import readiness
 

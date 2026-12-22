@@ -2,7 +2,9 @@
 
 from decimal import Decimal
 from hashlib import sha256
+import logging
 from threading import RLock
+from time import sleep
 
 from quantlab.research_core.adapters.settings_store import SettingsStore
 from quantlab.shared.runtime_errors import RuntimeSafetyError
@@ -12,25 +14,53 @@ from quantlab.trading.domain.validation import DomainError, identity
 from quantlab.trading.adapters.shioaji.account_discovery import account_digest, keyed_account_digest
 from .sinopac_aliases import workspace_alias_key
 
+logger = logging.getLogger(__name__)
+
 
 class EngineSettingsFile(SettingsStore):
     """A settings file the trading round reads. Another program may hold it for a moment, or it may be damaged.
 
-    Both are typed refusals here: entries pause with a reason and protective exits go on. Any other exception would be
-    taken for a fault of the trading round itself, which stops every exit until a restart.
+    Both are a typed refusal here. Any other exception would be taken for a fault of the trading round itself, which
+    stops every exit until a restart.
     """
+
+    def __init__(self, path):
+        super().__init__(path)
+        self._faults = {}
 
     def load(self):
         try:
-            return super().load()
-        except (OSError, RuntimeSafetyError):
-            raise DomainError('validation_failed', 'settings file unreadable; original preserved') from None
+            value = self._settled()
+        except (OSError, RuntimeSafetyError, RecursionError) as error:
+            raise self._refused('read', error) from None
+        self._faults.pop('read', None)
+        return value
 
     def save(self, settings):
         try:
             super().save(settings)
-        except (OSError, RuntimeSafetyError):
-            raise DomainError('operation_failed', 'settings file not saved; original preserved') from None
+        except (OSError, RuntimeSafetyError) as error:
+            raise self._refused('written', error) from None
+        self._faults.pop('written', None)
+
+    def _settled(self):
+        """Antivirus or a backup lets go within milliseconds, and an exit may wait for this file.
+
+        The waits are over after a tenth of a second and are not repeated while the fault lasts: the caller holds locks.
+        """
+        for pause in () if 'read' in self._faults else (0.01, 0.03, 0.06):
+            try:
+                return super().load()
+            except PermissionError:
+                sleep(pause)
+        return super().load()
+
+    def _refused(self, action, error):
+        kind = type(error).__name__
+        if self._faults.get(action) != kind:  # the loops ask twice a second
+            logger.error('%s cannot be %s: %s', self.path.name, action, kind)
+        self._faults[action] = kind
+        return DomainError('settings_unavailable', self.path.name)
 
 
 class SinopacSettingsStore:
@@ -38,6 +68,7 @@ class SinopacSettingsStore:
         self.root = root
         self.store = EngineSettingsFile(root / 'settings.json')
         self.lock = RLock()
+        self._known = {}
 
     @property
     def alias_key(self):
@@ -167,9 +198,21 @@ class SinopacSettingsStore:
             self.store.save(body)
 
     def known_accounts(self):
+        return self._last_known('accounts', lambda: self._validate_accounts(self._body()[0].get('sinopac_accounts_v2', []), 'identity_hmac'))
+
+    def known_selection(self):
+        return self._last_known('selection', lambda: self.load()[1])
+
+    def _last_known(self, what, read):
+        """Names for the screen and for routing. While the file is unavailable the last known ones serve, so that the
+        screen and the stop button keep working. `check_selection` decides about orders and has no such fallback."""
         with self.lock:
-            body, _ = self._body()
-            return self._validate_accounts(body.get('sinopac_accounts_v2', []), 'identity_hmac')
+            try:
+                self._known[what] = read()
+            except DomainError as error:
+                if error.code != 'settings_unavailable' or what not in self._known:
+                    raise
+            return self._known[what]
 
     @staticmethod
     def _validate_accounts(rows, digest_field):

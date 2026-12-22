@@ -30,6 +30,7 @@ def route_daily(runtime, engine, batches):
     engine.transient_automatic_reason = ''
     try:
         stamp = runtime.owner_stamp()
+        engine.transient_automatic_reason = runtime.bundle.sinopac_connection.settings_error
         daily = engine.state.automatic.daily
         if daily.authorized_run and daily.owner_stamp != stamp:
             raise DomainError('state_conflict', 'saved run belongs to another authenticated owner')

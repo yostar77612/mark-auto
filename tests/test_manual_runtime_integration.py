@@ -567,21 +567,23 @@ class EngineWorkerLoopTests(unittest.TestCase):
         self.assertIn('ValueError', logs.output[0])
         self.assertNotIn('private broker detail', logs.output[0])
 
-    def test_a_damaged_maintenance_file_no_longer_ends_the_query_worker(self):
-        path = self.bundle.sinopac_connection.maintenance.store.path
-        original = path.read_bytes() if path.exists() else None
+    def test_a_damaged_settings_file_no_longer_ends_the_query_worker(self):
+        owner = self.bundle.sinopac_connection
+        for store, meanwhile in ((owner.maintenance.store, ('', True)), (owner.preferences.store, ('settings_unavailable', False))):
+            with self.subTest(store.path.name):
+                original = store.path.read_bytes() if store.path.exists() else None
 
-        def damage():
-            path.write_text('{', encoding='utf-8')
+                def damage(path=store.path):
+                    path.write_text('{', encoding='utf-8')
 
-        def repair():
-            path.write_bytes(original) if original is not None else path.unlink()
+                def repair(path=store.path, content=original):
+                    path.write_bytes(content) if content is not None else path.unlink()
 
-        seen = []
-        _poll_broker(self.bundle, Rounds(damage, lambda: seen.append((self.manual.error, self.bundle.engine.state.reconciled)), repair, lambda: None))
-        self.assertEqual(seen, [('validation_failed', False)], 'shown, and the book is halted meanwhile')
-        self.assertEqual(self.manual.error, '')
-        self.assertTrue(self.bundle.engine.state.reconciled)
+                seen = []
+                look = lambda: seen.append((self.manual.error, self.bundle.engine.state.reconciled))
+                _poll_broker(self.bundle, Rounds(damage, look, repair, look))
+                self.assertEqual(seen[0], meanwhile, 'account facts need the account file only')
+                self.assertEqual((self.manual.error, self.bundle.engine.state.reconciled), ('', True))
 
     def coordinate(self, *, market=None, alerts=None, trading=None, rounds=3):
         """Run real coordinator rounds with a fault in one stage; return what each trading round saw."""

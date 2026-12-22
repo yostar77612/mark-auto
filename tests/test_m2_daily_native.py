@@ -6,7 +6,7 @@ from datetime import timedelta, timezone
 from decimal import Decimal
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_m2_automatic_engine as native_fixtures
 from test_trading_application import NEARLY_FULL, failing_append, grow_snapshot
@@ -27,6 +27,7 @@ from quantlab.trading.domain.models import Environment, HoldingKind, Market, Ord
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.strategy import CompletedBar, StrategyParameters
 from quantlab.trading.ports.contracts import BrokerOrder
+from quantlab.trading.runtime.daily_automatic import route_daily
 from quantlab.trading.runtime.preflight import sinopac_preflight_facts
 
 D = Decimal
@@ -702,6 +703,21 @@ class DailyNativeTests(unittest.TestCase):
         self.assertEqual(fixture.engine.state.automatic.daily.intents[0].phase, 'UNKNOWN')
         self.assertTrue(fixture.engine.state.automatic.auto_paused)
         self.assertTrue(fixture.engine.storage_failed)
+
+    def test_a_saved_daily_entry_waits_for_the_maintenance_file_and_is_then_sent(self):
+        fixture = self.ready_next_day()
+        engine, owner = fixture.engine, fixture.bundle.sinopac_connection
+        check, before = engine.automatic_entry_check, fixture.placed()
+        owner.settings_error = 'settings_unavailable'
+        engine.automatic_entry_check = Mock(side_effect=DomainError('settings_unavailable'))
+        for _ in range(2):
+            route_daily(fixture.runtime, engine, ())
+        self.assertEqual((engine.state.automatic.daily.intents[0].phase, fixture.placed()), ('READY', before))
+        self.assertFalse(engine.state.automatic.auto_paused)
+        self.assertEqual(engine.transient_automatic_reason, 'settings_unavailable', 'shown to the owner')
+        owner.settings_error, engine.automatic_entry_check = '', check
+        route_daily(fixture.runtime, engine, ())
+        self.assertEqual((fixture.placed(), engine.transient_automatic_reason), (before + 1, ''))
 
     def test_daily_exit_without_a_quote_is_refused_before_it_is_claimed(self):
         fixture = self.fixture = DailyNativeFixture(self.addCleanup, stock=False)

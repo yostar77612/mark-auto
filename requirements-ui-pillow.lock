@@ -4,4 +4,5 @@
 # -112895, -112896, -112897, -112899) whose only fixed version is 13.0.0, and no Streamlit
 # release allows Pillow 13. tests/test_ui_pillow_compat.py exercises Streamlit image paths on it.
 # Remove this file and restore the pin in requirements-ui.lock once Streamlit allows Pillow 13.
+# CVE-2026-137940 (ImageMath) affects 13.0.0 and has no fixed release: see tools/check_pillow_exception.py.
 pillow==13.0.0

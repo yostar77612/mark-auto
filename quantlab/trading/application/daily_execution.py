@@ -307,6 +307,8 @@ def dispatch_daily(engine):
                 automatic._assert_entry_window(engine)
                 if engine.state.stopped:
                     raise DomainError('automatic_paused')
+                if intent.action == 'ENTRY':
+                    engine.assert_automatic_maintenance()  # submit asks again; a refusal there would use up the claimed signal
                 claimed = pending.claim_dispatch(
                     engine.state.automatic.daily,
                     intent.key,
@@ -320,6 +322,8 @@ def dispatch_daily(engine):
                 if error.code == 'daily_signal_invalidated':
                     _store(engine, 'daily_signal_invalidated', pending.invalidate(engine.state.automatic.daily, intent.key))
                     continue
+                if intent.action == 'ENTRY' and error.code == 'settings_unavailable':
+                    continue  # it stays READY for the next round, and a pause would hold back the saved exits
                 automatic.pause_automatic(engine, error.code)
                 return
             _store(engine, 'daily_dispatch_claimed', claimed)

@@ -358,7 +358,7 @@ class AutomaticRuntime:
 
                     resolved_reference = declare_daily_not_sent(engine, command.daily_not_sent, account_ref=command.account_ref)
                 elif command.action is UiAction.AUTO_RESUME:
-                    reason = self._health_reason(engine)
+                    reason = self._health_reason(engine) or owner.settings_error
                     if reason:
                         automatic.pause_automatic(engine, reason)
                         raise DomainError(reason)
@@ -422,6 +422,7 @@ class AutomaticRuntime:
                 return
             try:
                 reason = self._health_reason(engine)
+                engine.transient_automatic_reason = owner.settings_error  # shown; a pause would hold back the exits a rule decides
                 daily = engine.state.automatic.daily
                 if not reason and daily.authorized_run and daily.owner_stamp != self.owner_stamp():
                     raise DomainError('state_conflict', 'automatic run belongs to a different authenticated owner')
