@@ -610,9 +610,7 @@ class TradingEngine:
             synchronize_session(self)
             if not plan.reduce_only and manual_request is None:
                 if self.configuration.environment is not Environment.LOCAL:
-                    if self.automatic_entry_check is None:
-                        raise DomainError('calendar_coverage_missing', 'automatic entry maintenance has not been configured')
-                    self.automatic_entry_check()
+                    self.assert_automatic_maintenance()
             if not plan.reduce_only and manual_request is None and not automatic:
                 assert_daily_baseline(self)
             from .scope import refresh_scope
@@ -852,6 +850,11 @@ class TradingEngine:
 
                     assert_daily_dispatch(self, plan, key)
                 return execution.commit(self.state, plan, policy, reservation, key, lambda: self.fence(), request_hash=digest)
+
+    def assert_automatic_maintenance(self) -> None:
+        if self.automatic_entry_check is None:
+            raise DomainError('calendar_coverage_missing', 'automatic entry maintenance has not been configured')
+        self.automatic_entry_check()
 
     def require_quote(self, instrument_id: str) -> Quote:
         """A feed that has not delivered yet refuses the decision; it is not a programming error."""

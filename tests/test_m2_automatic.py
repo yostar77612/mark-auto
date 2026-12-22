@@ -76,6 +76,9 @@ class MemoryEngine:
         self.exit_status = S.ACCEPTED
         self.exit_calls = []
 
+    def assert_automatic_maintenance(self):
+        pass
+
     def make_record(self, *, strategy_id='strategy', version=1, interval='5m', kind=HoldingKind.CUSTOM, instrument_id='TWSE:0050', state='ACTIVE'):
         spec = self.catalog.resolve(instrument_id)
         policy = HoldingPolicy(kind, 0, 0 if kind is HoldingKind.INTRADAY else 10)

@@ -11,12 +11,13 @@ import unittest
 from unittest.mock import patch
 
 from quantlab.research_core.adapters.settings_store import SettingsStore
+from quantlab.shared.runtime_errors import RuntimeSafetyError
 from quantlab.trading.adapters.shioaji.account_discovery import account_identity, discover_accounts, keyed_account_digest
 from quantlab.trading.application.sinopac_contracts import SinopacConnectionSettings
 from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime.sinopac_aliases import KEY_FILE, workspace_alias_key
-from quantlab.trading.runtime.sinopac_settings import SinopacSettingsStore
+from quantlab.trading.runtime.sinopac_settings import EngineSettingsFile, SinopacSettingsStore
 
 ENV = Environment.BROKER_SIMULATION
 
@@ -253,6 +254,23 @@ class AccountAliasTests(unittest.TestCase):
             with self.subTest(length=len(account_id)):
                 row = self.discover([fake_account(account_id)])[0]
                 self.assertNotIn(account_id, row.label)
+
+    def test_a_lasting_fault_is_waited_for_once_and_every_kind_is_a_typed_refusal(self):
+        store = EngineSettingsFile(self.root / 'settings.json')
+        store.save({})
+        for fault, waits in ((PermissionError('held'), 3), (RecursionError(), 0), (OSError('gone'), 0), (RuntimeSafetyError('damaged'), 0)):
+            with (
+                self.subTest(fault=fault),
+                patch('quantlab.research_core.adapters.settings_store._read_json', side_effect=fault),
+                patch('quantlab.trading.runtime.sinopac_settings.sleep') as waited,
+                self.assertLogs('quantlab.trading.runtime.sinopac_settings', 'ERROR') as logs,
+            ):
+                for _ in range(3):  # the callers hold locks that the trading loop needs
+                    with self.assertRaises(DomainError) as refused:
+                        store.load()
+                    self.assertEqual(refused.exception.code, 'settings_unavailable')
+                self.assertEqual((waited.call_count, len(logs.output)), (waits, 1))
+            self.assertEqual(store.load(), {})
 
 
 if __name__ == '__main__':
