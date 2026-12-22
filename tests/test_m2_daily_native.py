@@ -1,10 +1,12 @@
 """Actual daily research, retained SIM owner and native SDK execution boundaries."""
 
 from dataclasses import replace
+from contextlib import contextmanager
 from datetime import timedelta, timezone
 from decimal import Decimal
 import json
 import unittest
+from unittest.mock import patch
 
 import test_m2_automatic_engine as native_fixtures
 from official_daily_fixtures import FakeOfficialDailySource, fake_official_history, install_fake_official_source, publish_fake_daily_close
@@ -552,6 +554,43 @@ class DailyNativeTests(unittest.TestCase):
         automatic.resume_automatic(fixture.engine)
         dispatch_daily(fixture.engine)
         self.assertEqual(fixture.placed(), before)
+
+    def test_the_current_owner_and_ledger_lease_are_required_to_settle_a_daily_claim(self):
+        fixture, _ = self.exit_claim_interrupted_before_its_order()
+        engine = fixture.engine
+        guard, fence = engine.automatic_submission_guard, engine.fence
+
+        def refuse(*args, **kwargs):
+            raise DomainError('state_conflict')
+
+        for name in ('automatic_submission_guard', 'fence'):
+            with self.subTest(name):
+                setattr(engine, name, refuse)
+                with self.assertRaises(DomainError):
+                    automatic.reconcile_automatic(engine)
+                self.assertIn('UNKNOWN', {row.phase for row in engine.state.automatic.daily.intents if row.action == 'EXIT'})
+                engine.automatic_submission_guard, engine.fence = guard, fence
+
+        held, settled, persist = [], [], engine._persist
+
+        @contextmanager
+        def watched(*args, **kwargs):
+            with guard(*args, **kwargs):
+                held.append(True)
+                try:
+                    yield
+                finally:
+                    held.pop()
+
+        def record(kind, state):
+            if kind == 'daily_exit_never_sent':
+                settled.append(bool(held))
+            persist(kind, state)
+
+        engine.automatic_submission_guard = watched
+        with patch.object(engine, '_persist', record):
+            automatic.reconcile_automatic(engine)
+        self.assertEqual(settled, [True], 'the owner must be held while the claim is settled')
 
     def test_interrupted_exit_claim_stays_unknown_when_the_broker_side_is_not_conclusive(self):
         fixture, session = self.exit_claim_interrupted_before_its_order()
