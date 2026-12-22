@@ -502,12 +502,26 @@ class IntegrityCheckFlagTests(unittest.TestCase):
         ):
             silent = sqlite3.OperationalError('disk I/O error')
             silent.sqlite_errorcode = sqlite3.SQLITE_IOERR
+            overflow = sqlite3.OperationalError('integer overflow')  # two damaged volumes of one stock
+            overflow.sqlite_errorcode = sqlite3.SQLITE_ERROR
             undecodable = sqlite3.OperationalError('Could not decode to UTF-8 column')  # raised by Python: it has no SQLite code
-            for error, reported in ((silent, StoreUnavailable), (undecodable, OSError), (sqlite3.DatabaseError('malformed'), OSError)):
+            for error, reported in ((silent, StoreUnavailable), (undecodable, OSError), (overflow, OSError), (sqlite3.DatabaseError('malformed'), OSError)):
                 broken = SimpleNamespace(execute=Mock(side_effect=error))
                 with self.subTest(name, error=error), patch.object(self.store, '_db', broken), self.assertRaises(OSError) as raised:
                     getattr(self.store, name)(*arguments)
                 self.assertIs(type(raised.exception), reported)
+
+    def test_only_a_database_that_did_not_answer_closes_the_store_for_every_stock(self):
+        """Every other code is about the rows that were read, and must cost only the stock they belong to."""
+        silent = {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_IOERR_READ, sqlite3.SQLITE_CANTOPEN}
+        silent |= {sqlite3.SQLITE_BUSY_SNAPSHOT, sqlite3.SQLITE_PROTOCOL, sqlite3.SQLITE_INTERRUPT}
+        for code in (*silent, sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_AUTH):
+            error = sqlite3.OperationalError('fault')
+            error.sqlite_errorcode = code
+            with self.subTest(code=code), patch.object(self.store, '_db', SimpleNamespace(execute=Mock(side_effect=error))):
+                with self.assertRaises(OSError) as raised:
+                    self.store.last_bar('TWSE:2330')
+                self.assertIs(type(raised.exception), StoreUnavailable if code in silent else OSError)
 
     def test_a_locked_full_check_is_still_temporarily_unavailable_without_recovery(self):
         self.store._db.close()  # the left-over token forces the full check

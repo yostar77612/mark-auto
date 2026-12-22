@@ -1,5 +1,6 @@
 """M11-A tests: platform MXF recognition, binding, calendar, per-product fees, settings UI, and LIVE/LOCAL guards."""
 
+import ast
 from dataclasses import replace
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
@@ -773,6 +774,23 @@ class RequiredMxfFeeTests(unittest.TestCase):
         del engine.mxf_fee_per_contract
         with self.assertRaises(AttributeError):
             fit_risk_budget(*args)
+
+    def test_every_calculation_with_the_fees_of_the_engine_names_the_mini_fee_too(self):
+        """A forgotten argument silently means the default of 40, whatever the owner has set."""
+        found, missing = 0, []
+        for path in sorted((Path(__file__).resolve().parents[1] / 'quantlab/trading/application').rglob('*.py')):
+            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+                if not isinstance(node, ast.Call):
+                    continue
+                direct = isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) in ('engine.fees', 'self.fees')
+                handed_on = isinstance(node.func, ast.Name) and node.func.id == 'liquidation_value'
+                if not (direct and node.func.attr not in ('slippage', 'futures_fee_for')) and not handed_on:
+                    continue
+                found += 1
+                if not any(word.arg == 'mxf_fee_per_contract' for word in node.keywords):
+                    missing.append(f'{path.name}:{node.lineno} {ast.unparse(node.func)}')
+        self.assertGreater(found, 10)
+        self.assertEqual(missing, [])
 
 
 if __name__ == '__main__':
