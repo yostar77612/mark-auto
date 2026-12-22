@@ -1,6 +1,8 @@
 """Durable one-minute market cache; coverage describes successful queries, not bars."""
 
 from bisect import bisect_left
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -115,6 +117,19 @@ _OPEN_TOKEN = 'open:'
 
 # Bound how long close() waits after interrupting an in-flight background quick_check.
 _CLOSE_INTERRUPT_WAIT_SECONDS = 1.0
+
+
+@contextmanager
+def _disk_io() -> Iterator[None]:
+    """Report a database that is locked past the busy timeout, full or unreadable as an OSError.
+
+    The history worker calls these methods from the application layer, which may not import sqlite3; it retries an
+    OSError with backoff like every other external I/O failure.
+    """
+    try:
+        yield
+    except sqlite3.Error as error:
+        raise OSError('K-line store I/O failed') from error
 
 
 def _wal_bytes(path: Path) -> int | None:
@@ -486,6 +501,7 @@ class KlineStore:
             self._require_ready()
             return self.daily.daily_coverage(instrument_id, start, end)
 
+    @_disk_io()
     def upsert(self, bars: tuple[LiveBar, ...], *, source: str = 'SHIOAJI_KBARS') -> None:
         if source not in ('SHIOAJI_KBARS', 'LIVE_TICKS'):
             raise DomainError('validation_failed', 'unknown minute source')
@@ -508,6 +524,7 @@ class KlineStore:
                     if row[0] in self._recent:
                         self._dirty[row[0]] = min(self._dirty.get(row[0], row[1]), row[1])
 
+    @_disk_io()
     def mark_coverage(self, instrument_id: str, start: datetime, end: datetime) -> None:
         instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:
@@ -523,6 +540,7 @@ class KlineStore:
                 inserted = self._db.execute('INSERT INTO coverage VALUES(?,?,?)', (instrument_id, first, last))
                 self.daily._record_changes(removed.rowcount + inserted.rowcount)
 
+    @_disk_io()
     def missing_ranges(self, instrument_id: str, start: datetime, end: datetime) -> tuple[tuple[datetime, datetime], ...]:
         instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:
@@ -601,6 +619,7 @@ class KlineStore:
             row = self._db.execute('SELECT * FROM bars_1m WHERE instrument_id=? ORDER BY start_utc DESC LIMIT 1', (instrument_id,)).fetchone()
         return _decode(row) if row is not None else None
 
+    @_disk_io()
     def queried_bars(self, day: date) -> int:
         with self._lock:
             self._require_ready()
@@ -635,6 +654,7 @@ class KlineStore:
             return None
         return datetime.fromisoformat(first), datetime.fromisoformat(last), datetime.fromisoformat(covered) if covered else None
 
+    @_disk_io()
     def record_queried_bars(self, day: date, count: int) -> None:
         integer(count, 'queried bars')
         with self._lock:

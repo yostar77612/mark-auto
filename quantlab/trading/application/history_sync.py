@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+import logging
 from threading import Condition, Event, Lock, Thread
 from time import monotonic, sleep
 from typing import Callable
@@ -13,6 +14,7 @@ from quantlab.trading.domain.validation import DomainError, aware, decimal_value
 from quantlab.trading.domain.watch import WatchInstrument
 from quantlab.trading.ports.history import HistorySessionPort, HistoryTarget, HistoryUsage, KlineStorePort
 
+logger = logging.getLogger(__name__)
 _TAIPEI = ZoneInfo('Asia/Taipei')
 
 
@@ -61,6 +63,8 @@ class HistorySyncState:
 RETRY_DELAYS = (30.0, 60.0, 120.0, 240.0, 300.0)
 # Fallback retry interval only when a custom KlineStorePort lacks on_check_done event notification; never touches SDK.
 CHECKING_RETRY_DELAY = 5.0
+# Bounds how fast the worker can repeat an unexpected failure.
+UNEXPECTED_FAILURE_PAUSE = 1.0
 
 
 class HistorySync:
@@ -333,27 +337,40 @@ class HistorySync:
             self._condition.notify_all()
             return True
 
+    def _fail(self, item: HistoryRequest, code: str) -> None:
+        """Show the failure and keep the range for the retry button, which starts with a full set of retries."""
+        with self._condition:
+            self._attempts.pop(item.instrument.instrument_id, None)
+            self._errors[item.instrument.instrument_id] = code
+            self._failed[item.instrument.instrument_id] = item
+
     def _work(self) -> None:
-        while True:
-            with self._condition:
-                while not self._stopped.is_set():
-                    self._promote_checking_deferred()
-                    self._promote_due_retries()
-                    checking = self._store_checking()
-                    if self._queue and not self._paused and not checking:
-                        break
-                    if checking:
-                        self._register_check_wakeup()
-                        if not self._store_checking():
-                            continue
-                    wake = min((due for due, _ in self._deferred), default=None)
-                    timeout = None if wake is None else max(0.05, wake - self.clock())
-                    if checking and self._queue and not self._paused and not callable(getattr(self.store, 'on_check_done', None)):
-                        timeout = CHECKING_RETRY_DELAY if timeout is None else min(timeout, CHECKING_RETRY_DELAY)
-                    self._condition.wait(timeout)
-                if self._stopped.is_set():
+        while not self._stopped.is_set():
+            try:
+                self._wait_for_request()
+                self.run_next()
+            except Exception as error:  # a background worker must never die silently, whatever the failure was
+                # Only the type is logged: the text of an SDK failure may quote a credential.
+                logger.warning('history worker step failed (%s); continuing with the next request', type(error).__name__)
+                self._stopped.wait(UNEXPECTED_FAILURE_PAUSE)
+
+    def _wait_for_request(self) -> None:
+        with self._condition:
+            while not self._stopped.is_set():
+                self._promote_checking_deferred()
+                self._promote_due_retries()
+                checking = self._store_checking()
+                if self._queue and not self._paused and not checking:
                     return
-            self.run_next()
+                if checking:
+                    self._register_check_wakeup()
+                    if not self._store_checking():
+                        continue
+                wake = min((due for due, _ in self._deferred), default=None)
+                timeout = None if wake is None else max(0.05, wake - self.clock())
+                if checking and self._queue and not self._paused and not callable(getattr(self.store, 'on_check_done', None)):
+                    timeout = CHECKING_RETRY_DELAY if timeout is None else min(timeout, CHECKING_RETRY_DELAY)
+                self._condition.wait(timeout)
 
     def reserve_query(self) -> None:
         """Share this authority with other workers using the same SDK session."""
@@ -402,13 +419,15 @@ class HistorySync:
                 if exc.code == 'kline_store_checking':
                     self._defer_checking(item)
                 elif exc.code != 'history_query_failed' or not self._schedule_retry(item):
-                    self._errors[item.instrument.instrument_id] = exc.code
-                    self._failed[item.instrument.instrument_id] = item
+                    self._fail(item, exc.code)
             except (OSError, RuntimeError, ValueError):
                 # The cache/session ports perform external disk and SDK I/O.
                 if not self._schedule_retry(item):
-                    self._errors[item.instrument.instrument_id] = 'history_query_failed'
-                    self._failed[item.instrument.instrument_id] = item
+                    self._fail(item, 'history_query_failed')
+            except Exception:
+                # A defect, not an I/O failure: show it at once and leave logging and surviving it to the caller.
+                self._fail(item, 'history_query_failed')
+                raise
             finally:
                 with self._condition:
                     self._running = ''
