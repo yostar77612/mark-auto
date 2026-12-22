@@ -71,6 +71,7 @@ class AutomaticEngineTests(unittest.TestCase):
             selected=selected,
             shared=case.owner,
             query_ready=True,
+            settings_error='',
         )
         runtime = SimpleNamespace(owner=owner, stamp=(self.owner_view.generation, 3, selected, case.owner), error='')
         self.bundle = SimpleNamespace(

@@ -81,6 +81,7 @@ def reason_text(code):
         'risk_resized': ui_text('m2m.risk_resized'),
         'stale_quote': ui_text('m2m.stale_quote'),
         'session_closed': ui_text('m2m.session_closed'),
+        'settings_unavailable': ui_text('m2.connection.settings_unavailable'),
         'calendar_missing': ui_text('m2m.calendar_missing'),
         'instrument_unresolved': ui_text('m2m.instrument_unknown'),
         'reconciliation_required': ui_text('m2m.need_observation'),

@@ -83,4 +83,5 @@ ENTRIES = (
     (62, 2875, 'm2.connection.logout_unconfirmed', '舊連線尚未確認關閉，請先確認連線狀態再重試。'),
     (62, 2876, 'm2.connection.login_failed', '無法登入，請檢查金鑰引用與連線環境。'),
     (62, 2877, 'm2.connection.sign_unknown', '尚未確認 API 約定書，請核對簽署狀態。'),
+    (78, 3632, 'm2.connection.settings_unavailable', '設定檔暫時無法讀取或寫入，請確認檔案沒有損壞或被其他程式佔用。'),
 )

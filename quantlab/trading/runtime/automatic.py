@@ -311,7 +311,7 @@ class AutomaticRuntime:
 
     def _health_reason(self, engine):
         for reference in sorted({row.form.account_ref for row in engine.state.strategies if row.parameters is not None}):
-            reason = _facts_reason(sinopac_preflight_facts(self.bundle, reference))
+            reason = _facts_reason(sinopac_preflight_facts(self.bundle, reference)) or self.bundle.sinopac_connection.settings_error
             if reason:
                 return reason
         return ''

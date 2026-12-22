@@ -87,6 +87,7 @@ class RuntimePreflightTests(unittest.TestCase):
             selected=('stock', 'futures'),
             shared=self.shared,
             query_ready=True,
+            settings_error='',
         )
         self.manual = SimpleNamespace(stamp=(self.view.generation, self.view.revision, ('futures', 'stock'), self.shared), error='')
         self.bundle = SimpleNamespace(
