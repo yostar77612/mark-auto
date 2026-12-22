@@ -255,8 +255,10 @@ class _Handlers:
                 response = Response(request_id, code='outcome_unknown' if commanded else 'operation_failed')
         try:
             encoded = dumps(response)
-        except DomainError:
-            encoded = dumps(Response(request_id, code='validation_failed'))
+        except DomainError as exc:
+            if executed:
+                self.faults.record(exc)
+            encoded = dumps(Response(request_id, receipt=executed[0]) if executed else Response(request_id, code='validation_failed'))
         connection.send_bytes(encoded.encode('utf-8'))
 
     def join(self) -> None:

@@ -563,6 +563,7 @@ class KlineStore:
             missing.append((datetime.fromisoformat(first), datetime.fromisoformat(last)))
         return tuple(missing)
 
+    @_disk_io()
     def read(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
         instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:
@@ -570,6 +571,7 @@ class KlineStore:
             rows = self._db.execute(_READ, (instrument_id, first, last)).fetchall()
         return tuple(_decode(row) for row in rows)
 
+    @_disk_io()
     def read_cached(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
         """Same answer as read; the chart's repeated year-long reads decode only rows new or upserted since the last one.
 
@@ -646,6 +648,7 @@ class KlineStore:
         for held in (self._recent, self._dirty, self._watched, self._watched_dirty):
             held.clear()
 
+    @_disk_io()
     def read_daily(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
         """One bar per trade date of the stored minutes that start from start to before end, in start order.
 

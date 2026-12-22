@@ -441,6 +441,52 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
                 response = loads(sent[0].decode('utf-8'))
                 self.assertEqual((response.request_id, response.code, response.receipt, response.state), (request.request_id, '', receipt, None))
 
+    def test_an_executed_command_keeps_its_receipt_when_the_state_cannot_be_sent(self):
+        self.ready()
+        request = Request(
+            uuid4().hex,
+            Environment.BROKER_SIMULATION,
+            self.alias,
+            datetime.now(timezone.utc) + timedelta(seconds=10),
+            Operation.COMMAND,
+            self.command(UiAction.STOP_NEW),
+        )
+        sent, receipt = [], UiReceipt(True, 'ok', '')
+        connection = SimpleNamespace(poll=lambda seconds: True, recv_bytes=lambda limit: dumps(request).encode('utf-8'), send_bytes=sent.append)
+        too_large = replace(self.bundle.snapshot(self.alias), issues=tuple('issue' for _ in range(10001)))
+        with (
+            patch.object(self.bundle, 'execute', return_value=receipt),
+            patch.object(self.bundle, 'snapshot', return_value=too_large),
+            self.assertLogs('quantlab.trading.runtime.server', 'ERROR'),
+        ):
+            _Handlers(self.bundle, b'unused')._request(connection)
+        response = loads(sent[0].decode('utf-8'))
+        self.assertEqual((response.request_id, response.code, response.receipt, response.state), (request.request_id, '', receipt, None))
+
+    def test_refused_requests_and_probes_are_not_logged_as_faults(self):
+        def broken(limit):
+            raise EOFError
+
+        expired = Request(uuid4().hex, Environment.BROKER_SIMULATION, self.alias, datetime.now(timezone.utc) - timedelta(seconds=10), Operation.SNAPSHOT)
+        for receive in (lambda limit: dumps(expired).encode('utf-8'), lambda limit: b'probe', broken):
+            sent = []
+            with self.assertNoLogs('quantlab.trading.runtime.server'):
+                _Handlers(self.bundle, b'unused')._request(SimpleNamespace(poll=lambda seconds: True, recv_bytes=receive, send_bytes=sent.append))
+            self.assertTrue(loads(sent[0].decode('utf-8')).code)
+
+    def test_a_logged_fault_names_the_innermost_place(self):
+        def deep(level):
+            if not level:
+                raise ValueError('fixture')
+            deep(level - 1)
+
+        with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
+            try:
+                deep(9)
+            except ValueError as error:
+                _FailureLog('fixture').record(error)
+        self.assertIn(f'at {Path(__file__).name}:{deep.__code__.co_firstlineno + 2} < ', logs.output[0])
+
     def test_authenticated_pipe_uses_real_handler_and_releases_owned_connection(self):
         self.ready()
         key = b'offline-owned-manual-pipe-auth-key'

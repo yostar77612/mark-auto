@@ -1,5 +1,6 @@
 """Runtime alert composition with fake sessions, live ticks and session-end bars."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
@@ -83,7 +84,7 @@ class FakeMarket:
             on_complete=lambda key: self.trace.append('prior-history-complete'),
         )
         self.store = NS(read=self.read)
-        self.reads = 0
+        self.reads = self.accesses = 0
         self.on_tick = lambda tick, bars: self.trace.append('prior-tick')
         self.on_bars = lambda *args: self.trace.append('prior-bars')
         self.save_watchlist = self.save
@@ -94,6 +95,11 @@ class FakeMarket:
     def read(self, instrument_id, start, end):
         self.reads += 1
         return tuple(bar for bar in self.bars if bar.instrument_id == instrument_id and start <= bar.start < end)
+
+    @contextmanager
+    def store_access(self):
+        self.accesses += 1
+        yield
 
     def views(self):
         return tuple(
@@ -213,7 +219,7 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         self.tick(106, seconds=1)
         self.assertEqual(1, len(self.snapshot().events))
         self.assertEqual(AlertKind.PREV_DAY_BREAK, self.snapshot().events[0].kind)
-        self.assertEqual(1, self.market.reads)
+        self.assertEqual((1, 1), (self.market.reads, self.market.accesses), 'the read is spared while the store is left alone')
 
     def test_final_heartbeat_uses_current_clock_and_works_after_session_close(self):
         self.add(AlertRule('r', AlertKind.FAST_MOVE, instrument_id=ID, params={'minutes': 1}))

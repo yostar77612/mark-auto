@@ -40,7 +40,8 @@ class RuntimeAlerts:
 
     def _history(self, instrument_id):
         now = self.market.now()
-        return self.market.store.read(instrument_id, now - timedelta(days=self.market.history.settings.daily_lookback_days), now)
+        with self.market.store_access():
+            return self.market.store.read(instrument_id, now - timedelta(days=self.market.history.settings.daily_lookback_days), now)
 
     def _backfilling(self, instrument_id):
         return self.market.history.is_backfilling(instrument_id)

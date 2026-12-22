@@ -1,7 +1,7 @@
 """Offline integration of independent subscriptions, durable history and chart pages."""
 
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -591,34 +591,99 @@ class TerminalServiceTests(unittest.TestCase):
         self.assertEqual(closed, [])
         self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
 
-    def test_a_disk_error_while_reading_bars_costs_the_chart_and_not_the_snapshot(self):
-        class BrokenDisk:
-            tries = 0
+    @contextmanager
+    def failing_disk(self, seconds):
+        """Every use of the database fails after that many seconds of a clock the test moves."""
+        clock = SimpleNamespace(value=1000.0, tries=0)
 
-            def execute(self, *args):
-                self.tries += 1
-                raise sqlite3.OperationalError('disk I/O error')
+        def execute(*args):
+            clock.tries += 1
+            clock.value += seconds
+            raise sqlite3.OperationalError('disk I/O error')
 
-        self.connect()
+        database, broken = self.store._db, SimpleNamespace(execute=execute)
+        with patch('quantlab.trading.application.market_terminal_service.monotonic', lambda: clock.value):
+            self.store._db = self.store.daily.db = broken
+            clock.repair = lambda: (setattr(self.store, '_db', database), setattr(self.store.daily, 'db', database))
+            try:
+                yield clock
+            finally:
+                clock.repair()
+
+    def test_a_disk_that_fails_slowly_is_tried_once_whoever_asks(self):
+        """Each try can wait for seconds while the caller holds locks that the trading loop needs."""
+        self.service.set_watchlist((STOCK.instrument_id, OTHER.instrument_id))
         self.store.upsert((bar(),))
-        database, disk = self.store._db, BrokenDisk()
-        self.store._db = self.store.daily.db = disk
-        try:
-            views = self.service.views()
-            self.assertGreater(len(views), 1)
-            self.assertEqual({view.health.history_error for view in views}, {'kline_store_unavailable'})
-            self.assertGreaterEqual(self.service.market_revision, 0)
-            # Each try may wait seconds for the disk while the snapshot holds the trading locks.
-            self.service.views()
-            self.assertEqual(disk.tries, 1, 'one failed try has to be enough for a while')
-            self.now += timedelta(seconds=11)
+        with self.failing_disk(2) as disk:
+            self.connect()
+            self.assertEqual(len(self.session.subscribed), len(FIXED_INDICES) + 2, 'the broker connection does not need the bars')
+            self.service.set_watchlist((OTHER.instrument_id, STOCK.instrument_id))
+            self.service.select(STOCK.instrument_id)
+            for period in ('1m', '1d'):
+                with self.assertRaises(DomainError) as refused:
+                    self.service.series(MarketSeriesQuery(STOCK.instrument_id, period))
+                self.assertEqual(refused.exception.code, 'kline_store_unavailable')
+            for _ in range(3):
+                self.assertEqual({view.health.history_error for view in self.service.views()}, {'kline_store_unavailable'})
+                self.assertGreaterEqual(self.service.market_revision, 0)
+                with self.assertRaises(DomainError):
+                    self.service.poll()
+            self.assertEqual(disk.tries, 1)
+            disk.value += 11
             self.assertGreaterEqual(self.service.market_revision, 0)
             self.service.views()
             self.assertEqual(disk.tries, 2)
-        finally:
-            self.store._db = self.store.daily.db = database
-        self.now += timedelta(seconds=11)
-        self.assertEqual({view.health.history_error for view in self.service.views()}, {''})
+            disk.repair()
+            disk.value += 11
+            self.assertEqual({view.health.history_error for view in self.service.views()}, {''})
+
+    def test_a_disk_that_fails_at_once_is_asked_for_every_row(self):
+        with self.failing_disk(0) as disk:
+            self.assertEqual({view.health.history_error for view in self.service.views()}, {'kline_store_unavailable'})
+            disk.repair()
+            self.assertEqual({view.health.history_error for view in self.service.views()}, {''}, 'no pause was needed')
+
+    def test_one_damaged_stock_does_not_hide_the_others(self):
+        self.service.set_watchlist((STOCK.instrument_id, OTHER.instrument_id))
+        shown = bar(NOW - timedelta(minutes=1))
+        self.store.upsert((shown, replace(shown, instrument_id=OTHER.instrument_id)))
+        self.store._db.execute("UPDATE bars_1m SET open='damaged' WHERE instrument_id=?", (STOCK.instrument_id,))
+        for _ in range(3):
+            faults = {view.instrument_id: view.health.history_error for view in self.service.views()}
+            self.assertEqual({key for key, code in faults.items() if code}, {STOCK.instrument_id})
+
+    def test_an_instrument_known_only_to_the_store_survives_a_store_fault(self):
+        self.store.upsert((replace(bar(), instrument_id='TWSE:2881'),))
+        self.service.set_watchlist(('TWSE:2881',))
+        with self.failing_disk(2):
+            self.connect()
+            self.assertIn('TWSE:2881', self.session.subscribed)
+
+    def test_an_idle_screen_learns_when_a_store_fault_begins_and_ends(self):
+        def revision():
+            self.service.views()
+            return self.service.market_revision
+
+        before = revision()
+        self.store._check_error = DomainError('kline_store_unavailable', 'fixture')
+        during = revision()
+        self.assertNotEqual(during, before)
+        self.assertEqual(revision(), during, 'a lasting fault must not make every chart read again')
+        self.store._check_error = None
+        self.assertNotEqual(revision(), during)
+
+    def test_a_finished_minute_is_written_even_while_the_reads_are_paused(self):
+        """A refused write would lose the minute and pause automatic trading, although the disk may work again."""
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('11'), 2, NOW, NOW, NOW.date())]
+        self.service.poll()
+        with self.failing_disk(2) as disk:
+            self.service.views()
+            disk.repair()
+            self.now += timedelta(minutes=1)
+            self.service.poll()
+        self.assertEqual(self.store.last_bar(STOCK.instrument_id).close, Decimal('11'))
 
     def test_a_lasting_store_fault_does_not_grow_with_every_snapshot(self):
         """One shared exception object would collect the frames of every raise, and with them the memory."""

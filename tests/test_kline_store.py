@@ -5,9 +5,11 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 import unittest.mock
 
 from quantlab.trading.adapters.storage import kline_store as kline_store_module
@@ -483,6 +485,22 @@ class IntegrityCheckFlagTests(unittest.TestCase):
         third.close()
         self.others.remove(third)
         self.assertEqual(self.reopen(), 1)
+
+    def test_every_read_reports_a_failing_database_as_a_disk_error(self):
+        """The application layer may not know sqlite3, so another type would pass every handler there."""
+        self.store.upsert((minute(),))
+        window = minute().start - timedelta(days=1), minute().end
+        broken = SimpleNamespace(execute=lambda *args: (_ for _ in ()).throw(sqlite3.OperationalError('disk I/O error')))
+        for name, arguments in (
+            ('read', ('TWSE:2330', *window)),
+            ('read_cached', ('TWSE:2330', *window)),
+            ('read_watched', ('TWSE:2330', *window, ('TWSE:2330',))),
+            ('read_daily', ('TWSE:2330', *window)),
+            ('last_bar', ('TWSE:2330',)),
+            ('instrument_ids', ()),
+        ):
+            with self.subTest(name), patch.object(self.store, '_db', broken), self.assertRaises(OSError):
+                getattr(self.store, name)(*arguments)
 
     def test_a_locked_full_check_is_still_temporarily_unavailable_without_recovery(self):
         self.store._db.close()  # the left-over token forces the full check
