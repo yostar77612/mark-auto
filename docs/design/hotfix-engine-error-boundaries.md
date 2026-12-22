@@ -13,7 +13,7 @@ Status: IMPLEMENTED. Source: the 2026-12-22 code review (P0-1, P0-2, P0-3); the 
 
 ### R1 — A missing quote is a typed refusal
 
-`TradingEngine.require_quote` raises `stale_quote`. A forced exit records a known miss and retries under the unchanged 30 second spacing and 13:43 cutoff.
+`TradingEngine.require_quote` raises `stale_quote`. A forced exit records a known miss and retries under the unchanged 30 second spacing and 13:43 cutoff. A roll that already closed its old contract, or is about to, waits for the quote: a frozen roll never thaws.
 
 ### R2 — An exit claim may be settled as never sent only with complete proof
 
