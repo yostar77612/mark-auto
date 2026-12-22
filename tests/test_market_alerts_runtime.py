@@ -368,7 +368,7 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
                 self.market.on_tick(Tick(key, D(value), 1, stamp, stamp, stamp.date()), ())
             try:
                 self.alerts.poll()
-            except OSError:
+            except (OSError, DomainError):
                 pass
         self.assertEqual({'other', 'scan'}, {event.rule_id for event in self.snapshot().events})
         self.assertLessEqual(sum(map(len, self.alerts._pending.values())), 4)
@@ -414,29 +414,77 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
     def test_one_failed_history_read_does_not_disable_an_instrument_for_the_day(self):
         self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
         read, self.market.store.read = self.market.store.read, lambda *args: (_ for _ in ()).throw(OSError('locked'))
-        with self.assertRaises(OSError):
+        with patch('quantlab.trading.runtime.market_alerts.monotonic', return_value=1000.0), self.assertRaises(OSError):
             self.tick(99)
         self.market.store.read = read
-        self.tick(99, seconds=1)
-        self.tick(101, seconds=2)
+        with patch('quantlab.trading.runtime.market_alerts.monotonic', return_value=1010.0):
+            self.tick(99, seconds=1)
+            self.tick(101, seconds=2)
         self.assertEqual(1, len(self.snapshot().events))
 
     def test_an_unreadable_history_is_not_read_again_with_every_tick(self):
         """A year of minutes takes a quarter of a second to fail, on the thread that also sends protective exits."""
+        self.market.watchlist = (ID, OTHER)
         self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
-        read, clock = self.market.store.read, [1000.0]
-        self.market.store.read = Mock(side_effect=DomainError('kline_store_unavailable'))
+        read, clock, asked = self.market.store.read, [1000.0], []
+
+        def damaged(instrument_id, *args):
+            asked.append(instrument_id)
+            if instrument_id == ID:
+                raise OSError('damaged')
+            return read(instrument_id, *args)
+
+        def tick(price, second):
+            try:
+                self.tick(price, seconds=second)
+            except (OSError, DomainError):
+                return False
+            return True
+
+        self.market.store.read = damaged
         with patch('quantlab.trading.runtime.market_alerts.monotonic', lambda: clock[0]):
-            for second in range(4):
-                with self.assertRaises(DomainError) as refused:
-                    self.tick(99, seconds=second)
-                self.assertEqual(refused.exception.code, 'kline_store_unavailable')
-            self.assertEqual(self.market.store.read.call_count, 1)
+            self.assertFalse(any([tick(99, 0), tick(99, 1)]))
+            clock[0] += 9.9
+            self.assertFalse(tick(99, 2))
+            self.assertEqual(asked, [ID])
+            self.tick(99, instrument_id=OTHER, seconds=3)
+            self.assertEqual(asked, [ID, OTHER], 'one damaged stock keeps no other from its history')
             self.market.store.read = read
-            clock[0] += 10
-            self.tick(99, seconds=5)
-            self.tick(101, seconds=6)
+            clock[0] += 0.1
+            self.assertTrue(all([tick(99, 4), tick(101, 5)]))
         self.assertEqual(1, len(self.snapshot().events))
+
+    def test_a_history_is_read_again_at_once_when_the_reason_to_wait_is_gone(self):
+        self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
+        read = self.market.store.read
+        reconnect = lambda: (self.connection.on_disconnected(), self.connection.on_connected(FakeSession(self.trace)))
+        for fault, afterwards in (
+            (DomainError('kline_store_checking'), lambda: None),
+            (OSError('damaged'), lambda: self.market.history.on_complete(ID)),
+            (OSError('damaged'), reconnect),
+        ):
+            with self.subTest(fault=fault):
+                self.market.history.on_complete(ID)
+                self.market.store.read = Mock(side_effect=fault)
+                with self.assertRaises(type(fault)):
+                    self.tick(99)
+                self.market.store.read = Mock(side_effect=read)
+                afterwards()
+                self.tick(99, seconds=1)
+                self.assertEqual(self.market.store.read.call_count, 1)
+
+    def test_the_quote_table_is_built_once_for_a_whole_round(self):
+        """Building it reads the bars of every row; it was built for every single tick."""
+        self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
+        self.market.views = Mock(side_effect=self.market.views)
+        for second in range(5):
+            stamp = BASE + timedelta(seconds=second)
+            self.market.on_tick(Tick(ID, D(99), 1, stamp, stamp, stamp.date()), ())
+        self.alerts.poll()
+        self.assertEqual(self.market.views.call_count, 1)
+        self.market.freshness = 'STOPPED'
+        self.tick(101, seconds=6)
+        self.assertEqual((), self.snapshot().events, 'the next round sees the new facts')
 
     def test_an_instrument_that_left_the_screen_is_skipped(self):
         stamp = BASE + timedelta(seconds=1)
