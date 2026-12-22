@@ -102,7 +102,6 @@ class MarketTerminalService:
         self._live: dict[str, tuple[LiveBar, ...]] = {}
         self._revision = 0
         self._pages: dict[tuple[str, str], tuple[int, tuple[LiveBar, ...]]] = {}
-        self._view_bars: dict[str, tuple[int, tuple[LiveBar, ...]]] = {}
         self._days: dict[str, tuple[int, datetime, tuple[LiveBar, ...]]] = {}
         self.on_tick: Callable[[Tick, tuple[LiveBar, ...]], None] = lambda tick, bars: None
         self.on_bars: Callable[[str, tuple[LiveBar, ...], datetime, date], None] = lambda key, bars, now, day: None
@@ -520,13 +519,8 @@ class MarketTerminalService:
             now = self.now()
             for key in keys:
                 unreadable = ''
-                cached = self._view_bars.get(key)
                 try:
-                    rev = self.store.revision
-                    if cached is None or cached[0] != rev:
-                        cached = rev, self.store.read(key, now - timedelta(days=30), now)
-                        self._view_bars[key] = cached
-                    bars = cached[1]
+                    bars = self.store.read_watched(key, now - timedelta(days=30), now, keys)
                 except DomainError as exc:
                     # Snapshots carry these views: a broken bar store may cost the chart, never the book or a receipt.
                     if exc.code not in _UNREADABLE_STORE:

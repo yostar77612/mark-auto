@@ -143,6 +143,17 @@ class KlineStoreTests(unittest.TestCase):
             for code in codes:
                 self.assertEqual(self.store.read_cached('TWSE:' + code, START, START + hour), fresh.read('TWSE:' + code, START, START + hour))
 
+    def test_cached_reads_follow_rows_written_by_another_connection(self):
+        window = START, START + timedelta(hours=1)
+        self.store.upsert((minute(0), minute(1)), source='LIVE_TICKS')
+        for number, (read, more) in enumerate(((self.store.read_cached, ()), (self.store.read_watched, (('TWSE:2330',),)))):
+            with self.subTest(read.__name__):
+                self.assertEqual(read('TWSE:2330', *window, *more), self.store.read('TWSE:2330', *window))
+                with closing(KlineStore(self.path)) as other:
+                    other.upsert((minute(0, close=str(50 + number)), minute(2 + number)))
+                bars = read('TWSE:2330', *window, *more)
+                self.assertEqual((len(bars), bars[0].close), (3 + number, Decimal(50 + number)))
+
     def test_official_history_overwrites_live_and_live_cannot_overwrite_official(self):
         self.store.upsert((minute(close='11'),), source='LIVE_TICKS')
         self.store.upsert((minute(close='12'),), source='SHIOAJI_KBARS')

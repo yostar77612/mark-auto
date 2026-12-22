@@ -61,16 +61,25 @@ class DailyStockStorage:
                 self.db.execute(f'ALTER TABLE {table} ADD COLUMN arrived_at TEXT')
         self.db.commit()
         self._revision = 0
+        self._outside_revision = 0
         self._version = self.db.execute('PRAGMA data_version').fetchone()[0]
         self._schema = self.db.execute('PRAGMA schema_version').fetchone()[0]
         self._known_changes = self.db.total_changes
 
     @property
     def revision(self) -> int:
+        return self._observed()[0]
+
+    @property
+    def outside_revision(self) -> int:
+        """Counts only the changes this store did not count as its own writes, such as another connection's."""
+        return self._observed()[1]
+
+    def _observed(self) -> tuple[int, int]:
         try:
             with self.lock:
                 self._observe_revision()
-                return self._revision
+                return self._revision, self._outside_revision
         except sqlite3.DatabaseError:
             raise DomainError('official_stock_invalid', 'official cache revision unavailable') from None
 
@@ -97,6 +106,7 @@ class DailyStockStorage:
         changes = self.db.total_changes
         if version != self._version or schema != self._schema or changes != self._known_changes:
             self._revision += 1
+            self._outside_revision += 1
         self._version, self._schema, self._known_changes = version, schema, changes
 
     def _record_changes(self, count, *, changed=False):
