@@ -147,6 +147,15 @@ def _proven_daily(engine, intent):
     return True
 
 
+def _lists_every_order_since(engine, observation, opened_at):
+    seen = {row.local_order_id for row in observation.orders}
+    return all(
+        row.order_id in seen
+        for row in engine.state.orders
+        if row.plan.account_ref == observation.account_ref and row.broker_ref and row.plan.decision_at >= opened_at
+    )
+
+
 def _broker_shows_no_exit(engine, lot):
     """No unexplained order on the closing side, and no fill: the net position still equals the ledger."""
     observation = engine.manual_observations[lot.account_ref]
@@ -185,7 +194,7 @@ def unsent_exit_claims(engine) -> frozenset[str]:
             # An intraday lot was opened in the same session: seeing its entry order proves the list reaches back that far.
             covered = claim.attempted_at < observation.as_of and any(row.local_order_id == lot.lot_id for row in observation.orders)
         else:
-            covered = claim.not_before <= observation.as_of < claim.deadline
+            covered = claim.not_before <= observation.as_of < claim.deadline and _lists_every_order_since(engine, observation, claim.not_before)
         if covered and _broker_shows_no_exit(engine, lot):
             result.add(key)
     return frozenset(result)

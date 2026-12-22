@@ -443,6 +443,17 @@ class Ds18IntradayExecutionTests(unittest.TestCase):
         observe_models(fx2.engine)
         self.assertEqual(fx2.engine.state.automatic.daily.intents, ())
 
+    def _open_afternoon_short(self):
+        fx, rec, today = self._setup_active_ds18(allocation=D('1000000'), contracts=5)
+        inst = fx.front_spec.instrument_id
+        fx.set_time(datetime(today.year, today.month, today.day, 11, 16, tzinfo=TAIPEI).astimezone(UTC), price=D('19955'))
+        automatic.on_completed_bars(fx.engine, tuple(_ds18_day_bars(inst, today, up_to_min=150, morning_long=False, afternoon_short=True)))
+        entry = _ds18_orders(fx, rec, reduce_only=False)[0]
+        _fill_order(fx, entry.order_id, entry.plan.quantity, D('19955'))
+        due = datetime(today.year, today.month, today.day, 13, 35, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(due - timedelta(seconds=30), price=D('19950'))
+        return fx, rec, next(lot for lot in fx.engine.state.positions if lot.quantity), due
+
     def _open_morning_long(self):
         fx, rec, today = self._setup_active_ds18(allocation=D('1000000'), contracts=5)
         inst = fx.front_spec.instrument_id
@@ -504,9 +515,12 @@ class Ds18UnsentForcedExitTests(unittest.TestCase):
     """A forced exit claimed in the ledger whose order was never written must not strand the position."""
 
     def setUp(self):
+        self.crash_and_restart(Ds18IntradayExecutionTests._open_morning_long)
+
+    def crash_and_restart(self, open_lot):
         cycle = Ds18IntradayExecutionTests()
         self.addCleanup(cycle.doCleanups)
-        self.fx, self.rec, self.lot, self.due = cycle._open_morning_long()
+        self.fx, self.rec, self.lot, self.due = open_lot(cycle)
         old = self.fx.engine
         old.journal = CrashAfterForceClaim(old.journal)
         self.fx.set_time(self.due + timedelta(seconds=5), price=D('20140'))
@@ -550,7 +564,7 @@ class Ds18UnsentForcedExitTests(unittest.TestCase):
     def unexplained_exit(self):
         """A broker order on the closing side that the ledger cannot explain."""
         known = self.engine.manual_observations[self.lot.account_ref].orders[-1]
-        plan = replace(known.plan, side=Side.SELL)
+        plan = replace(known.plan, side=Side.SELL if self.lot.direction is Side.BUY else Side.BUY)
         return replace(known, local_order_id='broker-only', broker_order_ref='broker-only-ref', plan=plan, status=OrderStatus.CANCELED, cumulative_quantity=0)
 
     def test_reconcile_proves_the_exit_was_never_sent_and_the_normal_window_sends_it_once(self):
@@ -597,7 +611,9 @@ class Ds18UnsentForcedExitTests(unittest.TestCase):
                 self.engine.manual_observations = observations
                 self.fx.clock.value = self.attempt().attempted_at + timedelta(seconds=29) if 'as_of' in changes else self.due + timedelta(seconds=40)
                 self.observe(**changes)
-                automatic.reconcile_automatic(self.engine)
+                with self.assertRaises(DomainError) as refused:
+                    automatic.reconcile_automatic(self.engine)
+                self.assertEqual(refused.exception.code, 'order_result_unknown')
                 self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
                 automatic.pump_automatic(self.engine)
                 self.assertEqual(self.fx.base.placed(), self.placed)
@@ -612,7 +628,7 @@ class Ds18UnsentForcedExitTests(unittest.TestCase):
             'unmapped': lambda: self.observe(unmapped=lambda rows: (unmapped,)),
             'missing': lambda: setattr(self.engine, 'manual_observations', {}),
             'unreconciled': lambda: self.engine._persist('fixture', replace(self.engine.state, reconciled=False)),
-            'issue': lambda: self.engine._persist('fixture', replace(self.engine.state, issues=('account_daily_loss_limit',))),
+            'issue': lambda: self.engine._persist('fixture', replace(self.engine.state, issues=('state_conflict',))),
         }.items():
             with self.subTest(reason=reason):
                 self.engine.manual_observations = observations
@@ -629,9 +645,86 @@ class Ds18UnsentForcedExitTests(unittest.TestCase):
         state = self.engine.state
         self.engine._persist('fixture_order', replace(state, orders=(*state.orders, sent)))
         self.engine._persist('fixture_removed', replace(self.engine.state, orders=state.orders))
-        automatic.reconcile_automatic(self.engine)
+        with self.assertRaises(DomainError):
+            automatic.reconcile_automatic(self.engine)
         self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
         self.assertEqual(self.fx.base.placed(), self.placed)
+
+    def test_a_latched_loss_day_still_settles_the_claim_and_sends_the_exit(self):
+        """A losing day is exactly when the position must not stay overnight; only new risk stays forbidden."""
+        for latch, code in (
+            (dict(daily_locks=(self.engine.state.trading_day,)), 'risk_rejected'),
+            (dict(issues=('account_daily_loss_limit',)), 'reconciliation_required'),
+        ):
+            with self.subTest(latch=latch):
+                self.crash_and_restart(Ds18IntradayExecutionTests._open_morning_long)
+                self.engine._persist('fixture_latch', replace(self.engine.state, **latch))
+                with self.assertRaises(DomainError) as refused:
+                    automatic.reconcile_automatic(self.engine)
+                self.assertEqual(refused.exception.code, code)
+                self.assertEqual(self.attempt().status, OrderStatus.REJECTED)
+                automatic.pump_automatic(self.engine)
+                self.assertEqual(self.fx.base.placed(), self.placed + 1)
+
+    def test_a_short_position_is_closed_by_one_buy_and_an_unexplained_buy_keeps_it_unknown(self):
+        self.crash_and_restart(Ds18IntradayExecutionTests._open_afternoon_short)
+        self.assertIs(self.lot.direction, Side.SELL)
+        observations = self.engine.manual_observations
+        self.observe(orders=lambda rows: (*rows, self.unexplained_exit()))
+        with self.assertRaises(DomainError):
+            automatic.reconcile_automatic(self.engine)
+        self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
+        self.engine.manual_observations = observations
+        automatic.reconcile_automatic(self.engine)
+        automatic.pump_automatic(self.engine)
+        exits = _ds18_orders(self.fx, self.rec, reduce_only=True)
+        self.assertEqual([(row.plan.side, row.plan.quantity) for row in exits], [(Side.BUY, self.lot.quantity)])
+
+    def test_the_current_owner_and_ledger_lease_are_required_to_settle(self):
+        guard, fence = self.engine.automatic_submission_guard, self.engine.fence
+
+        def refuse(*args, **kwargs):
+            raise DomainError('state_conflict')
+
+        for name, replacement, code in (
+            ('automatic_submission_guard', refuse, 'state_conflict'),
+            ('automatic_submission_guard', None, 'capability_missing'),
+            ('fence', refuse, 'state_conflict'),
+        ):
+            with self.subTest(name=name, replacement=replacement):
+                setattr(self.engine, name, replacement)
+                with self.assertRaises(DomainError) as refused:
+                    automatic.reconcile_automatic(self.engine)
+                self.assertEqual(refused.exception.code, code)
+                self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
+                self.engine.automatic_submission_guard, self.engine.fence = guard, fence
+
+    def test_an_unknown_outcome_issue_stays_until_the_claim_itself_is_settled(self):
+        self.engine._persist('fixture', replace(self.engine.state, issues=('outcome_unknown',)))
+        guard, self.engine.automatic_submission_guard = self.engine.automatic_submission_guard, None
+        with self.assertRaises(DomainError):
+            automatic.reconcile_automatic(self.engine)
+        self.assertIn('outcome_unknown', self.engine.state.issues)
+        self.engine.automatic_submission_guard = guard
+        automatic.reconcile_automatic(self.engine)
+        self.assertNotIn('outcome_unknown', self.engine.state.issues)
+        self.assertEqual(self.attempt().status, OrderStatus.REJECTED)
+
+    def test_a_restart_that_valued_the_position_before_its_first_quote_can_still_reconcile_and_resume(self):
+        quotes = dict(self.engine.quotes)
+        self.engine.quotes.clear()
+        automatic.pump_automatic(self.engine)
+        self.assertIn('stale_quote', self.engine.state.issues)
+        with self.assertRaises(DomainError):
+            automatic.reconcile_automatic(self.engine)
+        self.assertIn('stale_quote', self.engine.state.issues)
+        self.engine.quotes.update(quotes)
+        automatic.reconcile_automatic(self.engine)
+        self.assertNotIn('stale_quote', self.engine.state.issues)
+        self.assertTrue(self.engine.state.stopped)
+        self.assertEqual(self.attempt().status, OrderStatus.REJECTED)
+        automatic.resume_automatic(self.engine)
+        self.assertFalse(self.engine.state.automatic.auto_paused)
 
 
 class Ds18RiskIsolationSafetyAndCodecTests(unittest.TestCase):

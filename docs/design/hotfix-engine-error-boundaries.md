@@ -21,18 +21,25 @@ Status: IMPLEMENTED. Source: the 2026-12-22 code review (P0-1, P0-2, P0-3); the 
 
 | Side | Evidence |
 | --- | --- |
-| Reconciliation | every account freshly observed (30 seconds, checked again after the journal proof), no unmapped or unresolved order, the ledger healthy |
+| Reconciliation | every account freshly observed (30 seconds, checked again after the journal proof), no unmapped or unresolved order, the ledger reconciled without open issues. A latched loss limit does not count as an issue here: it forbids new risk, and a losing day is exactly when the position must not stay overnight |
 | Ledger | no order with that key in **any** snapshot of the verified journal; the order row is always written before the adapter call |
 | Broker orders | the list covers the session of the claim, and holds no unexplained order on the closing side of that instrument |
 | Broker fills | the net position equals the ledger |
 
 Coverage of the session is proven, not assumed:
 - a forced exit belongs to an intraday lot, so the lot's own entry order must still be in the broker list;
-- a daily exit is only settled inside its own target session.
+- a daily exit is only settled inside its own target session, and every known order of that session must be in the list.
 
 A settled forced exit becomes REJECTED and goes back through the ordinary exit checks and time window. A settled daily exit becomes KNOWN_NO_ORDER; it is not sent again, and the next close evaluates the position anew.
 
-Not covered, unchanged: daily ENTRY claims (owner declaration only, `daily_resolution.declare_daily_not_sent`) and interrupted 1m/5m evaluations. A claim whose session is over also stays UNKNOWN.
+When a forced claim cannot be settled, the reconcile action now says so (`order_result_unknown`) instead of reporting success.
+
+A restart values open positions before the first quote arrives and used to leave the issue `stale_quote` in the ledger for good, so neither reconcile nor resume could ever succeed with an open position. The reconcile action values the positions again; the issue stays only while a quote is really missing. The engine stays stopped until the user resumes.
+
+Known limits, unchanged by this fix:
+- daily ENTRY claims (owner declaration only, `daily_resolution.declare_daily_not_sent`) and interrupted 1m/5m evaluations are not covered;
+- a daily claim whose session is over stays UNKNOWN. A forced claim can be settled for as long as the broker still lists the entry order, usually only the same day; after that it stays UNKNOWN and automatic trading cannot be resumed;
+- no forced exit is sent after 13:43. The position is then overdue, and the app has no other way to close a strategy's position.
 
 ### R3 — Stages fail alone, and every fault is visible
 

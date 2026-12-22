@@ -1,7 +1,7 @@
 """Actual daily research, retained SIM owner and native SDK execution boundaries."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import timedelta, timezone
 from decimal import Decimal
 import json
 import unittest
@@ -20,9 +20,10 @@ from quantlab.trading.application.workflows import run_research
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
 from quantlab.trading.domain.auto_cycle import complete_buckets
 from quantlab.trading.domain.live_bars import LiveBar
-from quantlab.trading.domain.models import Environment, HoldingKind, Market, Side
+from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderStatus, Side
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.strategy import CompletedBar, StrategyParameters
+from quantlab.trading.ports.contracts import BrokerOrder
 from quantlab.trading.runtime.preflight import sinopac_preflight_facts
 
 D = Decimal
@@ -570,6 +571,51 @@ class DailyNativeTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 'daily_signal_unresolved')
                 self.assertEqual(self.exit_intent().phase, 'UNKNOWN')
                 self.assertEqual(fixture.placed(), before)
+
+    def assert_exit_stays_unresolved(self, fixture, before):
+        with self.assertRaises(DomainError) as caught:
+            automatic.reconcile_automatic(fixture.engine)
+        self.assertEqual(caught.exception.code, 'daily_signal_unresolved')
+        self.assertEqual(self.exit_intent().phase, 'UNKNOWN')
+        self.assertEqual(fixture.placed(), before)
+
+    def test_an_exit_order_row_anywhere_in_the_journal_keeps_the_daily_claim_unresolved(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                fixture, _ = self.exit_claim_interrupted_before_its_order()
+                engine, intent = fixture.engine, self.exit_intent()
+                key = intent.key
+                if legacy:
+                    end = intent.cursor.bar_end
+                    key = key.replace(end.astimezone(timezone.utc).isoformat(), end.astimezone(timezone(timedelta(hours=8))).isoformat())
+                    self.assertNotEqual(key, intent.key)
+                state = engine.state
+                sent = replace(state.orders[-1], order_id='lost-exit', key=key)
+                engine._persist('fixture_order', replace(state, orders=(*state.orders, sent)))
+                engine._persist('fixture_removed', replace(engine.state, orders=state.orders))
+                self.assert_exit_stays_unresolved(fixture, fixture.placed())
+
+    def test_a_broker_list_with_an_unexplained_exit_or_without_todays_known_order_is_not_conclusive(self):
+        fixture, session = self.exit_claim_interrupted_before_its_order()
+        engine, before, reference = fixture.engine, fixture.placed(), fixture.account_ref
+        observations, state = engine.manual_observations, engine.state
+        entry = state.orders[-1]
+        plan = replace(entry.plan, side=Side.SELL)
+        stranger = BrokerOrder('broker-only', plan, 0, D('0'), OrderStatus.CANCELED, 'broker-only-ref', fixture.clock.now())
+        engine.manual_observations = {**observations, reference: replace(observations[reference], orders=(*observations[reference].orders, stranger))}
+        self.assert_exit_stays_unresolved(fixture, before)
+        engine.manual_observations = observations
+        today = replace(
+            entry,
+            order_id='today',
+            key='manual-today',
+            broker_ref='known-ref',
+            plan=replace(entry.plan, decision_at=session.opens_at, deadline=session.opens_at + timedelta(seconds=30)),
+            status=OrderStatus.CANCELED,
+            filled=0,
+        )
+        engine._persist('fixture_today', replace(state, orders=(*state.orders, today)))
+        self.assert_exit_stays_unresolved(fixture, before)
 
     def test_interrupted_entry_claim_is_not_settled_by_reconcile(self):
         fixture = self.ready_next_day()
