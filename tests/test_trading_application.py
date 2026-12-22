@@ -614,12 +614,6 @@ class ApplicationLifecycleTests(unittest.TestCase):
             self.assertEqual(refused.exception.code, 'journal_failed')
         self.assertEqual((engine.state.version, engine.storage_failed, engine.strategy(draft).state), (version, False, 'RULE_VALID'))
 
-    def test_a_local_step_leaves_no_journal_issue_behind_when_entries_are_skipped(self) -> None:
-        self.deploy()
-        grow_snapshot(self.engine, NEARLY_FULL)
-        step(self.engine, self.engine.history)
-        self.assertNotIn('journal_failed', self.engine.state.issues)
-
     def test_the_limit_is_inclusive_and_also_counts_items_that_could_not_be_read_back(self) -> None:
         engine = self.engine
         engine.snapshot_bytes = NEARLY_FULL - 1

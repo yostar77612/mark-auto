@@ -612,6 +612,7 @@ class TerminalServiceTests(unittest.TestCase):
             self.service.views()
             self.assertEqual(disk.tries, 1, 'one failed try has to be enough for a while')
             self.now += timedelta(seconds=11)
+            self.assertGreaterEqual(self.service.market_revision, 0)
             self.service.views()
             self.assertEqual(disk.tries, 2)
         finally:
@@ -625,10 +626,13 @@ class TerminalServiceTests(unittest.TestCase):
         self.store._check_error = DomainError('kline_store_unavailable', 'fixture')
         for _ in range(50):
             self.service.views()
-        with self.assertRaises(DomainError) as caught:
+        try:  # assertRaises would clear the traceback that is measured here
             _ = self.store.revision
-        self.assertEqual((caught.exception.code, caught.exception.detail), ('kline_store_unavailable', 'fixture'))
-        self.assertLess(len(traceback.extract_tb(caught.exception.__traceback__)), 6)
+        except DomainError as error:
+            self.assertEqual((error.code, error.detail), ('kline_store_unavailable', 'fixture'))
+            self.assertLess(len(traceback.extract_tb(error.__traceback__)), 6)
+        else:
+            self.fail('an unavailable store has to refuse')
         self.store._check_error = None
 
     def test_a_broken_store_does_not_refuse_the_broker_connection(self):
