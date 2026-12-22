@@ -19,7 +19,7 @@ from quantlab.trading.application.preflight import PreflightFacts, build_preflig
 from quantlab.trading.application.state import AppState, LocalOrder, StrategyRecord, replace_order
 from quantlab.trading.domain.auto_cycle import EvaluationCursor
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
-from quantlab.trading.domain.costs import FeeSchedule
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.models import Environment, HoldingKind, HoldingPolicy, Market, OrderPlan, OrderStatus, PositionLot, Quote, Reservation, Side
 from quantlab.trading.domain.risk import AccountDailyBaseline
@@ -41,6 +41,8 @@ class MemoryEngine:
         self.catalog = Catalog((instrument(), instrument(Market.INDEX_FUTURE)))
         self.configuration = SimpleNamespace(environment=SIM)
         self.storage_failed = False
+        self.snapshot_bytes = 0
+        self.journal_nearly_full = False
         self.history = {}
         self.events = []
         self.gateways = {
@@ -59,6 +61,7 @@ class MemoryEngine:
         )
         self.record = self.make_record()
         self.state = replace(self.state, strategies=(self.record,))
+        self.mxf_fee_per_contract = DEFAULT_MXF_FEE_PER_CONTRACT
         self.fees = FeeSchedule(
             buy_rate=D('0'),
             sell_rate=D('0'),
@@ -75,6 +78,9 @@ class MemoryEngine:
         self.automatic_submission_guard = Mock(side_effect=lambda *args, **kwargs: nullcontext())
         self.exit_status = S.ACCEPTED
         self.exit_calls = []
+
+    def assert_journal_room(self, added=0):
+        assert not self.journal_nearly_full
 
     def make_record(self, *, strategy_id='strategy', version=1, interval='5m', kind=HoldingKind.CUSTOM, instrument_id='TWSE:0050', state='ACTIVE'):
         spec = self.catalog.resolve(instrument_id)
@@ -908,6 +914,20 @@ class AutomaticApplicationTests(unittest.TestCase):
             automatic.on_completed_bars(self.engine, self.bars())
         self.assertEqual(signal.call_count, 1)
         self.assertEqual(len(self.engine.exit_calls), 1)
+
+    def test_a_nearly_full_journal_skips_entries_and_still_evaluates_every_exit(self):
+        """A refusal would pause everything, and with it the exit signal of another strategy."""
+        lot = self.held()
+        self.start()
+        self.at(9, 5)
+        self.engine.journal_nearly_full = True
+        with (
+            patch('quantlab.trading.application.coordinator.exit_signal', return_value=True),
+            patch.object(automatic, '_entry_decision', side_effect=AssertionError('entry evaluated')),
+        ):
+            automatic.on_completed_bars(self.engine, self.bars())
+        self.assertEqual([call[0] for call in self.engine.exit_calls], [lot.lot_id])
+        self.assertFalse(self.engine.state.automatic.auto_paused)
 
     def test_multilot_exit_correlates_unknown_prefix_and_reconciles_same_order_id(self):
         self.held()

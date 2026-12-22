@@ -1,20 +1,26 @@
 """End-to-end v2 application acceptance against durable local exchange faults."""
 
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 import tempfile
+from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 
 from quantlab.trading.adapters.simulated.broker import FaultPlan
-from quantlab.trading.adapters.storage.ledger import Ledger
+from quantlab.trading.adapters.storage.ledger import COMPRESSED, Ledger
+from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.contracts import SettingsForm, StrategyForm, UiAction, UiCommand
+from quantlab.trading.application.errors import ERROR_TABLE
 from quantlab.trading.application.events import poll_events, reconcile
 from quantlab.trading.application.execution import ExecutionService
 from quantlab.trading.application.facade import LocalFacade
-from quantlab.trading.application.workflows import fill_local_pending, mark_risk, step
+from quantlab.trading.application.state import AppState
+from quantlab.trading.application.workflows import cancel_entries, fill_local_pending, mark_risk, run_research, step
 from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderPlan, OrderStatus, Side
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.contracts import BrokerPosition
@@ -23,6 +29,26 @@ from quantlab.trading.runtime.build import create_engine
 
 D = Decimal
 WORKSPACE = Path(__file__).resolve().parents[2]
+EARLY_WARNING = 2 * 1024 * 1024  # half of the 4 MiB a journal event may hold
+NEARLY_FULL = 3 * 1024 * 1024  # new entries stop here
+
+
+def grow_snapshot(engine, size):
+    """Pad the durable state with one inert broker event id, as years of history would."""
+    padding = 'x' * (size - len(dumps(engine.state)))
+    engine._persist('fixture_history', replace(engine.state, event_ids=(*engine.state.event_ids, padding)))
+
+
+def failing_append(engine, kind):
+    """One failed journal write of that kind: a real storage failure, whose code a nearly full journal shares."""
+    append = engine.journal.append
+
+    def write(name, *args, **values):
+        if name == kind:
+            raise DomainError('journal_failed', 'fixture')
+        return append(name, *args, **values)
+
+    return patch.object(engine.journal, 'append', side_effect=write)
 
 
 class ApplicationLifecycleTests(unittest.TestCase):
@@ -533,6 +559,142 @@ class ApplicationLifecycleTests(unittest.TestCase):
         self.assertEqual(self.engine.gateways['local-stock'].submission_count, 0)
         self.assertEqual(len(self.engine.gateways['local-stock'].remote_state.orders), 1)
 
+    def test_startup_verifies_the_whole_journal_without_keeping_every_snapshot(self) -> None:
+        import sqlite3
+
+        self.deploy()
+        expected, original = self.engine.state, Ledger.replay
+
+        def replay(ledger):  # The simulated exchange keeps its own small ledger and still replays it.
+            self.assertNotEqual(ledger.path.name, 'trading-v2.sqlite', 'startup must not keep every snapshot')
+            return original(ledger)
+
+        with patch.object(Ledger, 'replay', replay):
+            self.restart()
+        self.assertEqual(self.engine.state.strategies, expected.strategies)
+        self.assertEqual(self.engine.state.version, expected.version + 1)
+        self.close_engine()
+        # Neither the first nor the last event: only reading the complete chain can notice this row.
+        with closing(sqlite3.connect(self.root / 'platform' / 'trading-v2.sqlite')) as db:
+            db.execute("UPDATE events SET kind='forged' WHERE seq=3")
+            db.commit()
+        with self.assertRaises(DomainError) as caught:
+            create_engine(self.root / 'platform')
+        self.assertEqual(caught.exception.code, 'journal_failed')
+
+    def test_nearly_full_journal_refuses_a_new_entry_before_writing_and_never_latches(self) -> None:
+        reference = self.deploy()
+        broker, text = self.engine.gateways['local-stock'], ERROR_TABLE['journal_failed'].explanation
+        self.assertNotIn(text, self.facade.snapshot().issues)
+        grow_snapshot(self.engine, NEARLY_FULL)
+        before = self.engine.state, self.engine.reservations(), broker.submission_count
+        with self.assertRaises(DomainError) as caught:
+            self.submit(reference, key='late')
+        self.assertEqual(caught.exception.code, 'journal_failed')
+        self.assertEqual((self.engine.state, self.engine.reservations(), broker.submission_count), before)
+        self.assertFalse(self.engine.storage_failed)
+        # Visible before the next signal is lost, but derived: nothing for the user to clear.
+        self.assertIn(text, self.facade.snapshot().issues)
+        self.assertEqual(self.engine.state.issues, ())
+        self.restart()
+        self.assertIn(text, self.facade.snapshot().issues)
+        self.command(UiAction.RECONCILE)
+        self.command(UiAction.RESUME)
+        with self.assertRaises(DomainError) as caught:
+            self.submit(reference, key='late')
+        self.assertEqual(caught.exception.code, 'journal_failed')
+        self.engine._persist('fixture_history_removed', replace(self.engine.state, event_ids=()))
+        self.assertNotIn(text, self.facade.snapshot().issues)
+        self.submit(reference, key='late')
+        self.assertEqual(self.engine.state.orders[-1].status, OrderStatus.ACCEPTED)
+
+    def test_the_last_quarter_is_not_spent_on_strategies_or_research(self) -> None:
+        reference = self.deploy()
+        engine = self.engine
+        form = engine.strategy(reference).form
+        draft = engine.create_strategy(form)
+        engine.validate_strategy(draft)
+        bars = engine.history[form.instrument_id]
+        with patch('quantlab.trading.application.workflows.dumps', return_value='x' * NEARLY_FULL):
+            with self.assertRaises(DomainError) as refused:
+                run_research(engine, draft, bars)  # one large result may not jump over the limit either
+        self.assertEqual(refused.exception.code, 'journal_failed')
+        run_research(engine, draft, bars)
+        blob = engine.strategy(draft).research_blob
+        grow_snapshot(engine, NEARLY_FULL - len(blob) // 2)
+        run_research(engine, draft, bars)  # it replaces a result of the same size, so there is room
+        self.assertEqual(engine.strategy(draft).state, 'RESEARCHED')
+        grow_snapshot(engine, NEARLY_FULL)
+        version = engine.state.version
+        with patch('quantlab.trading.application.workflows.research', side_effect=AssertionError('research for nothing')):
+            for refused_call in (lambda: engine.create_strategy(form), lambda: engine.clone_strategy(reference), lambda: run_research(engine, draft, bars)):
+                with self.assertRaises(DomainError) as refused:
+                    refused_call()
+                self.assertEqual(refused.exception.code, 'journal_failed')
+        self.assertEqual((engine.state.version, engine.storage_failed, engine.strategy(draft).research_blob), (version, False, blob))
+
+    def test_the_limit_is_inclusive_and_also_counts_items_that_could_not_be_read_back(self) -> None:
+        engine = self.engine
+        engine.snapshot_bytes = NEARLY_FULL - 1
+        self.assertFalse(engine.journal_nearly_full)
+        engine.snapshot_bytes = NEARLY_FULL
+        self.assertTrue(engine.journal_nearly_full)
+        engine._persist('fixture_events', replace(engine.state, event_ids=tuple(str(index) for index in range(7499))))
+        self.assertFalse(engine.journal_nearly_full)
+        engine._persist('fixture_events', replace(engine.state, event_ids=(*engine.state.event_ids, 'one more')))
+        self.assertLess(engine.snapshot_bytes, EARLY_WARNING)
+        self.assertTrue(engine.journal_nearly_full)
+
+    def test_nearly_full_journal_still_exits_cancels_reports_and_reconciles(self) -> None:
+        held, working = self.deploy(), self.deploy(Market.INDEX_FUTURE)
+        entry, plan = self.submit(held, key='held')
+        fill_local_pending(self.engine)
+        for _ in range(3):
+            step(self.engine, self.engine.history)
+        self.command(UiAction.RESUME)
+        waiting, _ = self.submit(working, key='open')
+        grow_snapshot(self.engine, NEARLY_FULL)
+        self.assertEqual(self.engine.submit(plan, self.engine.strategy(held).policy, 'held'), entry)  # an exact retry is not a new entry
+        lot = next(p for p in self.engine.state.positions if p.lot_id == entry)
+        cancel_entries(self.engine)
+        self.assertEqual(next(o.status for o in self.engine.state.orders if o.order_id == waiting), OrderStatus.CANCELED)
+        closing = self.engine.exit_lot(lot.lot_id)
+        fill_local_pending(self.engine)
+        self.assertEqual(next(o.status for o in self.engine.state.orders if o.order_id == closing), OrderStatus.FILLED)
+        self.assertFalse(any(p.quantity for p in self.engine.state.positions))
+        self.restart()
+        self.assertFalse(self.engine.state.reconciled)
+        self.command(UiAction.RECONCILE)
+        self.assertTrue(self.engine.state.reconciled)
+        self.assertFalse(self.engine.storage_failed)
+
+    def test_snapshot_size_is_logged_once_per_crossing(self) -> None:
+        with self.assertLogs('quantlab.trading.application.engine', 'WARNING') as logs:
+            grow_snapshot(self.engine, EARLY_WARNING)
+            self.engine._persist('unchanged_size', self.engine.state)
+            self.assertEqual(len(logs.output), 1)
+            grow_snapshot(self.engine, NEARLY_FULL)
+            self.engine._persist('unchanged_size', self.engine.state)
+            self.assertEqual(len(logs.output), 2)
+            self.engine._persist('fixture_history_removed', replace(self.engine.state, event_ids=()))
+            self.assertEqual(len(logs.output), 2)
+            grow_snapshot(self.engine, EARLY_WARNING)
+            self.assertEqual(len(logs.output), 3)
+        self.assertNotIn(ERROR_TABLE['journal_failed'].explanation, self.facade.snapshot().issues)  # entries still work here
+        with self.assertLogs('quantlab.trading.application.engine', 'WARNING') as logs:
+            self.restart()
+        self.assertEqual(len(logs.output), 1)
+
+    def test_state_that_could_not_be_read_back_is_refused_before_it_is_written(self) -> None:
+        expected = self.engine.state.version
+        with self.assertRaises(DomainError) as caught:
+            self.engine._persist('oversized_collection', replace(self.engine.state, event_ids=tuple(map(str, range(10001)))))
+        self.assertEqual(caught.exception.code, 'validation_failed')
+        self.assertTrue(self.engine.storage_failed)
+        self.restart()
+        self.assertEqual(self.engine.state.version, expected + 1)
+        self.assertEqual(self.engine.state.event_ids, ())
+
 
 class DashboardApplicationTests(unittest.TestCase):
     """One application table owns daily metrics and position valuation wiring."""
@@ -817,6 +979,139 @@ class LedgerCompressionTests(unittest.TestCase):
         db.close()
         with self.assertRaises(DomainError):
             Ledger(self.path, 'compression', self.NOW + timedelta(minutes=5))
+
+
+class CodecCollectionLimitTests(unittest.TestCase):
+    """Encoding refuses exactly the collections decoding refuses, wherever they are nested."""
+
+    def test_the_largest_decodable_collections_still_round_trip(self):
+        largest = tuple(str(n) for n in range(10000))
+        for value in (largest, frozenset(largest), (largest, largest), AppState(event_ids=largest)):
+            self.assertEqual(loads(dumps(value)), value)
+
+    def test_one_more_item_is_refused_at_every_level(self):
+        over = tuple(str(n) for n in range(10001))
+        for value in (over, frozenset(over), (('nested', over),), AppState(event_ids=over), AppState(event_hashes=tuple((n, n) for n in over))):
+            with self.subTest(type(value).__name__), self.assertRaises(DomainError) as caught:
+                dumps(value)
+            self.assertEqual((caught.exception.code, caught.exception.detail), ('validation_failed', 'wire collection'))
+
+
+class LedgerReplayEndsTests(unittest.TestCase):
+    """`replay_ends` keeps two events but refuses exactly what `replay` refuses."""
+
+    NOW = datetime(2026, 11, 8, 1, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+
+    def ledger(self, name, payloads):
+        ledger = Ledger(Path(self.directory.name).resolve() / f'{name}.sqlite', 'ends', self.NOW)
+        self.addCleanup(ledger.close)
+        for index, payload in enumerate(payloads):
+            ledger.append(f'kind-{index}', payload, self.NOW, expected_sequence=index)
+        return ledger
+
+    def test_a_heartbeat_waits_for_the_append_of_another_thread(self):
+        """Both share one connection; a collision used to end the version journal, and with it every snapshot."""
+        ledger = self.ledger('shared', ())
+        validate, appending, finish, faults = ledger._validate, Event(), Event(), []
+
+        def slow(now):
+            validate(now)
+            if not appending.is_set():
+                appending.set()
+                finish.wait(5)
+
+        def run(action):
+            try:
+                action()
+            except Exception as error:
+                faults.append(error)
+
+        ledger._validate = slow
+        append = Thread(target=run, args=(lambda: ledger.append('kind', '{}', self.NOW, expected_sequence=0),))
+        heartbeat = Thread(target=run, args=(lambda: ledger.heartbeat(self.NOW),))
+        append.start()
+        self.assertTrue(appending.wait(5))
+        heartbeat.start()
+        heartbeat.join(0.2)
+        self.assertTrue(heartbeat.is_alive(), 'the append is still open')
+        finish.set()
+        append.join(5)
+        heartbeat.join(5)
+        self.assertEqual(faults, [])
+        self.assertEqual([event.sequence for event in ledger.replay()], [1])
+
+    def test_returns_the_first_and_last_event_of_the_replayed_chain(self):
+        for count, positions in ((0, ()), (1, (0,)), (2, (0, 1)), (5, (0, 4))):
+            with self.subTest(count=count):
+                ledger = self.ledger(f'ends-{count}', [f'{{"n":{n}}}' for n in range(count)])
+                events = ledger.replay()
+                self.assertEqual(len(events), count)
+                self.assertEqual(ledger.replay_ends(), tuple(events[index] for index in positions))
+
+    def test_refuses_and_accepts_the_same_corruptions_as_replay(self):
+        plain = [f'{{"n":{n}}}' for n in range(5)]
+        large = [f'{{"n":{n},"pad":"{"ab" * 1000}"}}' for n in range(5)]
+        refused = {
+            'middle payload': (plain, ("UPDATE events SET payload='{\"n\":9}' WHERE seq=3",)),
+            'middle kind': (plain, ("UPDATE events SET kind='forged' WHERE seq=3",)),
+            'middle digest': (plain, (f"UPDATE events SET digest='{'0' * 64}' WHERE seq=3",)),
+            'broken link': (plain, (f"UPDATE events SET previous_hash='{'0' * 64}' WHERE seq=3",)),
+            'corrupt compressed payload': (large, ("UPDATE events SET payload=CAST(substr(payload, 1, 20) AS BLOB) WHERE seq=3",)),
+            'unknown payload encoding': (large, ("UPDATE events SET payload=x'58585858' WHERE seq=3",)),
+            'deleted middle row': (plain, ('DELETE FROM events WHERE seq=3',)),
+            'deleted first row': (plain, ('DELETE FROM events WHERE seq=1',)),
+            'missing sequence': (plain, ('UPDATE events SET seq=6 WHERE seq=5',)),
+            'swapped rows': (
+                plain,
+                ('UPDATE events SET seq=99 WHERE seq=2', 'UPDATE events SET seq=2 WHERE seq=3', 'UPDATE events SET seq=3 WHERE seq=99'),
+            ),
+        }
+        for name, (payloads, statements) in refused.items():
+            with self.subTest(name):
+                ledger = self.ledger(name.replace(' ', '-'), payloads)
+                for statement in statements:
+                    self.assertEqual(ledger._db.execute(statement).rowcount, 1)
+                for read in (ledger.replay, ledger.replay_ends):
+                    with self.assertRaises(DomainError) as caught:
+                        read()
+                    self.assertEqual((caught.exception.code, caught.exception.detail), ('journal_failed', 'journal integrity mismatch'))
+        # Correctly hashed and linked, but event 4 is missing.
+        ledger = self.ledger('rehashed-gap', plain)
+        rows = {event.sequence: event for event in ledger.replay()}
+        last = rows[5]
+        digest = sha256(f'5\n{last.kind}\n{rows[3].digest}\n{last.payload}'.encode()).hexdigest()
+        ledger._db.execute('DELETE FROM events WHERE seq=4')
+        ledger._db.execute('UPDATE events SET previous_hash=?, digest=? WHERE seq=5', (rows[3].digest, digest))
+        garbage = self.ledger('garbage-stream', large)
+        garbage._db.execute('UPDATE events SET payload=? WHERE seq=3', (COMPRESSED + b'garbage',))
+        for damaged in (ledger, garbage):
+            for read in (damaged.replay, damaged.replay_ends):
+                with self.assertRaises(DomainError) as caught:
+                    read()
+                self.assertEqual(caught.exception.code, 'journal_failed')
+        # A shorter chain is still a valid chain; the ledger never claimed to detect a removed tail.
+        ledger = self.ledger('truncated-tail', plain)
+        ledger._db.execute('DELETE FROM events WHERE seq>3')
+        self.assertEqual([event.sequence for event in ledger.replay()], [1, 2, 3])
+        self.assertEqual([event.sequence for event in ledger.replay_ends()], [1, 3])
+
+    def test_memory_does_not_grow_with_the_number_of_events(self):
+        import tracemalloc
+
+        size, count = 256 * 1024, 60
+        ledger = self.ledger('memory', [f'{n:08d}' + 'x' * (size - 8) for n in range(count)])
+        tracemalloc.start()
+        try:
+            first, last = ledger.replay_ends()
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual((first.sequence, last.sequence), (1, count))
+        self.assertLess(peak, 12 * size, 'only the outer events and the row being verified may be alive')
 
 
 if __name__ == '__main__':

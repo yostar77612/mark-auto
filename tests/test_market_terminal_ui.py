@@ -189,6 +189,16 @@ class TerminalTests(unittest.TestCase):
             QTest.qWait(5)
         self.assertTrue(predicate())
 
+    def test_a_failed_market_poll_stays_on_screen_after_the_chart_loaded_and_leaves_on_recovery(self):
+        healthy = self.facade.state
+        views = tuple(replace(view, health=replace(view.health, history_error='operation_failed')) for view in healthy.market_watch)
+        for state, code in ((replace(healthy, market_watch=views), 'operation_failed'), (healthy, '')):
+            self.facade.state = state
+            self.widget.render(state)
+            self.wait_for(lambda: not self.widget._requests and not self.widget._series_loading)
+            self.assertEqual(self.widget.history_error.text(), ui_text('watch.history_error').format(code) if code else '')
+            self.assertEqual(self.widget.retry.isHidden(), not code)
+
     def test_search_keyboard_switches_without_adding_and_five_periods(self):
         for query, key in (('2330', STOCK.instrument_id), ('台積', STOCK.instrument_id), ('ix0001', FIXED_INDICES[0].instrument_id)):
             self.widget.search.input.setText(query)

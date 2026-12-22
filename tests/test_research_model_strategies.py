@@ -996,6 +996,20 @@ class ResearchModelDecisionDispatchTests(unittest.TestCase):
         self.assertEqual(fx_exp.base.placed(), before_exp_exit + 1)
         self.assertTrue(fx_exp.engine.state.orders[-1].plan.reduce_only)
 
+    def test_expiry_exit_without_any_quote_pauses_with_a_reason_instead_of_crashing_the_pump(self):
+        lot = self._seed_open_es_lot(self._deploy_and_resume())
+        engine = self.fx.engine
+        expiring = replace(self.fx.front_spec, expiry=self.today, delivery_month=f'{self.today.year:04d}{self.today.month:02d}')
+        engine.catalog = Catalog(tuple(expiring if spec.instrument_id == expiring.instrument_id else spec for spec in engine.catalog.instruments))
+        del engine.quotes[lot.instrument_id]
+        orders = engine.state.orders
+
+        automatic.pump_automatic(engine)
+
+        self.assertIn('stale_quote', engine.state.automatic.reasons)
+        self.assertFalse(engine.storage_failed)
+        self.assertEqual(engine.state.orders, orders)
+
 
 class ResearchModelSafetyAndCodecTests(unittest.TestCase):
     """Test plan items 7 & 8: LIVE/LOCAL refusal, T1 mutual exclusion, runtime injection, and codec compatibility."""

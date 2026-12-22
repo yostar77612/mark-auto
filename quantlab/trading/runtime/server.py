@@ -4,12 +4,14 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import logging
 from multiprocessing.connection import Client, Listener, answer_challenge, deliver_challenge
 from multiprocessing import AuthenticationError
 from pathlib import Path
 import os
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
+import traceback
 from uuid import uuid4
 
 from quantlab.runtime_support import WindowsAppMutex
@@ -24,6 +26,29 @@ from .control_secret import protect
 from .market_daily import start_market_daily
 from .protocol import Metrics, Operation, Request, Response
 from .unix_socket import UnixEndpoint, unix_endpoint
+
+logger = logging.getLogger(__name__)
+_REPEATED_FAILURE_LOG_SECONDS = 600
+
+
+class _FailureLog:
+    """One line per distinct fault: a loop that retries twice a second must not fill the engine log."""
+
+    def __init__(self, stage: str):
+        self.stage = stage
+        self.logged: dict[tuple[str, str], float] = {}
+
+    def record(self, error: Exception) -> None:
+        # Types and places only: a message may carry broker or account details.
+        kind = f'{type(error).__name__}({error.code})' if isinstance(error, DomainError) else type(error).__name__
+        frames = traceback.extract_tb(error.__traceback__, limit=-4)  # the innermost four
+        places = ' < '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in reversed(frames))
+        now = monotonic()
+        if now - self.logged.get((kind, places), -_REPEATED_FAILURE_LOG_SECONDS) < _REPEATED_FAILURE_LOG_SECONDS:
+            return
+        self.logged = {key: at for key, at in self.logged.items() if now - at < _REPEATED_FAILURE_LOG_SECONDS}
+        self.logged[kind, places] = now
+        logger.error('%s failed with %s at %s', self.stage, kind, places)
 
 
 def _metrics(bundle: RuntimeBundle) -> Metrics:
@@ -42,7 +67,9 @@ def _metrics(bundle: RuntimeBundle) -> Metrics:
     )
 
 
-def _dispatch(bundle: RuntimeBundle, request: Request) -> Response:
+def _dispatch(bundle: RuntimeBundle, request: Request, executed: list[UiReceipt] | None = None) -> Response:
+    """executed receives a command's receipt as soon as it exists, so that a later fault cannot take it away."""
+    executed = [] if executed is None else executed
     now = datetime.now(timezone.utc)
     if not now < request.deadline or (request.deadline - now).total_seconds() > 30:
         raise DomainError('state_conflict', 'expired command envelope')
@@ -120,6 +147,7 @@ def _dispatch(bundle: RuntimeBundle, request: Request) -> Response:
             if denied is None:
                 raise DomainError('state_conflict', 'manual command differs from authenticated account envelope')
             receipt = bundle.execute(denied)
+            executed.append(receipt)
             state = bundle.snapshot(request.account_ref)
             return Response(request.request_id, state=replace(state, account_ref=request.account_ref), receipt=receipt)
         from quantlab.trading.application.auto_strategy_service import AUTO_STRATEGY_ACTIONS
@@ -134,6 +162,7 @@ def _dispatch(bundle: RuntimeBundle, request: Request) -> Response:
             receipt = bundle.connect_read_only(request.command)
         else:
             receipt = bundle.execute(request.command)
+        executed.append(receipt)
         state = bundle.snapshot(request.account_ref)
         return Response(request.request_id, state=replace(state, account_ref=request.account_ref) if bundle.launch.sinopac else state, receipt=receipt)
     if request.operation is Operation.QUOTES:
@@ -175,6 +204,7 @@ class _Handlers:
         self.bundle, self.key = bundle, key
         self.slots, self.lock = BoundedSemaphore(8), Lock()
         self.threads: set[Thread] = set()
+        self.faults = _FailureLog('request')
 
     def start(self, connection) -> None:
         if not self.slots.acquire(blocking=False):
@@ -202,21 +232,33 @@ class _Handlers:
             self.slots.release()
 
     def _request(self, connection) -> None:
-        request_id = ''
+        request_id, commanded = '', False
+        executed: list[UiReceipt] = []
         try:
             if not connection.poll(2):
                 return
             value = loads(connection.recv_bytes(MAX_BYTES).decode('utf-8'))
             if not isinstance(value, Request):
                 raise DomainError('validation_failed', 'typed request required')
-            request_id = value.request_id
-            response = _dispatch(self.bundle, value)
-        except (OSError, EOFError, UnicodeError, DomainError) as exc:
-            response = Response(request_id, code=exc.code if isinstance(exc, DomainError) else 'operation_failed')
+            request_id, commanded = value.request_id, value.command is not None
+            response = _dispatch(self.bundle, value, executed)
+        except Exception as exc:
+            # A dropped connection would read as a dead engine, so every fault is answered.
+            typed = isinstance(exc, DomainError)
+            if executed or not typed and request_id:  # before that, the peer merely went away or sent no request
+                self.faults.record(exc)
+            if executed:
+                response = Response(request_id, receipt=executed[0])  # it took effect; only the state is missing
+            elif typed:
+                response = Response(request_id, code=exc.code)
+            else:
+                response = Response(request_id, code='outcome_unknown' if commanded else 'operation_failed')
         try:
             encoded = dumps(response)
-        except DomainError:
-            encoded = dumps(Response(request_id, code='validation_failed'))
+        except DomainError as exc:
+            if executed:
+                self.faults.record(exc)
+            encoded = dumps(Response(request_id, receipt=executed[0]) if executed else Response(request_id, code='validation_failed'))
         connection.send_bytes(encoded.encode('utf-8'))
 
     def join(self) -> None:
@@ -228,6 +270,68 @@ class _Handlers:
                 return
             active[0].join(min(0.1, max(0, deadline - monotonic())))
         raise DomainError('operation_failed', 'owned request handlers did not finish')
+
+
+def _heartbeat(bundle: RuntimeBundle, stopped: Event) -> None:
+    faults = _FailureLog('journal heartbeat')
+    while not stopped.wait(5):
+        try:
+            bundle.heartbeat(faults.record)
+        except Exception as error:
+            faults.record(error)
+            target = bundle.engine if bundle.engine is not None else bundle.facade
+            target.storage_failed = True
+
+
+def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
+    """Market display, alerts and trading fail independently.
+
+    A display or alert fault never skips protective exits and never latches the trade journal; a trading fault does.
+    What a failed stage means for trading is applied inside the trading stage, so a fault there stays fail-closed.
+    """
+    market, alerts, trading = _FailureLog('market poll'), _FailureLog('alert scan'), _FailureLog('trading cycle')
+    while not stopped.wait(0.5):
+        market_code, alert_failed = '', False
+        try:
+            bundle.poll_market()
+        except Exception as error:
+            market.record(error)
+            market_code = error.code if isinstance(error, DomainError) else 'operation_failed'
+        try:
+            bundle.poll_alerts()
+        except Exception as error:
+            alerts.record(error)
+            alert_failed = True
+        try:
+            if market_code:
+                bundle.market_failed(market_code)
+            if alert_failed:
+                bundle.alerts.poll_failed()
+            bundle.pump()
+        except DomainError:
+            # The coordinator journals typed issues. Unknown broker state
+            # never causes automatic resubmission or an invented fill.
+            continue
+        except Exception as error:
+            trading.record(error)
+            target = bundle.engine if bundle.engine is not None else bundle.facade
+            target.storage_failed = True
+
+
+def _poll_broker(bundle: RuntimeBundle, stopped: Event) -> None:
+    """A dead worker would silently end reconciliation, quotes and protective exits, so any fault is retried."""
+    faults, failed = _FailureLog('broker query'), False
+    while not stopped.wait(0.5):
+        try:
+            if failed:
+                bundle.broker_query_failed()
+                failed = False
+            bundle.poll_ports()
+        except DomainError:
+            continue
+        except Exception as error:
+            faults.record(error)
+            failed = True
 
 
 def serve(
@@ -304,40 +408,13 @@ def _serve(
         raise
     stopped = Event()
 
-    def heartbeat() -> None:
-        while not stopped.wait(5):
-            try:
-                bundle.heartbeat()
-            except Exception:
-                target = bundle.engine if bundle.engine is not None else bundle.facade
-                target.storage_failed = True
-
-    watcher = Thread(target=heartbeat, name='markauto-ownership-heartbeat', daemon=True)
+    watcher = Thread(target=_heartbeat, args=(bundle, stopped), name='markauto-ownership-heartbeat', daemon=True)
     watcher.start()
 
-    def coordinate() -> None:
-        while not stopped.wait(0.5):
-            try:
-                bundle.pump()
-            except DomainError:
-                # The coordinator journals typed issues. Unknown broker state
-                # never causes automatic resubmission or an invented fill.
-                continue
-            except Exception:
-                target = bundle.engine if bundle.engine is not None else bundle.facade
-                target.storage_failed = True
-
-    coordinator = Thread(target=coordinate, name='markauto-broker-coordinator', daemon=True)
+    coordinator = Thread(target=_coordinate, args=(bundle, stopped), name='markauto-broker-coordinator', daemon=True)
     coordinator.start()
 
-    def poll_broker() -> None:
-        while not stopped.wait(0.5):
-            try:
-                bundle.poll_ports()
-            except DomainError:
-                continue
-
-    query_worker = Thread(target=poll_broker, name='markauto-broker-query', daemon=True)
+    query_worker = Thread(target=_poll_broker, args=(bundle, stopped), name='markauto-broker-query', daemon=True)
     query_worker.start()
 
     def accept_clients() -> None:

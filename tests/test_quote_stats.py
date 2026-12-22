@@ -79,6 +79,7 @@ class LiquidationCharacterizationTests(unittest.TestCase):
                     quotes={} if missing else {spec.instrument_id: quote},
                     clock=SimpleNamespace(now=lambda: NOW),
                     fees=SimpleNamespace(transaction=Mock(return_value=D('3')), slippage=Mock(return_value=D('4'))),
+                    mxf_fee_per_contract=D('40'),
                 )
                 lot = replace(base, direction=direction, quantity=quantity, sellable_quantity=quantity)
                 if expected is None:
@@ -89,7 +90,7 @@ class LiquidationCharacterizationTests(unittest.TestCase):
                     self.assertEqual(unrealized_liquidation(engine, lot), expected)
                     if quantity:
                         price, side = (D('102'), Side.SELL) if direction is Side.BUY else (D('103'), Side.BUY)
-                        engine.fees.transaction.assert_called_once_with(spec, side, price, quantity)
+                        engine.fees.transaction.assert_called_once_with(spec, side, price, quantity, mxf_fee_per_contract=D('40'))
                         engine.fees.slippage.assert_called_once_with(spec, quantity, legs=1, prices=(price,))
 
 

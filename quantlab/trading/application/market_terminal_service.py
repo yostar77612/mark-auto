@@ -1,11 +1,13 @@
 """Watch-only subscriptions and durable chart queries, independent of execution."""
 
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 import logging
 from threading import RLock
-from typing import Callable
+from time import monotonic
+from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
 from quantlab.trading.domain.freshness import LiveMarketSettings
@@ -14,14 +16,16 @@ from quantlab.trading.domain.ticks import Tick
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.futures_hours import DAY_CLOSE
 from quantlab.trading.domain.watch import FIXED_INDICES, FUTURE_NAMES, WatchInstrument, WatchKind
-from quantlab.trading.ports.history import HistoryUsage, KlineStorePort, MarketSessionPort
+from quantlab.trading.ports.history import HistoryUsage, KlineStorePort, MarketSessionPort, StoreUnavailable
 from .contracts import MarketSeriesPage, MarketSeriesQuery, MarketWatchView, OverviewMarketSummary
-from .history_sync import HistorySync, HistorySyncState
+from .history_sync import AFTER_CLOSE, HistorySync, HistorySyncState
 from .market_terminal_views import watch_view
 from .order_book_contracts import OrderBookView, TapeEntry
 
 logger = logging.getLogger(__name__)
 
+_UNREADABLE_STORE = ('kline_store_checking', 'kline_store_unavailable')
+_STORE_RETRY_SECONDS = 10.0
 _TAIPEI = ZoneInfo('Asia/Taipei')
 TAPE_LIMIT = 200
 # Daily and weekly charts show every stored trade date this far back; minute charts keep the history lookback.
@@ -89,6 +93,12 @@ class MarketTerminalService:
         self._has_connected = False
         self._last_connected = False
         self._await_tick: set[str] = set()
+        self._gap: set[str] = set()
+        self._store_retry_at = 0.0
+        self._store_faults: dict[str, str] = {}
+        self._stored_ids: tuple[str, ...] = ()
+        self._subscribed_at: dict[str, datetime] = {}
+        self.failure_code = ''
         self._ticks: dict[str, Tick] = {}
         self._tape: dict[str, deque[TapeEntry]] = {}
         self._tape_totals: dict[str, list[int]] = {}
@@ -99,18 +109,42 @@ class MarketTerminalService:
         self._live: dict[str, tuple[LiveBar, ...]] = {}
         self._revision = 0
         self._pages: dict[tuple[str, str], tuple[int, tuple[LiveBar, ...]]] = {}
-        self._view_bars: dict[str, tuple[int, tuple[LiveBar, ...]]] = {}
         self._days: dict[str, tuple[int, datetime, tuple[LiveBar, ...]]] = {}
         self.on_tick: Callable[[Tick, tuple[LiveBar, ...]], None] = lambda tick, bars: None
         self.on_bars: Callable[[str, tuple[LiveBar, ...], datetime, date], None] = lambda key, bars, now, day: None
 
-    def _stored_instrument_ids(self) -> tuple[str, ...]:
+    @contextmanager
+    def store_access(self) -> Iterator[None]:
+        """This service and the alerts read the bar store only in here, because they hold locks the trading loop waits for.
+
+        A store that does not answer can keep each try waiting for seconds, so after one it is left alone for a while and
+        refused at once. Damaged content concerns only what was read. Writes do not come here: a refused one would lose a
+        finished minute, and in WAL mode a blocked write says nothing about the reads.
+        """
+        if self._store_left_alone():
+            raise DomainError('kline_store_unavailable', 'left alone after it did not answer')
         try:
-            return self.store.instrument_ids()
-        except DomainError as exc:
-            if exc.code != 'kline_store_checking':
+            yield
+        except (DomainError, OSError) as error:
+            # 'official_stock_invalid' is how the revision, shared with the official daily data, reports a database error.
+            if isinstance(error, DomainError) and error.code != 'official_stock_invalid':
                 raise
-            return ()
+            if isinstance(error, (DomainError, StoreUnavailable)):
+                self._store_retry_at = monotonic() + _STORE_RETRY_SECONDS
+            raise DomainError('kline_store_unavailable', 'disk') from error
+
+    def _store_left_alone(self) -> bool:
+        return monotonic() < self._store_retry_at
+
+    def _stored_instrument_ids(self) -> tuple[str, ...]:
+        """While the store is unreadable the last known names serve: the broker connection must not depend on it."""
+        try:
+            with self.store_access():
+                self._stored_ids = self.store.instrument_ids()
+        except DomainError as exc:
+            if exc.code not in _UNREADABLE_STORE:
+                raise
+        return self._stored_ids
 
     def _all_instruments(self) -> dict[str, WatchInstrument]:
         items = {item.instrument_id: item for item in (*FIXED_INDICES, *self.directory())}
@@ -180,7 +214,7 @@ class MarketTerminalService:
             self.history.disconnected()
             self._last_connected = False
             self._await_tick.update(self._ticks)
-            self._minutes = {key: replace(state, bar=replace(state.bar, incomplete=True)) for key, state in self._minutes.items()}
+            self._interrupt_minutes()
             self.subscriptions.clear()
             self.temporary_id = ''
             self._bidask_id = ''
@@ -246,6 +280,10 @@ class MarketTerminalService:
             return False
         self.session.subscribe(item)
         self.subscriptions[item.instrument_id] = item
+        self._subscribed_at[item.instrument_id] = self.now()
+        left = self._minutes.get(item.instrument_id)
+        if left is not None and not left.bar.final:  # unsubscribed for a moment; perhaps no later trade reveals that some are missing
+            self._minutes[item.instrument_id] = replace(left, bar=replace(left.bar, incomplete=True))
         return True
 
     def _temporary(self, item: WatchInstrument) -> bool:
@@ -306,16 +344,38 @@ class MarketTerminalService:
             self._revision += 1
 
     def poll(self) -> None:
+        self._poll()
+        if self.failure_code:
+            self.failure_code = ''
+            self._revision += 1
+
+    def poll_failed(self, code: str) -> None:
+        """The aborted poll may have drained ticks it never applied, so neither the minutes it
+        was building nor the next minute of any subscribed instrument can be called complete."""
+        with self.lock:
+            if code != self.failure_code:
+                self._revision += 1  # a fault that repeats twice a second must not make every chart read again
+            self.failure_code = code
+            self._interrupt_minutes()
+            self._gap = set(self.subscriptions)
+
+    def _interrupt_minutes(self) -> None:
+        self._minutes = {key: replace(state, bar=replace(state.bar, incomplete=True)) for key, state in self._minutes.items()}
+
+    def _poll(self) -> None:
         if not self.session.connected:
             if self._last_connected:
                 self.disconnected()
             return
         with self.lock:
             self.history.resume_if_new_day()
-            lost = {item.instrument_id for item in self.session.drain_tick_losses()}
+            lost = {item.instrument_id for item in self.session.drain_tick_losses()} | self._gap
             for tick in self.session.drain_ticks(self.settings.queue_limit):
                 self._accept(tick, tick.instrument_id in lost)
+                self._gap.discard(tick.instrument_id)
             now = self.now()
+            # Ticks stop at the unsubscribe, so such a minute can never be a complete bar.
+            self._minutes = {key: state for key, state in self._minutes.items() if key in self.subscriptions}
             for key, state in tuple(self._minutes.items()):
                 final = finalize_minute(state, now=now)
                 if final.bar.final and not state.bar.final:
@@ -323,11 +383,16 @@ class MarketTerminalService:
                     self._retain((final.bar,))
                     self.on_bars(key, self._live.get(key, ()), now, final.bar.trade_date)
             instruments = tuple(self.subscriptions[key] for key in self.subscriptions if key != self.temporary_id)
-            today = now.astimezone(_TAIPEI).date()
+            local = now.astimezone(_TAIPEI)
+            today = local.date()
             trading_day = any(tick.trade_date == today for tick in self._ticks.values())
-            if not trading_day:
+            if not trading_day and local.weekday() < 5 and local.time() >= AFTER_CLOSE:
+                # Only the follow-up of the close asks this. While the store is left alone it waits: no market data is missing.
+                if self._store_left_alone():
+                    return
                 try:
-                    trading_day = any((last := self.store.last_bar(item.instrument_id)) is not None and last.trade_date == today for item in instruments)
+                    with self.store_access():
+                        trading_day = any((last := self.store.last_bar(item.instrument_id)) is not None and last.trade_date == today for item in instruments)
                 except DomainError as exc:
                     if exc.code != 'kline_store_checking':
                         raise
@@ -350,6 +415,8 @@ class MarketTerminalService:
     def _accept(self, tick: Tick, incomplete: bool) -> None:
         if tick.instrument_id not in self.subscriptions:
             return
+        # The trades of this minute from before the subscription are missing.
+        incomplete = incomplete or tick.source_at.replace(second=0, microsecond=0) < self._subscribed_at[tick.instrument_id]
         update = compose_minute(self._minutes.get(tick.instrument_id), tick, incomplete=incomplete)
         self._minutes[tick.instrument_id] = update.state
         if not update.accepted:
@@ -403,12 +470,14 @@ class MarketTerminalService:
                 current = self._minutes.get(query.instrument_id)
                 forming = current.bar if current is not None and not current.bar.final else None
                 if query.period in ('1d', '1w'):
-                    bars = self._day_bars(item, now, forming)
+                    with self.store_access():
+                        bars = self._day_bars(item, now, forming)
                     if query.period == '1w':
                         bars = _week_bars(bars, now)
                 else:
                     start = now - timedelta(days=self.history.settings.daily_lookback_days)
-                    persisted = self.store.read_cached(query.instrument_id, start, now)
+                    with self.store_access():
+                        persisted = self.store.read_cached(query.instrument_id, start, now)
                     merged = {bar.start: bar for bar in persisted}
                     if forming is not None and forming.start not in merged:
                         merged[forming.start] = forming
@@ -493,20 +562,17 @@ class MarketTerminalService:
             keys = tuple(dict.fromkeys((*[item.instrument_id for item in FIXED_INDICES], *self.watchlist, self.selected)))
             result = []
             now = self.now()
+            faults: dict[str, str] = {}
             for key in keys:
-                checking = False
-                cached = self._view_bars.get(key)
+                bars = ()
                 try:
-                    rev = self.store.revision
-                    if cached is None or cached[0] != rev:
-                        cached = rev, self.store.read(key, now - timedelta(days=30), now)
-                        self._view_bars[key] = cached
-                    bars = cached[1]
+                    with self.store_access():
+                        bars = self.store.read_watched(key, now - timedelta(days=30), now, keys)
                 except DomainError as exc:
-                    if exc.code != 'kline_store_checking':
+                    # Snapshots carry these views: a broken bar store may cost the chart, never the book or a receipt.
+                    if exc.code not in _UNREADABLE_STORE:
                         raise
-                    checking = True
-                    bars = ()
+                    faults[key] = exc.code
                 details = self.session.quote_details(key)
                 view = watch_view(
                     key,
@@ -515,20 +581,24 @@ class MarketTerminalService:
                     now,
                     self.session.connected and key not in self._await_tick,
                     self.settings,
-                    'kline_store_checking' if checking else errors.get(key, ''),
+                    faults.get(key) or errors.get(key, '') or self.failure_code,
                     details,
                 )
                 if key in self._minutes and self._minutes[key].bar.incomplete:
                     view = replace(view, health=replace(view.health, incomplete=True))
                 result.append(view)
+            if faults != self._store_faults:
+                self._store_faults = faults
+                self._revision += 1  # an idle screen repaints only after a new revision
             return tuple(result)
 
     @property
     def market_revision(self) -> int:
         try:
-            return self._revision + self.store.revision
+            with self.store_access():
+                return self._revision + self.store.revision
         except DomainError as exc:
-            if exc.code != 'kline_store_checking':
+            if exc.code not in _UNREADABLE_STORE:
                 raise
             return self._revision
 

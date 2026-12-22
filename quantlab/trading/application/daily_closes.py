@@ -213,7 +213,7 @@ def _seal_account(engine, reference, day, calendar):
                 lot,
                 quotes[lot.instrument_id],
                 engine.fees,
-                mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
+                mxf_fee_per_contract=engine.mxf_fee_per_contract,
             )
             for lot in lots
             if lot.quantity

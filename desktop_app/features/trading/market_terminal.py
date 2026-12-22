@@ -251,7 +251,7 @@ class MarketTerminalWidget(QWidget):
                     status_label=state_label(self._view(index.instrument_id).health.freshness),
                 )
                 history = self._terminal_status.history_state
-                error_code = dict(history.history_error).get(key, '')
+                error_code = dict(history.history_error).get(key, '') or self._view(key).health.history_error
                 self.history_error.setText(
                     ui_text('watch.history_error').format(error_code) if error_code else ui_text('terminal.history_loading') if history.running == key else ''
                 )

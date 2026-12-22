@@ -1,11 +1,15 @@
 """Fake-only scheduling, coverage, quota, reconnect and history identity tests."""
 
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from threading import Event, get_ident
+import sqlite3
+from threading import Event, Thread, get_ident
 import tempfile
+from time import sleep
 import unittest
+from unittest.mock import patch
 
 from quantlab.trading.adapters.storage.kline_store import KlineStore
 from quantlab.trading.application.history_sync import RETRY_DELAYS, HistorySettings, HistorySync
@@ -30,6 +34,7 @@ class FakeSession:
         self.calls = []
         self.quota = HistoryUsage(0, 500 * 1024 * 1024)
         self.error = None
+        self.refused = {}
         self.empty = True
         self.called = Event()
         self.thread_id = None
@@ -45,6 +50,8 @@ class FakeSession:
         self.called.set()
         if self.error:
             raise self.error
+        if instrument.instrument_id in self.refused:
+            raise self.refused[instrument.instrument_id]
         return () if self.empty else (bar(instrument, start),)
 
 
@@ -229,6 +236,111 @@ class HistorySyncTests(unittest.TestCase):
         self.session.error = None
         self.sync.refresh(STOCK)  # the retry button starts a fresh set of attempts at once
         self.drain()
+        self.assertEqual(self.sync.state().history_error, ())
+
+    def test_a_locked_store_is_retried_with_backoff_and_shown_only_while_it_stays_locked(self):
+        self.store._db.execute('PRAGMA busy_timeout=0')  # the real two-second wait would only slow the test
+        window = NOW - timedelta(minutes=10), NOW
+        with closing(sqlite3.connect(self.store.path, isolation_level=None)) as other:
+            other.execute('BEGIN IMMEDIATE')
+            self.sync.request(STOCK, *window)
+            self.drain()
+            self.assertEqual(self.sync.state().history_error, ())
+            self.assertEqual(self.sync.next_retry_in(), RETRY_DELAYS[0])
+            self.assertEqual(self.store.missing_ranges(STOCK.instrument_id, *window), (window,))  # nothing is claimed as covered
+            self.drain_with_retries()
+            self.assertEqual(dict(self.sync.state().history_error), {STOCK.instrument_id: 'history_query_failed'})
+            self.assertFalse(self.sync.is_backfilling(STOCK.instrument_id))
+            other.execute('ROLLBACK')
+        self.sync.refresh(STOCK)
+        self.drain()
+        self.assertEqual(self.sync.state().history_error, ())
+        self.assertEqual(self.store.missing_ranges(STOCK.instrument_id, *window), ())
+
+    def test_a_failure_in_any_store_write_is_retried_and_claims_no_coverage(self):
+        window = NOW - timedelta(minutes=10), NOW
+
+        class FullDisk:
+            def __init__(self, database, statement):
+                self.database, self.statement = database, statement
+
+            def __getattr__(self, name):
+                return getattr(self.database, name)
+
+            def __enter__(self):
+                return self.database.__enter__()
+
+            def __exit__(self, *args):
+                return self.database.__exit__(*args)
+
+            def execute(self, sql, *args):
+                self.refuse(sql)
+                return self.database.execute(sql, *args)
+
+            def executemany(self, sql, *args):
+                self.refuse(sql)
+                return self.database.executemany(sql, *args)
+
+            def refuse(self, sql):
+                if self.statement in sql:
+                    raise sqlite3.OperationalError('database or disk is full')
+
+        for statement in ('INSERT INTO bars_1m', 'INSERT INTO coverage'):
+            with self.subTest(statement=statement):
+                database, self.store._db = self.store._db, FullDisk(self.store._db, statement)
+                try:
+                    self.sync.request(STOCK, *window)
+                    self.drain()
+                    self.assertEqual(self.sync.next_retry_in(), RETRY_DELAYS[0])
+                    self.assertEqual(self.store.missing_ranges(STOCK.instrument_id, *window), (window,))
+                finally:
+                    self.store._db = database
+                self.sync._deferred.clear()
+                self.sync._attempts.clear()
+
+    def test_a_repeating_unexpected_failure_cannot_spin(self):
+        self.sync.close()
+        steps = []
+
+        def fail():
+            steps.append(None)
+            raise KeyError('fixture')
+
+        with (
+            patch('quantlab.trading.application.history_sync.UNEXPECTED_FAILURE_PAUSE', 0.2),
+            self.assertLogs('quantlab.trading.application.history_sync', 'WARNING'),
+        ):
+            self.sync = HistorySync(self.store, self.session, now=lambda: NOW, autostart=False)
+            self.sync._wait_for_request = lambda: None
+            self.sync.run_next = fail
+            worker = Thread(target=self.sync._work, daemon=True)
+            worker.start()
+            sleep(0.5)
+            self.sync._stopped.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(1 <= len(steps) <= 4, len(steps))
+
+    def test_background_worker_survives_an_unexpected_failure_shows_it_and_serves_the_next_request(self):
+        self.sync.close()
+        self.session.refused[STOCK.instrument_id] = KeyError('secret-key-must-not-leak')
+        completed = Event()
+        with self.assertLogs('quantlab.trading.application.history_sync', 'WARNING') as logs:
+            self.sync = HistorySync(self.store, self.session, now=lambda: NOW)
+            self.sync.on_complete = lambda instrument_id: completed.set()
+            self.sync.request(STOCK, NOW - timedelta(minutes=10), NOW, 0)
+            self.sync.request(OTHER, NOW - timedelta(minutes=10), NOW, 1)
+            self.assertTrue(completed.wait(5), 'the request after the failed one was never served')
+        self.assertEqual(dict(self.sync.state().history_error), {STOCK.instrument_id: 'history_query_failed'})
+        self.assertFalse(self.sync.is_backfilling(STOCK.instrument_id))
+        self.assertEqual(self.store.missing_ranges(OTHER.instrument_id, NOW - timedelta(minutes=10), NOW), ())
+        self.assertIn('KeyError', logs.output[0])
+        self.assertNotIn('secret', repr((logs.output, self.sync.state())))
+        # The retry button serves the failed range again on the same thread.
+        self.session.refused.clear()
+        completed.clear()
+        self.sync.refresh(STOCK)
+        self.assertTrue(completed.wait(5))
         self.assertEqual(self.sync.state().history_error, ())
 
     def test_lost_connection_is_not_retried_by_backoff(self):

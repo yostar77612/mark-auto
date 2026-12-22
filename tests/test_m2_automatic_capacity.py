@@ -12,7 +12,7 @@ from test_trading_adapters import MutableClock, capability, instrument, plan
 from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.manual_book import CAPACITY_SOURCE, ManualBook, ManualReceivable, ManualRiskCapacity
 from quantlab.trading.application.state import AppState, LocalOrder
-from quantlab.trading.domain.costs import FeeSchedule
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.models import Environment, HoldingKind, HoldingPolicy, Market, OrderStatus, PositionLot, Quote, Reservation, Side
 from quantlab.trading.domain.risk import AccountDailyBaseline, RiskPolicy, RiskService
 from quantlab.trading.domain.strategy import StrategyParameters
@@ -54,6 +54,7 @@ class AutomaticCapacityTests(unittest.TestCase):
             clock=clock,
             catalog=Catalog((self.stock, self.future)),
             fees=self.fees,
+            mxf_fee_per_contract=DEFAULT_MXF_FEE_PER_CONTRACT,
             state=replace(
                 AppState(), environment=Environment.BROKER_SIMULATION, trading_day=clock.now().date(), manual_books=books, reconciled=True, stopped=False
             ),

@@ -263,7 +263,8 @@ class MarketRuntimeTests(unittest.TestCase):
             pass
         for price in (99, 101):
             self.api.callbacks['stock'](None, SimpleNamespace(code='2330', datetime=self.now, close=price, volume=1))
-            self.bundle.market_terminal.poll()
+            self.bundle.poll_market()
+            self.bundle.poll_alerts()
             self.now += timedelta(seconds=1)
         response = self.request(Operation.ALERTS, alert=AlertCommand())
         self.assertEqual(len(response.alerts.events), 1)

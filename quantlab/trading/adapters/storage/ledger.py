@@ -1,10 +1,14 @@
 """Append-only hash chained state events and fenced single writer in SQLite."""
 
+from collections import deque
+from collections.abc import Iterator
 from datetime import datetime
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
+from itertools import islice
 from pathlib import Path
 import sqlite3
+from threading import Lock
 import zlib
 from uuid import uuid4
 
@@ -51,6 +55,7 @@ class Ledger:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path, self.scope, self.lease_seconds = path, scope, lease_seconds
         self.fail_writes = False
+        self._writing = Lock()
         self._db = sqlite3.connect(path, timeout=2, isolation_level=None, check_same_thread=False)
         try:
             self._initialize(now)
@@ -82,26 +87,29 @@ class Ledger:
             raise DomainError('validation_failed', 'naive ledger clock')
         return now.timestamp()
 
-    def _begin(self) -> None:
-        if self.fail_writes:
-            raise DomainError('journal_failed', 'injected storage failure')
-        self._db.execute('BEGIN IMMEDIATE')
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        with self._writing:  # the heartbeat thread shares this connection with the thread that appends
+            if self.fail_writes:
+                raise DomainError('journal_failed', 'injected storage failure')
+            self._db.execute('BEGIN IMMEDIATE')
+            try:
+                yield
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                raise
 
     def _acquire(self, now: datetime) -> Fence:
         epoch = self._epoch(now)
-        self._begin()
-        try:
+        with self._transaction():
             prior = self._db.execute('SELECT owner,generation,expires FROM owner WHERE scope=?', (self.scope,)).fetchone()
             if prior and prior[2] > epoch:
                 raise DomainError('ownership_conflict', 'another active writer')
             generation = prior[1] + 1 if prior else 1
             owner = uuid4().hex
             self._db.execute('INSERT OR REPLACE INTO owner VALUES(?,?,?,?)', (self.scope, owner, generation, epoch + self.lease_seconds))
-            self._db.commit()
-            return Fence(self.scope, owner, generation)
-        except BaseException:
-            self._db.rollback()
-            raise
+        return Fence(self.scope, owner, generation)
 
     def _validate(self, now: datetime) -> None:
         epoch = self._epoch(now)
@@ -111,19 +119,13 @@ class Ledger:
         self._db.execute('UPDATE owner SET expires=? WHERE scope=?', (epoch + self.lease_seconds, self.scope))
 
     def heartbeat(self, now: datetime) -> None:
-        self._begin()
-        try:
+        with self._transaction():
             self._validate(now)
-            self._db.commit()
-        except BaseException:
-            self._db.rollback()
-            raise
 
     def append(self, kind: str, payload: str, now: datetime, *, expected_sequence: int) -> StoredEvent:
         if not kind or type(payload) is not str or len(payload.encode()) > MAX_PAYLOAD_BYTES:
             raise DomainError('validation_failed', 'invalid journal event')
-        self._begin()
-        try:
+        with self._transaction():
             self._validate(now)
             row = self._db.execute('SELECT seq,digest FROM events ORDER BY seq DESC LIMIT 1').fetchone()
             sequence, previous = (row[0] + 1, row[1]) if row else (1, '0' * 64)
@@ -131,26 +133,29 @@ class Ledger:
                 raise DomainError('state_conflict', 'journal version changed')
             digest = sha256(f'{sequence}\n{kind}\n{previous}\n{payload}'.encode()).hexdigest()
             self._db.execute('INSERT INTO events VALUES(?,?,?,?,?)', (sequence, kind, pack(payload), previous, digest))
-            self._db.commit()
-            return StoredEvent(sequence, kind, payload, previous, digest)
-        except BaseException:
-            self._db.rollback()
-            raise
+        return StoredEvent(sequence, kind, payload, previous, digest)
 
-    def replay(self) -> tuple[StoredEvent, ...]:
-        result = []
-        previous = '0' * 64
+    def _verified(self) -> Iterator[StoredEvent]:
+        """Each event once its own payload, sequence and link are proved; the chain is proved only when exhausted."""
+        sequence, previous = 0, '0' * 64
         for row in self._db.execute('SELECT seq,kind,payload,previous_hash,digest FROM events ORDER BY seq'):
+            sequence += 1
             try:
                 item = StoredEvent(row[0], row[1], unpack(row[2]), row[3], row[4])
             except (ValueError, zlib.error):
                 raise DomainError('journal_failed', 'journal integrity mismatch') from None
             expected = sha256(f'{item.sequence}\n{item.kind}\n{previous}\n{item.payload}'.encode()).hexdigest()
-            if item.sequence != len(result) + 1 or item.previous_hash != previous or item.digest != expected:
+            if item.sequence != sequence or item.previous_hash != previous or item.digest != expected:
                 raise DomainError('journal_failed', 'journal integrity mismatch')
-            result.append(item)
             previous = item.digest
-        return tuple(result)
+            yield item
+
+    def replay(self) -> tuple[StoredEvent, ...]:
+        return tuple(self._verified())
+
+    def replay_ends(self) -> tuple[StoredEvent, ...]:
+        events = self._verified()
+        return (*islice(events, 1), *deque(events, maxlen=1))
 
     def backup(self, destination: Path) -> None:
         if not destination.is_absolute() or destination.exists() or destination == self.path:

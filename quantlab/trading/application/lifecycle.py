@@ -31,6 +31,8 @@ def _action_job(engine: 'TradingEngine', job: CorporateActionJob, kind: str) -> 
 
 
 def _roll_job(engine: 'TradingEngine', job: RollJob, kind: str) -> None:
+    if job in engine.state.rolls:
+        return  # a job that waits must not add an event on every cycle
     others = tuple(j for j in engine.state.rolls if j.job_id != job.job_id)
     engine._persist(kind, replace(engine.state, rolls=(*others, job)))
 
@@ -99,7 +101,7 @@ def _confirm_action(engine: 'TradingEngine', job: CorporateActionJob) -> None:
             stop,
             after.quantity,
             after.direction,
-            mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
+            mxf_fee_per_contract=engine.mxf_fee_per_contract,
         )
         state = replace_order(state, replace(order, reservation=replace(order.reservation, quantity=after.quantity, risk=risk)))
     ids = {p.lot_id for p in job.after_lots}
@@ -140,7 +142,7 @@ def recover_corporate_actions(engine: 'TradingEngine') -> None:
 
 def _close_plan(engine: 'TradingEngine', job: RollJob) -> OrderPlan:
     lot = job.source_lot
-    quote = engine.quotes[lot.instrument_id]
+    quote = engine.require_quote(lot.instrument_id)
     side = Side.SELL if lot.direction is Side.BUY else Side.BUY
     price = quote.bid if side is Side.SELL else quote.ask
     return OrderPlan(
@@ -167,7 +169,7 @@ def _prepare_roll(engine: 'TradingEngine', lot) -> RollJob | None:
     record = engine.strategy(f'{lot.strategy_id}:{lot.strategy_version}')
     spec = engine.catalog.resolve(lot.instrument_id)
     target = engine.catalog.resolve(record.form.roll_contract_id) if record.form.roll_contract_id else None
-    current_quote = engine.quotes[lot.instrument_id]
+    current_quote = engine.require_quote(lot.instrument_id)
     next_quote = engine.quotes.get(target.instrument_id) if target else None
     plan = plan_expiry(
         lot,
@@ -195,10 +197,18 @@ def _prepare_roll(engine: 'TradingEngine', lot) -> RollJob | None:
     return job
 
 
+def _fresh_quote(engine: 'TradingEngine', instrument_id: str) -> bool:
+    """The quote rule of the risk check, asked beforehand: a paused feed keeps its last quote, and a frozen roll never thaws."""
+    quote, now, limit = engine.quotes.get(instrument_id), engine.clock.now(), engine.risk().policy.max_quote_age_seconds
+    return (
+        quote is not None and quote.quality == 'VERIFIED' and all(0 <= (now - stamp).total_seconds() <= limit for stamp in (quote.source_at, quote.received_at))
+    )
+
+
 def _progress_close(engine: 'TradingEngine', job: RollJob) -> RollJob:
     order = next((o for o in engine.state.orders if o.key == 'roll-close:' + job.job_id), None)
     if order is None:
-        if job.status != 'CLOSE_PREPARED' or not engine.state.reconciled:
+        if job.status != 'CLOSE_PREPARED' or not engine.state.reconciled or not _fresh_quote(engine, job.source_lot.instrument_id):
             return job
         plan = _close_plan(engine, job)
         job = replace(job, close_plan=plan)
@@ -280,6 +290,7 @@ def _research_destination(engine: 'TradingEngine', job: RollJob) -> tuple[RollJo
         engine.validate_strategy(reference)
     target = engine.strategy(reference)
     if target.state == 'RULE_VALID':
+        engine.assert_journal_room(len(json.dumps(source.research_blob)))  # expect a result of the same size before computing it
         bars = tuple(b for b in engine.history.get(job.new_instrument_id, ()) if b.available_at < engine.clock.now())
         run_research(engine, reference, bars)
     if engine.strategy(reference).state != 'ACTIVE':
@@ -289,7 +300,7 @@ def _research_destination(engine: 'TradingEngine', job: RollJob) -> tuple[RollJo
 
 def _prepare_open(engine: 'TradingEngine', job: RollJob) -> RollJob:
     job, target = _research_destination(engine, job)
-    quote = engine.quotes[job.new_instrument_id]
+    quote = engine.require_quote(job.new_instrument_id)
     spec = engine.catalog.resolve(job.new_instrument_id)
     side = job.source_lot.direction
     price = quote.ask if side is Side.BUY else quote.bid
@@ -319,7 +330,8 @@ def _prepare_open(engine: 'TradingEngine', job: RollJob) -> RollJob:
 def _progress_open(engine: 'TradingEngine', job: RollJob) -> RollJob:
     order = next((o for o in engine.state.orders if o.key == 'roll-open:' + job.job_id), None)
     if order is None:
-        if engine.state.stopped or not engine.state.reconciled:
+        blocked = engine.state.stopped or not engine.state.reconciled or engine.journal_nearly_full
+        if blocked or not _fresh_quote(engine, job.new_instrument_id):
             return job
         job = _prepare_open(engine, job)
         engine.submit(job.open_plan, job.source_lot.policy, 'roll-open:' + job.job_id)
@@ -366,6 +378,6 @@ def run_lifecycle(engine: 'TradingEngine') -> None:
                 job = _progress_open(engine, job)
                 _roll_job(engine, job, 'roll_open_observed')
         except DomainError as exc:
-            if not engine.storage_failed:
+            if not engine.storage_failed and exc.code != 'journal_failed':  # too little snapshot space is waited for, too
                 _roll_job(engine, replace(job, status='FROZEN', error=exc.code), 'roll_frozen')
                 _issue(engine, exc.code)

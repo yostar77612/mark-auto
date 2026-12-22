@@ -510,7 +510,9 @@ def snapshot(engine: 'TradingEngine') -> UiState:
         for ref in engine.gateways
     )
     status = 'CLOSED' if state.engine_closed else 'WAITING_RECONCILIATION' if not state.reconciled else 'STOPPED' if state.stopped else 'RUNNING'
-    issues = tuple(ERROR_TABLE.get(code, ERROR_TABLE['operation_failed']).explanation for code in state.issues)
+    # Derived, never persisted: it disappears with its cause, so it cannot become an issue nobody can clear.
+    codes = sorted({*state.issues, 'journal_failed'}) if engine.journal_nearly_full else state.issues
+    issues = tuple(ERROR_TABLE.get(code, ERROR_TABLE['operation_failed']).explanation for code in codes)
     reserved = sum((r.risk for r in engine.reservations()), ZERO)
     daily_loss_room = max(ZERO, Decimal('100000') * state.settings.daily_loss_fraction - max(ZERO, -state.daily_pnl))
     remaining = max(ZERO, daily_loss_room - reserved)

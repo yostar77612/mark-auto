@@ -43,10 +43,12 @@ class AutomaticRuntime:
         self.queue_lock = Lock()
         self.queue = deque()
         self.overflow = False
+        self.gap = False
         self.terminal = None
         self.future_stamp = None
         self.future_minutes = {}
         self.future_losses = {}
+        self.future_since = None
 
     def owner_stamp(self):
         """Bind a run to the authenticated owner; closed-market quotes are irrelevant."""
@@ -110,6 +112,12 @@ class AutomaticRuntime:
             if not self.overflow:
                 self.queue.append(batch)
 
+    def market_gap(self):
+        """The display poll failed: the next pump pauses entries. Queued bars are complete and stay, because the
+        futures stream delivers each minute once and a later resume must not find a hole."""
+        with self.queue_lock:
+            self.gap = True
+
     def handles(self, command):
         return isinstance(command, UiCommand) and command.action in AUTOMATIC_ACTIONS
 
@@ -142,6 +150,8 @@ class AutomaticRuntime:
                 return
             stamp = adapter, engine, manual.stamp
             if self.future_stamp is None or self.future_stamp[0] is not adapter or self.future_stamp[1] is not engine or self.future_stamp[2] != manual.stamp:
+                # What was consumed of the current minute under the former stamp is gone. A new adapter has its own start.
+                self.future_since = engine.clock.now() if self.future_stamp is not None and self.future_stamp[0] is adapter else None
                 self.future_stamp, self.future_minutes, self.future_losses = stamp, {}, {}
             self.future_minutes = {key: state for key, state in self.future_minutes.items() if key in selected}
             self.future_losses = {key: loss for key, loss in self.future_losses.items() if key in selected}
@@ -163,7 +173,11 @@ class AutomaticRuntime:
                     continue
                 start = tick.source_at.replace(second=0, microsecond=0)
                 loss = self.future_losses.get(tick.instrument_id)
-                incomplete = loss is not None and loss[0] < start + timedelta(minutes=1) and loss[1] >= start
+                incomplete = (
+                    start < adapter.subscribed_at[tick.instrument_id]
+                    or (self.future_since is not None and start < self.future_since)
+                    or (loss is not None and loss[0] < start + timedelta(minutes=1) and loss[1] >= start)
+                )
                 update = compose_minute(self.future_minutes.get(tick.instrument_id), tick, incomplete=incomplete)
                 self.future_minutes[tick.instrument_id] = update.state
                 self._enqueue(update.finalized)
@@ -367,9 +381,9 @@ class AutomaticRuntime:
         from quantlab.trading.application import automatic
 
         with self.queue_lock:
-            batches, overflow = tuple(self.queue), self.overflow
+            batches, overflow, gap = tuple(self.queue), self.overflow, self.gap
             self.queue.clear()
-            self.overflow = False
+            self.overflow = self.gap = False
         bundle = self.bundle
         engine, owner = bundle.engine, bundle.sinopac_connection
         if engine is None or not any(row.parameters is not None for row in engine.state.strategies):
@@ -388,6 +402,12 @@ class AutomaticRuntime:
             stamp = manual.stamp if manual is not None else None
             if overflow or any(old_engine is not engine or old_owner is not owner or old_stamp != stamp for old_engine, old_owner, old_stamp, _ in batches):
                 automatic.pause_automatic(engine, 'automatic_market_gap')
+                automatic.pump_automatic(engine)
+                return
+            if gap:
+                automatic.pause_automatic(engine, 'automatic_market_gap')
+                for _, _, _, bars in batches:
+                    automatic.on_completed_bars(engine, bars)  # paused: remembers the bars, evaluates nothing
                 automatic.pump_automatic(engine)
                 return
             from quantlab.trading.application.daily_execution import records

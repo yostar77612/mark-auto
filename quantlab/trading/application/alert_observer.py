@@ -16,7 +16,11 @@ from .contracts import MarketWatchView
 
 class AlertTickObserver:
     def __init__(
-        self, service: AlertService, facts: Callable[[str], MarketWatchView], history: Callable[[str], tuple[LiveBar, ...]], backfilling: Callable[[str], bool]
+        self,
+        service: AlertService,
+        facts: Callable[[str], MarketWatchView | None],
+        history: Callable[[str], tuple[LiveBar, ...]],
+        backfilling: Callable[[str], bool],
     ):
         self.service, self.facts, self.history, self.backfilling = service, facts, history, backfilling
         self._previous = {}
@@ -37,7 +41,6 @@ class AlertTickObserver:
 
     def _new_day(self, tick: Tick):
         key, day = tick.instrument_id, tick.trade_date
-        self._days[key] = day
         seed = tuple(bar for bar in self.history(key) if bar.end <= tick.source_at and bar.final)
         self._seeds[key] = seed
         before = tuple(bar for bar in seed if bar.trade_date < day)
@@ -48,14 +51,17 @@ class AlertTickObserver:
         self._previous[key] = (None, max((bar.high for bar in today), default=None), min((bar.low for bar in today), default=None))
         self._ends = {pair: end for pair, end in self._ends.items() if pair[0] != key}
         self._minute_ends.pop(key, None)
+        self._days[key] = day  # last: a failed history read must start over with the next tick
 
     def on_tick(self, tick: Tick, memory: tuple[LiveBar, ...]):
         key = tick.instrument_id
+        facts = self.facts(key)
+        if facts is None:
+            return ()  # the reader left the instrument between the market poll and this evaluation
         if self._days.get(key) != tick.trade_date:
             self._new_day(tick)
         price, high, low = self._previous[key]
         previous_high, previous_low = self._prior_range[key]
-        facts = self.facts(key)
         now = tick.source_at.astimezone(ZoneInfo('Asia/Taipei'))
         observation = AlertObservation(
             key,

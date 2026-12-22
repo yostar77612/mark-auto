@@ -1,17 +1,24 @@
 """Offline integration of independent subscriptions, durable history and chart pages."""
 
+from collections import Counter
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+import sqlite3
 import tempfile
+import traceback
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from desktop_app.features.trading import series_reader
 from desktop_app.features.trading.series_reader import SERIES_TAIL_BARS, read_latest, read_series
+from quantlab.trading.adapters.storage import kline_store
 from quantlab.trading.adapters.storage.kline_store import KlineStore
+from quantlab.trading.application import market_terminal_service
 from quantlab.trading.application.contracts import MarketSeriesPage, MarketSeriesQuery
 from quantlab.trading.application.history_sync import HistorySync
 from quantlab.trading.application.market_terminal_service import DAY_CHART_LOOKBACK_DAYS, MarketTerminalService
@@ -20,7 +27,7 @@ from quantlab.trading.domain.live_bars import DataGap, LiveBar, MinuteState, agg
 from quantlab.trading.domain.ticks import Tick
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import FIXED_INDICES, WatchInstrument, WatchKind, watch_future
-from quantlab.trading.ports.history import HistoryUsage
+from quantlab.trading.ports.history import HistoryUsage, StoreUnavailable
 from tests import series_read_simulator as simulator
 
 NOW = datetime(2026, 10, 30, 2, tzinfo=timezone.utc)
@@ -93,6 +100,137 @@ class TerminalServiceTests(unittest.TestCase):
     def connect(self):
         self.session.connected = True
         self.service.connected()
+
+    def view_bars(self):
+        """The stored minutes each quote row is computed from, by instrument."""
+        used = {}
+        original = market_terminal_service.watch_view
+
+        def capture(key, tick, bars, *rest):
+            used[key] = bars
+            return original(key, tick, bars, *rest)
+
+        with patch.object(market_terminal_service, 'watch_view', capture):
+            self.service.views()
+        return used
+
+    def assert_views_equal_plain_reads(self):
+        used, start = self.view_bars(), self.now - timedelta(days=30)
+        self.assertEqual(used, {key: self.store.read(key, start, self.now) for key in used})
+        # Exactly the instruments of the table stay decoded, and nothing older than its window does.
+        self.assertEqual(set(self.store._watched), set(used))
+        self.assertTrue(all(kept.start >= start for key in used for kept in self.store._watched[key][3]))
+        self.assertLessEqual(set(self.store._watched_dirty), set(self.store._watched))
+
+    def test_quote_rows_decode_only_the_minutes_written_since_the_last_snapshot(self):
+        keys = (STOCK.instrument_id, OTHER.instrument_id)
+        self.service.watchlist = keys
+        for key in keys:
+            self.store.upsert(tuple(bar(NOW - timedelta(minutes=minute), instrument_id=key) for minute in range(1, 41)), source='LIVE_TICKS')
+        decoded = Counter()
+        original = kline_store._decode
+
+        def counting(row):
+            decoded[row[0]] += 1
+            return original(row)
+
+        def official(start, key=STOCK.instrument_id):
+            self.store.upsert((bar(start, '20', instrument_id=key),))
+
+        live = {'source': 'LIVE_TICKS'}
+        steps = (
+            ('the first snapshot reads every stored minute', lambda: None, (40, 40)),
+            ('nothing written', lambda: None, (0, 0)),
+            ('one live minute of one stock', lambda: self.store.upsert((bar(NOW, '11'),), **live), (1, 0)),
+            ('one live minute of every stock', lambda: [self.store.upsert((bar(NOW, '12', instrument_id=key),), **live) for key in keys], (1, 1)),
+            ('an official correction of an old minute', lambda: official(NOW - timedelta(minutes=30)), (1, 0)),
+            ('two corrections', lambda: (official(NOW - timedelta(minutes=10)), official(NOW - timedelta(minutes=20))), (11, 0)),
+            ('history older than the window', lambda: official(NOW - timedelta(days=200)), (0, 0)),
+            ('coverage of an empty holiday', lambda: self.store.mark_coverage(keys[0], NOW - timedelta(days=9), NOW), (0, 0)),
+            ('a stock nobody watches', lambda: official(NOW, 'TWSE:9999'), (0, 0)),
+            ('only the clock moves', lambda: None, (0, 0)),
+        )
+        for name, write, expected in steps:
+            write()
+            self.now += timedelta(seconds=61)
+            decoded.clear()
+            with self.subTest(name), patch.object(kline_store, '_decode', counting):
+                self.service.views()
+                self.assertEqual(tuple(decoded[key] for key in keys), expected)
+            self.assert_views_equal_plain_reads()
+
+    def test_quote_rows_equal_plain_reads_through_every_kind_of_store_change(self):
+        import random
+
+        rng = random.Random(20261222)
+        pool = ['TWSE:' + str(2300 + number) for number in range(30)]
+        self.service.watchlist = tuple(pool[:18])
+        self.service.selected = pool[18]
+        actions = Counter()
+        for number in range(300):
+            action = rng.choices(
+                ('live', 'minute', 'correct', 'backfill', 'future', 'outside', 'coverage', 'clock', 'back', 'watch', 'browse', 'recover'),
+                (20, 10, 12, 8, 4, 6, 4, 14, 2, 8, 10, 1),
+            )[0]
+            actions[action] += 1
+            key = rng.choice((*self.service.watchlist, self.service.selected, rng.choice(pool)))
+            minute = self.now.replace(second=0, microsecond=0)
+            price = str(rng.randrange(5, 50))
+            old = minute - timedelta(days=rng.randrange(0, 33), minutes=rng.randrange(0, 200))
+            if action == 'live':
+                self.store.upsert((bar(minute - timedelta(minutes=1), price, instrument_id=key),), source='LIVE_TICKS')
+            elif action == 'minute':  # every subscribed instrument closes its minute at about the same time
+                for item in self.service.watchlist:
+                    self.store.upsert((bar(minute - timedelta(minutes=1), price, instrument_id=item),), source='LIVE_TICKS')
+            elif action == 'correct':  # a live row must not replace an official one; an official row replaces either
+                self.store.upsert((bar(old, price, instrument_id=key),), source=rng.choice(('LIVE_TICKS', 'SHIOAJI_KBARS')))
+            elif action == 'backfill':
+                self.store.upsert(tuple(bar(old + timedelta(minutes=step), price, instrument_id=key) for step in range(rng.randrange(1, 60))))
+            elif action == 'future':  # stored before the clock reaches it
+                self.store.upsert((bar(minute + timedelta(minutes=rng.randrange(0, 90)), price, instrument_id=key),))
+            elif action == 'outside':  # another process adds, rewrites or deletes rows
+                with closing(KlineStore(self.store.path)) as other:
+                    other.upsert((bar(old, price, instrument_id=key), bar(minute - timedelta(minutes=2), price, instrument_id=key)))
+                    with other._db:
+                        other._db.execute('DELETE FROM bars_1m WHERE instrument_id=? AND start_utc>?', (rng.choice(pool), old.isoformat()))
+            elif action == 'coverage':
+                self.store.mark_coverage(key, old, minute)
+            elif action == 'clock':
+                self.now += timedelta(seconds=rng.choice((1, 30, 61, 3600, 86400, 10 * 86400)))
+            elif action == 'back':
+                self.now -= timedelta(minutes=rng.randrange(1, 3000))
+            elif action == 'watch':
+                self.service.watchlist = tuple(rng.sample(pool, rng.randrange(0, 19)))
+            elif action == 'browse':
+                self.service.selected = rng.choice(pool)
+            else:
+                self.store._preserve_and_reopen()
+            if rng.random() < 0.7:  # several writes may pass between two snapshots
+                with self.subTest(round=number, action=action):
+                    self.assert_views_equal_plain_reads()
+        self.assertEqual(len(actions), 12)
+
+    def test_a_minute_that_left_the_quote_window_is_read_again_when_the_clock_steps_back(self):
+        self.service.selected = STOCK.instrument_id
+        self.store.upsert((bar(NOW - timedelta(days=30)), bar(NOW - timedelta(minutes=1))))
+        for seconds, expected in ((0, 2), (5, 1), (-5, 2), (5, 1)):
+            self.now += timedelta(seconds=seconds)
+            self.assertEqual(len(self.view_bars()[STOCK.instrument_id]), expected)
+            self.assert_views_equal_plain_reads()
+
+    def test_quote_rows_follow_the_store_through_a_background_check_and_a_recovery(self):
+        self.service.watchlist = (STOCK.instrument_id,)
+        self.store.upsert((bar(NOW - timedelta(minutes=2)),))
+        self.assertEqual(len(self.view_bars()[STOCK.instrument_id]), 1)
+        self.store._checking = True
+        self.assertEqual(self.view_bars()[STOCK.instrument_id], ())
+        self.assertEqual({view.health.history_error for view in self.service.views()}, {'kline_store_checking'})
+        self.store._checking = False
+        self.store.upsert((bar(NOW - timedelta(minutes=1)),))
+        self.assertEqual(len(self.view_bars()[STOCK.instrument_id]), 2)
+        self.assert_views_equal_plain_reads()
+        self.store._preserve_and_reopen()  # the damaged file is set aside and an empty one takes its place
+        self.assertEqual(self.view_bars()[STOCK.instrument_id], ())
 
     def test_empty_watchlist_only_indices_and_browse_is_temporary(self):
         self.connect()
@@ -396,6 +534,296 @@ class TerminalServiceTests(unittest.TestCase):
         self.now += timedelta(minutes=1)
         self.service.poll()
         self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
+
+    def test_a_failed_poll_is_shown_and_no_minute_that_may_miss_its_lost_ticks_becomes_a_bar(self):
+        def tick(seconds, price):
+            at = NOW + timedelta(seconds=seconds)
+            return Tick(STOCK.instrument_id, Decimal(price), 2, at, at, NOW.date())
+
+        delivered = []
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.session.pending = [tick(0, '11')]
+        self.service.poll()
+        # The second poll drains three ticks and dies on the first: 99 and 98 are gone for good.
+        self.service.on_tick = lambda *args: (_ for _ in ()).throw(ValueError('fixture'))
+        self.session.pending = [tick(10, '12'), tick(20, '99'), tick(65, '98')]
+        self.now = NOW + timedelta(seconds=66)
+        with self.assertRaises(ValueError):
+            self.service.poll()
+        self.service.poll_failed('operation_failed')
+        revision = self.service.market_revision
+        self.service.poll_failed('operation_failed')
+        self.assertEqual(self.service.market_revision, revision)
+        self.assertEqual((self.service.views()[-1].health.history_error, self.service.views()[-1].health.incomplete), ('operation_failed', True))
+
+        self.service.on_tick = lambda tick, bars: delivered.extend(bars)
+        for seconds, price in ((70, '13'), (130, '14'), (190, '15')):
+            self.now = NOW + timedelta(seconds=seconds)
+            self.session.pending = [tick(seconds, price)]
+            self.service.poll()
+        # Both minutes touched by the lost ticks stay unavailable; the first untouched one is stored again.
+        self.assertEqual([row.start for row in self.store.read(STOCK.instrument_id, NOW, NOW + timedelta(hours=1))], [NOW + timedelta(minutes=2)])
+        complete = {row.start for row in delivered if row.final and not row.incomplete}
+        self.assertEqual(complete, {NOW + timedelta(minutes=2)})
+        self.assertEqual(self.service.views()[-1].health.history_error, '')
+
+    def test_recovery_from_a_failed_poll_changes_the_revision_so_the_screen_repaints(self):
+        self.connect()
+        self.service.poll_failed('operation_failed')
+        revision = self.service.market_revision
+        self.service.poll()
+        self.assertEqual(self.service.market_revision, revision + 1)
+        self.service.poll()
+        self.assertEqual(self.service.market_revision, revision + 1)
+
+    def test_a_minute_of_an_instrument_no_longer_subscribed_is_dropped(self):
+        """Its ticks stopped midway: it is no complete bar, and nobody on the screen can receive it."""
+        closed = []
+        self.connect()
+        self.service.on_bars = lambda key, bars, now, day: closed.append(key)
+        self.service.select(STOCK.instrument_id)
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('11'), 2, NOW, NOW, NOW.date())]
+        self.service.poll()
+        self.service.select(OTHER.instrument_id)
+        self.now += timedelta(minutes=2)
+        self.service.poll()
+        self.assertEqual(closed, [])
+        self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
+
+    @contextmanager
+    def failing_database(self, error=sqlite3.OperationalError('disk I/O error')):
+        """Every use of the database fails; the test moves the clock."""
+        clock = SimpleNamespace(value=1000.0, tries=0)
+
+        def execute(*args):
+            clock.tries += 1
+            raise error
+
+        database, broken = self.store._db, SimpleNamespace(execute=execute)
+        with patch('quantlab.trading.application.market_terminal_service.monotonic', lambda: clock.value):
+            self.store._db = self.store.daily.db = broken
+            clock.repair = lambda: (setattr(self.store, '_db', database), setattr(self.store.daily, 'db', database))
+            try:
+                yield clock
+            finally:
+                clock.repair()
+
+    def test_a_database_that_does_not_answer_is_tried_once_whoever_asks(self):
+        """Each try can wait for seconds while the caller holds locks that the trading loop needs."""
+        self.service.set_watchlist((STOCK.instrument_id, OTHER.instrument_id))
+        self.store.upsert((bar(),))
+        with self.failing_database() as disk:
+            self.connect()
+            self.assertEqual(len(self.session.subscribed), len(FIXED_INDICES) + 2, 'the broker connection does not need the bars')
+            self.service.set_watchlist((OTHER.instrument_id, STOCK.instrument_id))
+            self.service.select(STOCK.instrument_id)
+            for period in ('1m', '1d'):
+                with self.assertRaises(DomainError) as refused:
+                    self.service.series(MarketSeriesQuery(STOCK.instrument_id, period))
+                self.assertEqual(refused.exception.code, 'kline_store_unavailable')
+            for _ in range(3):
+                self.assertEqual({view.health.history_error for view in self.service.views()}, {'kline_store_unavailable'})
+                self.assertGreaterEqual(self.service.market_revision, 0)
+                self.service.poll()  # no market data is missing, so automatic trading must not pause
+            self.assertEqual(disk.tries, 1)
+            disk.value += 9.9
+            self.service.views()
+            self.assertEqual(disk.tries, 1)
+            disk.value += 0.1
+            self.assertGreaterEqual(self.service.market_revision, 0)
+            self.service.views()
+            self.assertEqual(disk.tries, 2)
+            disk.repair()
+            disk.value += 10
+            self.assertEqual({view.health.history_error for view in self.service.views()}, {''})
+
+    def test_after_the_close_a_store_left_alone_only_delays_the_follow_up(self):
+        self.connect()
+        with self.failing_database() as disk:
+            self.service.poll()
+            self.assertEqual(disk.tries, 0, 'nobody needs the answer before the close')
+        self.now = NOW + timedelta(hours=4)  # 14:00 in Taipei, and no trade today
+        with self.failing_database() as disk:
+            self.service.views()
+            self.service.poll()
+            self.assertEqual(disk.tries, 1)
+            disk.value += 10
+            with self.assertRaises(DomainError):  # a read that was really tried and failed still counts as a gap
+                self.service.poll()
+            self.service.poll()
+            self.assertEqual(disk.tries, 2)
+
+    def test_a_damaged_page_costs_only_the_stock_it_belongs_to(self):
+        path = Path(self.temp.name) / 'klines.sqlite3'
+        minutes = [NOW - timedelta(minutes=index) for index in range(1, 2001)]
+        for key in (STOCK.instrument_id, OTHER.instrument_id):
+            self.store.upsert(tuple(replace(bar(at), instrument_id=key) for at in minutes))
+        self.store.close()
+        content = bytearray(path.read_bytes())
+        size = int.from_bytes(content[16:18], 'big')
+        pages = [at for at in range(size, len(content), size) if content[at : at + size].count(STOCK.instrument_id.encode()) > 5]
+        damaged = pages[len(pages) // 2]
+        content[damaged : damaged + size] = bytes(size)
+        path.write_bytes(content)
+        self.store = self.service.store = KlineStore(path)
+        self.assertTrue(self.store.wait_for_check(10))
+        self.service.set_watchlist((STOCK.instrument_id, OTHER.instrument_id))
+        for _ in range(3):
+            self.assertEqual({view.instrument_id for view in self.service.views() if view.health.history_error}, {STOCK.instrument_id})
+            with self.assertRaises(DomainError):
+                self.service.series(MarketSeriesQuery(STOCK.instrument_id))
+            self.assertTrue(self.service.series(MarketSeriesQuery(OTHER.instrument_id)).bars)
+            self.assertTrue(self.service.series(MarketSeriesQuery(OTHER.instrument_id, '1d')).bars)
+
+    def test_one_damaged_stock_does_not_hide_the_others(self):
+        self.service.set_watchlist((STOCK.instrument_id, OTHER.instrument_id))
+        shown = bar(NOW - timedelta(minutes=1))
+        self.store.upsert((shown, replace(shown, instrument_id=OTHER.instrument_id)))
+        self.store._db.execute("UPDATE bars_1m SET open='damaged' WHERE instrument_id=?", (STOCK.instrument_id,))
+        for _ in range(3):
+            faults = {view.instrument_id: view.health.history_error for view in self.service.views()}
+            self.assertEqual({key for key, code in faults.items() if code}, {STOCK.instrument_id})
+
+    def test_an_instrument_known_only_to_the_store_survives_a_store_fault(self):
+        self.store.upsert((replace(bar(), instrument_id='TWSE:2881'),))
+        self.service.set_watchlist(('TWSE:2881',))
+        with self.failing_database():
+            self.connect()
+            self.assertIn('TWSE:2881', self.session.subscribed)
+
+    def test_an_idle_screen_learns_when_a_store_fault_begins_and_ends(self):
+        def revision():
+            self.service.views()
+            return self.service.market_revision
+
+        before = revision()
+        self.store._check_error = DomainError('kline_store_unavailable', 'fixture')
+        during = revision()
+        self.assertNotEqual(during, before)
+        self.assertEqual(revision(), during, 'a lasting fault must not make every chart read again')
+        self.store._check_error = None
+        self.assertNotEqual(revision(), during)
+
+    def test_a_finished_minute_is_written_even_while_the_reads_are_paused(self):
+        """A refused write would lose the minute and pause automatic trading, although the disk may work again."""
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('11'), 2, NOW, NOW, NOW.date())]
+        self.service.poll()
+        with self.failing_database() as disk:
+            self.service.views()
+            disk.repair()
+            self.now += timedelta(minutes=1)
+            self.service.poll()
+        self.assertEqual(self.store.last_bar(STOCK.instrument_id).close, Decimal('11'))
+
+    def test_a_failed_write_is_a_gap_but_says_nothing_about_the_reads(self):
+        """In WAL mode a writer elsewhere blocks this write, and no read."""
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('11'), 2, NOW, NOW, NOW.date())]
+        self.service.poll()
+        self.now += timedelta(minutes=1)
+        with patch.object(self.store, 'upsert', side_effect=StoreUnavailable('fixture')), self.assertRaises(OSError):
+            self.service.poll()
+        self.assertEqual({view.health.history_error for view in self.service.views()}, {''})
+
+    def test_a_lasting_store_fault_does_not_grow_with_every_snapshot(self):
+        """One shared exception object would collect the frames of every raise, and with them the memory."""
+        self.connect()
+        self.store._check_error = DomainError('kline_store_unavailable', 'fixture')
+        for _ in range(50):
+            self.service.views()
+        try:  # assertRaises would clear the traceback that is measured here
+            _ = self.store.revision
+        except DomainError as error:
+            self.assertEqual((error.code, error.detail), ('kline_store_unavailable', 'fixture'))
+            self.assertLess(len(traceback.extract_tb(error.__traceback__)), 6)
+        else:
+            self.fail('an unavailable store has to refuse')
+        self.store._check_error = None
+
+    def test_a_broken_store_does_not_refuse_the_broker_connection(self):
+        """Accounts, reconciliation and exits all need the connection; only the bars need the store."""
+        self.service.set_watchlist((STOCK.instrument_id,))
+        self.store._check_error = DomainError('kline_store_unavailable', 'fixture')
+        self.connect()
+        self.assertEqual(self.session.subscribed, [*(item.instrument_id for item in FIXED_INDICES), STOCK.instrument_id])
+        self.assertEqual(len(self.service.instruments()), len((*FIXED_INDICES, STOCK, OTHER)))
+        self.store._check_error = None
+        database = self.store._db
+        self.store._db = SimpleNamespace(execute=lambda *args: (_ for _ in ()).throw(sqlite3.OperationalError('disk I/O error')))
+        try:
+            self.service.connected()
+        finally:
+            self.store._db = database
+
+    def test_an_unavailable_store_marks_every_view_and_keeps_the_live_price(self):
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('11'), 2, NOW, NOW, NOW.date())]
+        self.service.poll()
+        self.store._check_error = DomainError('kline_store_unavailable', 'fixture')
+        views = self.service.views()
+        self.assertEqual({view.health.history_error for view in views}, {'kline_store_unavailable'})
+        self.assertEqual(views[-1].price, Decimal('11'))
+        self.assertEqual(self.service.health(views).market_revision, self.service.market_revision)
+        self.store._check_error = None
+        self.assertEqual({view.health.history_error for view in self.service.views()}, {''})
+
+    def test_the_minute_a_subscription_began_in_is_never_a_complete_bar(self):
+        def trade(second):
+            at = NOW + timedelta(seconds=second)
+            self.now = at
+            self.session.pending.append(Tick(STOCK.instrument_id, Decimal(100 + second), 1, at, at, at.date()))
+            self.service.poll()
+
+        for polled_between in (True, False):
+            with self.subTest(polled_between=polled_between):
+                self.now = NOW - timedelta(minutes=1)
+                self.connect()
+                self.service.select(STOCK.instrument_id)
+                trade(0)
+                self.now = NOW + timedelta(seconds=20)
+                self.service.select(OTHER.instrument_id)
+                if polled_between:
+                    self.service.poll()
+                self.now = NOW + timedelta(seconds=40)
+                self.service.select(STOCK.instrument_id)
+                trade(45)
+                self.assertTrue(self.service._minutes[STOCK.instrument_id].bar.incomplete)
+                trade(60)
+                self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
+                self.assertFalse(self.service._minutes[STOCK.instrument_id].bar.incomplete, 'the next whole minute is complete')
+                self.service._minutes.clear()
+
+    def test_leaving_and_returning_between_two_polls_leaves_no_complete_bar(self):
+        self.now = NOW - timedelta(minutes=1)
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.now = NOW + timedelta(seconds=1)
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('100'), 1, self.now, self.now, self.now.date())]
+        self.service.poll()
+        self.now = NOW + timedelta(seconds=20)
+        self.service.select(OTHER.instrument_id)
+        self.service.select(STOCK.instrument_id)
+        self.now = NOW + timedelta(seconds=61)
+        self.service.poll()  # and no later trade of that minute reveals the hole
+        self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
+
+    def test_leaving_and_returning_after_a_finished_minute_shows_no_gap(self):
+        self.now = NOW - timedelta(minutes=1)
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.now = NOW
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('100'), 1, NOW, NOW, NOW.date())]
+        self.service.poll()
+        self.now = NOW + timedelta(seconds=61)
+        self.service.poll()
+        self.service.select(OTHER.instrument_id)
+        self.service.select(STOCK.instrument_id)
+        self.assertFalse(self.service.views()[-1].health.incomplete)
 
 
 class TerminalEngineReaderTests(unittest.TestCase):

@@ -1,6 +1,8 @@
 """Durable one-minute market cache; coverage describes successful queries, not bars."""
 
 from bisect import bisect_left
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -13,6 +15,7 @@ from uuid import uuid4
 from .daily_stock_store import DailyStockStorage
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.validation import DomainError, aware, decimal_value, identity, integer, trading_date
+from quantlab.trading.ports.history import StoreUnavailable
 
 
 def _utc(value: datetime) -> str:
@@ -117,6 +120,21 @@ _OPEN_TOKEN = 'open:'
 _CLOSE_INTERRUPT_WAIT_SECONDS = 1.0
 
 
+@contextmanager
+def _disk_io() -> Iterator[None]:
+    """Report a database that is locked past the busy timeout, full or unreadable as an OSError.
+
+    The history worker calls these methods from the application layer, which may not import sqlite3; it retries an
+    OSError with backoff like every other external I/O failure.
+    """
+    try:
+        yield
+    except sqlite3.OperationalError as error:
+        raise StoreUnavailable('K-line store did not answer') from error
+    except sqlite3.Error as error:
+        raise OSError('K-line store I/O failed') from error
+
+
 def _wal_bytes(path: Path) -> int | None:
     """Size of the database's -wal file, 0 when absent, None when it cannot be read."""
     try:
@@ -142,9 +160,13 @@ class KlineStore:
         self.warning_code = ''
         self._arrival_clock = arrival_clock
         self.recovered_path: Path | None = None
-        # read_cached's decoded ranges; upsert marks the earliest start it touched so the next read re-decodes only from there.
+        # Decoded ranges of read_cached and read_watched as (first, last, starts, bars); upsert marks the span it touched in
+        # the matching dirty map, so the next read decodes only that span and what lies past the range's end.
         self._recent: dict[str, tuple[str, str, list[str], tuple[LiveBar, ...]]] = {}
-        self._dirty: dict[str, str] = {}
+        self._dirty: dict[str, tuple[str, str]] = {}
+        self._watched: dict[str, tuple[str, str, list[str], tuple[LiveBar, ...]]] = {}
+        self._watched_dirty: dict[str, tuple[str, str]] = {}
+        self._outside_revision = 0
         self._token = _OPEN_TOKEN + uuid4().hex
         self._checking = False
         self._closing = False
@@ -207,8 +229,7 @@ class KlineStore:
             original = Path(str(self.path) + ending)
             if original.exists():
                 original.rename(Path(str(preserved) + ending))
-        self._recent.clear()
-        self._dirty.clear()
+        self._forget_decoded()
         self.recovered_path = preserved
         self.warning_code = 'kline_store_unavailable'
         self._open(allow_background=False)
@@ -270,7 +291,8 @@ class KlineStore:
             if self._checking:
                 raise DomainError('kline_store_checking', 'K-line store integrity check in progress')
             if self._check_error is not None:
-                raise self._check_error
+                # A new object each time: one shared exception would keep the frames of every raise alive.
+                raise DomainError(self._check_error.code, self._check_error.detail)
 
     def wait_for_check(self, timeout: float | None = None) -> bool:
         """Wait until any background integrity check finishes; True when no check is pending."""
@@ -486,6 +508,7 @@ class KlineStore:
             self._require_ready()
             return self.daily.daily_coverage(instrument_id, start, end)
 
+    @_disk_io()
     def upsert(self, bars: tuple[LiveBar, ...], *, source: str = 'SHIOAJI_KBARS') -> None:
         if source not in ('SHIOAJI_KBARS', 'LIVE_TICKS'):
             raise DomainError('validation_failed', 'unknown minute source')
@@ -504,10 +527,13 @@ class KlineStore:
                     rows,
                 )
                 self.daily._record_changes(result.rowcount, changed=bool(rows))
-                for row in rows:
-                    if row[0] in self._recent:
-                        self._dirty[row[0]] = min(self._dirty.get(row[0], row[1]), row[1])
+                for ranges, dirty in ((self._recent, self._dirty), (self._watched, self._watched_dirty)):
+                    for instrument_id, start, end, *_ in rows:
+                        if instrument_id in ranges:
+                            low, high = dirty.get(instrument_id, (start, end))
+                            dirty[instrument_id] = min(low, start), max(high, end)
 
+    @_disk_io()
     def mark_coverage(self, instrument_id: str, start: datetime, end: datetime) -> None:
         instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:
@@ -523,6 +549,7 @@ class KlineStore:
                 inserted = self._db.execute('INSERT INTO coverage VALUES(?,?,?)', (instrument_id, first, last))
                 self.daily._record_changes(removed.rowcount + inserted.rowcount)
 
+    @_disk_io()
     def missing_ranges(self, instrument_id: str, start: datetime, end: datetime) -> tuple[tuple[datetime, datetime], ...]:
         instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:
@@ -539,6 +566,7 @@ class KlineStore:
             missing.append((datetime.fromisoformat(first), datetime.fromisoformat(last)))
         return tuple(missing)
 
+    @_disk_io()
     def read(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
         instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:
@@ -546,41 +574,84 @@ class KlineStore:
             rows = self._db.execute(_READ, (instrument_id, first, last)).fetchall()
         return tuple(_decode(row) for row in rows)
 
+    @_disk_io()
     def read_cached(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
         """Same answer as read; the chart's repeated year-long reads decode only rows new or upserted since the last one.
 
-        A year of minutes is about 65 MB decoded, so only the few most recent instruments are kept.
+        A year of minutes is about 65 MB decoded, so only the few most recent instruments are kept. The range kept is the
+        widest one read, so narrower readers do not shrink it.
         """
-        instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:
-            self._require_ready()
-            cached = self._recent.pop(instrument_id, None)
-            dirty = self._dirty.pop(instrument_id, None)
-            if cached is not None and cached[0] <= first:
-                # Cached rows before the cached end and before the earliest upserted start are unchanged;
-                # decode only the rest and keep the cache's own range so narrower readers do not shrink it.
-                old_first, old_last, starts, bars = cached
-                valid = old_last if dirty is None else min(dirty, old_last)
-                if last > valid:
-                    keep, new_last = bisect_left(starts, valid), max(last, old_last)
-                    rows = self._db.execute(_READ, (instrument_id, valid, new_last)).fetchall()
-                    starts = starts[:keep] + [row[1] for row in rows]
-                    bars = bars[:keep] + tuple(_decode(row) for row in rows)
-                    old_last = new_last
-                elif dirty is not None:
-                    self._dirty[instrument_id] = dirty
-                entry = old_first, old_last, starts, bars
-            else:
-                rows = self._db.execute(_READ, (instrument_id, first, last)).fetchall()
-                entry = first, last, [row[1] for row in rows], tuple(_decode(row) for row in rows)
-            if len(self._recent) >= _CACHED_INSTRUMENTS:
+            bars = self._read_decoded(self._recent, self._dirty, _range(instrument_id, start, end), sliding=False)
+            if len(self._recent) > _CACHED_INSTRUMENTS:
                 oldest = next(iter(self._recent))
                 del self._recent[oldest]
                 self._dirty.pop(oldest, None)
-            self._recent[instrument_id] = entry
-            starts, bars = entry[2], entry[3]
-            return bars[bisect_left(starts, first) : bisect_left(starts, last)]
+            return bars
 
+    @_disk_io()
+    def read_watched(self, instrument_id: str, start: datetime, end: datetime, watched: tuple[str, ...]) -> tuple[LiveBar, ...]:
+        """Same answer as read, for the quote table, which reads a sliding month of every watched instrument over and over.
+
+        Exactly the watched instruments stay decoded, and only from start on. A fixed number would not do: one instrument
+        too many would evict another on every read, and the whole table would be decoded again each time.
+        """
+        with self._lock:
+            for dropped in self._watched.keys() - watched:
+                del self._watched[dropped]
+                self._watched_dirty.pop(dropped, None)
+            return self._read_decoded(self._watched, self._watched_dirty, _range(instrument_id, start, end), sliding=True)
+
+    def _read_decoded(
+        self,
+        ranges: dict[str, tuple[str, str, list[str], tuple[LiveBar, ...]]],
+        dirty: dict[str, tuple[str, str]],
+        wanted: tuple[str, str, str],
+        *,
+        sliding: bool,
+    ) -> tuple[LiveBar, ...]:
+        """The caller holds the lock."""
+        instrument_id, first, last = wanted
+        self._require_ready()
+        outside = self.daily.observed_revisions()[1]
+        if outside != self._outside_revision:
+            self._forget_decoded()  # another connection may have written any row
+            self._outside_revision = outside
+        # A read that fails leaves nothing behind, so the next one starts over.
+        kept, touched = ranges.pop(instrument_id, None), dirty.pop(instrument_id, None)
+        if kept is None or first < kept[0]:
+            since, until = first, last
+            starts, bars = self._decoded_rows(instrument_id, since, until)
+        else:
+            since, until, starts, bars = kept
+            if touched is not None:
+                low, high = max(touched[0], since), min(touched[1], until)
+                if low < high:
+                    new_starts, new_bars = self._decoded_rows(instrument_id, low, high)
+                    left, right = bisect_left(starts, low), bisect_left(starts, high)
+                    starts[left:right] = new_starts
+                    bars = bars[:left] + new_bars + bars[right:]
+            if last > until:
+                new_starts, new_bars = self._decoded_rows(instrument_id, until, last)
+                starts += new_starts
+                bars += new_bars
+                until = last
+            gone = bisect_left(starts, first) if sliding else 0
+            if gone:
+                del starts[:gone]
+                since, bars = first, bars[gone:]
+        ranges[instrument_id] = since, until, starts, bars
+        return bars[bisect_left(starts, first) : bisect_left(starts, last)]
+
+    def _decoded_rows(self, instrument_id: str, first: str, last: str) -> tuple[list[str], tuple[LiveBar, ...]]:
+        rows = self._db.execute(_READ, (instrument_id, first, last)).fetchall()
+        return [row[1] for row in rows], tuple(_decode(row) for row in rows)
+
+    def _forget_decoded(self) -> None:
+        for held in (self._recent, self._dirty, self._watched, self._watched_dirty):
+            held.clear()
+
+    @_disk_io()
     def read_daily(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
         """One bar per trade date of the stored minutes that start from start to before end, in start order.
 
@@ -594,6 +665,7 @@ class KlineStore:
             rows = self._db.execute(_DAILY, (instrument_id, first, last, instrument_id, instrument_id)).fetchall()
         return tuple(_decode_day(instrument_id, row) for row in rows)
 
+    @_disk_io()
     def last_bar(self, instrument_id: str) -> LiveBar | None:
         identity(instrument_id)
         with self._lock:
@@ -601,12 +673,14 @@ class KlineStore:
             row = self._db.execute('SELECT * FROM bars_1m WHERE instrument_id=? ORDER BY start_utc DESC LIMIT 1', (instrument_id,)).fetchone()
         return _decode(row) if row is not None else None
 
+    @_disk_io()
     def queried_bars(self, day: date) -> int:
         with self._lock:
             self._require_ready()
             row = self._db.execute('SELECT value FROM meta WHERE key=?', ('queried_bars:' + day.isoformat(),)).fetchone()
         return int(row[0]) if row else 0
 
+    @_disk_io()
     def instrument_ids(self) -> tuple[str, ...]:
         # Hop from one instrument to the next along each table's (instrument_id, ...) primary key: one index seek per
         # instrument instead of a scan of every bar. The scan took about 1.2 s per call at 12 million minute bars, and
@@ -616,6 +690,7 @@ class KlineStore:
             ids = {row[0] for table in ('bars_1m', 'bars_1d') for row in self._db.execute(_DISTINCT_IDS.format(table=table)) if row[0] is not None}
         return tuple(sorted(ids))
 
+    @_disk_io()
     def minute_extent(self, instrument_id: str) -> tuple[datetime, datetime, datetime | None] | None:
         """First and last stored minute of one instrument, and where its coverage last reached; None without minute bars.
 
@@ -635,6 +710,7 @@ class KlineStore:
             return None
         return datetime.fromisoformat(first), datetime.fromisoformat(last), datetime.fromisoformat(covered) if covered else None
 
+    @_disk_io()
     def record_queried_bars(self, day: date, count: int) -> None:
         integer(count, 'queried bars')
         with self._lock:

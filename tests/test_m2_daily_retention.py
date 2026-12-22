@@ -294,7 +294,7 @@ class DailyRetentionTests(unittest.TestCase):
                 self.seed = StoredEvent(1, 'old_closed_state', payload, '', 'seed')
                 self.writes = []
 
-            def replay(self):
+            def replay_ends(self):
                 return (self.seed,)
 
             def append(self, kind, payload, now, *, expected_sequence):

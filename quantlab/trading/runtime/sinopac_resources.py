@@ -149,7 +149,7 @@ def generated_resources(owner, account_ref, *, include_next=False):
             pairs = (*pairs, _future_binding(facade, now, 1, root='TMF', contracts=contracts))
         pairs = (*pairs, *_optional_future_bindings(facade, now, root='MXF', include_next=include_next, contracts=contracts))
     discount = owner.configuration.fee_discount
-    mxf_fee = getattr(owner.configuration, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT)
+    mxf_fee = owner.configuration.mxf_fee_per_contract
     fees = FeeSchedule.taiwan(
         discount=discount,
         minimum_fee=owner.configuration.minimum_fee,

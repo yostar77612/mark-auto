@@ -40,6 +40,9 @@ class GuardJournal:
     def replay(self):
         return tuple(self.events)
 
+    def replay_ends(self):
+        return (*self.events[:1], *self.events[1:][-1:])
+
     def heartbeat(self, now):
         return None
 
