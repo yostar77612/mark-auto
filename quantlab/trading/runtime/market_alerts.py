@@ -18,8 +18,8 @@ from quantlab.trading.domain.ticks import Tick
 class RuntimeAlerts:
     """Serialize alert mutations without acquiring the runtime's composition lock.
 
-    Market callbacks already hold the market lock. This distinct lock prevents
-    inversion with runtime snapshots, while SDK callbacks only enqueue events.
+    Rules read the market while this lock is held, so the order is alerts first, market second. Whatever the market
+    calls under its own lock (on_tick, on_bars, save_watchlist) must therefore never wait for this lock.
     Persistence and indicators belong to their existing adapter/application owners.
     """
 
@@ -31,7 +31,7 @@ class RuntimeAlerts:
         self.service.watchlist = self.market.watchlist
         self.observer = AlertTickObserver(self.service, self._facts, self._history, self._backfilling)
         self._scanner: ShioajiScannerStream | None = None
-        self._pending: list[Callable[[], object]] = []
+        self._pending: dict[str, list[Callable[[], tuple]]] = {}  # by instrument, oldest first; '' is the scanner
         self._warning_before_failure: str | None = None
 
     def _shown(self, instrument_id):
@@ -117,13 +117,20 @@ class RuntimeAlerts:
             self.service.record_event(event)
 
     def poll(self):
-        """Evaluate what the market poll handed over, then the scanner. A fault loses this round of alerts only."""
+        """Evaluate what the market poll handed over, and the scanner.
+
+        A fault ends the round and costs that instrument its waiting facts; the others wait for the next round. A lasting
+        fault therefore neither silences the others nor lets the facts pile up.
+        """
         with self.lock:
-            pending, self._pending = self._pending, []
-            emitted = tuple(event for evaluate in pending for event in evaluate()) + self.service.poll_scanner()
+            self._pending.setdefault('', [self.service.poll_scanner])
+            emitted = []
+            while self._pending:
+                for evaluate in self._pending.pop(next(iter(self._pending))):
+                    emitted.extend(evaluate())
             if self._warning_before_failure is not None:
                 self.service.warning, self._warning_before_failure = self._warning_before_failure, None
-            return emitted
+            return tuple(emitted)
 
     def poll_failed(self):
         with self.lock:
@@ -133,17 +140,17 @@ class RuntimeAlerts:
 
     def save_watchlist(self, save, requested):
         save(requested)
-        with self.lock:
-            self.service.watchlist = requested
+        self.service.watchlist = requested  # one assignment, without the lock: see the class comment
 
     def on_tick(self, tick: Tick, bars: tuple[LiveBar, ...]):
-        """Called inside the market poll, so it only takes the facts: a rule or its storage must never fail that poll."""
-        with self.lock:
-            self._pending.append(partial(self._observe_tick, tick, bars))
+        """Called inside the market poll, so it only takes the facts: a rule or its storage must never fail that poll.
+
+        The thread that polls the market also evaluates the alerts, so the hand-over needs no lock.
+        """
+        self._pending.setdefault(tick.instrument_id, []).append(partial(self._observe_tick, tick, bars))
 
     def on_bars(self, instrument_id: str, bars: tuple[LiveBar, ...], now: datetime, trade_date):
-        with self.lock:
-            self._pending.append(partial(self._observe_bars, instrument_id, bars, now, trade_date))
+        self._pending.setdefault(instrument_id, []).append(partial(self._observe_bars, instrument_id, bars, now, trade_date))
 
     def _observe_tick(self, tick: Tick, bars: tuple[LiveBar, ...]):
         if self._backfilling(tick.instrument_id) or not self._shown(tick.instrument_id):
@@ -190,7 +197,7 @@ class RuntimeAlerts:
     def disconnected(self):
         with self.lock:
             self._detach_scanner()
-            self._pending = []
+            self._pending.clear()
             self.observer = AlertTickObserver(self.service, self._facts, self._history, self._backfilling)
 
 

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, RLock, Thread
 from types import SimpleNamespace as NS
 import unittest
 
@@ -278,13 +279,58 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         self.assertEqual(1, len(self.snapshot().events))
         self.assertEqual(D(106), self.snapshot().events[0].value)
 
+    def test_editing_the_watchlist_while_rules_are_evaluated_cannot_deadlock(self):
+        """A rule reads the market under the alert lock, so nothing under the market lock may wait for the alerts."""
+        self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
+        market_lock, evaluating, editing = RLock(), Event(), Event()
+        read_views = self.market.views
+
+        def views():
+            evaluating.set()
+            self.assertTrue(editing.wait(5))
+            self.assertTrue(market_lock.acquire(timeout=5), 'the edit holds the market and waits for the alerts')
+            try:
+                return read_views()
+            finally:
+                market_lock.release()
+
+        def edit():
+            with market_lock:
+                editing.set()
+                self.market.save_watchlist((ID, OTHER))
+                self.market.on_tick(Tick(OTHER, D(5), 1, BASE, BASE, BASE.date()), ())
+
+        self.market.views = views
+        self.market.on_tick(Tick(ID, D(99), 1, BASE, BASE, BASE.date()), ())
+        failures = []
+
+        def evaluate():
+            try:
+                self.alerts.poll()
+            except AssertionError as error:
+                failures.append(error)
+
+        rules = Thread(target=evaluate, daemon=True)
+        rules.start()
+        self.assertTrue(evaluating.wait(5))
+        editor = Thread(target=edit, daemon=True)
+        editor.start()
+        editor.join(3)
+        self.assertFalse(editor.is_alive(), 'the edit waits for the alert evaluation')
+        rules.join(6)
+        self.assertEqual((rules.is_alive(), failures), (False, []))
+        self.assertEqual((ID, OTHER), self.alerts.service.watchlist)
+
     def test_a_failing_rule_never_reaches_the_market_poll_and_only_loses_that_round(self):
         self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
         self.tick(99)
         append = self.alerts.service.store.append_event
         self.alerts.service.store.append_event = lambda event: (_ for _ in ()).throw(PermissionError('locked'))
+        stamp = BASE + timedelta(seconds=1)
+        self.market.time = stamp
+        self.market.on_tick(Tick(ID, D(101), 1, stamp, stamp, stamp.date()), ())
         with self.assertRaises(PermissionError):
-            self.tick(101, seconds=1)
+            self.alerts.poll()
         self.assertEqual('prior-tick', self.trace[-1])
         self.alerts.service.store.append_event = append
         self.alerts.poll()
@@ -292,6 +338,41 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         self.tick(99, seconds=61)
         self.tick(101, seconds=62)
         self.assertEqual(1, len(self.snapshot().events))
+
+    def test_one_broken_instrument_costs_neither_the_other_alerts_nor_memory(self):
+        self.market.watchlist = (ID, OTHER)
+        self.add(AlertRule('other', AlertKind.PRICE_CROSS, instrument_id=OTHER))
+        self.add(AlertRule('scan', AlertKind.PRICE_JUMP, scope='MARKET'))
+        session = FakeSession(self.trace)
+        self.connection.on_connected(session)
+        read = self.market.store.read
+
+        def broken(instrument_id, *args):
+            if instrument_id == ID:
+                raise OSError('locked')
+            return read(instrument_id, *args)
+
+        self.market.store.read = broken
+        session.facade.callback(NS(scanner=NS(id='trade_surge'), exchange='TSE', quote=NS(code='2317', close='102', datetime=BASE)))
+        for second, price in enumerate((99, 101, 99, 101, 99, 101)):
+            stamp = BASE + timedelta(seconds=second)
+            for key, value in ((ID, 100), (OTHER, price)):
+                self.market.on_tick(Tick(key, D(value), 1, stamp, stamp, stamp.date()), ())
+            try:
+                self.alerts.poll()
+            except OSError:
+                pass
+        self.assertEqual({'other', 'scan'}, {event.rule_id for event in self.snapshot().events})
+        self.assertLessEqual(sum(map(len, self.alerts._pending.values())), 4)
+
+    def test_a_disconnect_drops_the_facts_that_were_not_evaluated(self):
+        self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
+        self.market.on_tick(Tick(ID, D(99), 1, BASE, BASE, BASE.date()), ())
+        self.connection.on_disconnected()
+        self.connection.on_connected(FakeSession(self.trace))
+        self.alerts.poll()
+        self.tick(101, seconds=1)  # the leftover 99 of the previous session would make this a cross
+        self.assertEqual((), self.snapshot().events)
 
     def test_one_failed_history_read_does_not_disable_an_instrument_for_the_day(self):
         self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))

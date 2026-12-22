@@ -13,7 +13,7 @@ Status: IMPLEMENTED. Source: the 2026-12-22 code review (P0-1, P0-2, P0-3); the 
 
 ### R1 — A missing quote is a typed refusal
 
-`TradingEngine.require_quote` raises `stale_quote`. A forced exit records a known miss and retries under the unchanged 30 second spacing and 13:43 cutoff. A roll that already closed its old contract, or is about to, waits for the quote: a frozen roll never thaws.
+`TradingEngine.require_quote` raises `stale_quote`. A forced exit records a known miss and retries under the unchanged 30 second spacing and 13:43 cutoff. A roll that already closed its old contract, or is about to, waits for a quote that passes the age rule of the risk check: a frozen roll never thaws. The waiting writes no event and is not shown; rolls run in the local environment only.
 
 ### R2 — An exit claim may be settled as never sent only with complete proof
 
@@ -46,7 +46,7 @@ Known limits, unchanged by this fix:
 | Loop | A fault means | Visible as |
 | --- | --- | --- |
 | Market display poll | a market gap: automatic entries pause with `automatic_market_gap`, protective exits go on. The aborted poll may have lost ticks, so the minutes in progress and the next minute of each instrument are incomplete and never become bars. Bars that are already complete stay available, because the futures stream delivers each minute once and a later resume must not find a hole | the error code beside the chart, on every watched instrument, until the next good poll |
-| Alerts (rules and scanner) | this round of alerts is lost, nothing else. The market poll only hands ticks and bars over; rules, their history reads and their storage run in the alert stage | the existing scanner gap warning, until the next good round |
+| Alerts (rules and scanner) | the waiting facts of the failing instrument are lost, nothing else; the others wait for the next round. The lock order is alerts first, market second: what the market calls under its own lock (ticks, bars, a watchlist edit) never waits for the alert lock. The market poll only hands ticks and bars over; rules, their history reads and their storage run in the alert stage | the existing scanner gap warning, until the next good round |
 | Trading cycle | unchanged: an unknown exception latches `storage_failed`. A gap that cannot be applied counts as a trading fault | unchanged |
 | Broker query | cached account facts are withdrawn, the book halts with `operation_failed`, the next round tries again | the manual trading reasons |
 | Journal heartbeat | unchanged: `storage_failed` | unchanged, and now logged |
@@ -56,5 +56,5 @@ Broad `except` exists only at the outermost level of these loops. Each distinct 
 ### R4 — The display cannot revoke a strategy
 
 Two ordinary situations used to reach automatic trading through the shared market feed:
-- switching the chart left the old instrument's half-built minute behind; closing it later made the poll fail. A minute of an instrument that is no longer subscribed is dropped;
+- switching the chart left the old instrument's half-built minute behind; closing it later made the poll fail. A minute of an instrument that is no longer subscribed is dropped, and the minute in which a subscription began is incomplete, because its earlier trades are missing;
 - a finished minute of an instrument outside the trading catalog, such as the always subscribed indices, made `observe_daily` raise `instrument_unresolved` and revoked every authorized daily run. Only catalog instruments enter the automatic bar cache.
