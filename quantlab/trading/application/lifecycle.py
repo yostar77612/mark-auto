@@ -322,7 +322,7 @@ def _prepare_open(engine: 'TradingEngine', job: RollJob) -> RollJob:
 def _progress_open(engine: 'TradingEngine', job: RollJob) -> RollJob:
     order = next((o for o in engine.state.orders if o.key == 'roll-open:' + job.job_id), None)
     if order is None:
-        if engine.state.stopped or not engine.state.reconciled or job.new_instrument_id not in engine.quotes:
+        if engine.state.stopped or not engine.state.reconciled or job.new_instrument_id not in engine.quotes or engine.journal_nearly_full:
             return job
         job = _prepare_open(engine, job)
         engine.submit(job.open_plan, job.source_lot.policy, 'roll-open:' + job.job_id)
@@ -369,6 +369,6 @@ def run_lifecycle(engine: 'TradingEngine') -> None:
                 job = _progress_open(engine, job)
                 _roll_job(engine, job, 'roll_open_observed')
         except DomainError as exc:
-            if not engine.storage_failed:
+            if not engine.storage_failed and exc.code != 'journal_failed':  # too little snapshot space is waited for, too
                 _roll_job(engine, replace(job, status='FROZEN', error=exc.code), 'roll_frozen')
                 _issue(engine, exc.code)

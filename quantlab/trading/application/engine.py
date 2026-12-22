@@ -9,7 +9,7 @@ from hashlib import sha256
 import logging
 from typing import Callable
 
-from .codec import MAX_BYTES, dumps, loads
+from .codec import MAX_BYTES, MAX_ITEMS, dumps, loads
 from .context import AccountGateway, Catalog, ExecutionConfiguration, LocalSimulationControl, ResearchRunner
 from .concurrency import WriterLock
 from .contracts import StrategyForm
@@ -190,8 +190,16 @@ class TradingEngine:
 
     @property
     def journal_nearly_full(self) -> bool:
-        """The remaining snapshot space is kept for exits, cancels, receipts and reconciliation."""
-        return self.snapshot_bytes >= SNAPSHOT_ENTRY_LIMIT_BYTES
+        """The remaining snapshot space is kept for exits, cancels, receipts and reconciliation.
+
+        Automatic entries are skipped, not refused: a refusal pauses the run, and with it every other strategy's exit.
+        """
+        longest = max(len(self.state.event_ids), len(self.state.event_hashes), len(self.state.orders), len(self.state.manual_requests))
+        return self.snapshot_bytes >= SNAPSHOT_ENTRY_LIMIT_BYTES or longest >= MAX_ITEMS * 3 // 4
+
+    def assert_journal_room(self, added: int = 0) -> None:
+        if self.journal_nearly_full or self.snapshot_bytes + added >= SNAPSHOT_ENTRY_LIMIT_BYTES:
+            raise DomainError('journal_failed', 'remaining snapshot space is kept for exits')
 
     def fence(self) -> None:
         if self.storage_failed:
@@ -285,6 +293,7 @@ class TradingEngine:
 
     @decimal_operation
     def create_strategy(self, form: StrategyForm, parameters: StrategyParameters | None = None) -> str:
+        self.assert_journal_room()
         if parameters is not None and not isinstance(parameters, StrategyParameters):
             raise DomainError('strategy_parameters_invalid', 'typed execution parameters required')
         if (
@@ -623,8 +632,8 @@ class TradingEngine:
                 return prior.order_id
             if plan.state_version != self.state.version:
                 raise DomainError('state_conflict', 'order was prepared against another state')
-            if not plan.reduce_only and self.journal_nearly_full:
-                raise DomainError('journal_failed', 'remaining snapshot space is kept for exits')
+            if not plan.reduce_only:
+                self.assert_journal_room()
             from .sessions import synchronize_session, assert_daily_baseline
             from .manual_book import manual_plan_request, manual_risk_context
 

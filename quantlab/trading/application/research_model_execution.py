@@ -70,7 +70,8 @@ CANONICAL_MXF_MONTH = '200001'
 CANONICAL_TMF_EXPIRY = date(2000, 1, 1)
 CANONICAL_TMF_EFFECTIVE_AT = datetime(2000, 1, 1, tzinfo=timezone.utc)
 DECISION_SETTLE_DELAY = timedelta(minutes=10)
-NON_PAUSING_INTRADAY_CODES = ('research_model_size_zero', 'research_model_session_incomplete', 'research_model_margin_insufficient')
+# 'journal_failed': the entry itself used up the space kept for exits. A failed write raises before it is looked up here.
+NON_PAUSING_INTRADAY_CODES = ('research_model_size_zero', 'research_model_session_incomplete', 'research_model_margin_insufficient', 'journal_failed')
 
 
 def _session_close_at(day: date, settlement: bool) -> datetime:
@@ -814,7 +815,8 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
 
                 current_owned = _owned_lots(engine, record)
                 has_pending = any(o.plan.strategy_id == record.strategy_id and not o.plan.reduce_only and o.status in ACTIVE for o in engine.state.orders)
-                if not exits_only and record.state == 'ACTIVE' and instrument_id == entry_id and not current_owned and not has_pending:
+                enters = not exits_only and not engine.journal_nearly_full and record.state == 'ACTIVE' and instrument_id == entry_id
+                if enters and not current_owned and not has_pending:
                     window = force_exit_window(HoldingKind.INTRADAY, spec.market, session)
                     if window is not None and engine.clock.now() >= window.due_at:
                         raise DomainError('intraday_force_exit')

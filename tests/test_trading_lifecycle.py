@@ -252,6 +252,20 @@ class DurableLifecycleTests(unittest.TestCase):
         self.drive_roll()
         self.assertEqual(self.engine.state.rolls[0].status, 'COMPLETED')
 
+    def test_a_roll_waits_while_the_journal_is_nearly_full_and_then_completes(self) -> None:
+        self.roll_position()
+        run_lifecycle(self.engine)
+        fill_local_pending(self.engine)
+        support.grow_snapshot(self.engine, support.NEARLY_FULL)
+        orders = self.engine.state.orders
+        for _ in range(2):
+            run_lifecycle(self.engine)
+        self.assertEqual((self.engine.state.rolls[0].status, self.engine.state.rolls[0].error), ('CLOSE_FILLED', ''))
+        self.assertEqual((self.engine.state.orders, self.engine.state.issues), (orders, ()))
+        self.engine._persist('fixture_trimmed', replace(self.engine.state, event_ids=self.engine.state.event_ids[:-1]))
+        self.drive_roll()
+        self.assertEqual(self.engine.state.rolls[0].status, 'COMPLETED')
+
     def test_a_prepared_close_waits_for_its_quote_instead_of_freezing(self) -> None:
         original, _ = self.roll_position()
         submit = self.engine.submit

@@ -4,13 +4,14 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from quantlab.trading.adapters.simulated.broker import FaultPlan
-from quantlab.trading.adapters.storage.ledger import Ledger
+from quantlab.trading.adapters.storage.ledger import COMPRESSED, Ledger
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.contracts import SettingsForm, StrategyForm, UiAction, UiCommand
 from quantlab.trading.application.errors import ERROR_TABLE
@@ -18,7 +19,7 @@ from quantlab.trading.application.events import poll_events, reconcile
 from quantlab.trading.application.execution import ExecutionService
 from quantlab.trading.application.facade import LocalFacade
 from quantlab.trading.application.state import AppState
-from quantlab.trading.application.workflows import cancel_entries, fill_local_pending, mark_risk, step
+from quantlab.trading.application.workflows import cancel_entries, fill_local_pending, mark_risk, run_research, step
 from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderPlan, OrderStatus, Side
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.contracts import BrokerPosition
@@ -594,6 +595,43 @@ class ApplicationLifecycleTests(unittest.TestCase):
         self.submit(reference, key='late')
         self.assertEqual(self.engine.state.orders[-1].status, OrderStatus.ACCEPTED)
 
+    def test_the_last_quarter_is_not_spent_on_strategies_or_research(self) -> None:
+        reference = self.deploy()
+        engine = self.engine
+        form = engine.strategy(reference).form
+        draft = engine.create_strategy(form)
+        engine.validate_strategy(draft)
+        bars = engine.history[form.instrument_id]
+        with patch('quantlab.trading.application.workflows.dumps', return_value='x' * NEARLY_FULL):
+            with self.assertRaises(DomainError) as refused:
+                run_research(engine, draft, bars)  # one large result may not jump over the limit either
+        self.assertEqual(refused.exception.code, 'journal_failed')
+        grow_snapshot(engine, NEARLY_FULL)
+        version = engine.state.version
+        for refused_call in (lambda: engine.create_strategy(form), lambda: engine.clone_strategy(reference), lambda: run_research(engine, draft, bars)):
+            with self.assertRaises(DomainError) as refused:
+                refused_call()
+            self.assertEqual(refused.exception.code, 'journal_failed')
+        self.assertEqual((engine.state.version, engine.storage_failed, engine.strategy(draft).state), (version, False, 'RULE_VALID'))
+
+    def test_a_local_step_leaves_no_journal_issue_behind_when_entries_are_skipped(self) -> None:
+        self.deploy()
+        grow_snapshot(self.engine, NEARLY_FULL)
+        step(self.engine, self.engine.history)
+        self.assertNotIn('journal_failed', self.engine.state.issues)
+
+    def test_the_limit_is_inclusive_and_also_counts_items_that_could_not_be_read_back(self) -> None:
+        engine = self.engine
+        engine.snapshot_bytes = NEARLY_FULL - 1
+        self.assertFalse(engine.journal_nearly_full)
+        engine.snapshot_bytes = NEARLY_FULL
+        self.assertTrue(engine.journal_nearly_full)
+        engine._persist('fixture_events', replace(engine.state, event_ids=tuple(str(index) for index in range(7499))))
+        self.assertFalse(engine.journal_nearly_full)
+        engine._persist('fixture_events', replace(engine.state, event_ids=(*engine.state.event_ids, 'one more')))
+        self.assertLess(engine.snapshot_bytes, EARLY_WARNING)
+        self.assertTrue(engine.journal_nearly_full)
+
     def test_nearly_full_journal_still_exits_cancels_reports_and_reconciles(self) -> None:
         held, working = self.deploy(), self.deploy(Market.INDEX_FUTURE)
         entry, plan = self.submit(held, key='held')
@@ -997,6 +1035,20 @@ class LedgerReplayEndsTests(unittest.TestCase):
                     with self.assertRaises(DomainError) as caught:
                         read()
                     self.assertEqual((caught.exception.code, caught.exception.detail), ('journal_failed', 'journal integrity mismatch'))
+        # Correctly hashed and linked, but event 4 is missing.
+        ledger = self.ledger('rehashed-gap', plain)
+        rows = {event.sequence: event for event in ledger.replay()}
+        last = rows[5]
+        digest = sha256(f'5\n{last.kind}\n{rows[3].digest}\n{last.payload}'.encode()).hexdigest()
+        ledger._db.execute('DELETE FROM events WHERE seq=4')
+        ledger._db.execute('UPDATE events SET previous_hash=?, digest=? WHERE seq=5', (rows[3].digest, digest))
+        garbage = self.ledger('garbage-stream', large)
+        garbage._db.execute('UPDATE events SET payload=? WHERE seq=3', (COMPRESSED + b'garbage',))
+        for damaged in (ledger, garbage):
+            for read in (damaged.replay, damaged.replay_ends):
+                with self.assertRaises(DomainError) as caught:
+                    read()
+                self.assertEqual(caught.exception.code, 'journal_failed')
         # A shorter chain is still a valid chain; the ledger never claimed to detect a removed tail.
         ledger = self.ledger('truncated-tail', plain)
         ledger._db.execute('DELETE FROM events WHERE seq>3')

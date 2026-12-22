@@ -19,6 +19,7 @@ from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.events import cursor
 from quantlab.trading.application.manual_contracts import ManualBookForm, ManualOrderForm
 from quantlab.trading.application.engine import TradingEngine
+from quantlab.trading.application.errors import ERROR_TABLE
 from quantlab.trading.application.facade import LocalFacade
 from quantlab.trading.application.preflight import PreflightFacts, record_preflight
 from quantlab.trading.application.sinopac_contracts import SinopacAccountView, SinopacConnectionView
@@ -211,7 +212,7 @@ class AutomaticEngineTests(unittest.TestCase):
         self.assertEqual(self.placed(), before + 1)
         self.assertTrue(self.engine.state.orders[-1].plan.reduce_only)
 
-    def test_nearly_full_journal_pauses_automatic_entries_with_a_visible_reason(self):
+    def test_nearly_full_journal_skips_automatic_entries_visibly_without_pausing(self):
         self.deploy()
         self.start()
         self.at(9, 1)
@@ -219,10 +220,20 @@ class AutomaticEngineTests(unittest.TestCase):
         before = self.placed(), self.engine.state.orders, self.engine.reservations()
         automatic.on_completed_bars(self.engine, (self.bar(),))
         self.assertEqual((self.placed(), self.engine.state.orders, self.engine.reservations()), before)
-        self.assertTrue(self.engine.state.automatic.auto_paused)
-        self.assertEqual(self.engine.state.automatic.reasons, ('journal_failed',))
+        self.assertFalse(self.engine.state.automatic.auto_paused)
         self.assertFalse(self.engine.storage_failed)
         self.assertNotIn('journal_failed', self.engine.state.issues)
+        self.assertIn(ERROR_TABLE['journal_failed'].explanation, LocalFacade(self.engine).snapshot().issues)
+
+    def test_an_entry_that_uses_up_the_last_free_space_is_dropped_without_pausing(self):
+        self.deploy()
+        self.start()
+        self.at(9, 1)
+        before = self.placed()
+        with patch.object(self.engine, 'assert_journal_room', side_effect=DomainError('journal_failed')) as asked:
+            automatic.on_completed_bars(self.engine, (self.bar(),))
+        self.assertEqual((asked.call_count, self.placed()), (1, before))
+        self.assertFalse(self.engine.state.automatic.auto_paused)
 
     def test_nearly_full_journal_never_blocks_a_forced_exit_its_retry_or_its_fill(self):
         _, lot = self.open_and_fill(intraday=True)

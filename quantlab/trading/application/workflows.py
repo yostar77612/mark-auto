@@ -1,5 +1,6 @@
 """Local strategy lifecycle, scheduling, valuation and distinct engine controls."""
 
+import json
 from dataclasses import replace
 from datetime import timedelta
 from zoneinfo import ZoneInfo
@@ -29,16 +30,26 @@ from quantlab.trading.domain.validation import DomainError
 
 if TYPE_CHECKING:
     from .engine import TradingEngine
-    from .state import AppState
+    from .state import AppState, StrategyRecord
     from quantlab.trading.domain.strategy import CompletedBar
 
 ZERO = Decimal('0')
+
+
+def _store_research(engine: 'TradingEngine', record: 'StrategyRecord', evidence: str, result: object) -> None:
+    blob = dumps(result)
+    # Every later snapshot carries the evidence as an escaped string, so one large result could use up the whole reserve.
+    engine.assert_journal_room(len(json.dumps(blob)) - len(json.dumps(record.research_blob)))
+    engine.update_strategy(
+        replace(record, state='RESEARCHED', evidence=evidence, evidence_hash=result.fingerprint, research_blob=blob), 'training_research_completed'
+    )
 
 
 def run_research(engine: 'TradingEngine', reference: str, bars: tuple['CompletedBar', ...]) -> None:
     record = engine.strategy(reference)
     if record.state not in ('RULE_VALID', 'RESEARCHED'):
         raise DomainError('risk_rejected', 'validate rules before research')
+    engine.assert_journal_room()
     now = engine.clock.now()
     if engine.profile is None:
         raise DomainError('source_invalid_evidence', 'v2 producer profile required')
@@ -70,16 +81,7 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
             or getattr(engine, 'research_model_source', None) is not model_source
         ):
             raise DomainError('state_conflict', 'research inputs or lifecycle changed while computing')
-        engine.update_strategy(
-            replace(
-                record,
-                state='RESEARCHED',
-                evidence=RESEARCH_MODEL_EVIDENCE,
-                evidence_hash=result.fingerprint,
-                research_blob=dumps(result),
-            ),
-            'training_research_completed',
-        )
+        _store_research(engine, record, RESEARCH_MODEL_EVIDENCE, result)
         return
     spec = engine._strategy_spec(engine.catalog.resolve(record.form.instrument_id), record)
     training = tuple(bar for bar in bars if spec.effective_at <= bar.opened_at and bar.available_at < now)
@@ -156,16 +158,7 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
         )
     ):
         raise DomainError('state_conflict', 'research inputs or lifecycle changed while computing')
-    engine.update_strategy(
-        replace(
-            record,
-            state='RESEARCHED',
-            evidence='OFFICIAL_DAILY_TRAINING' if official else 'LOCAL_SYNTHETIC_TRAINING',
-            evidence_hash=result.fingerprint,
-            research_blob=dumps(result),
-        ),
-        'training_research_completed',
-    )
+    _store_research(engine, record, 'OFFICIAL_DAILY_TRAINING' if official else 'LOCAL_SYNTHETIC_TRAINING', result)
 
 
 def cancel_entries(engine: 'TradingEngine') -> None:

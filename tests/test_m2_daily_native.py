@@ -5,8 +5,10 @@ from datetime import timedelta, timezone
 from decimal import Decimal
 import json
 import unittest
+from unittest.mock import patch
 
 import test_m2_automatic_engine as native_fixtures
+from test_trading_application import NEARLY_FULL, grow_snapshot
 from official_daily_fixtures import FakeOfficialDailySource, fake_official_history, install_fake_official_source, publish_fake_daily_close
 from quantlab.trading.application import automatic
 from quantlab.trading.application.daily_execution import continue_daily_session, dispatch_daily, observe_daily
@@ -632,6 +634,26 @@ class DailyNativeTests(unittest.TestCase):
             automatic.reconcile_automatic(fixture.engine)
         self.assertEqual(caught.exception.code, 'daily_signal_unresolved')
         self.assertEqual(fixture.engine.state.automatic.daily.intents[0].phase, 'UNKNOWN')
+
+    def test_a_nearly_full_journal_drops_a_daily_entry_without_pausing_the_run(self):
+        fixture = self.ready_next_day()
+        grow_snapshot(fixture.engine, NEARLY_FULL)
+        before = fixture.placed()
+        dispatch_daily(fixture.engine)
+        intent = fixture.engine.state.automatic.daily.intents[0]
+        self.assertEqual((intent.phase, intent.code, intent.order_id), ('INVALIDATED', 'journal_failed', ''))
+        self.assertEqual(fixture.placed(), before)
+        self.assertFalse(fixture.engine.state.automatic.auto_paused)
+
+    def test_a_daily_entry_that_uses_up_the_last_free_space_does_not_pause_the_run(self):
+        fixture = self.ready_next_day()
+        before = fixture.placed()
+        with patch.object(fixture.engine, 'assert_journal_room', side_effect=DomainError('journal_failed')):
+            dispatch_daily(fixture.engine)
+        intent = fixture.engine.state.automatic.daily.intents[0]
+        self.assertEqual((intent.phase, intent.code), ('KNOWN_NO_ORDER', 'journal_failed'))
+        self.assertEqual(fixture.placed(), before)
+        self.assertFalse(fixture.engine.state.automatic.auto_paused)
 
     def test_daily_exit_without_a_quote_is_refused_before_it_is_claimed(self):
         fixture = self.fixture = DailyNativeFixture(self.addCleanup, stock=False)

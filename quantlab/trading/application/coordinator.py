@@ -232,7 +232,14 @@ def run_cycle(engine: 'TradingEngine', history: dict[str, tuple['CompletedBar', 
                 _attempt(engine, lambda lot=lot: _exit_decision(engine, lot, history))
         if not engine.state.daily_baseline_required:
             _attempt(engine, lambda: mark_risk(engine))
-        if not allow_entries or engine.state.stopped or not engine.state.reconciled or engine.state.issues or engine.state.reconciliation:
+        if (
+            not allow_entries
+            or engine.journal_nearly_full
+            or engine.state.stopped
+            or not engine.state.reconciled
+            or engine.state.issues
+            or engine.state.reconciliation
+        ):
             return
         if any(o.status.value in ('SUBMITTING', 'UNKNOWN', 'CANCEL_PENDING') for o in engine.state.orders):
             return

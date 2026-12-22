@@ -750,6 +750,24 @@ class Ds18UnsentForcedExitTests(unittest.TestCase):
 
 
 class Ds18RiskIsolationSafetyAndCodecTests(unittest.TestCase):
+    def test_too_little_journal_space_skips_the_entry_without_pausing(self):
+        for name, crowd in (
+            ('already full', lambda engine: patch.object(type(engine), 'journal_nearly_full', True)),
+            ('used up by this entry', lambda engine: patch.object(engine, 'assert_journal_room', side_effect=DomainError('journal_failed'))),
+        ):
+            with self.subTest(name):
+                fx = m8a._ModelFixture(self.addCleanup)
+                today = fx.engine.state.trading_day
+                fx.set_time(datetime(today.year, today.month, today.day, 9, 25, tzinfo=TAIPEI).astimezone(UTC), price=D('20120'))
+                rec = _deploy_ds18(fx, allocation=D('1000000'), contracts=5)
+                automatic.resume_automatic(fx.engine)
+                bars = _ds18_day_bars(fx.front_spec.instrument_id, today, up_to_min=45, morning_long=True)
+                fx.set_time(datetime(today.year, today.month, today.day, 9, 31, tzinfo=TAIPEI).astimezone(UTC), price=D('20120'))
+                with crowd(fx.engine):
+                    automatic.on_completed_bars(fx.engine, tuple(bars))
+                self.assertEqual(_ds18_orders(fx, rec, reduce_only=False), [])
+                self.assertFalse(fx.engine.state.automatic.auto_paused)
+
     def test_plan5_risk_isolation_10pct_lock_and_reconciliation(self):
         fx = m8a._ModelFixture(self.addCleanup)
         today = fx.engine.state.trading_day
