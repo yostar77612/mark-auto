@@ -59,6 +59,10 @@ class MarketTerminalStatus:
     warning_code: str = ''
 
 
+def _store_fault(error: DomainError | OSError) -> str:
+    return error.code if isinstance(error, DomainError) else 'kline_store_unavailable'
+
+
 class MarketTerminalService:
     def __init__(
         self,
@@ -521,11 +525,11 @@ class MarketTerminalService:
                 unreadable = ''
                 try:
                     bars = self.store.read_watched(key, now - timedelta(days=30), now, keys)
-                except DomainError as exc:
+                except (DomainError, OSError) as exc:
                     # Snapshots carry these views: a broken bar store may cost the chart, never the book or a receipt.
-                    if exc.code not in _UNREADABLE_STORE:
+                    unreadable = _store_fault(exc)
+                    if unreadable not in _UNREADABLE_STORE:
                         raise
-                    unreadable = exc.code
                     bars = ()
                 details = self.session.quote_details(key)
                 view = watch_view(
@@ -547,8 +551,8 @@ class MarketTerminalService:
     def market_revision(self) -> int:
         try:
             return self._revision + self.store.revision
-        except DomainError as exc:
-            if exc.code not in _UNREADABLE_STORE:
+        except (DomainError, OSError) as exc:
+            if _store_fault(exc) not in _UNREADABLE_STORE:
                 raise
             return self._revision
 

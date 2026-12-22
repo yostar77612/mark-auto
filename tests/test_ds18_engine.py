@@ -507,6 +507,9 @@ class CrashAfterForceClaim:
     def replay(self):
         return self.journal.replay()
 
+    def replay_ends(self):
+        return self.journal.replay_ends()
+
     def heartbeat(self, now):
         return self.journal.heartbeat(now)
 

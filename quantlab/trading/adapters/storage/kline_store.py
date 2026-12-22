@@ -458,6 +458,7 @@ class KlineStore:
         return True
 
     @property
+    @_disk_io()
     def revision(self) -> int:
         with self._lock:
             self._require_ready()
@@ -583,6 +584,7 @@ class KlineStore:
                 self._dirty.pop(oldest, None)
             return bars
 
+    @_disk_io()
     def read_watched(self, instrument_id: str, start: datetime, end: datetime, watched: tuple[str, ...]) -> tuple[LiveBar, ...]:
         """Same answer as read, for the quote table, which reads a sliding month of every watched instrument over and over.
 

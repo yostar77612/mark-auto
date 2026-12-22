@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -587,6 +588,22 @@ class TerminalServiceTests(unittest.TestCase):
         self.service.poll()
         self.assertEqual(closed, [])
         self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
+
+    def test_a_disk_error_while_reading_bars_costs_the_chart_and_not_the_snapshot(self):
+        class BrokenDisk:
+            def execute(self, *args):
+                raise sqlite3.OperationalError('disk I/O error')
+
+        self.connect()
+        self.store.upsert((bar(),))
+        database, self.store._db = self.store._db, BrokenDisk()
+        try:
+            views = self.service.views()
+            self.assertEqual({view.health.history_error for view in views}, {'kline_store_unavailable'})
+            self.assertGreaterEqual(self.service.market_revision, 0)
+        finally:
+            self.store._db = database
+        self.assertEqual({view.health.history_error for view in self.service.views()}, {''})
 
     def test_an_unavailable_store_marks_every_view_and_keeps_the_live_price(self):
         self.connect()
