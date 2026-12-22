@@ -112,6 +112,10 @@ class RuntimeAlerts:
         with self.lock:
             return self.service.poll_scanner()
 
+    def scan_failed(self):
+        with self.lock:
+            self.service.warning = 'alert.scanner_gap'
+
     def save_watchlist(self, save, requested):
         save(requested)
         with self.lock:

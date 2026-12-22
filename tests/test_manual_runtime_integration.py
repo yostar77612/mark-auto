@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+import sqlite3
 from multiprocessing import Pipe
 from multiprocessing.connection import answer_challenge, deliver_challenge
 from tempfile import TemporaryDirectory
@@ -31,7 +32,7 @@ from quantlab.trading.runtime.bootstrap import build_runtime
 from quantlab.trading.runtime.build import synthetic_calendar
 from quantlab.trading.runtime.config import RuntimeLaunch
 from quantlab.trading.runtime.protocol import Operation, Request
-from quantlab.trading.runtime.server import _BoundedAuthentication, _dispatch, _Handlers, _poll_broker
+from quantlab.trading.runtime.server import _BoundedAuthentication, _coordinate, _dispatch, _Handlers, _poll_broker
 from quantlab.trading.runtime.sinopac_resources import ContractPriceLimits, SinopacResources
 import test_manual_trading as fixtures
 from test_trading_adapters import MutableClock, instrument
@@ -446,6 +447,60 @@ class EngineWorkerLoopTests(unittest.TestCase):
         self.assertIn('RuntimeSafetyError', logs.output[0])
         self.assertEqual(self.manual.error, '')
         self.assertTrue(self.bundle.engine.state.reconciled)
+
+    def coordinate(self, *, market=None, alerts=None, trading=None, rounds=3):
+        """Run real coordinator rounds with a fault in one stage; return what each trading round saw."""
+        automatic, seen = self.bundle.automatic_runtime, []
+
+        def raising(fault):
+            def call():
+                raise fault()
+
+            return call
+
+        def pump():
+            seen.append(automatic.overflow)
+            automatic.overflow = False
+            if trading is not None:
+                raise trading()
+
+        with (
+            patch.object(self.bundle.market_terminal, 'poll', raising(market) if market is not None else self.bundle.market_terminal.poll),
+            patch.object(self.bundle.alerts, 'poll_scanner', raising(alerts) if alerts is not None else self.bundle.alerts.poll_scanner),
+            patch.object(automatic, 'pump', pump),
+        ):
+            _coordinate(self.bundle, Rounds(*[lambda: None] * rounds))
+        return seen
+
+    def test_a_market_fault_is_a_visible_gap_but_never_stops_or_latches_trading(self):
+        for fault, expected in (
+            (lambda: ValueError('private market detail'), 'operation_failed'),
+            (lambda: sqlite3.OperationalError('database is locked'), 'operation_failed'),
+            (lambda: DomainError('kline_store_unavailable'), 'kline_store_unavailable'),
+        ):
+            with self.subTest(fault=fault()), self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
+                self.assertEqual(self.coordinate(market=fault), [True, True, True])
+                self.assertFalse(self.bundle.engine.storage_failed)
+                self.assertEqual({view.health.history_error for view in self.bundle.market_terminal.views()}, {expected})
+                self.assertEqual(len(logs.output), 1)
+                self.assertNotIn('private market detail', logs.output[0])
+        self.assertEqual(self.coordinate(), [False, False, False])
+        self.assertEqual({view.health.history_error for view in self.bundle.market_terminal.views()}, {''})
+
+    def test_an_alert_fault_is_shown_without_a_market_gap_and_trading_continues(self):
+        with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
+            self.assertEqual(self.coordinate(alerts=lambda: ValueError('fixture')), [False, False, False])
+        self.assertIn('alert scan', logs.output[0])
+        self.assertFalse(self.bundle.engine.storage_failed)
+        self.assertEqual(self.bundle.alerts.service.warning, 'alert.scanner_gap')
+
+    def test_a_trading_fault_still_latches_the_journal_and_a_typed_issue_does_not(self):
+        self.assertEqual(self.coordinate(trading=lambda: DomainError('risk_rejected')), [False, False, False])
+        self.assertFalse(self.bundle.engine.storage_failed)
+        with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
+            self.assertEqual(self.coordinate(trading=lambda: ValueError('fixture')), [False])
+        self.assertTrue(self.bundle.engine.storage_failed)
+        self.assertIn('trading cycle', logs.output[0])
 
 
 class ManualAggregateRuntimeTests(ManualRuntimeIntegrationTests):

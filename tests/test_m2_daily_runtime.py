@@ -81,6 +81,7 @@ class DailyRuntimeTests(unittest.TestCase):
         fixture = self.fixture
         instrument_id = bars[0].instrument_id if bars else fixture.spec.instrument_id
         self.bundle.market_terminal.tape.append((instrument_id, bars, fixture.clock.now()))
+        self.bundle.poll_market()
         self.bundle.pump()
 
     def deploy_future_with_normal_five_minute_exit(self):
@@ -208,6 +209,7 @@ class DailyRuntimeTests(unittest.TestCase):
             self.assertFalse(receipt.accepted)
             self.assertEqual(receipt.code, 'production_orders_disabled')
         self.bundle.market_terminal.tape.append((fixture.spec.instrument_id, fixture.minutes(), fixture.clock.now()))
+        self.bundle.poll_market()
         self.bundle.pump()
         runtime.pump_futures(fixture.case.adapter)
         self.assertEqual(tuple(fixture.case.native._seen), before)

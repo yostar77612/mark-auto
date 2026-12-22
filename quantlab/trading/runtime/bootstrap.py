@@ -650,10 +650,21 @@ class RuntimeBundle:
                 else:
                     self._control_failure()
 
-    def pump(self) -> None:
+    def poll_market(self) -> None:
         if self.market_terminal is not None and not self.closing:
             self.market_terminal.poll()
+
+    def poll_alerts(self) -> None:
+        if self.alerts is not None and not self.closing:
             self.alerts.poll_scanner()
+
+    def market_failed(self, code: str) -> None:
+        """A failed display poll may have lost ticks: show it, and let no automatic strategy use the bars around it."""
+        self.market_terminal.poll_failed(code)
+        if self.automatic_runtime is not None:
+            self.automatic_runtime.market_gap()
+
+    def pump(self) -> None:
         with self.lock:
             self._expire_connection()
             engine = self.engine

@@ -397,6 +397,39 @@ class TerminalServiceTests(unittest.TestCase):
         self.service.poll()
         self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
 
+    def test_a_failed_poll_is_shown_and_no_minute_that_may_miss_its_lost_ticks_becomes_a_bar(self):
+        def tick(seconds, price):
+            at = NOW + timedelta(seconds=seconds)
+            return Tick(STOCK.instrument_id, Decimal(price), 2, at, at, NOW.date())
+
+        delivered = []
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.session.pending = [tick(0, '11')]
+        self.service.poll()
+        # The second poll drains three ticks and dies on the first: 99 and 98 are gone for good.
+        self.service.on_tick = lambda *args: (_ for _ in ()).throw(ValueError('fixture'))
+        self.session.pending = [tick(10, '12'), tick(20, '99'), tick(65, '98')]
+        self.now = NOW + timedelta(seconds=66)
+        with self.assertRaises(ValueError):
+            self.service.poll()
+        self.service.poll_failed('operation_failed')
+        revision = self.service.market_revision
+        self.service.poll_failed('operation_failed')
+        self.assertEqual(self.service.market_revision, revision)
+        self.assertEqual((self.service.views()[-1].health.history_error, self.service.views()[-1].health.incomplete), ('operation_failed', True))
+
+        self.service.on_tick = lambda tick, bars: delivered.extend(bars)
+        for seconds, price in ((70, '13'), (130, '14'), (190, '15')):
+            self.now = NOW + timedelta(seconds=seconds)
+            self.session.pending = [tick(seconds, price)]
+            self.service.poll()
+        # Both minutes touched by the lost ticks stay unavailable; the first untouched one is stored again.
+        self.assertEqual([row.start for row in self.store.read(STOCK.instrument_id, NOW, NOW + timedelta(hours=1))], [NOW + timedelta(minutes=2)])
+        complete = {row.start for row in delivered if row.final and not row.incomplete}
+        self.assertEqual(complete, {NOW + timedelta(minutes=2)})
+        self.assertEqual(self.service.views()[-1].health.history_error, '')
+
 
 class TerminalEngineReaderTests(unittest.TestCase):
     """OPT-1 P11: the shared tail reader against this engine, round by round (the engine every chart read reaches while the market connection is on)."""

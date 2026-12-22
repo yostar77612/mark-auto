@@ -89,6 +89,8 @@ class MarketTerminalService:
         self._has_connected = False
         self._last_connected = False
         self._await_tick: set[str] = set()
+        self._gap: set[str] = set()
+        self.failure_code = ''
         self._ticks: dict[str, Tick] = {}
         self._tape: dict[str, deque[TapeEntry]] = {}
         self._tape_totals: dict[str, list[int]] = {}
@@ -180,7 +182,7 @@ class MarketTerminalService:
             self.history.disconnected()
             self._last_connected = False
             self._await_tick.update(self._ticks)
-            self._minutes = {key: replace(state, bar=replace(state.bar, incomplete=True)) for key, state in self._minutes.items()}
+            self._interrupt_minutes()
             self.subscriptions.clear()
             self.temporary_id = ''
             self._bidask_id = ''
@@ -306,15 +308,33 @@ class MarketTerminalService:
             self._revision += 1
 
     def poll(self) -> None:
+        self._poll()
+        self.failure_code = ''
+
+    def poll_failed(self, code: str) -> None:
+        """The aborted poll may have drained ticks it never applied, so neither the minutes it
+        was building nor the next minute of any subscribed instrument can be called complete."""
+        with self.lock:
+            if code != self.failure_code:
+                self._revision += 1  # a fault that repeats twice a second must not make every chart read again
+            self.failure_code = code
+            self._interrupt_minutes()
+            self._gap = set(self.subscriptions)
+
+    def _interrupt_minutes(self) -> None:
+        self._minutes = {key: replace(state, bar=replace(state.bar, incomplete=True)) for key, state in self._minutes.items()}
+
+    def _poll(self) -> None:
         if not self.session.connected:
             if self._last_connected:
                 self.disconnected()
             return
         with self.lock:
             self.history.resume_if_new_day()
-            lost = {item.instrument_id for item in self.session.drain_tick_losses()}
+            lost = {item.instrument_id for item in self.session.drain_tick_losses()} | self._gap
             for tick in self.session.drain_ticks(self.settings.queue_limit):
                 self._accept(tick, tick.instrument_id in lost)
+                self._gap.discard(tick.instrument_id)
             now = self.now()
             for key, state in tuple(self._minutes.items()):
                 final = finalize_minute(state, now=now)
@@ -515,7 +535,7 @@ class MarketTerminalService:
                     now,
                     self.session.connected and key not in self._await_tick,
                     self.settings,
-                    'kline_store_checking' if checking else errors.get(key, ''),
+                    'kline_store_checking' if checking else errors.get(key, '') or self.failure_code,
                     details,
                 )
                 if key in self._minutes and self._minutes[key].bar.incomplete:

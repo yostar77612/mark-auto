@@ -146,6 +146,13 @@ class AutomaticRuntimeTests(unittest.TestCase):
         self.assertTrue(self.engine.state.automatic.auto_paused)
         self.application.resume_automatic.assert_not_called()
 
+    def test_a_failed_market_poll_is_a_gap_that_discards_queued_bars_and_keeps_protection(self):
+        self.enqueue()
+        self.runtime.market_gap()
+        self.runtime.pump()
+        self.application.on_completed_bars.assert_not_called()
+        self.assertEqual(self.events, ['pause:automatic_market_gap', 'protective'])
+
     def test_oversized_batch_is_a_gap(self):
         with patch('quantlab.trading.runtime.automatic.MAX_BATCH_BARS', 1):
             self.enqueue((self.bar(), self.bar()))

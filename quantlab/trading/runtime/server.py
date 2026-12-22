@@ -253,6 +253,41 @@ class _FailureLog:
         logger.error('%s failed with %s at %s', self.stage, kind, places)
 
 
+def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
+    """Market display, alerts and trading fail independently.
+
+    A display or alert fault never skips protective exits and never latches the trade journal; a trading fault does.
+    What a failed stage means for trading is applied inside the trading stage, so a fault there stays fail-closed.
+    """
+    market, alerts, trading = _FailureLog('market poll'), _FailureLog('alert scan'), _FailureLog('trading cycle')
+    while not stopped.wait(0.5):
+        market_code, alert_failed = '', False
+        try:
+            bundle.poll_market()
+        except Exception as error:
+            market.record(error)
+            market_code = error.code if isinstance(error, DomainError) else 'operation_failed'
+        try:
+            bundle.poll_alerts()
+        except Exception as error:
+            alerts.record(error)
+            alert_failed = True
+        try:
+            if market_code:
+                bundle.market_failed(market_code)
+            if alert_failed:
+                bundle.alerts.scan_failed()
+            bundle.pump()
+        except DomainError:
+            # The coordinator journals typed issues. Unknown broker state
+            # never causes automatic resubmission or an invented fill.
+            continue
+        except Exception as error:
+            trading.record(error)
+            target = bundle.engine if bundle.engine is not None else bundle.facade
+            target.storage_failed = True
+
+
 def _poll_broker(bundle: RuntimeBundle, stopped: Event) -> None:
     """A dead worker would silently end reconciliation, quotes and protective exits, so any fault is retried."""
     faults, failed = _FailureLog('broker query'), False
@@ -344,29 +379,19 @@ def _serve(
     stopped = Event()
 
     def heartbeat() -> None:
+        faults = _FailureLog('journal heartbeat')
         while not stopped.wait(5):
             try:
                 bundle.heartbeat()
-            except Exception:
+            except Exception as error:
+                faults.record(error)
                 target = bundle.engine if bundle.engine is not None else bundle.facade
                 target.storage_failed = True
 
     watcher = Thread(target=heartbeat, name='markauto-ownership-heartbeat', daemon=True)
     watcher.start()
 
-    def coordinate() -> None:
-        while not stopped.wait(0.5):
-            try:
-                bundle.pump()
-            except DomainError:
-                # The coordinator journals typed issues. Unknown broker state
-                # never causes automatic resubmission or an invented fill.
-                continue
-            except Exception:
-                target = bundle.engine if bundle.engine is not None else bundle.facade
-                target.storage_failed = True
-
-    coordinator = Thread(target=coordinate, name='markauto-broker-coordinator', daemon=True)
+    coordinator = Thread(target=_coordinate, args=(bundle, stopped), name='markauto-broker-coordinator', daemon=True)
     coordinator.start()
 
     query_worker = Thread(target=_poll_broker, args=(bundle, stopped), name='markauto-broker-query', daemon=True)

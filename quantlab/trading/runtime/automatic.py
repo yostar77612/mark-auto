@@ -110,6 +110,12 @@ class AutomaticRuntime:
             if not self.overflow:
                 self.queue.append(batch)
 
+    def market_gap(self):
+        """Bars may be missing: drop the queue, so the next pump pauses entries and keeps protective exits."""
+        with self.queue_lock:
+            self.overflow = True
+            self.queue.clear()
+
     def handles(self, command):
         return isinstance(command, UiCommand) and command.action in AUTOMATIC_ACTIONS
 
@@ -155,9 +161,7 @@ class AutomaticRuntime:
                 state = self.future_minutes.get(loss.instrument_id)
                 if state is not None and first < state.bar.end and last >= state.bar.start:
                     self.future_minutes[loss.instrument_id] = replace(state, bar=replace(state.bar, incomplete=True))
-                with self.queue_lock:
-                    self.overflow = True
-                    self.queue.clear()
+                self.market_gap()
             for tick in stream.drain_ticks(stream.limit):
                 if tick.instrument_id not in selected:
                     continue
