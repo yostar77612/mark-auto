@@ -441,6 +441,10 @@ class ManualRuntime:
                 except DomainError:
                     pass  # The service durably latches the unknown observation.
 
+    def query_failed(self):
+        """An unexpected fault proves nothing about the account: halt until a later refresh succeeds."""
+        self._failed('operation_failed')
+
     def refresh(self):
         if not self.refresh_lock.acquire(blocking=False):
             return

@@ -4,12 +4,14 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import logging
 from multiprocessing.connection import Client, Listener, answer_challenge, deliver_challenge
 from multiprocessing import AuthenticationError
 from pathlib import Path
 import os
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
+import traceback
 from uuid import uuid4
 
 from quantlab.runtime_support import WindowsAppMutex
@@ -24,6 +26,9 @@ from .control_secret import protect
 from .market_daily import start_market_daily
 from .protocol import Metrics, Operation, Request, Response
 from .unix_socket import UnixEndpoint, unix_endpoint
+
+logger = logging.getLogger(__name__)
+_REPEATED_FAILURE_LOG_SECONDS = 600
 
 
 def _metrics(bundle: RuntimeBundle) -> Metrics:
@@ -230,6 +235,40 @@ class _Handlers:
         raise DomainError('operation_failed', 'owned request handlers did not finish')
 
 
+class _FailureLog:
+    """One line per distinct fault: a loop that retries twice a second must not fill the engine log."""
+
+    def __init__(self, stage: str):
+        self.stage = stage
+        self.last: tuple[str, str] | None = None
+        self.logged_at = 0.0
+
+    def record(self, error: Exception) -> None:
+        # Types and places only: a message may carry broker or account details.
+        kind = f'{type(error).__name__}({error.code})' if isinstance(error, DomainError) else type(error).__name__
+        places = ' < '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in reversed(traceback.extract_tb(error.__traceback__)[-4:]))
+        if (kind, places) == self.last and monotonic() - self.logged_at < _REPEATED_FAILURE_LOG_SECONDS:
+            return
+        self.last, self.logged_at = (kind, places), monotonic()
+        logger.error('%s failed with %s at %s', self.stage, kind, places)
+
+
+def _poll_broker(bundle: RuntimeBundle, stopped: Event) -> None:
+    """A dead worker would silently end reconciliation, quotes and protective exits, so any fault is retried."""
+    faults, failed = _FailureLog('broker query'), False
+    while not stopped.wait(0.5):
+        try:
+            if failed:
+                bundle.broker_query_failed()
+                failed = False
+            bundle.poll_ports()
+        except DomainError:
+            continue
+        except Exception as error:
+            faults.record(error)
+            failed = True
+
+
 def serve(
     root: Path,
     *,
@@ -330,14 +369,7 @@ def _serve(
     coordinator = Thread(target=coordinate, name='markauto-broker-coordinator', daemon=True)
     coordinator.start()
 
-    def poll_broker() -> None:
-        while not stopped.wait(0.5):
-            try:
-                bundle.poll_ports()
-            except DomainError:
-                continue
-
-    query_worker = Thread(target=poll_broker, name='markauto-broker-query', daemon=True)
+    query_worker = Thread(target=_poll_broker, args=(bundle, stopped), name='markauto-broker-query', daemon=True)
     query_worker.start()
 
     def accept_clients() -> None:

@@ -31,13 +31,26 @@ from quantlab.trading.runtime.bootstrap import build_runtime
 from quantlab.trading.runtime.build import synthetic_calendar
 from quantlab.trading.runtime.config import RuntimeLaunch
 from quantlab.trading.runtime.protocol import Operation, Request
-from quantlab.trading.runtime.server import _BoundedAuthentication, _dispatch, _Handlers
+from quantlab.trading.runtime.server import _BoundedAuthentication, _dispatch, _Handlers, _poll_broker
 from quantlab.trading.runtime.sinopac_resources import ContractPriceLimits, SinopacResources
 import test_manual_trading as fixtures
 from test_trading_adapters import MutableClock, instrument
 from test_trading_sdk_facade import Unit
 
 D = Decimal
+
+
+class Rounds:
+    """A stop event that lets a worker loop run a fixed number of rounds, with one action before each."""
+
+    def __init__(self, *actions):
+        self.actions = list(actions)
+
+    def wait(self, _seconds):
+        if not self.actions:
+            return True
+        self.actions.pop(0)()
+        return False
 
 
 class ManualRuntimeIntegrationTests(unittest.TestCase):
@@ -382,6 +395,57 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
             handlers.join()
             server.close()
         self.assertFalse(handlers.threads)
+
+
+class EngineWorkerLoopTests(unittest.TestCase):
+    """The engine's worker loops outlive any fault, and every fault reaches the log and the screen."""
+
+    def setUp(self):
+        self.case = ManualRuntimeIntegrationTests()
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+        self.case.ready()
+        self.bundle = self.case.bundle
+        self.manual = self.bundle.manual_runtime
+
+    def test_an_unexpected_query_fault_is_shown_halts_the_book_and_recovers_without_a_restart(self):
+        adapter, observe = self.manual.adapter, self.manual.adapter.observe_manual
+        seen = []
+
+        def fail():
+            adapter.observe_manual = lambda *args: (_ for _ in ()).throw(ValueError('private broker detail'))
+
+        def inspect_then_repair():
+            state = self.case.state()
+            seen.append((self.manual.error, state.manual.halted, 'operation_failed' in state.manual.reasons, state.manual.can_submit))
+            seen.append((self.bundle.engine.state.reconciled, self.bundle.engine.manual_observations, self.bundle.engine.storage_failed))
+            adapter.observe_manual = observe
+
+        with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
+            _poll_broker(self.bundle, Rounds(fail, lambda: None, inspect_then_repair))
+
+        self.assertEqual(seen, [('operation_failed', True, True, False), (False, {}, False)])
+        self.assertEqual(self.manual.error, '')
+        self.assertTrue(self.bundle.engine.state.reconciled)
+        self.assertEqual(len(logs.output), 1, 'the same fault must not fill the log on every round')
+        self.assertIn('ValueError', logs.output[0])
+        self.assertNotIn('private broker detail', logs.output[0])
+
+    def test_a_damaged_maintenance_file_no_longer_ends_the_query_worker(self):
+        path = self.bundle.sinopac_connection.maintenance.store.path
+        original = path.read_bytes() if path.exists() else None
+
+        def damage():
+            path.write_text('{', encoding='utf-8')
+
+        def repair():
+            path.write_bytes(original) if original is not None else path.unlink()
+
+        with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
+            _poll_broker(self.bundle, Rounds(damage, lambda: None, repair, lambda: None))
+        self.assertIn('RuntimeSafetyError', logs.output[0])
+        self.assertEqual(self.manual.error, '')
+        self.assertTrue(self.bundle.engine.state.reconciled)
 
 
 class ManualAggregateRuntimeTests(ManualRuntimeIntegrationTests):

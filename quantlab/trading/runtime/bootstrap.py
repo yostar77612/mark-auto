@@ -736,6 +736,11 @@ class RuntimeBundle:
                 return
             cache.poll(selected, cancelled=lambda: self.closing or engine.state.engine_closed)
 
+    def broker_query_failed(self) -> None:
+        """Withdraw the cached account facts. The legacy gateway caches already expire and report their own errors."""
+        if self.manual_runtime is not None:
+            self.manual_runtime.query_failed()
+
     def research_minutes(self, strategy, settings, *, calendar, deadline, cancel_event=None):
         from .minute_research_host import run_minute_research
 
