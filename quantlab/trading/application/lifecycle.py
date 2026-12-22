@@ -31,6 +31,8 @@ def _action_job(engine: 'TradingEngine', job: CorporateActionJob, kind: str) -> 
 
 
 def _roll_job(engine: 'TradingEngine', job: RollJob, kind: str) -> None:
+    if job in engine.state.rolls:
+        return  # a job that waits must not add an event on every cycle
     others = tuple(j for j in engine.state.rolls if j.job_id != job.job_id)
     engine._persist(kind, replace(engine.state, rolls=(*others, job)))
 
@@ -198,7 +200,8 @@ def _prepare_roll(engine: 'TradingEngine', lot) -> RollJob | None:
 def _progress_close(engine: 'TradingEngine', job: RollJob) -> RollJob:
     order = next((o for o in engine.state.orders if o.key == 'roll-close:' + job.job_id), None)
     if order is None:
-        if job.status != 'CLOSE_PREPARED' or not engine.state.reconciled:
+        # A frozen roll never thaws, so a quote that is merely late is waited for.
+        if job.status != 'CLOSE_PREPARED' or not engine.state.reconciled or job.source_lot.instrument_id not in engine.quotes:
             return job
         plan = _close_plan(engine, job)
         job = replace(job, close_plan=plan)
@@ -319,7 +322,7 @@ def _prepare_open(engine: 'TradingEngine', job: RollJob) -> RollJob:
 def _progress_open(engine: 'TradingEngine', job: RollJob) -> RollJob:
     order = next((o for o in engine.state.orders if o.key == 'roll-open:' + job.job_id), None)
     if order is None:
-        if engine.state.stopped or not engine.state.reconciled:
+        if engine.state.stopped or not engine.state.reconciled or job.new_instrument_id not in engine.quotes:
             return job
         job = _prepare_open(engine, job)
         engine.submit(job.open_plan, job.source_lot.policy, 'roll-open:' + job.job_id)

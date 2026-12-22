@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import unittest
+from unittest.mock import patch
 
 import test_research_model_strategies as m8a
 from quantlab.trading.application import automatic, daily_execution
@@ -469,6 +470,9 @@ class Ds18IntradayExecutionTests(unittest.TestCase):
         fx, rec, lot, due = self._open_morning_long()
         fx.set_time(due + timedelta(seconds=5), price=D('20140'))
         del fx.engine.quotes[lot.instrument_id]
+        with self.assertRaises(DomainError) as refused:
+            fx.engine.exit_lot(lot.lot_id, protective=True)
+        self.assertEqual(refused.exception.code, 'stale_quote')
 
         automatic.pump_automatic(fx.engine)
 
@@ -639,6 +643,21 @@ class Ds18UnsentForcedExitTests(unittest.TestCase):
                 prepare()
                 with self.assertRaises(DomainError):
                     automatic.reconcile_automatic(self.engine)
+                self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
+                self.assertEqual(self.fx.base.placed(), self.placed)
+
+    def test_a_truncated_journal_or_a_proof_slower_than_the_observation_is_no_proof(self):
+        journal, replay = self.engine.journal, self.engine.journal.replay
+
+        def slow():
+            self.fx.clock.value += timedelta(seconds=31)
+            return replay()
+
+        for reason, read, code in (('truncated', lambda: replay()[1:], 'order_result_unknown'), ('slow', slow, 'manual_account_observation_required')):
+            with self.subTest(reason=reason), patch.object(journal, 'replay', read):
+                with self.assertRaises(DomainError) as refused:
+                    automatic.reconcile_automatic(self.engine)
+                self.assertEqual(refused.exception.code, code)
                 self.assertEqual(self.attempt().status, OrderStatus.UNKNOWN)
                 self.assertEqual(self.fx.base.placed(), self.placed)
 
