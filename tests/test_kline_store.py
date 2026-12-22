@@ -515,7 +515,15 @@ class IntegrityCheckFlagTests(unittest.TestCase):
         """Every other code is about the rows that were read, and must cost only the stock they belong to."""
         silent = {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_IOERR_READ, sqlite3.SQLITE_CANTOPEN}
         silent |= {sqlite3.SQLITE_BUSY_SNAPSHOT, sqlite3.SQLITE_PROTOCOL, sqlite3.SQLITE_INTERRUPT}
-        for code in (*silent, sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_AUTH):
+        for code in (
+            *silent,
+            sqlite3.SQLITE_ERROR,
+            sqlite3.SQLITE_CORRUPT,
+            sqlite3.SQLITE_NOTADB,
+            sqlite3.SQLITE_AUTH,
+            sqlite3.SQLITE_FULL,
+            sqlite3.SQLITE_READONLY,
+        ):
             error = sqlite3.OperationalError('fault')
             error.sqlite_errorcode = code
             with self.subTest(code=code), patch.object(self.store, '_db', SimpleNamespace(execute=Mock(side_effect=error))):

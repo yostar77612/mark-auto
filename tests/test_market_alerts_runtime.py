@@ -423,36 +423,39 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         self.assertEqual(1, len(self.snapshot().events))
 
     def test_an_unreadable_history_is_not_read_again_with_every_tick(self):
-        """A year of minutes takes a quarter of a second to fail, on the thread that also sends protective exits."""
-        self.market.watchlist = (ID, OTHER)
-        self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
-        read, clock, asked = self.market.store.read, [1000.0], []
+        """A year of minutes can take seconds to fail, on the thread that also sends protective exits."""
+        for fault in (OSError('damaged'), DomainError('kline_store_unavailable', 'a price that is no number')):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.market.watchlist = (ID, OTHER)
+                self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
+                read, clock, asked = self.market.store.read, [1000.0], []
 
-        def damaged(instrument_id, *args):
-            asked.append(instrument_id)
-            if instrument_id == ID:
-                raise OSError('damaged')
-            return read(instrument_id, *args)
+                def damaged(instrument_id, *args):
+                    asked.append(instrument_id)
+                    if instrument_id == ID:
+                        raise fault
+                    return read(instrument_id, *args)
 
-        def tick(price, second):
-            try:
-                self.tick(price, seconds=second)
-            except (OSError, DomainError):
-                return False
-            return True
+                def tick(price, second):
+                    try:
+                        self.tick(price, seconds=second)
+                    except (OSError, DomainError):
+                        return False
+                    return True
 
-        self.market.store.read = damaged
-        with patch('quantlab.trading.runtime.market_alerts.monotonic', lambda: clock[0]):
-            self.assertFalse(any([tick(99, 0), tick(99, 1)]))
-            clock[0] += 9.9
-            self.assertFalse(tick(99, 2))
-            self.assertEqual(asked, [ID])
-            self.tick(99, instrument_id=OTHER, seconds=3)
-            self.assertEqual(asked, [ID, OTHER], 'one damaged stock keeps no other from its history')
-            self.market.store.read = read
-            clock[0] += 0.1
-            self.assertTrue(all([tick(99, 4), tick(101, 5)]))
-        self.assertEqual(1, len(self.snapshot().events))
+                self.market.store.read = damaged
+                with patch('quantlab.trading.runtime.market_alerts.monotonic', lambda: clock[0]):
+                    self.assertFalse(any([tick(99, 0), tick(99, 1)]))
+                    clock[0] += 9.9
+                    self.assertFalse(tick(99, 2))
+                    self.assertEqual(asked, [ID])
+                    self.tick(99, instrument_id=OTHER, seconds=3)
+                    self.assertEqual(asked, [ID, OTHER], 'one damaged stock keeps no other from its history')
+                    self.market.store.read = read
+                    clock[0] += 0.1
+                    self.assertTrue(all([tick(99, 4), tick(101, 5)]))
+                self.assertEqual(1, len(self.snapshot().events))
 
     def test_a_history_is_read_again_at_once_when_the_reason_to_wait_is_gone(self):
         self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
@@ -485,6 +488,17 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
         self.market.freshness = 'STOPPED'
         self.tick(101, seconds=6)
         self.assertEqual((), self.snapshot().events, 'the next round sees the new facts')
+
+    def test_a_round_that_failed_leaves_no_old_quote_table_behind(self):
+        self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
+        read, self.market.store.read = self.market.store.read, Mock(side_effect=OSError('damaged'))
+        with patch('quantlab.trading.runtime.market_alerts.monotonic', return_value=1000.0), self.assertRaises(OSError):
+            self.tick(99)
+        self.market.store.read, self.market.freshness = read, 'STOPPED'
+        with patch('quantlab.trading.runtime.market_alerts.monotonic', return_value=1010.0):
+            self.tick(99, seconds=1)
+            self.tick(101, seconds=2)
+        self.assertEqual((), self.snapshot().events)
 
     def test_an_instrument_that_left_the_screen_is_skipped(self):
         stamp = BASE + timedelta(seconds=1)
