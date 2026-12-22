@@ -16,16 +16,15 @@ from quantlab.trading.domain.ticks import Tick
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.futures_hours import DAY_CLOSE
 from quantlab.trading.domain.watch import FIXED_INDICES, FUTURE_NAMES, WatchInstrument, WatchKind
-from quantlab.trading.ports.history import HistoryUsage, KlineStorePort, MarketSessionPort
+from quantlab.trading.ports.history import HistoryUsage, KlineStorePort, MarketSessionPort, StoreUnavailable
 from .contracts import MarketSeriesPage, MarketSeriesQuery, MarketWatchView, OverviewMarketSummary
-from .history_sync import HistorySync, HistorySyncState
+from .history_sync import AFTER_CLOSE, HistorySync, HistorySyncState
 from .market_terminal_views import watch_view
 from .order_book_contracts import OrderBookView, TapeEntry
 
 logger = logging.getLogger(__name__)
 
 _UNREADABLE_STORE = ('kline_store_checking', 'kline_store_unavailable')
-_STORE_PATIENCE_SECONDS = 0.1
 _STORE_RETRY_SECONDS = 10.0
 _TAIPEI = ZoneInfo('Asia/Taipei')
 TAPE_LIMIT = 200
@@ -115,26 +114,27 @@ class MarketTerminalService:
         self.on_bars: Callable[[str, tuple[LiveBar, ...], datetime, date], None] = lambda key, bars, now, day: None
 
     @contextmanager
-    def store_access(self, *, always: bool = False) -> Iterator[None]:
-        """Every use of the bar store goes through here, because its users hold locks that the trading loop waits for.
+    def store_access(self) -> Iterator[None]:
+        """This service and the alerts read the bar store only in here, because they hold locks the trading loop waits for.
 
-        A locked or failing disk can keep each try waiting for seconds. After one such try the store is left alone for a
-        while and refused at once; a fault that shows at once concerns only what was read. A write is always tried: a
-        refused one would lose a finished minute.
+        A store that does not answer can keep each try waiting for seconds, so after one it is left alone for a while and
+        refused at once. Damaged content concerns only what was read. Writes do not come here: a refused one would lose a
+        finished minute, and in WAL mode a blocked write says nothing about the reads.
         """
-        if not always and monotonic() < self._store_retry_at:
-            raise DomainError('kline_store_unavailable', 'left alone after a slow fault')
-        started = monotonic()
+        if self._store_left_alone():
+            raise DomainError('kline_store_unavailable', 'left alone after it did not answer')
         try:
             yield
         except (DomainError, OSError) as error:
             # 'official_stock_invalid' is how the revision, shared with the official daily data, reports a database error.
             if isinstance(error, DomainError) and error.code != 'official_stock_invalid':
                 raise
-            failed = monotonic()
-            if failed - started > _STORE_PATIENCE_SECONDS:
-                self._store_retry_at = failed + _STORE_RETRY_SECONDS
+            if isinstance(error, (DomainError, StoreUnavailable)):
+                self._store_retry_at = monotonic() + _STORE_RETRY_SECONDS
             raise DomainError('kline_store_unavailable', 'disk') from error
+
+    def _store_left_alone(self) -> bool:
+        return monotonic() < self._store_retry_at
 
     def _stored_instrument_ids(self) -> tuple[str, ...]:
         """While the store is unreadable the last known names serve: the broker connection must not depend on it."""
@@ -383,9 +383,13 @@ class MarketTerminalService:
                     self._retain((final.bar,))
                     self.on_bars(key, self._live.get(key, ()), now, final.bar.trade_date)
             instruments = tuple(self.subscriptions[key] for key in self.subscriptions if key != self.temporary_id)
-            today = now.astimezone(_TAIPEI).date()
+            local = now.astimezone(_TAIPEI)
+            today = local.date()
             trading_day = any(tick.trade_date == today for tick in self._ticks.values())
-            if not trading_day:
+            if not trading_day and local.weekday() < 5 and local.time() >= AFTER_CLOSE:
+                # Only the follow-up of the close asks this. While the store is left alone it waits: no market data is missing.
+                if self._store_left_alone():
+                    return
                 try:
                     with self.store_access():
                         trading_day = any((last := self.store.last_bar(item.instrument_id)) is not None and last.trade_date == today for item in instruments)
@@ -439,8 +443,7 @@ class MarketTerminalService:
             if bar.incomplete:
                 continue
             try:
-                with self.store_access(always=True):
-                    self.store.upsert((bar,), source='LIVE_TICKS')
+                self.store.upsert((bar,), source='LIVE_TICKS')
             except DomainError as exc:
                 if exc.code != 'kline_store_checking':
                     raise

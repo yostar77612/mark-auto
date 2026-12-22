@@ -15,6 +15,7 @@ from uuid import uuid4
 from .daily_stock_store import DailyStockStorage
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.validation import DomainError, aware, decimal_value, identity, integer, trading_date
+from quantlab.trading.ports.history import StoreUnavailable
 
 
 def _utc(value: datetime) -> str:
@@ -128,6 +129,8 @@ def _disk_io() -> Iterator[None]:
     """
     try:
         yield
+    except sqlite3.OperationalError as error:
+        raise StoreUnavailable('K-line store did not answer') from error
     except sqlite3.Error as error:
         raise OSError('K-line store I/O failed') from error
 
@@ -687,6 +690,7 @@ class KlineStore:
             ids = {row[0] for table in ('bars_1m', 'bars_1d') for row in self._db.execute(_DISTINCT_IDS.format(table=table)) if row[0] is not None}
         return tuple(sorted(ids))
 
+    @_disk_io()
     def minute_extent(self, instrument_id: str) -> tuple[datetime, datetime, datetime | None] | None:
         """First and last stored minute of one instrument, and where its coverage last reached; None without minute bars.
 

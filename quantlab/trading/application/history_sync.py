@@ -16,6 +16,7 @@ from quantlab.trading.ports.history import HistorySessionPort, HistoryTarget, Hi
 
 logger = logging.getLogger(__name__)
 _TAIPEI = ZoneInfo('Asia/Taipei')
+AFTER_CLOSE = time(13, 35)
 
 
 @dataclass(frozen=True)
@@ -195,7 +196,7 @@ class HistorySync:
 
     def after_close(self, instruments: tuple[WatchInstrument, ...], *, trading_day: bool = True) -> None:
         local = self.now().astimezone(_TAIPEI)
-        if not trading_day or local.weekday() >= 5 or local.time() < time(13, 35) or self._after_close_day == local.date():
+        if not trading_day or local.weekday() >= 5 or local.time() < AFTER_CLOSE or self._after_close_day == local.date():
             return
         self._after_close_day = local.date()
         start = datetime.combine(local.date(), time(9), _TAIPEI)

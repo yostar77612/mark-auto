@@ -441,6 +441,24 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
                 response = loads(sent[0].decode('utf-8'))
                 self.assertEqual((response.request_id, response.code, response.receipt, response.state), (request.request_id, '', receipt, None))
 
+    def test_a_command_refused_for_another_account_keeps_its_receipt_too(self):
+        self.ready()
+        command = replace(self.command(UiAction.STOP_NEW), account_ref='another-account')
+        request = Request(
+            uuid4().hex, Environment.BROKER_SIMULATION, self.alias, datetime.now(timezone.utc) + timedelta(seconds=10), Operation.COMMAND, command
+        )
+        sent, receipt = [], UiReceipt(False, 'state_conflict', '')
+        connection = SimpleNamespace(poll=lambda seconds: True, recv_bytes=lambda limit: dumps(request).encode('utf-8'), send_bytes=sent.append)
+        with (
+            patch.object(self.bundle.manual_runtime, 'handles', return_value=True),
+            patch('quantlab.trading.runtime.server.refusal_command', return_value=command),
+            patch.object(self.bundle, 'execute', return_value=receipt),
+            patch.object(self.bundle, 'snapshot', side_effect=OSError('disk')),
+            self.assertLogs('quantlab.trading.runtime.server', 'ERROR'),
+        ):
+            _Handlers(self.bundle, b'unused')._request(connection)
+        self.assertEqual(loads(sent[0].decode('utf-8')).receipt, receipt)
+
     def test_an_executed_command_keeps_its_receipt_when_the_state_cannot_be_sent(self):
         self.ready()
         request = Request(

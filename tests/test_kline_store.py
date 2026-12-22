@@ -9,13 +9,14 @@ from types import SimpleNamespace
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import unittest.mock
 
 from quantlab.trading.adapters.storage import kline_store as kline_store_module
 from quantlab.trading.adapters.storage.kline_store import KlineStore
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.ports.history import StoreUnavailable
 
 START = datetime(2026, 10, 30, 1, tzinfo=timezone.utc)
 
@@ -490,7 +491,6 @@ class IntegrityCheckFlagTests(unittest.TestCase):
         """The application layer may not know sqlite3, so another type would pass every handler there."""
         self.store.upsert((minute(),))
         window = minute().start - timedelta(days=1), minute().end
-        broken = SimpleNamespace(execute=lambda *args: (_ for _ in ()).throw(sqlite3.OperationalError('disk I/O error')))
         for name, arguments in (
             ('read', ('TWSE:2330', *window)),
             ('read_cached', ('TWSE:2330', *window)),
@@ -498,9 +498,13 @@ class IntegrityCheckFlagTests(unittest.TestCase):
             ('read_daily', ('TWSE:2330', *window)),
             ('last_bar', ('TWSE:2330',)),
             ('instrument_ids', ()),
+            ('minute_extent', ('TWSE:2330',)),
         ):
-            with self.subTest(name), patch.object(self.store, '_db', broken), self.assertRaises(OSError):
-                getattr(self.store, name)(*arguments)
+            for error, reported in ((sqlite3.OperationalError('disk I/O error'), StoreUnavailable), (sqlite3.DatabaseError('malformed'), OSError)):
+                broken = SimpleNamespace(execute=Mock(side_effect=error))
+                with self.subTest(name, error=error), patch.object(self.store, '_db', broken), self.assertRaises(OSError) as raised:
+                    getattr(self.store, name)(*arguments)
+                self.assertIs(type(raised.exception), reported)
 
     def test_a_locked_full_check_is_still_temporarily_unavailable_without_recovery(self):
         self.store._db.close()  # the left-over token forces the full check

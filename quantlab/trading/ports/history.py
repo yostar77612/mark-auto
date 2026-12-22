@@ -45,6 +45,13 @@ class MarketSessionPort(HistorySessionPort, Protocol):
     def bidask(self, instrument_id: str) -> BidAskSnapshot | None: ...
 
 
+class StoreUnavailable(OSError):
+    """The bar store as a whole did not answer: locked, failing or gone. Any other read would wait just as long.
+
+    A plain OSError means that only what was read is damaged.
+    """
+
+
 class KlineStorePort(Protocol):
     revision: int
 
