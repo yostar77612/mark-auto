@@ -244,20 +244,23 @@ def reconcile_automatic(engine: 'TradingEngine') -> None:
         if any(not row.outcome_known for row in engine.state.manual_requests):
             raise DomainError('reconciliation_required', 'a manual operation still has an unresolved outcome')
         from .daily_execution import prepare_daily_baseline, reconcile_daily, records
+        from .daily_resolution import release_unsent_exits, unsent_exit_claims
 
+        unsent = unsent_exit_claims(engine)
         if records(engine):
             prepare_daily_baseline(engine)
-        reconcile_daily(engine)
+        reconcile_daily(engine, unsent=unsent)
         force_keys = {row.key for row in engine.state.automatic.forced_attempts}
         owned_result = any(_owned_automatic_order(engine, row, force_keys) for row in engine.state.orders)
         _sync_results(engine, observed=True)
         unresolved = any(row.phase != 'COMPLETED' or row.order_result in UNCERTAIN for row in engine.state.automatic.evaluations)
-        unresolved = unresolved or any(row.status in UNCERTAIN for row in engine.state.automatic.forced_attempts)
+        unresolved = unresolved or any(row.status in UNCERTAIN and row.key not in unsent for row in engine.state.automatic.forced_attempts)
         if owned_result and not unresolved and 'outcome_unknown' in engine.state.issues:
             engine._persist(
                 'automatic_outcome_confirmed', replace(engine.state, issues=tuple(code for code in engine.state.issues if code != 'outcome_unknown'))
             )
         _healthy(engine)
+        release_unsent_exits(engine, unsent)
         pause_automatic(engine, 'reconciled_waiting_resume')
 
 

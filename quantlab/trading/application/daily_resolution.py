@@ -1,14 +1,15 @@
 """Confirmed no-send resolution from journal provenance and current reconciliation."""
 
 from dataclasses import replace
+import json
 
 from .automatic_capacity import assert_automatic_observation
-from .automatic_state import pause
+from .automatic_state import pause, transition_force_attempt
 from .codec import loads
 from .contracts import DailyNotSentForm
 from .state import AppState
 from quantlab.trading.domain.auto_cycle import evaluation_key_matches
-from quantlab.trading.domain.models import Environment, Side
+from quantlab.trading.domain.models import Environment, OrderStatus, Side
 from quantlab.trading.domain.validation import DomainError, identity
 
 
@@ -77,8 +78,8 @@ def _expected_side(claim, intent):
     return record.form.direction
 
 
-def _broker_match(engine, intent, side, broker_order):
-    if broker_order.plan.instrument_id != intent.instrument_id or broker_order.plan.side is not side:
+def _broker_match(engine, instrument_id, side, broker_order):
+    if broker_order.plan.instrument_id != instrument_id or broker_order.plan.side is not side:
         return False
     canonical = next((row for row in engine.state.orders if row.order_id == broker_order.local_order_id), None)
     # Complete history already ruled out this dispatch key. Exact correlation
@@ -114,7 +115,7 @@ def declare_daily_not_sent(engine, form: DailyNotSentForm, *, account_ref: str =
             observation = engine.manual_observations[intent.account_ref]
             # No yesterday price/size was saved. Any same-side instrument order
             # remains a candidate; narrower economics would invent missing facts.
-            if any(_broker_match(engine, intent, side, row) for row in observation.orders):
+            if any(_broker_match(engine, intent.instrument_id, side, row) for row in observation.orders):
                 raise DomainError('daily_not_sent_order_found')
             engine.fence()
             settled = replace(intent, phase='KNOWN_NO_ORDER', code='daily_declared_not_sent')
@@ -124,3 +125,89 @@ def declare_daily_not_sent(engine, form: DailyNotSentForm, *, account_ref: str =
             automatic = pause(replace(engine.state.automatic, daily=daily), 'reconciled_waiting_resume')
             engine._persist('daily_declared_not_sent', replace(engine.state, automatic=automatic, stopped=True))
             return intent.key
+
+
+def _never_journaled(engine, keys):
+    """A claim stores its lot and attempt; only an order row ever carries the joined key."""
+    marks = {key: json.dumps(key) for key in keys}
+    found, count = set(), 0
+    for event in engine.journal.replay():
+        count += 1
+        found.update(key for key, mark in marks.items() if mark in event.payload)
+    return keys - found if count == engine.state.version else frozenset()
+
+
+def _proven_daily(engine, intent):
+    try:
+        _expected_side(_prove_unsent(engine, intent), intent)
+    except DomainError as error:
+        if error.code != 'daily_not_sent_unproven':
+            raise
+        return False
+    return True
+
+
+def _broker_shows_no_exit(engine, lot):
+    """No unexplained order on the closing side, and no fill: the net position still equals the ledger."""
+    observation = engine.manual_observations[lot.account_ref]
+    side = Side.SELL if lot.direction is Side.BUY else Side.BUY
+    if any(_broker_match(engine, lot.instrument_id, side, row) for row in observation.orders):
+        return False
+    owned = (row for row in engine.state.positions if (row.account_ref, row.instrument_id) == (lot.account_ref, lot.instrument_id))
+    held = (row.quantity for row in observation.positions if row.instrument_id == lot.instrument_id)
+    return sum(row.quantity * (1 if row.direction is Side.BUY else -1) for row in owned) == sum(held)
+
+
+def unsent_exit_claims(engine) -> frozenset[str]:
+    """Keys of interrupted exit claims that provably never became an order. Reads only; any doubt leaves a claim out.
+
+    The order row is written before the adapter call, so a key missing from the complete verified history was never
+    submitted. The broker must agree as well: its order list has to cover the session of the claim, hold nothing
+    unexplained on the closing side, and report the position the ledger expects. Entry claims are not covered.
+    """
+    automatic = engine.state.automatic
+    lots = {row.lot_id: row for row in engine.state.positions}
+    forced = {row.key: row for row in automatic.forced_attempts if row.status is OrderStatus.UNKNOWN and not row.order_id and row.lot_id in lots}
+    daily = {row.key: row for row in automatic.daily.intents if row.phase == 'UNKNOWN' and row.action == 'EXIT' and not row.order_id and row.lot_id in lots}
+    if not forced and not daily:
+        return frozenset()
+    unsent = _never_journaled(engine, frozenset(forced)) if forced else frozenset()
+    unsent |= {key for key, intent in daily.items() if _proven_daily(engine, intent)}
+    # A long journal takes seconds to verify; the broker facts must still be fresh after it.
+    for reference in engine.gateways:
+        assert_automatic_observation(engine, reference)
+    result = set()
+    for key in unsent:
+        claim = forced.get(key) or daily[key]
+        lot = lots[claim.lot_id]
+        observation = engine.manual_observations[lot.account_ref]
+        if key in forced:
+            # An intraday lot was opened in the same session: seeing its entry order proves the list reaches back that far.
+            covered = claim.attempted_at < observation.as_of and any(row.local_order_id == lot.lot_id for row in observation.orders)
+        else:
+            covered = claim.not_before <= observation.as_of < claim.deadline
+        if covered and _broker_shows_no_exit(engine, lot):
+            result.add(key)
+    return frozenset(result)
+
+
+def release_unsent_exits(engine, keys: frozenset[str]) -> None:
+    """Settle proven claims as never sent. Nothing is sent here: the ordinary exit checks and time windows decide what follows."""
+    guard = getattr(engine, 'automatic_submission_guard', None)
+    if keys and not callable(guard):
+        raise DomainError('capability_missing', 'current owner read guard required')
+    lots = {row.lot_id: row for row in engine.state.positions}
+    for row in tuple(engine.state.automatic.forced_attempts):
+        if row.key in keys:
+            with guard(lots[row.lot_id].account_ref, reduce_only=True):
+                engine.fence()
+                automatic = transition_force_attempt(engine.state.automatic, row.lot_id, row.attempt, OrderStatus.REJECTED, observed=True)
+                engine._persist('automatic_force_never_sent', replace(engine.state, automatic=automatic))
+    for intent in tuple(engine.state.automatic.daily.intents):
+        if intent.key in keys:
+            with guard(intent.account_ref, reduce_only=True):
+                engine.fence()
+                daily = engine.state.automatic.daily
+                settled = replace(intent, phase='KNOWN_NO_ORDER', code='')
+                daily = replace(daily, intents=tuple(settled if row.key == intent.key else row for row in daily.intents))
+                engine._persist('daily_exit_never_sent', replace(engine.state, automatic=replace(engine.state.automatic, daily=daily)))
