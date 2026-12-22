@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import test_m2_automatic_engine as native_fixtures
-from test_trading_application import NEARLY_FULL, grow_snapshot
+from test_trading_application import NEARLY_FULL, failing_append, grow_snapshot
 from official_daily_fixtures import FakeOfficialDailySource, fake_official_history, install_fake_official_source, publish_fake_daily_close
 from quantlab.trading.application import automatic
 from quantlab.trading.application.daily_execution import continue_daily_session, dispatch_daily, observe_daily
@@ -654,6 +654,16 @@ class DailyNativeTests(unittest.TestCase):
         self.assertEqual((intent.phase, intent.code), ('KNOWN_NO_ORDER', 'journal_failed'))
         self.assertEqual(fixture.placed(), before)
         self.assertFalse(fixture.engine.state.automatic.auto_paused)
+
+    def test_a_failed_journal_write_leaves_the_daily_entry_unknown_and_pauses(self):
+        fixture = self.ready_next_day()
+        before = fixture.placed()
+        with failing_append(fixture.engine, 'order_submitting'):
+            dispatch_daily(fixture.engine)
+        self.assertEqual(fixture.placed(), before)
+        self.assertEqual(fixture.engine.state.automatic.daily.intents[0].phase, 'UNKNOWN')
+        self.assertTrue(fixture.engine.state.automatic.auto_paused)
+        self.assertTrue(fixture.engine.storage_failed)
 
     def test_daily_exit_without_a_quote_is_refused_before_it_is_claimed(self):
         fixture = self.fixture = DailyNativeFixture(self.addCleanup, stock=False)

@@ -274,6 +274,42 @@ class DurableLifecycleTests(unittest.TestCase):
         self.drive_roll()
         self.assertEqual(self.engine.state.rolls[0].status, 'COMPLETED')
 
+    def test_a_roll_without_room_for_its_research_does_not_repeat_it_every_cycle(self) -> None:
+        original, _ = self.roll_position()
+        run_lifecycle(self.engine)
+        fill_local_pending(self.engine)
+        blob = self.engine.strategy(f'{original.strategy_id}:{original.strategy_version}').research_blob
+        with patch('quantlab.trading.application.workflows.run_research', side_effect=AssertionError('research for nothing')):
+            support.grow_snapshot(self.engine, support.NEARLY_FULL - len(blob) - 1400)  # room for the new version, not for its research
+            run_lifecycle(self.engine)
+            version = self.engine.state.version
+            self.assertFalse(self.engine.journal_nearly_full)
+            for _ in range(2):
+                run_lifecycle(self.engine)
+        self.assertEqual((self.engine.state.rolls[0].status, self.engine.state.version), ('CLOSE_FILLED', version))
+        self.assertTrue(self.engine.state.rolls[0].destination_strategy_ref)
+
+    def test_a_prepared_open_waits_for_journal_space_without_writing(self) -> None:
+        self.roll_position()
+        run_lifecycle(self.engine)
+        fill_local_pending(self.engine)
+        with patch.object(self.engine, 'submit', side_effect=InterruptedError('fixture')), self.assertRaises(InterruptedError):
+            run_lifecycle(self.engine)
+        support.grow_snapshot(self.engine, support.NEARLY_FULL)
+        version = self.engine.state.version
+        for _ in range(2):
+            run_lifecycle(self.engine)
+        self.assertEqual((self.engine.state.rolls[0].status, self.engine.state.version), ('OPEN_PREPARED', version))
+
+    def test_a_refused_roll_open_still_freezes(self) -> None:
+        self.roll_position()
+        run_lifecycle(self.engine)
+        fill_local_pending(self.engine)
+        with patch.object(self.engine, 'submit', side_effect=DomainError('risk_rejected')):
+            run_lifecycle(self.engine)
+        self.assertEqual((self.engine.state.rolls[0].status, self.engine.state.rolls[0].error), ('FROZEN', 'risk_rejected'))
+        self.assertIn('risk_rejected', self.engine.state.issues)
+
     def test_a_prepared_close_waits_for_its_quote_instead_of_freezing(self) -> None:
         original, _ = self.roll_position()
         submit = self.engine.submit
@@ -283,9 +319,12 @@ class DurableLifecycleTests(unittest.TestCase):
         self.assertEqual(self.engine.submit, submit)
         orders = self.engine.state.orders
         quote = self.engine.quotes.pop(original.instrument_id)
-        run_lifecycle(self.engine)
-        self.assertEqual((self.engine.state.rolls[0].status, self.engine.state.rolls[0].error), ('CLOSE_PREPARED', ''))
-        self.assertEqual(self.engine.state.orders, orders)
+        old = replace(quote, source_at=quote.source_at - timedelta(minutes=5), received_at=quote.received_at - timedelta(minutes=5))
+        for present in ({}, {original.instrument_id: old}):
+            self.engine.quotes.update(present)
+            run_lifecycle(self.engine)
+            self.assertEqual((self.engine.state.rolls[0].status, self.engine.state.rolls[0].error), ('CLOSE_PREPARED', ''))
+            self.assertEqual(self.engine.state.orders, orders)
         self.engine.quotes[original.instrument_id] = quote
         self.drive_roll()
         self.assertEqual(self.engine.state.rolls[0].status, 'COMPLETED')

@@ -38,6 +38,18 @@ def grow_snapshot(engine, size):
     engine._persist('fixture_history', replace(engine.state, event_ids=(*engine.state.event_ids, padding)))
 
 
+def failing_append(engine, kind):
+    """One failed journal write of that kind: a real storage failure, whose code a nearly full journal shares."""
+    append = engine.journal.append
+
+    def write(name, *args, **values):
+        if name == kind:
+            raise DomainError('journal_failed', 'fixture')
+        return append(name, *args, **values)
+
+    return patch.object(engine.journal, 'append', side_effect=write)
+
+
 class ApplicationLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         (WORKSPACE / 't').mkdir(parents=True, exist_ok=True)
@@ -606,13 +618,19 @@ class ApplicationLifecycleTests(unittest.TestCase):
             with self.assertRaises(DomainError) as refused:
                 run_research(engine, draft, bars)  # one large result may not jump over the limit either
         self.assertEqual(refused.exception.code, 'journal_failed')
+        run_research(engine, draft, bars)
+        blob = engine.strategy(draft).research_blob
+        grow_snapshot(engine, NEARLY_FULL - len(blob) // 2)
+        run_research(engine, draft, bars)  # it replaces a result of the same size, so there is room
+        self.assertEqual(engine.strategy(draft).state, 'RESEARCHED')
         grow_snapshot(engine, NEARLY_FULL)
         version = engine.state.version
-        for refused_call in (lambda: engine.create_strategy(form), lambda: engine.clone_strategy(reference), lambda: run_research(engine, draft, bars)):
-            with self.assertRaises(DomainError) as refused:
-                refused_call()
-            self.assertEqual(refused.exception.code, 'journal_failed')
-        self.assertEqual((engine.state.version, engine.storage_failed, engine.strategy(draft).state), (version, False, 'RULE_VALID'))
+        with patch('quantlab.trading.application.workflows.research', side_effect=AssertionError('research for nothing')):
+            for refused_call in (lambda: engine.create_strategy(form), lambda: engine.clone_strategy(reference), lambda: run_research(engine, draft, bars)):
+                with self.assertRaises(DomainError) as refused:
+                    refused_call()
+                self.assertEqual(refused.exception.code, 'journal_failed')
+        self.assertEqual((engine.state.version, engine.storage_failed, engine.strategy(draft).research_blob), (version, False, blob))
 
     def test_the_limit_is_inclusive_and_also_counts_items_that_could_not_be_read_back(self) -> None:
         engine = self.engine

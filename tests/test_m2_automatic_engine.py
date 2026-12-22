@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import test_manual_trading as manual
-from test_trading_application import NEARLY_FULL, grow_snapshot
+from test_trading_application import NEARLY_FULL, failing_append, grow_snapshot
 from test_trading_execution_environments import _test_maintenance
 
 from quantlab.trading.application import automatic
@@ -234,6 +234,15 @@ class AutomaticEngineTests(unittest.TestCase):
             automatic.on_completed_bars(self.engine, (self.bar(),))
         self.assertEqual((asked.call_count, self.placed()), (1, before))
         self.assertFalse(self.engine.state.automatic.auto_paused)
+
+    def test_a_failed_journal_write_is_never_taken_for_a_lack_of_space(self):
+        self.deploy()
+        self.start()
+        self.at(9, 1)
+        before = self.placed()
+        with failing_append(self.engine, 'order_submitting'), self.assertRaises(DomainError):
+            automatic.on_completed_bars(self.engine, (self.bar(),))
+        self.assertEqual((self.placed(), self.engine.storage_failed, self.engine.state.stopped), (before, True, True))
 
     def test_nearly_full_journal_never_blocks_a_forced_exit_its_retry_or_its_fill(self):
         _, lot = self.open_and_fill(intraday=True)

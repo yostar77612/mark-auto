@@ -66,7 +66,8 @@ def _attempt(engine: 'TradingEngine', operation: Callable[[], object]) -> None:
     except DomainError as exc:
         if engine.storage_failed:
             raise
-        _attention(engine, exc.code)
+        if exc.code != 'journal_failed':  # an entry without snapshot space is dropped; exits never need to ask for it
+            _attention(engine, exc.code)
 
 
 def _intraday_due(engine: 'TradingEngine', lot: 'PositionLot') -> bool:
