@@ -5,6 +5,7 @@ from hashlib import sha256
 from threading import RLock
 
 from quantlab.research_core.adapters.settings_store import SettingsStore
+from quantlab.shared.runtime_errors import RuntimeSafetyError
 from quantlab.trading.application.sinopac_contracts import SinopacConnectionSettings
 from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.validation import DomainError, identity
@@ -12,10 +13,30 @@ from quantlab.trading.adapters.shioaji.account_discovery import account_digest, 
 from .sinopac_aliases import workspace_alias_key
 
 
+class EngineSettingsFile(SettingsStore):
+    """A settings file the trading round reads. Another program may hold it for a moment, or it may be damaged.
+
+    Both are typed refusals here: entries pause with a reason and protective exits go on. Any other exception would be
+    taken for a fault of the trading round itself, which stops every exit until a restart.
+    """
+
+    def load(self):
+        try:
+            return super().load()
+        except (OSError, RuntimeSafetyError):
+            raise DomainError('validation_failed', 'settings file unreadable; original preserved') from None
+
+    def save(self, settings):
+        try:
+            super().save(settings)
+        except (OSError, RuntimeSafetyError):
+            raise DomainError('operation_failed', 'settings file not saved; original preserved') from None
+
+
 class SinopacSettingsStore:
     def __init__(self, root):
         self.root = root
-        self.store = SettingsStore(root / 'settings.json')
+        self.store = EngineSettingsFile(root / 'settings.json')
         self.lock = RLock()
 
     @property

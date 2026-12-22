@@ -4,12 +4,12 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from quantlab.research_core.adapters.settings_store import SettingsStore
 from quantlab.taifex_expiries import load_expiries
 from quantlab.trading.application.broker_settings import _secret_reference
 from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.maintenance import ExpiryCoverage, key_expiry_status, maintenance_check
 from quantlab.trading.domain.validation import DomainError, decimal_value, identity
+from .sinopac_settings import EngineSettingsFile
 
 
 @dataclass(frozen=True)
@@ -38,7 +38,7 @@ class StockMaintenanceSettings:
 
 class StockMaintenanceStore:
     def __init__(self, root):
-        self.store = SettingsStore(root / 'stock_maintenance.json')
+        self.store = EngineSettingsFile(root / 'stock_maintenance.json')
 
     def load(self) -> StockMaintenanceSettings:
         raw = self.store.load().get('cost_inputs_v1')

@@ -442,9 +442,9 @@ class EngineWorkerLoopTests(unittest.TestCase):
         def repair():
             path.write_bytes(original) if original is not None else path.unlink()
 
-        with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
-            _poll_broker(self.bundle, Rounds(damage, lambda: None, repair, lambda: None))
-        self.assertIn('RuntimeSafetyError', logs.output[0])
+        seen = []
+        _poll_broker(self.bundle, Rounds(damage, lambda: seen.append((self.manual.error, self.bundle.engine.state.reconciled)), repair, lambda: None))
+        self.assertEqual(seen, [('validation_failed', False)], 'shown, and the book is halted meanwhile')
         self.assertEqual(self.manual.error, '')
         self.assertTrue(self.bundle.engine.state.reconciled)
 

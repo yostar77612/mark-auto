@@ -150,8 +150,8 @@ class AutomaticRuntime:
                 return
             stamp = adapter, engine, manual.stamp
             if self.future_stamp is None or self.future_stamp[0] is not adapter or self.future_stamp[1] is not engine or self.future_stamp[2] != manual.stamp:
-                # What the former owner consumed of the current minute is gone with it.
-                self.future_since = engine.clock.now() if self.future_stamp is not None else None
+                # What was consumed of the current minute under the former stamp is gone. A new adapter has its own start.
+                self.future_since = engine.clock.now() if self.future_stamp is not None and self.future_stamp[0] is adapter else None
                 self.future_stamp, self.future_minutes, self.future_losses = stamp, {}, {}
             self.future_minutes = {key: state for key, state in self.future_minutes.items() if key in selected}
             self.future_losses = {key: loss for key, loss in self.future_losses.items() if key in selected}
