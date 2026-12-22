@@ -287,6 +287,7 @@ class AutomaticRuntimeTests(unittest.TestCase):
             connected=True,
             environment=SIM,
             subscriptions={'subscription': (self.future.instrument_id,)},
+            subscribed_at={self.future.instrument_id: self.clock.now()},
             bindings={self.future.instrument_id: SimpleNamespace(spec=self.future)},
         )
         self.manual.adapter = adapter
@@ -313,6 +314,25 @@ class AutomaticRuntimeTests(unittest.TestCase):
         self.assertEqual(len(self.runtime.queue), 2)
         self.runtime.pump_futures(adapter)
         self.assertEqual(len(self.runtime.queue), 2)
+
+    def test_the_minute_a_futures_subscription_or_a_new_session_began_in_never_reaches_a_strategy(self):
+        start = self.clock.now()
+        self.clock.value = start + timedelta(seconds=40)
+        adapter = self.futures()
+        for second, stamp in ((40, None), (100, ('next-generation', 4, ('account',), self.shared))):
+            with self.subTest(second=second):
+                self.manual.stamp = stamp or self.manual.stamp
+                self.clock.value = start + timedelta(seconds=second)
+                self.tick_queue.ticks.append(self.tick(self.clock.now()))
+                self.runtime.pump_futures(adapter)
+                self.assertTrue(self.runtime.future_minutes[self.future.instrument_id].bar.incomplete)
+                self.assertEqual(len(self.runtime.queue), 0)
+        self.clock.value = start + timedelta(seconds=121)
+        self.tick_queue.ticks.append(self.tick(self.clock.now()))
+        self.runtime.pump_futures(adapter)
+        self.clock.value = start + timedelta(seconds=181)
+        self.runtime.pump_futures(adapter)
+        self.assertEqual([batch[-1][0].start for batch in self.runtime.queue], [start + timedelta(minutes=2)], 'the first whole minute is delivered')
 
     def test_futures_without_selected_subscription_connection_or_typed_strategy_never_drains(self):
         adapter = self.futures()

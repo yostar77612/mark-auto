@@ -56,5 +56,5 @@ Broad `except` exists only at the outermost level of these loops. Each distinct 
 ### R4 — The display cannot revoke a strategy
 
 Two ordinary situations used to reach automatic trading through the shared market feed:
-- switching the chart left the old instrument's half-built minute behind; closing it later made the poll fail. A minute of an instrument that is no longer subscribed is dropped, and the minute in which a subscription began is incomplete, because its earlier trades are missing;
+- switching the chart left the old instrument's half-built minute behind; closing it later made the poll fail. A minute of an instrument that is no longer subscribed is dropped, and the minute in which a subscription began is incomplete, because its earlier trades are missing. The futures stream that feeds the strategies follows the same rule, for a new subscription and for a new session;
 - a finished minute of an instrument outside the trading catalog, such as the always subscribed indices, made `observe_daily` raise `instrument_unresolved` and revoked every authorized daily run. Only catalog instruments enter the automatic bar cache.

@@ -299,6 +299,7 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
                 editing.set()
                 self.market.save_watchlist((ID, OTHER))
                 self.market.on_tick(Tick(OTHER, D(5), 1, BASE, BASE, BASE.date()), ())
+                self.market.on_bars(OTHER, (candle(),), BASE, BASE.date())
 
         self.market.views = views
         self.market.on_tick(Tick(ID, D(99), 1, BASE, BASE, BASE.date()), ())
@@ -364,6 +365,35 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
                 pass
         self.assertEqual({'other', 'scan'}, {event.rule_id for event in self.snapshot().events})
         self.assertLessEqual(sum(map(len, self.alerts._pending.values())), 4)
+
+    def test_the_waiting_facts_of_an_instrument_are_evaluated_in_their_order(self):
+        self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
+        for second, price in enumerate((99, 101)):
+            stamp = BASE + timedelta(seconds=second)
+            self.market.on_tick(Tick(ID, D(price), 1, stamp, stamp, stamp.date()), ())
+        self.assertEqual([D(101)], [event.value for event in self.alerts.poll()])
+
+    def test_an_instrument_that_leaves_the_screen_during_the_evaluation_costs_only_itself(self):
+        self.market.watchlist = (ID, OTHER)
+        self.add(AlertRule('other', AlertKind.PRICE_CROSS, instrument_id=OTHER))
+        self.tick(99, instrument_id=OTHER)
+        read_views = self.market.views
+        self.market.views = lambda: tuple(view for view in read_views() if view.instrument_id != ID)
+        stamp = BASE + timedelta(seconds=1)
+        self.market.time = stamp
+        self.market.on_bars(ID, (candle(),), stamp, stamp.date())
+        for key in (ID, OTHER):
+            self.market.on_tick(Tick(key, D(101), 1, stamp, stamp, stamp.date()), ())
+        self.assertEqual(['other'], [event.rule_id for event in self.alerts.poll()])
+
+    def test_a_tick_polled_while_the_session_ends_does_not_reach_the_next_session(self):
+        self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
+        self.connection.on_disconnected()
+        self.tick(99)  # the market still counts as connected for a moment
+        self.market.on_tick(Tick(ID, D(99), 1, BASE, BASE, BASE.date()), ())
+        self.connection.on_connected(FakeSession(self.trace))
+        self.tick(101, seconds=1)
+        self.assertEqual((), self.snapshot().events)
 
     def test_a_disconnect_drops_the_facts_that_were_not_evaluated(self):
         self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))

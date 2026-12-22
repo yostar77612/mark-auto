@@ -689,6 +689,20 @@ class TerminalServiceTests(unittest.TestCase):
                 self.assertFalse(self.service._minutes[STOCK.instrument_id].bar.incomplete, 'the next whole minute is complete')
                 self.service._minutes.clear()
 
+    def test_leaving_and_returning_between_two_polls_leaves_no_complete_bar(self):
+        self.now = NOW - timedelta(minutes=1)
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.now = NOW + timedelta(seconds=1)
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('100'), 1, self.now, self.now, self.now.date())]
+        self.service.poll()
+        self.now = NOW + timedelta(seconds=20)
+        self.service.select(OTHER.instrument_id)
+        self.service.select(STOCK.instrument_id)
+        self.now = NOW + timedelta(seconds=61)
+        self.service.poll()  # and no later trade of that minute reveals the hole
+        self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
+
 
 class TerminalEngineReaderTests(unittest.TestCase):
     """OPT-1 P11: the shared tail reader against this engine, round by round (the engine every chart read reaches while the market connection is on)."""

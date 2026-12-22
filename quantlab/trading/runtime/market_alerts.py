@@ -34,12 +34,9 @@ class RuntimeAlerts:
         self._pending: dict[str, list[Callable[[], tuple]]] = {}  # by instrument, oldest first; '' is the scanner
         self._warning_before_failure: str | None = None
 
-    def _shown(self, instrument_id):
-        """The reader may leave an instrument between the market poll and the alert stage."""
-        return instrument_id in (*self.service.fixed_indices, *self.market.watchlist, self.market.selected)
-
     def _facts(self, instrument_id):
-        return next(view for view in self.market.views() if view.instrument_id == instrument_id)
+        """None for an instrument the screen no longer shows; an edit can remove it at any moment."""
+        return next((view for view in self.market.views() if view.instrument_id == instrument_id), None)
 
     def _history(self, instrument_id):
         now = self.market.now()
@@ -153,7 +150,7 @@ class RuntimeAlerts:
         self._pending.setdefault(instrument_id, []).append(partial(self._observe_bars, instrument_id, bars, now, trade_date))
 
     def _observe_tick(self, tick: Tick, bars: tuple[LiveBar, ...]):
-        if self._backfilling(tick.instrument_id) or not self._shown(tick.instrument_id):
+        if self._backfilling(tick.instrument_id):
             return ()
         return self.observer.on_tick(tick, bars)
 
@@ -162,15 +159,21 @@ class RuntimeAlerts:
             self.observer.reset(instrument_id)
 
     def _observe_bars(self, instrument_id: str, bars: tuple[LiveBar, ...], now: datetime, trade_date):
-        if not self.market.session.connected or self._backfilling(instrument_id) or not self._shown(instrument_id):
+        if not self.market.session.connected or self._backfilling(instrument_id):
             return ()
         # Session-end final bars remain eligible after the clock closes.
-        if self._facts(instrument_id).health.freshness not in ('LIVE', 'CLOSED'):
+        facts = self._facts(instrument_id)
+        if facts is None or facts.health.freshness not in ('LIVE', 'CLOSED'):
             return ()
         return self.observer.on_bars(instrument_id, bars, now, trade_date)
 
+    def _forget_session(self):
+        self._pending.clear()
+        self.observer = AlertTickObserver(self.service, self._facts, self._history, self._backfilling)
+
     def connected(self, session):
         with self.lock:
+            self._forget_session()  # again: the market may have polled once more after disconnected()
             self._detach_scanner()
             try:
                 self._scanner = ShioajiScannerStream(session.facade, session.sdk_module)
@@ -197,8 +200,7 @@ class RuntimeAlerts:
     def disconnected(self):
         with self.lock:
             self._detach_scanner()
-            self._pending.clear()
-            self.observer = AlertTickObserver(self.service, self._facts, self._history, self._backfilling)
+            self._forget_session()
 
 
 def attach_alerts(bundle):

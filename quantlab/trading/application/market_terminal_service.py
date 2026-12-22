@@ -266,6 +266,9 @@ class MarketTerminalService:
         self.session.subscribe(item)
         self.subscriptions[item.instrument_id] = item
         self._subscribed_at[item.instrument_id] = self.now()
+        left = self._minutes.get(item.instrument_id)
+        if left is not None:  # unsubscribed for a moment; perhaps no later trade reveals that some are missing
+            self._minutes[item.instrument_id] = replace(left, bar=replace(left.bar, incomplete=True))
         return True
 
     def _temporary(self, item: WatchInstrument) -> bool:
