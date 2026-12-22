@@ -140,7 +140,7 @@ def recover_corporate_actions(engine: 'TradingEngine') -> None:
 
 def _close_plan(engine: 'TradingEngine', job: RollJob) -> OrderPlan:
     lot = job.source_lot
-    quote = engine.quotes[lot.instrument_id]
+    quote = engine.require_quote(lot.instrument_id)
     side = Side.SELL if lot.direction is Side.BUY else Side.BUY
     price = quote.bid if side is Side.SELL else quote.ask
     return OrderPlan(
@@ -167,7 +167,7 @@ def _prepare_roll(engine: 'TradingEngine', lot) -> RollJob | None:
     record = engine.strategy(f'{lot.strategy_id}:{lot.strategy_version}')
     spec = engine.catalog.resolve(lot.instrument_id)
     target = engine.catalog.resolve(record.form.roll_contract_id) if record.form.roll_contract_id else None
-    current_quote = engine.quotes[lot.instrument_id]
+    current_quote = engine.require_quote(lot.instrument_id)
     next_quote = engine.quotes.get(target.instrument_id) if target else None
     plan = plan_expiry(
         lot,
@@ -289,7 +289,7 @@ def _research_destination(engine: 'TradingEngine', job: RollJob) -> tuple[RollJo
 
 def _prepare_open(engine: 'TradingEngine', job: RollJob) -> RollJob:
     job, target = _research_destination(engine, job)
-    quote = engine.quotes[job.new_instrument_id]
+    quote = engine.require_quote(job.new_instrument_id)
     spec = engine.catalog.resolve(job.new_instrument_id)
     side = job.source_lot.direction
     price = quote.ask if side is Side.BUY else quote.bid

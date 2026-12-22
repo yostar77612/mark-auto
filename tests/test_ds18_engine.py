@@ -41,7 +41,7 @@ from quantlab.trading.domain.intraday_models import (
     run_ds18,
 )
 from quantlab.trading.domain.live_bars import LiveBar
-from quantlab.trading.domain.models import AccountSnapshot, Environment, HoldingKind, Market, OrderPlan, Side
+from quantlab.trading.domain.models import AccountSnapshot, Environment, HoldingKind, Market, OrderPlan, OrderStatus, Side
 from quantlab.trading.domain.research_strategies import NORMAL_MINUTES, TAIPEI
 from quantlab.trading.domain.strategy import StrategyParameters
 from quantlab.trading.domain.validation import DomainError
@@ -440,6 +440,40 @@ class Ds18IntradayExecutionTests(unittest.TestCase):
         self.assertEqual(daily_execution.records(fx2.engine), ())
         observe_models(fx2.engine)
         self.assertEqual(fx2.engine.state.automatic.daily.intents, ())
+
+    def _open_morning_long(self):
+        fx, rec, today = self._setup_active_ds18(allocation=D('1000000'), contracts=5)
+        inst = fx.front_spec.instrument_id
+        fx.set_time(datetime(today.year, today.month, today.day, 9, 31, tzinfo=TAIPEI).astimezone(UTC), price=D('20120'))
+        automatic.on_completed_bars(fx.engine, tuple(_ds18_day_bars(inst, today, up_to_min=45, morning_long=True)))
+        entry = _ds18_orders(fx, rec, reduce_only=False)[0]
+        _fill_order(fx, entry.order_id, entry.plan.quantity, D('20121'))
+        fx.set_time(datetime(today.year, today.month, today.day, 9, 32, tzinfo=TAIPEI).astimezone(UTC), price=D('20130'))
+        due = datetime(today.year, today.month, today.day, 13, 35, tzinfo=TAIPEI).astimezone(UTC)
+        return fx, rec, next(lot for lot in fx.engine.state.positions if lot.quantity), due
+
+    def test_forced_exit_without_any_quote_is_a_known_miss_that_retries_inside_the_window(self):
+        fx, rec, lot, due = self._open_morning_long()
+        fx.set_time(due + timedelta(seconds=5), price=D('20140'))
+        del fx.engine.quotes[lot.instrument_id]
+
+        automatic.pump_automatic(fx.engine)
+
+        attempt = fx.engine.state.automatic.forced_attempts[0]
+        self.assertEqual((attempt.attempt, attempt.status, attempt.order_id), (1, OrderStatus.REJECTED, ''))
+        self.assertIn('stale_quote', fx.engine.state.automatic.reasons)
+        self.assertFalse(fx.engine.storage_failed)
+        self.assertEqual(_ds18_orders(fx, rec, reduce_only=True), [])
+
+        # A quote returned, but the existing 30 second retry spacing still applies.
+        fx.set_time(due + timedelta(seconds=20), price=D('20140'))
+        automatic.pump_automatic(fx.engine)
+        self.assertEqual(_ds18_orders(fx, rec, reduce_only=True), [])
+        fx.set_time(due + timedelta(seconds=40), price=D('20140'))
+        automatic.pump_automatic(fx.engine)
+        exits = _ds18_orders(fx, rec, reduce_only=True)
+        self.assertEqual([(row.plan.exit_lot_id, row.plan.quantity) for row in exits], [(lot.lot_id, lot.quantity)])
+        self.assertEqual(fx.engine.state.automatic.forced_attempts[0].attempt, 2)
 
 
 class Ds18RiskIsolationSafetyAndCodecTests(unittest.TestCase):

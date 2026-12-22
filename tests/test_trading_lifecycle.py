@@ -229,6 +229,25 @@ class DurableLifecycleTests(unittest.TestCase):
         self.assertFalse(any(o.plan.instrument_id == target.instrument_id for o in self.engine.state.orders))
         self.assertEqual(self.engine.state.rolls[0].status, 'CLOSE_SUBMITTED')
 
+    def test_missing_quotes_stop_a_roll_with_a_typed_issue_and_never_send_an_order(self) -> None:
+        original, _ = self.roll_position()
+        orders = self.engine.state.orders
+        del self.engine.quotes[original.instrument_id]
+        run_lifecycle(self.engine)
+        self.assertIn('stale_quote', self.engine.state.issues)
+        self.assertEqual((self.engine.state.rolls, self.engine.state.orders), ((), orders))
+        self.assertFalse(self.engine.storage_failed)
+
+    def test_missing_next_contract_quote_freezes_the_roll_after_the_old_leg_closed(self) -> None:
+        _, target = self.roll_position()
+        run_lifecycle(self.engine)
+        fill_local_pending(self.engine)
+        orders = self.engine.state.orders
+        del self.engine.quotes[target.instrument_id]
+        run_lifecycle(self.engine)
+        self.assertEqual((self.engine.state.rolls[0].status, self.engine.state.rolls[0].error), ('FROZEN', 'stale_quote'))
+        self.assertEqual(self.engine.state.orders, orders)
+
     def test_unknown_roll_close_survives_restart_and_requires_query_before_progress(self) -> None:
         original, target = self.roll_position()
         self.engine.gateways[original.account_ref].queue_fault(FaultPlan(unknown_after_accept=True))
