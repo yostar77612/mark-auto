@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
@@ -293,6 +294,116 @@ class OwnedWindowEngineTests(unittest.TestCase):
             path.write_bytes(original)
         self.assertEqual(read_session(root).process_id, process.pid)
         self.assertNotEqual(facade.snapshot().engine_state, 'CLOSED')
+
+
+class FakeEngine:
+    """A retained child and its control endpoint: exits 0 only once a shutdown was accepted or its endpoint is gone."""
+
+    pid = 4321
+    args = ['engine', '--trading-environment', 'BROKER_SIMULATION', '--trading-account', 'simulation-stock']
+
+    def __init__(self, replies, *, engine_state='RUNNING'):
+        self.replies = list(replies)
+        self.engine_state = engine_state
+        self.exit_code = None
+        self.version = 0
+        self.scopes = []
+        self.sent = []
+        self.terminated = False
+
+    def poll(self):
+        return self.exit_code
+
+    def wait(self, timeout):
+        if self.exit_code is None:
+            raise subprocess.TimeoutExpired('engine', timeout)
+        return self.exit_code
+
+    def terminate(self):
+        self.terminated = True
+        self.exit_code = 1
+
+    def connect(self, root, *, environment, account_ref):
+        self.scopes.append((root, environment, account_ref))
+        return self
+
+    def snapshot(self):
+        self.version += 1
+        if self.engine_state == 'CLOSED':
+            self.exit_code = 0
+        elif self.replies[0] == 'endpoint-gone':
+            self.exit_code = 0
+            raise FileNotFoundError('engine-session-v2.json')
+        return SimpleNamespace(engine_state=self.engine_state, version=self.version)
+
+    def execute(self, command):
+        self.sent.append((command.action, command.expected_version))
+        code = self.replies.pop(0)
+        if code == 'completed':
+            self.exit_code = 0
+        return SimpleNamespace(accepted=code == 'completed', code=code)
+
+
+class BoundedShutdownRequestTests(unittest.TestCase):
+    """Window close and startup reclaim ask an owned engine to stop in exactly the same bounded way."""
+
+    ROOT = Path('owned-engine')
+
+    def drive(self, name, engine):
+        import trading_runtime
+
+        with (
+            patch.dict(trading_runtime._STARTED, {self.ROOT: engine}, clear=True),
+            patch.object(trading_runtime, 'IpcFacade', engine.connect),
+            patch.object(trading_runtime, 'read_session', return_value=SimpleNamespace(process_id=engine.pid)),
+            self.assertLogs(trading_runtime.__name__, level='INFO') as logs,
+        ):
+            # Both functions stay silent on some paths; assertLogs needs one record.
+            trading_runtime.logging.getLogger(trading_runtime.__name__).info('drive')
+            error = None
+            try:
+                getattr(trading_runtime, name)({})
+            except trading_runtime.DomainError as exc:
+                error = exc
+            retained = trading_runtime._STARTED.get(self.ROOT) is engine
+        return error, retained, logs.output
+
+    def test_a_stopping_engine_is_asked_with_its_own_scope_and_a_fresh_version_each_time(self):
+        for replies, state, asked in (
+            (['completed'], 'RUNNING', 1),
+            (['state_conflict', 'state_conflict', 'completed'], 'RUNNING', 3),
+            ([], 'CLOSED', 0),
+            (['endpoint-gone'], 'RUNNING', 0),
+            (['state_conflict', 'endpoint-gone'], 'RUNNING', 1),
+        ):
+            for name in ('_close_window_engines', '_reclaim_owned_engines'):
+                with self.subTest(replies=replies, state=state, name=name):
+                    engine = FakeEngine(replies, engine_state=state)
+                    error, retained, _ = self.drive(name, engine)
+                    self.assertIsNone(error)
+                    self.assertFalse(retained)
+                    self.assertFalse(engine.terminated)
+                    self.assertEqual(engine.scopes, [(self.ROOT, Environment.BROKER_SIMULATION, 'simulation-stock')])
+                    self.assertEqual(engine.sent, [(UiAction.SHUTDOWN_ENGINE, number) for number in range(1, asked + 1)])
+
+    def test_an_unconfirmed_shutdown_is_bounded_and_only_reclaim_ends_the_owned_process(self):
+        for replies, code, asked in ((['state_conflict'] * 5, 'state_conflict', 3), (['operation_failed'] * 5, 'operation_failed', 1)):
+            with self.subTest(code=code, name='_close_window_engines'):
+                engine = FakeEngine(replies)
+                error, retained, _ = self.drive('_close_window_engines', engine)
+                self.assertEqual(error.code, 'outcome_unknown')
+                self.assertEqual(error.__cause__.code, code)
+                self.assertTrue(retained)
+                self.assertFalse(engine.terminated)
+                self.assertEqual(len(engine.sent), asked)
+            with self.subTest(code=code, name='_reclaim_owned_engines'):
+                engine = FakeEngine(replies)
+                error, retained, logs = self.drive('_reclaim_owned_engines', engine)
+                self.assertIsNone(error)
+                self.assertFalse(retained)
+                self.assertTrue(engine.terminated)
+                self.assertEqual(len(engine.sent), asked)
+                self.assertTrue(any('did not confirm (DomainError)' in line for line in logs), logs)
 
 
 if __name__ == '__main__':
