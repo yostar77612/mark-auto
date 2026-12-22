@@ -31,6 +31,25 @@ logger = logging.getLogger(__name__)
 _REPEATED_FAILURE_LOG_SECONDS = 600
 
 
+class _FailureLog:
+    """One line per distinct fault: a loop that retries twice a second must not fill the engine log."""
+
+    def __init__(self, stage: str):
+        self.stage = stage
+        self.logged: dict[tuple[str, str], float] = {}
+
+    def record(self, error: Exception) -> None:
+        # Types and places only: a message may carry broker or account details.
+        kind = f'{type(error).__name__}({error.code})' if isinstance(error, DomainError) else type(error).__name__
+        places = ' < '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in reversed(traceback.extract_tb(error.__traceback__)[-4:]))
+        now = monotonic()
+        if now - self.logged.get((kind, places), -_REPEATED_FAILURE_LOG_SECONDS) < _REPEATED_FAILURE_LOG_SECONDS:
+            return
+        self.logged = {key: at for key, at in self.logged.items() if now - at < _REPEATED_FAILURE_LOG_SECONDS}
+        self.logged[kind, places] = now
+        logger.error('%s failed with %s at %s', self.stage, kind, places)
+
+
 def _metrics(bundle: RuntimeBundle) -> Metrics:
     engine = bundle.engine
     if engine is None:
@@ -180,6 +199,7 @@ class _Handlers:
         self.bundle, self.key = bundle, key
         self.slots, self.lock = BoundedSemaphore(8), Lock()
         self.threads: set[Thread] = set()
+        self.faults = _FailureLog('request')
 
     def start(self, connection) -> None:
         if not self.slots.acquire(blocking=False):
@@ -207,17 +227,21 @@ class _Handlers:
             self.slots.release()
 
     def _request(self, connection) -> None:
-        request_id = ''
+        request_id, commanded = '', False
         try:
             if not connection.poll(2):
                 return
             value = loads(connection.recv_bytes(MAX_BYTES).decode('utf-8'))
             if not isinstance(value, Request):
                 raise DomainError('validation_failed', 'typed request required')
-            request_id = value.request_id
+            request_id, commanded = value.request_id, value.command is not None
             response = _dispatch(self.bundle, value)
         except (OSError, EOFError, UnicodeError, DomainError) as exc:
             response = Response(request_id, code=exc.code if isinstance(exc, DomainError) else 'operation_failed')
+        except Exception as exc:
+            # A dropped connection reads as a dead engine. A command may have taken effect before the fault.
+            self.faults.record(exc)
+            response = Response(request_id, code='outcome_unknown' if commanded else 'operation_failed')
         try:
             encoded = dumps(response)
         except DomainError:
@@ -233,25 +257,6 @@ class _Handlers:
                 return
             active[0].join(min(0.1, max(0, deadline - monotonic())))
         raise DomainError('operation_failed', 'owned request handlers did not finish')
-
-
-class _FailureLog:
-    """One line per distinct fault: a loop that retries twice a second must not fill the engine log."""
-
-    def __init__(self, stage: str):
-        self.stage = stage
-        self.logged: dict[tuple[str, str], float] = {}
-
-    def record(self, error: Exception) -> None:
-        # Types and places only: a message may carry broker or account details.
-        kind = f'{type(error).__name__}({error.code})' if isinstance(error, DomainError) else type(error).__name__
-        places = ' < '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in reversed(traceback.extract_tb(error.__traceback__)[-4:]))
-        now = monotonic()
-        if now - self.logged.get((kind, places), -_REPEATED_FAILURE_LOG_SECONDS) < _REPEATED_FAILURE_LOG_SECONDS:
-            return
-        self.logged = {key: at for key, at in self.logged.items() if now - at < _REPEATED_FAILURE_LOG_SECONDS}
-        self.logged[kind, places] = now
-        logger.error('%s failed with %s at %s', self.stage, kind, places)
 
 
 def _heartbeat(bundle: RuntimeBundle, stopped: Event) -> None:

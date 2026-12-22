@@ -382,6 +382,41 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
         self.assertTrue(response.receipt.accepted, response.receipt)
         self.assertTrue(self.bundle.engine.state.stopped)
 
+    def test_an_unexpected_fault_is_answered_and_a_command_is_never_called_a_plain_failure(self):
+        key = b'offline-owned-manual-pipe-auth-key'
+        for operation, command, code in (
+            (Operation.SNAPSHOT, None, 'operation_failed'),
+            (Operation.COMMAND, UiCommand(UiAction.STOP_NEW, 0), 'outcome_unknown'),
+        ):
+            with self.subTest(operation=operation):
+                handlers = _Handlers(self.bundle, key)
+                server, client = Pipe(duplex=True)
+                self.addCleanup(server.close)
+                self.addCleanup(client.close)
+                request = Request(
+                    uuid4().hex,
+                    Environment.BROKER_SIMULATION,
+                    self.alias,
+                    datetime.now(timezone.utc) + timedelta(seconds=10),
+                    operation,
+                    command,
+                )
+                with (
+                    patch('quantlab.trading.runtime.server._dispatch', side_effect=KeyError('private detail')),
+                    self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs,
+                ):
+                    handlers.start(server)
+                    authentication = _BoundedAuthentication(client)
+                    answer_challenge(authentication, key)
+                    deliver_challenge(authentication, key)
+                    client.send_bytes(dumps(request).encode('utf-8'))
+                    self.assertTrue(client.poll(2), 'owned authenticated response deadline')
+                    response = loads(client.recv_bytes().decode('utf-8'))
+                    handlers.join()
+                self.assertEqual((response.request_id, response.code, response.receipt), (request.request_id, code, None))
+                self.assertIn('KeyError', logs.output[0])
+                self.assertNotIn('private detail', logs.output[0])
+
     def test_authenticated_pipe_uses_real_handler_and_releases_owned_connection(self):
         self.ready()
         key = b'offline-owned-manual-pipe-auth-key'
