@@ -101,7 +101,7 @@ def _confirm_action(engine: 'TradingEngine', job: CorporateActionJob) -> None:
             stop,
             after.quantity,
             after.direction,
-            mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
+            mxf_fee_per_contract=engine.mxf_fee_per_contract,
         )
         state = replace_order(state, replace(order, reservation=replace(order.reservation, quantity=after.quantity, risk=risk)))
     ids = {p.lot_id for p in job.after_lots}

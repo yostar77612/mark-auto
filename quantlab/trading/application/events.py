@@ -53,7 +53,7 @@ def apply_event(engine: 'TradingEngine', event: OrderEvent, *, reconciled: bool 
 
         spec = effective_strategy_spec(spec)
     cumulative_average = (order.average_price * order.filled + event.last_fill_price * delta) / event.cumulative_quantity if event.cumulative_quantity else ZERO
-    mxf_fee = getattr(engine, 'mxf_fee_per_contract', None)
+    mxf_fee = engine.mxf_fee_per_contract
     fee = (
         engine.fees.incremental_transaction(spec, order.plan.side, cumulative_average, event.cumulative_quantity, order.costs, mxf_fee_per_contract=mxf_fee)
         if delta

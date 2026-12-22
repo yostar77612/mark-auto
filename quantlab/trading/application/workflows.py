@@ -57,7 +57,7 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
         assert_research_model_environment(record.form.environment)
         assert_research_model_environment(engine.configuration.environment)
         spec, calendar = research_model_evidence_materials(engine, record)
-        fees, profile, mxf_fee = engine.fees, engine.profile, getattr(engine, 'mxf_fee_per_contract', None)
+        fees, profile, mxf_fee = engine.fees, engine.profile, engine.mxf_fee_per_contract
         model_source = getattr(engine, 'research_model_source', None)
         if model_source is None:
             raise DomainError('research_model_source_unavailable', 'research model data source required')
@@ -73,7 +73,7 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
             or current.evidence_hash != record.evidence_hash
             or current_calendar != calendar
             or engine.fees != fees
-            or getattr(engine, 'mxf_fee_per_contract', None) != mxf_fee
+            or engine.mxf_fee_per_contract != mxf_fee
             or current_spec != spec
             or engine.profile != profile
             or engine.state.engine_closed
@@ -291,7 +291,7 @@ def fill_local_pending(engine: 'TradingEngine') -> None:
         price = order.plan.limit_price
         average = (order.average_price * order.filled + price * remaining) / order.plan.quantity
         fee = engine.fees.incremental_transaction(
-            spec, order.plan.side, average, order.plan.quantity, order.costs, mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None)
+            spec, order.plan.side, average, order.plan.quantity, order.costs, mxf_fee_per_contract=engine.mxf_fee_per_contract
         )
         engine.fence()
         engine.simulation.fill(order.plan.account_ref, order.order_id, remaining, price, fee)

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 
 from quantlab.trading.application.coordinator import fit_risk_budget
-from quantlab.trading.domain.costs import FeeSchedule
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.models import Market, Side
 from test_trading_adapters import instrument
 
@@ -13,7 +13,12 @@ D = Decimal
 
 
 def engine_with(reservations=(), orders=()):
-    return SimpleNamespace(fees=FeeSchedule.taiwan(), reservations=lambda: reservations, state=SimpleNamespace(orders=orders))
+    return SimpleNamespace(
+        fees=FeeSchedule.taiwan(),
+        mxf_fee_per_contract=DEFAULT_MXF_FEE_PER_CONTRACT,
+        reservations=lambda: reservations,
+        state=SimpleNamespace(orders=orders),
+    )
 
 
 def record(allocation, risk_fraction):

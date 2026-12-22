@@ -249,7 +249,7 @@ class TradingEngine:
         return RiskService(
             RiskPolicy(trade_fraction=settings.risk_fraction, daily_fraction=settings.daily_loss_fraction),
             self.fees,
-            mxf_fee_per_contract=getattr(self, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT),
+            mxf_fee_per_contract=self.mxf_fee_per_contract,
         )
 
     def quote(self, quote: Quote) -> None:
@@ -471,7 +471,7 @@ class TradingEngine:
                 from .research_model_execution import research_model_evidence_materials, research_model_fingerprint_extra
 
                 evidence_spec, evidence_calendar = research_model_evidence_materials(self, strategy)
-                extra_material = research_model_fingerprint_extra(strategy, getattr(self, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT))
+                extra_material = research_model_fingerprint_extra(strategy, self.mxf_fee_per_contract)
             else:
                 evidence_spec = self._strategy_spec(self.catalog.resolve(strategy.form.instrument_id), strategy)
                 evidence_calendar = self._strategy_calendar(strategy, strategy.form.instrument_id)
@@ -675,7 +675,7 @@ class TradingEngine:
                 if spec.expiry == self.state.trading_day:
                     raise DomainError('strategy_settlement_day')
                 spec = self._strategy_spec(spec, strategy)
-                mxf_fee = getattr(self, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT)
+                mxf_fee = self.mxf_fee_per_contract
                 if spec.market is Market.STOCK:
                     if (
                         plan.quantity % 1000
@@ -773,7 +773,7 @@ class TradingEngine:
             risk = self.risk()
             strategy_cash_limit = None
             if strategy is not None:
-                mxf_fee = getattr(self, 'mxf_fee_per_contract', DEFAULT_MXF_FEE_PER_CONTRACT)
+                mxf_fee = self.mxf_fee_per_contract
                 if is_model:
                     # Research models use an isolated RiskPolicy scaled to their simulation research capital.
                     from .research_model_execution import research_model_risk_policy

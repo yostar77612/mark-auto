@@ -10,7 +10,7 @@ from test_trading_adapters import NOW, account, instrument, plan
 from quantlab.trading.application.contracts import SettingsForm
 from quantlab.trading.application.manual_book import ManualBook
 from quantlab.trading.application.state import AppState, LocalOrder
-from quantlab.trading.domain.costs import FeeSchedule
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.models import HoldingPolicy, Market, OrderStatus, PositionLot, Quote, Reservation, Side
 from quantlab.trading.domain.validation import DomainError
 
@@ -71,6 +71,7 @@ def engine_fixture(*, positions=(), orders=(), baselines=None, limits=(), locks=
         account=lambda reference: account(),
         configuration=SimpleNamespace(stock_account_ref='test-stock', futures_account_ref='other-account'),
         fees=FeeSchedule(),
+        mxf_fee_per_contract=DEFAULT_MXF_FEE_PER_CONTRACT,
         quotes={spec.instrument_id: Quote(spec.instrument_id, D('19'), D('20'), D('19.5'), NOW, NOW, NOW.date())},
         persisted=[],
     )
