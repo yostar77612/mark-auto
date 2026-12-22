@@ -140,6 +140,14 @@ jobs:
             "::warning::Native crash dumps are off: $($_.Exception.Message)"
           }
           exit 0
+      # tests/test_dev_setup.py starts Windows PowerShell under an unchanged 8 second limit. It normally needs
+      # under a second, but the very first start on a fresh runner (cold disk and .NET images) twice exceeded the
+      # limit, so the same start, parser and script preview run once here. The preview returns before any install.
+      - name: Warm up Windows PowerShell before its time-limited test
+        if: matrix.shard == 'remaining'
+        shell: cmd
+        run: |
+          powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $script=Join-Path $PWD 'tools\dev_setup.ps1'; $tokens=$null; $errors=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors); if ($errors.Count) { $errors | Out-String | Write-Error; exit 1 }; & $script -DryRun -Python 'must-not-execute'"
       - name: Run exact-coverage offline test group
         # Use the job-owned runner temp volume for every Windows producer;
         # tempfile still creates unique owned fixtures. Counts/FULL/deadlines stay.

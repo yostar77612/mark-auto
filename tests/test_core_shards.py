@@ -1451,6 +1451,25 @@ class CoreShardWorkflowTests(unittest.TestCase):
         self.assertIn('run: python tools/ui_test_gate.py --profile offline --python-profile ${{ matrix.python }} --reports', coverage)
         self.assertNotIn('continue-on-error', linux + coverage)
 
+    def test_the_time_limited_powershell_test_runs_after_the_same_start_was_warmed_up(self):
+        offline = self.job('offline')
+        warm = self.step(offline, 'Warm up Windows PowerShell before its time-limited test')
+        # the condition follows the module: moving test_dev_setup to another shard must move the warm-up too
+        self.assertIn("        if: matrix.shard == '" + group.core_shard_for_module('test_dev_setup') + "'\n", warm)
+        source = (group.ROOT / 'tests/test_dev_setup.py').read_text(encoding='utf-8')
+        self.assertIn("[POWERSHELL, '-NoProfile', '-NonInteractive', '-Command', command]", source)
+        self.assertIn('timeout=8)', source)
+        self.assertIn('powershell.exe -NoProfile -NonInteractive -Command "', warm)
+        for loaded in ('[System.Management.Automation.Language.Parser]::ParseFile(', 'dev_setup.ps1', "-DryRun -Python 'must-not-execute'"):
+            self.assertIn(loaded, source)
+            self.assertIn(loaded, warm)
+        # after the crash-dump watcher is armed for the next python.exe, and with nothing but this start before the tests
+        order = re.findall(r'(?m)^      - name: (.*)$', offline)
+        position = order.index('Warm up Windows PowerShell before its time-limited test')
+        self.assertEqual(order[position - 1 : position + 2 : 2], ['Enable native crash dumps', 'Run exact-coverage offline test group'])
+        self.assertNotIn('timeout', warm)
+        self.assertNotIn('continue-on-error', warm)
+
     def test_subset_check_names_and_artifacts_are_distinct_and_attempt_bound(self):
         offline = self.job('offline')
         name = re.search(r'^    name: (.*)$', offline, re.MULTILINE).group(1)
