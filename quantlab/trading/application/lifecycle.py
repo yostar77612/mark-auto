@@ -197,11 +197,18 @@ def _prepare_roll(engine: 'TradingEngine', lot) -> RollJob | None:
     return job
 
 
+def _fresh_quote(engine: 'TradingEngine', instrument_id: str) -> bool:
+    """The quote rule of the risk check, asked beforehand: a paused feed keeps its last quote, and a frozen roll never thaws."""
+    quote, now, limit = engine.quotes.get(instrument_id), engine.clock.now(), engine.risk().policy.max_quote_age_seconds
+    return (
+        quote is not None and quote.quality == 'VERIFIED' and all(0 <= (now - stamp).total_seconds() <= limit for stamp in (quote.source_at, quote.received_at))
+    )
+
+
 def _progress_close(engine: 'TradingEngine', job: RollJob) -> RollJob:
     order = next((o for o in engine.state.orders if o.key == 'roll-close:' + job.job_id), None)
     if order is None:
-        # A frozen roll never thaws, so a quote that is merely late is waited for.
-        if job.status != 'CLOSE_PREPARED' or not engine.state.reconciled or job.source_lot.instrument_id not in engine.quotes:
+        if job.status != 'CLOSE_PREPARED' or not engine.state.reconciled or not _fresh_quote(engine, job.source_lot.instrument_id):
             return job
         plan = _close_plan(engine, job)
         job = replace(job, close_plan=plan)
@@ -322,7 +329,7 @@ def _prepare_open(engine: 'TradingEngine', job: RollJob) -> RollJob:
 def _progress_open(engine: 'TradingEngine', job: RollJob) -> RollJob:
     order = next((o for o in engine.state.orders if o.key == 'roll-open:' + job.job_id), None)
     if order is None:
-        if engine.state.stopped or not engine.state.reconciled or job.new_instrument_id not in engine.quotes:
+        if engine.state.stopped or not engine.state.reconciled or not _fresh_quote(engine, job.new_instrument_id):
             return job
         job = _prepare_open(engine, job)
         engine.submit(job.open_plan, job.source_lot.policy, 'roll-open:' + job.job_id)

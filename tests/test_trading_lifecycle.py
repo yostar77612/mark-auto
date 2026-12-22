@@ -1,7 +1,7 @@
 """Durable company-action and two-filled-leg futures lifecycle behavior."""
 
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 import unittest
 from unittest.mock import patch
@@ -248,6 +248,14 @@ class DurableLifecycleTests(unittest.TestCase):
             run_lifecycle(self.engine)
         self.assertEqual((self.engine.state.rolls[0].status, self.engine.state.rolls[0].error), ('CLOSE_FILLED', ''))
         self.assertEqual(self.engine.state.orders, orders)
+        version = self.engine.state.version
+        # A paused feed keeps its last quote, which is just as unusable as none.
+        self.engine.quotes[target.instrument_id] = replace(
+            quote, source_at=quote.source_at - timedelta(minutes=5), received_at=quote.received_at - timedelta(minutes=5)
+        )
+        for _ in range(3):
+            run_lifecycle(self.engine)
+        self.assertEqual((self.engine.state.rolls[0].status, self.engine.state.version), ('CLOSE_FILLED', version), 'waiting writes nothing')
         self.engine.quotes[target.instrument_id] = quote
         self.drive_roll()
         self.assertEqual(self.engine.state.rolls[0].status, 'COMPLETED')
