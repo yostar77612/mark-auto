@@ -569,10 +569,17 @@ class ShioajiContractTests(unittest.TestCase):
         from unittest.mock import Mock
 
         adapter = self.adapter()
-        self.client.subscribe, self.client.unsubscribe = Mock(), Mock()
+        started = self.clock.now()
+
+        def slow(*args, **values):
+            self.clock.value = started + timedelta(seconds=3)  # trades before the SDK call returns may be missing
+
+        self.client.subscribe, self.client.unsubscribe = Mock(side_effect=slow), Mock()
         first = adapter.subscribe((self.spec.instrument_id,))
+        self.clock.value = started + timedelta(minutes=2)
         second = adapter.subscribe((self.spec.instrument_id,))
         self.assertEqual(self.client.subscribe.call_count, 1)
+        self.assertEqual(adapter.subscribed_at, {self.spec.instrument_id: started + timedelta(seconds=3)}, 'a shared subscription keeps its start')
         adapter.unsubscribe(first.subscription_id)
         self.client.unsubscribe.assert_not_called()
         third = adapter.subscribe((self.spec.instrument_id,))
@@ -581,6 +588,9 @@ class ShioajiContractTests(unittest.TestCase):
         self.client.unsubscribe.assert_not_called()
         adapter.unsubscribe(third.subscription_id)
         self.assertEqual(self.client.unsubscribe.call_count, 1)
+        started = self.clock.now()
+        adapter.unsubscribe(adapter.subscribe((self.spec.instrument_id,)).subscription_id)
+        self.assertEqual(adapter.subscribed_at, {self.spec.instrument_id: started + timedelta(seconds=3)})
         for _ in range(20):
             adapter.subscribe((self.spec.instrument_id,))
         with self.assertRaises(DomainError):

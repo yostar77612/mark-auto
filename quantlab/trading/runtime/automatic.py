@@ -48,6 +48,7 @@ class AutomaticRuntime:
         self.future_stamp = None
         self.future_minutes = {}
         self.future_losses = {}
+        self.future_since = None
 
     def owner_stamp(self):
         """Bind a run to the authenticated owner; closed-market quotes are irrelevant."""
@@ -149,6 +150,8 @@ class AutomaticRuntime:
                 return
             stamp = adapter, engine, manual.stamp
             if self.future_stamp is None or self.future_stamp[0] is not adapter or self.future_stamp[1] is not engine or self.future_stamp[2] != manual.stamp:
+                # What the former owner consumed of the current minute is gone with it.
+                self.future_since = engine.clock.now() if self.future_stamp is not None else None
                 self.future_stamp, self.future_minutes, self.future_losses = stamp, {}, {}
             self.future_minutes = {key: state for key, state in self.future_minutes.items() if key in selected}
             self.future_losses = {key: loss for key, loss in self.future_losses.items() if key in selected}
@@ -170,7 +173,11 @@ class AutomaticRuntime:
                     continue
                 start = tick.source_at.replace(second=0, microsecond=0)
                 loss = self.future_losses.get(tick.instrument_id)
-                incomplete = loss is not None and loss[0] < start + timedelta(minutes=1) and loss[1] >= start
+                incomplete = (
+                    start < adapter.subscribed_at[tick.instrument_id]
+                    or (self.future_since is not None and start < self.future_since)
+                    or (loss is not None and loss[0] < start + timedelta(minutes=1) and loss[1] >= start)
+                )
                 update = compose_minute(self.future_minutes.get(tick.instrument_id), tick, incomplete=incomplete)
                 self.future_minutes[tick.instrument_id] = update.state
                 self._enqueue(update.finalized)
