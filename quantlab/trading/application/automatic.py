@@ -20,6 +20,7 @@ from .research_model_execution import (
 from .sessions import resolve_session
 from .state import ACTIVE
 from quantlab.trading.domain.auto_cycle import (
+    RETRY_INTERVAL,
     EvaluationCursor,
     complete_buckets,
     evaluation_key,
@@ -402,6 +403,24 @@ def on_completed_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> Non
                         return
 
 
+def _cancel_late_entries(engine) -> None:
+    """An intraday entry still working when the forced exit is due could open a position again after it was closed."""
+    now = engine.clock.now()
+    for order in engine.state.orders:
+        if order.plan.reduce_only or order.status not in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
+            continue
+        scope = (order.plan.strategy_id, order.plan.strategy_version)
+        if not any((row.strategy_id, row.version) == scope and row.parameters is not None for row in engine.state.strategies):
+            continue
+        spec = engine.catalog.resolve(order.plan.instrument_id)
+        window = force_exit_window(order.policy.kind, spec.market, calendar_for_instrument(engine.calendar, spec).day_session(engine.state.trading_day))
+        tried = engine.entry_cancels.get(order.order_id)
+        if window is None or not window.due_at <= now <= window.closes_at or tried is not None and now - tried < RETRY_INTERVAL:
+            continue
+        engine.entry_cancels[order.order_id] = now
+        _cancel_exit(engine, order)
+
+
 def _cancel_exit(engine, order) -> None:
     if order.status not in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
         return
@@ -506,3 +525,9 @@ def pump_automatic(engine: 'TradingEngine') -> None:
                 if engine.storage_failed:
                     raise
                 pause_automatic(engine, error.code)
+        try:
+            _cancel_late_entries(engine)  # after the exits: a slow cancel must not delay them
+        except DomainError as error:
+            if engine.storage_failed:
+                raise
+            pause_automatic(engine, error.code)

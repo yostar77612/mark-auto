@@ -203,9 +203,12 @@ def complete_evaluation(
 
 
 def claim_force_attempt(state: AutomaticState, lot_id: str, window: ForceExitWindow, now: datetime) -> AutomaticState | None:
-    """Protective exits remain available while paused; retry only a proven terminal miss."""
+    """Protective exits remain available while paused; retry only after a proven terminal result.
+
+    The caller holds a position without a working exit. After a FILLED attempt that is a later fill of the entry.
+    """
     previous = next((row for row in state.forced_attempts if row.lot_id == lot_id), None)
-    if previous is not None and previous.status not in (OrderStatus.CANCELED, OrderStatus.REJECTED):
+    if previous is not None and previous.status not in (OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.FILLED):
         return None
     if not force_exit_due(window, now, previous.attempted_at if previous else None):
         return None

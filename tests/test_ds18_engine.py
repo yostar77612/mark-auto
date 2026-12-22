@@ -494,6 +494,79 @@ class Ds18IntradayExecutionTests(unittest.TestCase):
         self.assertEqual([(row.plan.exit_lot_id, row.plan.quantity) for row in exits], [(lot.lot_id, lot.quantity)])
         self.assertEqual(fx.engine.state.automatic.forced_attempts[0].attempt, 2)
 
+    def _working_entry_at_the_forced_exit(self, filled):
+        """An entry that still works at the broker when the forced exit is due, with this many contracts filled."""
+        fx, rec, today = self._setup_active_ds18(allocation=D('1000000'), contracts=5)
+        fx.set_time(datetime(today.year, today.month, today.day, 11, 16, tzinfo=TAIPEI).astimezone(UTC), price=D('19955'))
+        bars = _ds18_day_bars(fx.front_spec.instrument_id, today, up_to_min=150, morning_long=False, afternoon_short=True)
+        automatic.on_completed_bars(fx.engine, tuple(bars))
+        entry = _ds18_orders(fx, rec, reduce_only=False)[0]
+        self.assertGreater(entry.plan.quantity, 1)
+        if filled:
+            _fill_order(fx, entry.order_id, filled, D('19955'))
+        due = datetime(today.year, today.month, today.day, 13, 35, tzinfo=TAIPEI).astimezone(UTC)
+        fx.set_time(due - timedelta(seconds=30), price=D('19950'))
+        return fx, rec, entry, due
+
+    def _cancels(self, fx, order):
+        return [row for row in fx.case.native._seen if row[0] == 'cancel_order' and getattr(row[1][0].order, 'id', None) == order.broker_ref]
+
+    def test_what_is_left_of_an_entry_is_cancelled_once_when_the_forced_exit_is_due(self):
+        for filled in (1, 0):
+            with self.subTest(filled=filled):
+                fx, rec, entry, due = self._working_entry_at_the_forced_exit(filled)
+                automatic.pump_automatic(fx.engine)
+                self.assertEqual(self._cancels(fx, entry), [], 'before that moment a working entry is left alone')
+                for seconds in (1, 5, 40):
+                    fx.set_time(due + timedelta(seconds=seconds), price=D('19940'))
+                    automatic.pump_automatic(fx.engine)
+                self.assertEqual(len(self._cancels(fx, entry)), 1)
+                self.assertEqual([row.plan.quantity for row in _ds18_orders(fx, rec, reduce_only=True)], [filled] * bool(filled))
+
+    def test_a_refused_cancel_delays_no_exit_and_is_tried_again_after_the_retry_interval(self):
+        fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)
+        gateway, asked = fx.engine.gateways[entry.plan.account_ref], []
+
+        def refuse(order_id):
+            asked.append((fx.engine.clock.now() - due).total_seconds())
+            raise DomainError('capability_missing', 'nothing was sent')
+
+        with patch.object(type(gateway), 'cancel', lambda self, order_id: refuse(order_id)):
+            for seconds in (1, 3, 20, 32, 34):
+                fx.set_time(due + timedelta(seconds=seconds), price=D('19940'))
+                automatic.pump_automatic(fx.engine)
+                exits = _ds18_orders(fx, rec, reduce_only=True)
+                if seconds == 1:
+                    self.assertEqual(len(exits), 1)
+                    _fill_order(fx, exits[0].order_id, 1, D('19941'))
+        self.assertEqual(asked, [1.0, 32.0])
+        self.assertEqual(next(row.status for row in fx.engine.state.orders if row.order_id == entry.order_id), OrderStatus.PARTIALLY_FILLED)
+        self.assertFalse(fx.engine.storage_failed)
+
+    def test_an_entry_fill_after_the_forced_exit_is_closed_as_well(self):
+        fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)
+        fx.set_time(due + timedelta(seconds=1), price=D('19940'))
+        automatic.pump_automatic(fx.engine)
+        first = _ds18_orders(fx, rec, reduce_only=True)
+        self.assertEqual([row.plan.quantity for row in first], [1])
+        _fill_order(fx, first[0].order_id, 1, D('19941'))
+        fx.set_time(due + timedelta(seconds=3), price=D('19940'))
+        automatic.pump_automatic(fx.engine)
+        self.assertEqual(len(_ds18_orders(fx, rec, reduce_only=True)), 1, 'nothing is held, so nothing more is sent')
+        _fill_order(fx, entry.order_id, 2, D('19955'))  # the second contract of the entry crossed the cancel on its way
+        for seconds, sent in ((5, 1), (29, 1), (32, 2), (35, 2)):
+            with self.subTest(seconds=seconds):
+                fx.set_time(due + timedelta(seconds=seconds), price=D('19940'))
+                automatic.pump_automatic(fx.engine)
+                self.assertEqual(len(_ds18_orders(fx, rec, reduce_only=True)), sent)
+        late = _ds18_orders(fx, rec, reduce_only=True)[-1]
+        self.assertEqual((late.plan.exit_lot_id, late.plan.quantity, late.plan.side), (entry.order_id, 1, Side.BUY))
+        _fill_order(fx, late.order_id, 1, D('19941'))
+        fx.set_time(due + timedelta(seconds=70), price=D('19940'))
+        automatic.pump_automatic(fx.engine)
+        self.assertEqual(sum(lot.quantity for lot in fx.engine.state.positions), 0)
+        self.assertEqual(len(_ds18_orders(fx, rec, reduce_only=True)), 2)
+
 
 class InjectedCrash(BaseException):
     """Process death right after a durable append."""

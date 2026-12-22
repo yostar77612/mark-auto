@@ -193,6 +193,21 @@ class AutomaticEngineTests(unittest.TestCase):
         self.assertEqual(len(self.engine.state.automatic.evaluations), 1)
         self.assertEqual(self.case.native.financial_queries, 0)
 
+    def test_a_working_entry_of_a_strategy_that_may_hold_overnight_is_not_cancelled_at_the_forced_exit(self):
+        for intraday, cancelled in ((False, 0), (True, 1)):
+            with self.subTest(intraday=intraday):
+                self.setUp()
+                self.deploy(intraday=intraday)
+                self.start()
+                self.at(9, 1)
+                automatic.on_completed_bars(self.engine, (self.bar(),))
+                entry = self.engine.state.orders[-1]
+                self.assertEqual(entry.status, OrderStatus.ACCEPTED)
+                before = [row[0] for row in self.case.native._seen].count('cancel_order')
+                self.at(13, 36)
+                automatic.pump_automatic(self.engine)
+                self.assertEqual([row[0] for row in self.case.native._seen].count('cancel_order') - before, cancelled)
+
     def test_unknown_maintenance_blocks_typed_automatic_new_risk_without_native_submission(self):
         record = self.deploy()
         self.start()
