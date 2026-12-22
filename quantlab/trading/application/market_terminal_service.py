@@ -90,6 +90,7 @@ class MarketTerminalService:
         self._last_connected = False
         self._await_tick: set[str] = set()
         self._gap: set[str] = set()
+        self._subscribed_at: dict[str, datetime] = {}
         self.failure_code = ''
         self._ticks: dict[str, Tick] = {}
         self._tape: dict[str, deque[TapeEntry]] = {}
@@ -248,6 +249,7 @@ class MarketTerminalService:
             return False
         self.session.subscribe(item)
         self.subscriptions[item.instrument_id] = item
+        self._subscribed_at[item.instrument_id] = self.now()
         return True
 
     def _temporary(self, item: WatchInstrument) -> bool:
@@ -374,6 +376,8 @@ class MarketTerminalService:
     def _accept(self, tick: Tick, incomplete: bool) -> None:
         if tick.instrument_id not in self.subscriptions:
             return
+        # The trades of this minute from before the subscription are missing.
+        incomplete = incomplete or tick.source_at.replace(second=0, microsecond=0) < self._subscribed_at[tick.instrument_id]
         update = compose_minute(self._minutes.get(tick.instrument_id), tick, incomplete=incomplete)
         self._minutes[tick.instrument_id] = update.state
         if not update.accepted:
