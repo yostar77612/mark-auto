@@ -41,7 +41,8 @@ class _FailureLog:
     def record(self, error: Exception) -> None:
         # Types and places only: a message may carry broker or account details.
         kind = f'{type(error).__name__}({error.code})' if isinstance(error, DomainError) else type(error).__name__
-        places = ' < '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in reversed(traceback.extract_tb(error.__traceback__)[-4:]))
+        frames = traceback.extract_tb(error.__traceback__, limit=-4)  # the innermost four
+        places = ' < '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in reversed(frames))
         now = monotonic()
         if now - self.logged.get((kind, places), -_REPEATED_FAILURE_LOG_SECONDS) < _REPEATED_FAILURE_LOG_SECONDS:
             return
@@ -66,7 +67,9 @@ def _metrics(bundle: RuntimeBundle) -> Metrics:
     )
 
 
-def _dispatch(bundle: RuntimeBundle, request: Request) -> Response:
+def _dispatch(bundle: RuntimeBundle, request: Request, executed: list[UiReceipt] | None = None) -> Response:
+    """executed receives a command's receipt as soon as it exists, so that a later fault cannot take it away."""
+    executed = [] if executed is None else executed
     now = datetime.now(timezone.utc)
     if not now < request.deadline or (request.deadline - now).total_seconds() > 30:
         raise DomainError('state_conflict', 'expired command envelope')
@@ -144,6 +147,7 @@ def _dispatch(bundle: RuntimeBundle, request: Request) -> Response:
             if denied is None:
                 raise DomainError('state_conflict', 'manual command differs from authenticated account envelope')
             receipt = bundle.execute(denied)
+            executed.append(receipt)
             state = bundle.snapshot(request.account_ref)
             return Response(request.request_id, state=replace(state, account_ref=request.account_ref), receipt=receipt)
         from quantlab.trading.application.auto_strategy_service import AUTO_STRATEGY_ACTIONS
@@ -158,6 +162,7 @@ def _dispatch(bundle: RuntimeBundle, request: Request) -> Response:
             receipt = bundle.connect_read_only(request.command)
         else:
             receipt = bundle.execute(request.command)
+        executed.append(receipt)
         state = bundle.snapshot(request.account_ref)
         return Response(request.request_id, state=replace(state, account_ref=request.account_ref) if bundle.launch.sinopac else state, receipt=receipt)
     if request.operation is Operation.QUOTES:
@@ -228,6 +233,7 @@ class _Handlers:
 
     def _request(self, connection) -> None:
         request_id, commanded = '', False
+        executed: list[UiReceipt] = []
         try:
             if not connection.poll(2):
                 return
@@ -235,13 +241,18 @@ class _Handlers:
             if not isinstance(value, Request):
                 raise DomainError('validation_failed', 'typed request required')
             request_id, commanded = value.request_id, value.command is not None
-            response = _dispatch(self.bundle, value)
-        except (OSError, EOFError, UnicodeError, DomainError) as exc:
-            response = Response(request_id, code=exc.code if isinstance(exc, DomainError) else 'operation_failed')
+            response = _dispatch(self.bundle, value, executed)
         except Exception as exc:
-            # A dropped connection reads as a dead engine. A command may have taken effect before the fault.
-            self.faults.record(exc)
-            response = Response(request_id, code='outcome_unknown' if commanded else 'operation_failed')
+            # A dropped connection would read as a dead engine, so every fault is answered.
+            typed = isinstance(exc, DomainError)
+            if executed or not typed and request_id:  # before that, the peer merely went away or sent no request
+                self.faults.record(exc)
+            if executed:
+                response = Response(request_id, receipt=executed[0])  # it took effect; only the state is missing
+            elif typed:
+                response = Response(request_id, code=exc.code)
+            else:
+                response = Response(request_id, code='outcome_unknown' if commanded else 'operation_failed')
         try:
             encoded = dumps(response)
         except DomainError:

@@ -23,6 +23,7 @@ from .order_book_contracts import OrderBookView, TapeEntry
 logger = logging.getLogger(__name__)
 
 _UNREADABLE_STORE = ('kline_store_checking', 'kline_store_unavailable')
+_STORE_RETRY = timedelta(seconds=10)
 _TAIPEI = ZoneInfo('Asia/Taipei')
 TAPE_LIMIT = 200
 # Daily and weekly charts show every stored trade date this far back; minute charts keep the history lookback.
@@ -59,10 +60,6 @@ class MarketTerminalStatus:
     warning_code: str = ''
 
 
-def _store_fault(error: DomainError | OSError) -> str:
-    return error.code if isinstance(error, DomainError) else 'kline_store_unavailable'
-
-
 class MarketTerminalService:
     def __init__(
         self,
@@ -95,6 +92,7 @@ class MarketTerminalService:
         self._last_connected = False
         self._await_tick: set[str] = set()
         self._gap: set[str] = set()
+        self._store_retry_at = datetime.min.replace(tzinfo=timezone.utc)
         self.failure_code = ''
         self._ticks: dict[str, Tick] = {}
         self._tape: dict[str, deque[TapeEntry]] = {}
@@ -110,12 +108,26 @@ class MarketTerminalService:
         self.on_tick: Callable[[Tick, tuple[LiveBar, ...]], None] = lambda tick, bars: None
         self.on_bars: Callable[[str, tuple[LiveBar, ...], datetime, date], None] = lambda key, bars, now, day: None
 
+    def _store_fault(self, error: DomainError | OSError) -> str:
+        """The code to show for an unreadable bar store; any other refusal is raised again.
+
+        After a disk error the store is left alone for a moment: each try can wait for seconds, and snapshots, which
+        carry the bars, hold the trading locks meanwhile.
+        """
+        # 'official_stock_invalid' is how the revision, shared with the official daily data, reports a database error.
+        if isinstance(error, OSError) or error.code == 'official_stock_invalid':
+            self._store_retry_at = self.now() + _STORE_RETRY
+            return 'kline_store_unavailable'
+        if error.code not in _UNREADABLE_STORE:
+            raise error
+        return error.code
+
     def _stored_instrument_ids(self) -> tuple[str, ...]:
+        """Without the store only its names are missing; the broker connection must not depend on it."""
         try:
             return self.store.instrument_ids()
-        except DomainError as exc:
-            if exc.code != 'kline_store_checking':
-                raise
+        except (DomainError, OSError) as exc:
+            self._store_fault(exc)
             return ()
 
     def _all_instruments(self) -> dict[str, WatchInstrument]:
@@ -521,16 +533,15 @@ class MarketTerminalService:
             keys = tuple(dict.fromkeys((*[item.instrument_id for item in FIXED_INDICES], *self.watchlist, self.selected)))
             result = []
             now = self.now()
+            # Snapshots carry these views: a broken bar store may cost the chart, never the book or a receipt.
+            unreadable = 'kline_store_unavailable' if now < self._store_retry_at else ''
             for key in keys:
-                unreadable = ''
-                try:
-                    bars = self.store.read_watched(key, now - timedelta(days=30), now, keys)
-                except (DomainError, OSError) as exc:
-                    # Snapshots carry these views: a broken bar store may cost the chart, never the book or a receipt.
-                    unreadable = _store_fault(exc)
-                    if unreadable not in _UNREADABLE_STORE:
-                        raise
-                    bars = ()
+                bars = ()
+                if not unreadable:
+                    try:
+                        bars = self.store.read_watched(key, now - timedelta(days=30), now, keys)
+                    except (DomainError, OSError) as exc:
+                        unreadable = self._store_fault(exc)
                 details = self.session.quote_details(key)
                 view = watch_view(
                     key,
@@ -549,11 +560,12 @@ class MarketTerminalService:
 
     @property
     def market_revision(self) -> int:
+        if self.now() < self._store_retry_at:
+            return self._revision
         try:
             return self._revision + self.store.revision
         except (DomainError, OSError) as exc:
-            if _store_fault(exc) not in _UNREADABLE_STORE:
-                raise
+            self._store_fault(exc)
             return self._revision
 
     def health(self, views: tuple[MarketWatchView, ...]) -> OverviewMarketSummary:

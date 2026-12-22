@@ -288,7 +288,8 @@ class KlineStore:
             if self._checking:
                 raise DomainError('kline_store_checking', 'K-line store integrity check in progress')
             if self._check_error is not None:
-                raise self._check_error
+                # A new object each time: one shared exception would keep the frames of every raise alive.
+                raise DomainError(self._check_error.code, self._check_error.detail)
 
     def wait_for_check(self, timeout: float | None = None) -> bool:
         """Wait until any background integrity check finishes; True when no check is pending."""
@@ -458,7 +459,6 @@ class KlineStore:
         return True
 
     @property
-    @_disk_io()
     def revision(self) -> int:
         with self._lock:
             self._require_ready()
@@ -608,7 +608,7 @@ class KlineStore:
         """The caller holds the lock."""
         instrument_id, first, last = wanted
         self._require_ready()
-        outside = self.daily.outside_revision
+        outside = self.daily.observed_revisions()[1]
         if outside != self._outside_revision:
             self._forget_decoded()  # another connection may have written any row
             self._outside_revision = outside
@@ -659,6 +659,7 @@ class KlineStore:
             rows = self._db.execute(_DAILY, (instrument_id, first, last, instrument_id, instrument_id)).fetchall()
         return tuple(_decode_day(instrument_id, row) for row in rows)
 
+    @_disk_io()
     def last_bar(self, instrument_id: str) -> LiveBar | None:
         identity(instrument_id)
         with self._lock:
@@ -673,6 +674,7 @@ class KlineStore:
             row = self._db.execute('SELECT value FROM meta WHERE key=?', ('queried_bars:' + day.isoformat(),)).fetchone()
         return int(row[0]) if row else 0
 
+    @_disk_io()
     def instrument_ids(self) -> tuple[str, ...]:
         # Hop from one instrument to the next along each table's (instrument_id, ...) primary key: one index seek per
         # instrument instead of a scan of every bar. The scan took about 1.2 s per call at 12 million minute bars, and

@@ -23,7 +23,7 @@ from quantlab.trading.adapters.shioaji.sdk_facade import ShioajiSDKFacade
 from quantlab.trading.adapters.shioaji.shared_session import SharedSDKSession
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.context import Catalog
-from quantlab.trading.application.contracts import UiAction, UiCommand
+from quantlab.trading.application.contracts import UiAction, UiCommand, UiReceipt
 from quantlab.trading.application.manual_contracts import ManualBookForm, ManualOrderForm, ManualMutationForm
 from quantlab.trading.domain.costs import FeeSchedule
 from quantlab.trading.domain.models import CapabilitySnapshot, Environment, Market, Side
@@ -384,11 +384,13 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
 
     def test_an_unexpected_fault_is_answered_and_a_command_is_never_called_a_plain_failure(self):
         key = b'offline-owned-manual-pipe-auth-key'
-        for operation, command, code in (
-            (Operation.SNAPSHOT, None, 'operation_failed'),
-            (Operation.COMMAND, UiCommand(UiAction.STOP_NEW, 0), 'outcome_unknown'),
+        for operation, command, fault, code in (
+            (Operation.SNAPSHOT, None, KeyError('private detail'), 'operation_failed'),
+            (Operation.SNAPSHOT, None, OSError('private detail'), 'operation_failed'),
+            (Operation.COMMAND, UiCommand(UiAction.STOP_NEW, 0), KeyError('private detail'), 'outcome_unknown'),
+            (Operation.COMMAND, UiCommand(UiAction.STOP_NEW, 0), OSError('private detail'), 'outcome_unknown'),
         ):
-            with self.subTest(operation=operation):
+            with self.subTest(operation=operation, fault=fault):
                 handlers = _Handlers(self.bundle, key)
                 server, client = Pipe(duplex=True)
                 self.addCleanup(server.close)
@@ -402,7 +404,7 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
                     command,
                 )
                 with (
-                    patch('quantlab.trading.runtime.server._dispatch', side_effect=KeyError('private detail')),
+                    patch('quantlab.trading.runtime.server._dispatch', side_effect=fault),
                     self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs,
                 ):
                     handlers.start(server)
@@ -414,8 +416,30 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
                     response = loads(client.recv_bytes().decode('utf-8'))
                     handlers.join()
                 self.assertEqual((response.request_id, response.code, response.receipt), (request.request_id, code, None))
-                self.assertIn('KeyError', logs.output[0])
+                self.assertIn(type(fault).__name__, logs.output[0])
                 self.assertNotIn('private detail', logs.output[0])
+
+    def test_an_executed_command_keeps_its_receipt_when_the_state_cannot_be_composed(self):
+        self.ready()
+        command = self.command(UiAction.STOP_NEW)
+        for fault in (DomainError('official_stock_invalid'), OSError('disk'), KeyError('defect')):
+            with self.subTest(fault=fault):
+                request = Request(
+                    uuid4().hex, Environment.BROKER_SIMULATION, self.alias, datetime.now(timezone.utc) + timedelta(seconds=10), Operation.COMMAND, command
+                )
+                sent = []
+                connection = SimpleNamespace(
+                    poll=lambda seconds: True, recv_bytes=lambda limit, body=dumps(request): body.encode('utf-8'), send_bytes=sent.append
+                )
+                receipt = UiReceipt(True, 'ok', '')
+                with (
+                    patch.object(self.bundle, 'execute', return_value=receipt),
+                    patch.object(self.bundle, 'snapshot', side_effect=fault),
+                    self.assertLogs('quantlab.trading.runtime.server', 'ERROR'),
+                ):
+                    _Handlers(self.bundle, b'unused')._request(connection)
+                response = loads(sent[0].decode('utf-8'))
+                self.assertEqual((response.request_id, response.code, response.receipt, response.state), (request.request_id, '', receipt, None))
 
     def test_authenticated_pipe_uses_real_handler_and_releases_owned_connection(self):
         self.ready()

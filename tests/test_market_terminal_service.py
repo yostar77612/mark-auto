@@ -8,6 +8,8 @@ from decimal import Decimal
 from pathlib import Path
 import sqlite3
 import tempfile
+import traceback
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -591,19 +593,58 @@ class TerminalServiceTests(unittest.TestCase):
 
     def test_a_disk_error_while_reading_bars_costs_the_chart_and_not_the_snapshot(self):
         class BrokenDisk:
+            tries = 0
+
             def execute(self, *args):
+                self.tries += 1
                 raise sqlite3.OperationalError('disk I/O error')
 
         self.connect()
         self.store.upsert((bar(),))
-        database, self.store._db = self.store._db, BrokenDisk()
+        database, disk = self.store._db, BrokenDisk()
+        self.store._db = self.store.daily.db = disk
         try:
             views = self.service.views()
+            self.assertGreater(len(views), 1)
             self.assertEqual({view.health.history_error for view in views}, {'kline_store_unavailable'})
             self.assertGreaterEqual(self.service.market_revision, 0)
+            # Each try may wait seconds for the disk while the snapshot holds the trading locks.
+            self.service.views()
+            self.assertEqual(disk.tries, 1, 'one failed try has to be enough for a while')
+            self.now += timedelta(seconds=11)
+            self.service.views()
+            self.assertEqual(disk.tries, 2)
+        finally:
+            self.store._db = self.store.daily.db = database
+        self.now += timedelta(seconds=11)
+        self.assertEqual({view.health.history_error for view in self.service.views()}, {''})
+
+    def test_a_lasting_store_fault_does_not_grow_with_every_snapshot(self):
+        """One shared exception object would collect the frames of every raise, and with them the memory."""
+        self.connect()
+        self.store._check_error = DomainError('kline_store_unavailable', 'fixture')
+        for _ in range(50):
+            self.service.views()
+        with self.assertRaises(DomainError) as caught:
+            _ = self.store.revision
+        self.assertEqual((caught.exception.code, caught.exception.detail), ('kline_store_unavailable', 'fixture'))
+        self.assertLess(len(traceback.extract_tb(caught.exception.__traceback__)), 6)
+        self.store._check_error = None
+
+    def test_a_broken_store_does_not_refuse_the_broker_connection(self):
+        """Accounts, reconciliation and exits all need the connection; only the bars need the store."""
+        self.service.set_watchlist((STOCK.instrument_id,))
+        self.store._check_error = DomainError('kline_store_unavailable', 'fixture')
+        self.connect()
+        self.assertEqual(self.session.subscribed, [*(item.instrument_id for item in FIXED_INDICES), STOCK.instrument_id])
+        self.assertEqual(len(self.service.instruments()), len((*FIXED_INDICES, STOCK, OTHER)))
+        self.store._check_error = None
+        database = self.store._db
+        self.store._db = SimpleNamespace(execute=lambda *args: (_ for _ in ()).throw(sqlite3.OperationalError('disk I/O error')))
+        try:
+            self.service.connected()
         finally:
             self.store._db = database
-        self.assertEqual({view.health.history_error for view in self.service.views()}, {''})
 
     def test_an_unavailable_store_marks_every_view_and_keeps_the_live_price(self):
         self.connect()

@@ -68,20 +68,19 @@ class DailyStockStorage:
 
     @property
     def revision(self) -> int:
-        return self._observed()[0]
-
-    @property
-    def outside_revision(self) -> int:
-        """Counts only the changes this store did not count as its own writes, such as another connection's."""
-        return self._observed()[1]
-
-    def _observed(self) -> tuple[int, int]:
         try:
-            with self.lock:
-                self._observe_revision()
-                return self._revision, self._outside_revision
+            return self.observed_revisions()[0]
         except sqlite3.DatabaseError:
             raise DomainError('official_stock_invalid', 'official cache revision unavailable') from None
+
+    def observed_revisions(self) -> tuple[int, int]:
+        """Every change, and only those this store did not count as its own writes, such as another connection's.
+
+        A database error stays one: the minute store sharing this connection reports it as its own.
+        """
+        with self.lock:
+            self._observe_revision()
+            return self._revision, self._outside_revision
 
     @property
     def verification_revision(self) -> int:

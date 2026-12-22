@@ -5,9 +5,11 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import sqlite3
-from threading import Event, get_ident
+from threading import Event, Thread, get_ident
 import tempfile
+from time import sleep
 import unittest
+from unittest.mock import patch
 
 from quantlab.trading.adapters.storage.kline_store import KlineStore
 from quantlab.trading.application.history_sync import RETRY_DELAYS, HistorySettings, HistorySync
@@ -254,6 +256,70 @@ class HistorySyncTests(unittest.TestCase):
         self.drain()
         self.assertEqual(self.sync.state().history_error, ())
         self.assertEqual(self.store.missing_ranges(STOCK.instrument_id, *window), ())
+
+    def test_a_failure_in_any_store_write_is_retried_and_claims_no_coverage(self):
+        window = NOW - timedelta(minutes=10), NOW
+
+        class FullDisk:
+            def __init__(self, database, statement):
+                self.database, self.statement = database, statement
+
+            def __getattr__(self, name):
+                return getattr(self.database, name)
+
+            def __enter__(self):
+                return self.database.__enter__()
+
+            def __exit__(self, *args):
+                return self.database.__exit__(*args)
+
+            def execute(self, sql, *args):
+                self.refuse(sql)
+                return self.database.execute(sql, *args)
+
+            def executemany(self, sql, *args):
+                self.refuse(sql)
+                return self.database.executemany(sql, *args)
+
+            def refuse(self, sql):
+                if self.statement in sql:
+                    raise sqlite3.OperationalError('database or disk is full')
+
+        for statement in ('INSERT INTO bars_1m', 'INSERT INTO coverage'):
+            with self.subTest(statement=statement):
+                database, self.store._db = self.store._db, FullDisk(self.store._db, statement)
+                try:
+                    self.sync.request(STOCK, *window)
+                    self.drain()
+                    self.assertEqual(self.sync.next_retry_in(), RETRY_DELAYS[0])
+                    self.assertEqual(self.store.missing_ranges(STOCK.instrument_id, *window), (window,))
+                finally:
+                    self.store._db = database
+                self.sync._deferred.clear()
+                self.sync._attempts.clear()
+
+    def test_a_repeating_unexpected_failure_cannot_spin(self):
+        self.sync.close()
+        steps = []
+
+        def fail():
+            steps.append(None)
+            raise KeyError('fixture')
+
+        with (
+            patch('quantlab.trading.application.history_sync.UNEXPECTED_FAILURE_PAUSE', 0.2),
+            self.assertLogs('quantlab.trading.application.history_sync', 'WARNING'),
+        ):
+            self.sync = HistorySync(self.store, self.session, now=lambda: NOW, autostart=False)
+            self.sync._wait_for_request = lambda: None
+            self.sync.run_next = fail
+            worker = Thread(target=self.sync._work, daemon=True)
+            worker.start()
+            sleep(0.5)
+            self.sync._stopped.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(1 <= len(steps) <= 4, len(steps))
 
     def test_background_worker_survives_an_unexpected_failure_shows_it_and_serves_the_next_request(self):
         self.sync.close()
