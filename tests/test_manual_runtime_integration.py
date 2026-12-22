@@ -370,6 +370,18 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
         self.assertTrue(self.state().manual.halted)
         self.assertFalse(any(row[0] == 'place_order' for row in self.native._seen))
 
+    def test_a_broken_kline_store_hides_neither_the_book_nor_the_receipt_of_a_stop(self):
+        self.ready()
+        self.bundle.market_terminal.active = True
+        self.bundle.kline_store._check_error = DomainError('kline_store_unavailable', 'fixture')
+        self.addCleanup(setattr, self.bundle.kline_store, '_check_error', None)
+        state = self.state()
+        self.assertEqual(next(row.allocation for row in state.accounts if row.account_ref == self.alias), D('40000'))
+        self.assertEqual({view.health.history_error for view in state.market_watch}, {'kline_store_unavailable'})
+        response = self.request(Operation.COMMAND, self.command(UiAction.STOP_NEW))
+        self.assertTrue(response.receipt.accepted, response.receipt)
+        self.assertTrue(self.bundle.engine.state.stopped)
+
     def test_authenticated_pipe_uses_real_handler_and_releases_owned_connection(self):
         self.ready()
         key = b'offline-owned-manual-pipe-auth-key'

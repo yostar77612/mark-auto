@@ -22,6 +22,7 @@ from .order_book_contracts import OrderBookView, TapeEntry
 
 logger = logging.getLogger(__name__)
 
+_UNREADABLE_STORE = ('kline_store_checking', 'kline_store_unavailable')
 _TAIPEI = ZoneInfo('Asia/Taipei')
 TAPE_LIMIT = 200
 # Daily and weekly charts show every stored trade date this far back; minute charts keep the history lookback.
@@ -518,7 +519,7 @@ class MarketTerminalService:
             result = []
             now = self.now()
             for key in keys:
-                checking = False
+                unreadable = ''
                 cached = self._view_bars.get(key)
                 try:
                     rev = self.store.revision
@@ -527,9 +528,10 @@ class MarketTerminalService:
                         self._view_bars[key] = cached
                     bars = cached[1]
                 except DomainError as exc:
-                    if exc.code != 'kline_store_checking':
+                    # Snapshots carry these views: a broken bar store may cost the chart, never the book or a receipt.
+                    if exc.code not in _UNREADABLE_STORE:
                         raise
-                    checking = True
+                    unreadable = exc.code
                     bars = ()
                 details = self.session.quote_details(key)
                 view = watch_view(
@@ -539,7 +541,7 @@ class MarketTerminalService:
                     now,
                     self.session.connected and key not in self._await_tick,
                     self.settings,
-                    'kline_store_checking' if checking else errors.get(key, '') or self.failure_code,
+                    unreadable or errors.get(key, '') or self.failure_code,
                     details,
                 )
                 if key in self._minutes and self._minutes[key].bar.incomplete:
@@ -552,7 +554,7 @@ class MarketTerminalService:
         try:
             return self._revision + self.store.revision
         except DomainError as exc:
-            if exc.code != 'kline_store_checking':
+            if exc.code not in _UNREADABLE_STORE:
                 raise
             return self._revision
 

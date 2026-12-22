@@ -453,6 +453,19 @@ class TerminalServiceTests(unittest.TestCase):
         self.assertEqual(closed, [])
         self.assertIsNone(self.store.last_bar(STOCK.instrument_id))
 
+    def test_an_unavailable_store_marks_every_view_and_keeps_the_live_price(self):
+        self.connect()
+        self.service.select(STOCK.instrument_id)
+        self.session.pending = [Tick(STOCK.instrument_id, Decimal('11'), 2, NOW, NOW, NOW.date())]
+        self.service.poll()
+        self.store._check_error = DomainError('kline_store_unavailable', 'fixture')
+        views = self.service.views()
+        self.assertEqual({view.health.history_error for view in views}, {'kline_store_unavailable'})
+        self.assertEqual(views[-1].price, Decimal('11'))
+        self.assertEqual(self.service.health(views).market_revision, self.service.market_revision)
+        self.store._check_error = None
+        self.assertEqual({view.health.history_error for view in self.service.views()}, {''})
+
 
 class TerminalEngineReaderTests(unittest.TestCase):
     """OPT-1 P11: the shared tail reader against this engine, round by round (the engine every chart read reaches while the market connection is on)."""
