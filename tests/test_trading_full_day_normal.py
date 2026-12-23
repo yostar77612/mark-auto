@@ -1,11 +1,15 @@
-"""M12-C: a whole day session on the real engine threads; an ordinary day and the expiring contract's last day."""
+"""M12-C: a whole day session on the real engine threads; an ordinary day, a settlement day and a short session."""
 
 import unittest
+from datetime import time
+from unittest.mock import patch
 
 import full_day_rehearsal as rehearsal
+from quantlab.trading.domain import automatic_calendar
 
 DAY, SETTLEMENT = rehearsal.TODAY, rehearsal.SETTLEMENT_DAY
 FORCED_EXIT, SETTLEMENT_FORCED_EXIT = 290, 275  # 13:35, and 13:20 because that contract closes at 13:30
+SHORT_FORCED_EXIT = 95  # 10:20, ten minutes before a 10:30 close
 
 
 class NormalDayTests(unittest.TestCase):
@@ -39,6 +43,33 @@ class NormalDayTests(unittest.TestCase):
         self.assertEqual(app.orders(), [])
         self.assertEqual(app.broker.requests, 1)
         self.assertEqual(app.engine.state.strategies[0].recent_signal, 'strategy_settlement_day')
+
+
+class ShortSessionTests(unittest.TestCase):
+    def test_a_position_held_on_a_short_session_is_closed_by_that_days_hours(self):
+        """The product hours only close an expiring contract early, where nothing can be bought, so another short day is
+        rehearsed by moving the ordinary futures close to 10:30."""
+        cached = (automatic_calendar.calendar_for_instrument, automatic_calendar.automatic_day_calendar)
+
+        def forget():
+            for calendar in cached:
+                calendar.cache_clear()
+
+        forget()
+        self.addCleanup(forget)  # cleanups run last in, first out: after the application is closed and the hours restored
+        hours = patch.object(automatic_calendar, 'TMF_CLOSE', time(10, 30))
+        hours.start()
+        self.addCleanup(hours.stop)
+        app, path = rehearsal.installed(self), rehearsal.day_path()
+        app.open_running(DAY, path)
+        app.run(DAY, path, 1, SHORT_FORCED_EXIT)
+        self.assertEqual(app.orders(), [(46, 'Buy', 4, 20121)])
+        app.run(DAY, path, SHORT_FORCED_EXIT, SHORT_FORCED_EXIT + 10)  # to the 10:30 close
+
+        self.assertEqual(app.orders(), [(46, 'Buy', 4, 20121), (SHORT_FORCED_EXIT, 'Sell', 4, 20119)])
+        self.assertEqual(app.broker.requests, 3)
+        self.assertEqual(app.broker.net(), 0)
+        self.assertIn('intraday_force_exit', app.automatic().reasons)
 
 
 if __name__ == '__main__':
