@@ -2,7 +2,8 @@
 
 Real: RuntimeBundle, AutomaticRuntime, ManualRuntime, TradingEngine, its SQLite ledger and K-line store, the SDK facade and
 adapter, and the three loop functions of runtime/server.py, each on a thread of its own. Fake: the clock, the native SDK,
-the market-data session and the history the research evidence is made from.
+the market-data session and the history the research evidence is made from. Unchanged files are read from
+disk once (see UnchangedFilesReadOnce).
 
 A round of a loop runs only when the rehearsal grants it (see Gate), and granting waits until it is over, so nothing here
 sleeps or guesses how long something takes. What counts is what reached the fake broker and what the ledger holds.
@@ -10,15 +11,18 @@ Not a test module: tests/test_trading_full_day_*.py use it.
 """
 
 from collections import deque
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from functools import lru_cache
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Condition, Thread
 from time import monotonic
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 import test_manual_trading as manual_fixtures
@@ -27,6 +31,7 @@ from test_ds18_engine import InjectedCrash, _synthetic_ds18_history
 from test_trading_adapters import instrument
 from test_trading_sdk_facade import QuoteType, QuoteVersion, Unit
 
+from quantlab.research_core.adapters.settings_store import SettingsStore
 from quantlab.trading.adapters.shioaji.account_discovery import discover_accounts
 from quantlab.trading.adapters.shioaji.sdk import InstrumentBinding
 from quantlab.trading.adapters.shioaji.sdk_facade import ShioajiSDKFacade
@@ -44,7 +49,7 @@ from quantlab.trading.domain.models import CapabilitySnapshot, Environment, Hold
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.strategy import StrategyParameters
 from quantlab.trading.domain.ticks import Tick
-from quantlab.trading.runtime import server
+from quantlab.trading.runtime import server, sinopac_settings, stock_maintenance
 from quantlab.trading.runtime.bootstrap import build_runtime
 from quantlab.trading.runtime.config import RuntimeLaunch
 from quantlab.trading.runtime.protocol import Operation, Request
@@ -337,6 +342,47 @@ def rehearsal_spec():
     return replace(instrument(Market.INDEX_FUTURE), instrument_id='TMF:202611', underlying='TMF', margin=D('35050'))
 
 
+class UnchangedFilesReadOnce:
+    """Every round opens the same files again: the settings, the key behind the account aliases and the expiry table that
+    ships with the application. On Windows that was most of a rehearsed day. Only the application writes them here, so
+    between two writes the answer is kept in memory; who reads them and what is done with them stays as it is."""
+
+    def __init__(self, case):
+        held, read, write = {}, SettingsStore.load, SettingsStore.save
+        alias_key, expiries = sinopac_settings.workspace_alias_key, stock_maintenance.load_expiries
+        keys, table = {}, []
+        self.held = held
+
+        def load(store):
+            if store.path not in held:
+                held[store.path] = json.dumps(read(store))
+            return json.loads(held[store.path])
+
+        def save(store, settings):
+            held.pop(store.path, None)
+            write(store, settings)
+
+        def key(root):
+            if root not in keys:
+                keys[root] = alias_key(root)
+            return keys[root]
+
+        def shipped_expiries():
+            if not table:
+                table.append(expiries())
+            return deepcopy(table[0])
+
+        for target, name, replacement in (
+            (SettingsStore, 'load', load),
+            (SettingsStore, 'save', save),
+            (sinopac_settings, 'workspace_alias_key', key),
+            (stock_maintenance, 'load_expiries', shipped_expiries),
+        ):
+            patcher = patch.object(target, name, replacement)
+            patcher.start()
+            case.addCleanup(patcher.stop)
+
+
 class Rehearsal:
     """One data directory and one broker; the application on top of them is started and stopped as often as needed."""
 
@@ -345,6 +391,7 @@ class Rehearsal:
         self.clock = Clock(now)
         self.spec = rehearsal_spec()
         self.broker = RehearsalBroker(self.spec, self.clock)
+        self.files = UnchangedFilesReadOnce(case)
         self.bundle = self.feed = self.gates = None
         self.seen_price = 20000
         self.beaten = 0.0
@@ -353,6 +400,7 @@ class Rehearsal:
 
     def start(self):
         """The application as the owner opens it: ledgers from disk, a fresh login, and the three loops."""
+        self.files.held.clear()
         module = SimpleNamespace(__version__='1.7.9', Unit=Unit, Order=lambda **fields: SimpleNamespace(**fields), QuoteType=QuoteType)
         module.QuoteVersion = QuoteVersion
         launch = RuntimeLaunch(self.root, SIM, account_ref='sinopac-pending', sinopac=True)
