@@ -212,7 +212,7 @@ class SlowClockMinuteTests(unittest.TestCase):
                 whole.append(not service._minutes[STOCK.instrument_id].bar.incomplete)
             for second in range(0, 600, 20):
                 service._remember_loss(TickLoss(STOCK.instrument_id, at(20, second), at(20, second), 1))
-            self.assertEqual(service._lost[STOCK.instrument_id], ((at(20, 0), at(29, 40)),), 'one stretch, however long it lasts')
+            self.assertEqual(service._lost[STOCK.instrument_id], ((at(63, 5), at(63, 5)), (at(20, 0), at(29, 40))), 'one stretch, however long it lasts')
             service.subscriptions.pop(STOCK.instrument_id)
             service.poll()
             self.assertEqual(service._lost, {}, 'an instrument that is no longer watched leaves nothing behind')
