@@ -29,6 +29,9 @@ _UNREADABLE_STORE = ('kline_store_checking', 'kline_store_unavailable')
 _STORE_RETRY_SECONDS = 10.0
 _TAIPEI = ZoneInfo('Asia/Taipei')
 TAPE_LIMIT = 200
+# The chart refuses more than 100,000 bars, and every refresh costs the window some 5 ms per 1,000. This is a whole year of
+# a stock and about 60 trade dates of a future with its night session.
+CHART_BAR_LIMIT = 70_000
 # Daily and weekly charts show every stored trade date this far back; minute charts keep the history lookback.
 DAY_CHART_LOOKBACK_DAYS = 3660
 # The summed days kept for the most recently charted instruments (about a thousand small bars each).
@@ -61,6 +64,14 @@ class MarketTerminalStatus:
     usage: HistoryUsage | None
     history_state: HistorySyncState
     warning_code: str = ''
+
+
+def _newest(bars: tuple[LiveBar, ...]) -> tuple[LiveBar, ...]:
+    """What a chart can show, from the start of a trade date: cut anywhere else it would move with every new minute."""
+    first = max(0, len(bars) - CHART_BAR_LIMIT)
+    while 0 < first < len(bars) and bars[first].trade_date == bars[first - 1].trade_date:
+        first += 1
+    return bars[first:]
 
 
 class MarketTerminalService:
@@ -517,6 +528,7 @@ class MarketTerminalService:
                     bars = tuple(sorted(merged.values(), key=lambda bar: bar.start))
                     if query.period != '1m':
                         bars = aggregate_bars(bars, query.period, now=now)
+                    bars = _newest(bars)
                 revision = self.market_revision
                 self._pages[key] = revision, bars
             limit = min(query.limit, self.settings.series_page_limit)

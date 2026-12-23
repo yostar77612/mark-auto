@@ -26,6 +26,7 @@ from desktop_app.features.trading.window import TradingWindow
 from desktop_app.strings.catalog import ui_text
 from quantlab.research_core.adapters.market_layout import LayoutStore, FILE_NAME
 from quantlab.trading.application.contracts import MarketHealthView, MarketSeriesPage, MarketWatchView, OverviewMarketSummary, UiReceipt, UiState
+from quantlab.trading.application.market_terminal_service import CHART_BAR_LIMIT
 from quantlab.trading.application.screener_contracts import DownloadedRowView, ScreenerQuery, ScreenerRowView, ScreenerView
 from quantlab.trading.domain.screener import ScreenerParams
 from quantlab.trading.domain.live_bars import LiveBar
@@ -379,6 +380,10 @@ class TerminalTests(unittest.TestCase):
         self.wait_for(lambda: not self.widget._requests)
         self.assertTrue(any(query.offset == 1000 for query in requests))
         self.assertEqual(self.widget.chart._count, 22)
+
+    def test_the_chart_takes_as_many_bars_as_the_engine_sends(self):
+        with self.assertRaisesRegex(AttributeError, 'contract_id'):  # past the check of the number, at the empty bars
+            CandlestickChart().set_series((None,) * CHART_BAR_LIMIT)
 
     def test_forming_updates_preserve_view_and_same_instrument_alert_focuses(self):
         original = self.facade.market_series

@@ -513,6 +513,23 @@ class TerminalServiceTests(unittest.TestCase):
         self.assertEqual(daily[0].open, Decimal('10'))
         self.assertEqual(daily[0].close, Decimal('24'))
 
+    def test_a_chart_gets_the_newest_minutes_that_it_can_show_from_the_start_of_a_trade_date(self):
+        """A year of futures minutes is 260,000 bars: the chart refused them, stayed empty, and the read began anew for ever."""
+        for days_ago in range(6):
+            self.store.upsert(tuple(bar(NOW - timedelta(days=days_ago) + timedelta(minutes=i - 30), '10') for i in range(20)))
+        query, starts = MarketSeriesQuery(STOCK.instrument_id, '1m'), NOW - timedelta(minutes=30)
+        for limit, days in ((120, 6), (119, 5), (100, 5), (99, 4), (20, 1)):
+            with self.subTest(limit=limit), patch.object(market_terminal_service, 'CHART_BAR_LIMIT', limit):
+                page = self.service.series(query)
+                self.assertEqual((len(page.bars), page.total), (days * 20, days * 20))
+                self.assertEqual((page.bars[0].start, page.bars[-1].start), (starts - timedelta(days=days - 1), starts + timedelta(minutes=19)))
+        with patch.object(market_terminal_service, 'CHART_BAR_LIMIT', 99):
+            before = self.service.series(query)
+            self.store.upsert((bar(NOW - timedelta(minutes=10), '11'),))
+            after = self.service.series(query)
+            self.assertEqual(after.bars[:-1], before.bars, 'a new minute moves no other: the reader needs only the end again')
+            self.assertEqual(len(self.service.series(MarketSeriesQuery(STOCK.instrument_id, '1d')).bars), 6, 'days are never cut')
+
     def oracle_days(self, start, end, instrument_id=STOCK.instrument_id):
         """The trade dates of the stored minutes aggregated one by one from a plain read, finality as the engine decides it."""
         groups = {}
