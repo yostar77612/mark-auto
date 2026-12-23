@@ -294,6 +294,7 @@ class UnifiedResearch(QObject):
         self.trading.cancel_research_button.setEnabled(
             host.settings_page.assistant_panel.worker.active or host.job_progress.running and not host.job_progress.cancel_pending
         )
+        self.trading.show_research_activity(bool(host.settings_page.assistant_panel.worker.active or host.job_progress.running))
 
     def cancel_research(self):
         if self._host is not None:

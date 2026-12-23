@@ -368,6 +368,28 @@ QWidget[feedback="true"] { border:2px solid @success@; }
 """
 
 
+# Trading window only (UX-2): appended for that window, so the shared application stylesheet stays as it was.
+_SHELL_QSS = """
+QWidget#trading_top_bar QPushButton { padding: 5px 8px; }
+QToolButton[shellBadge="true"] { background:@input_background@; color:@text@; border:1px solid @button_border@; border-radius:6px; padding:4px 6px; }
+QToolButton[shellBadge="true"][tone="success"] { color:@success@; border-color:@success@; }
+QToolButton[shellBadge="true"][tone="warning"] { color:@warning@; border-color:@warning@; }
+QToolButton[shellBadge="true"][tone="danger"] { color:@danger@; border-color:@danger@; }
+QToolButton[shellBadge="true"]:focus { border:2px solid @focus_border@; }
+QFrame#overview_conclusion { background:@input_background@; border:2px solid @button_border@; border-radius:8px; }
+QFrame#overview_conclusion[conclusionKind="emergency"] { border:3px solid @danger@; }
+QFrame#overview_conclusion[conclusionKind="pending"], QFrame#overview_conclusion[conclusionKind="paused"] { border-color:@warning@; }
+QFrame#overview_conclusion[conclusionKind="ready"] { border-color:@success@; }
+QFrame#overview_conclusion QLabel { background:transparent; border:0; font-size:18px; font-weight:600; }
+QListWidget#pending_issue_details { border:1px solid @button_border@; }
+QListWidget#pending_issue_details[overviewLevel="red"] { border:2px solid @danger@; }
+QFrame#trading_feedback_bar { background:@notification_info@; border-radius:6px; }
+QFrame#trading_feedback_bar QLabel { background:transparent; color:@notification_text@; }
+QFrame#trading_feedback_bar QToolButton { background:transparent; color:@notification_text@; border:0; padding:2px 8px; }
+QFrame#trading_feedback_bar QToolButton:focus { border:2px solid @focus_border@; }
+"""
+
+
 def _expand(template, theme=DEFAULT_THEME, convention=DEFAULT_CONVENTION):
     result = template
     palette = dict(THEMES[theme])
@@ -420,6 +442,8 @@ def apply_theme(target=None):
         target.setProperty('appearanceTheme', theme)
         target.setProperty('appearanceConvention', convention)
     stylesheet = build_app_stylesheet(*(appearance(target) if isinstance(target, QWidget) else (DEFAULT_THEME, DEFAULT_CONVENTION)))
+    if isinstance(target, QWidget) and target.objectName() == 'multi_market_window':
+        stylesheet += _expand(_SHELL_QSS, *appearance(target))
     if isinstance(target, QWidget):
         if target.styleSheet() != stylesheet:
             target.setStyleSheet(stylesheet)
@@ -565,7 +589,7 @@ QWidget#sinopac_connection_panel QLabel[sinopacStatus="FAILED"] { color:#9b1c1c;
 
 def _apply_trading_page_theme(window):
     """Composition-only scoped trading-page styles; historical builders stay exact."""
-    window.setStyleSheet(window.styleSheet() + _TRADING_PAGE_QSS)
+    window.setStyleSheet(window.styleSheet() + _TRADING_PAGE_QSS + _expand(_SHELL_QSS, 'light'))
 
 
 def style_strategy_table(window):

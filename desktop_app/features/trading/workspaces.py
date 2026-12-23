@@ -37,6 +37,7 @@ from desktop_app.features.trading.trading_page import (
 )
 from desktop_app.features.trading.flow_layout import FlowLayout
 from desktop_app.features.trading.page_help import HelpText
+from desktop_app.features.trading.shell_parts import ConclusionBar, FeedbackBar, WholeOrNothingLabel
 from desktop_app.features.trading.strategy_controls import StrategyControls
 from desktop_app.features.trading.trading_page_widgets import EmptyTableState, PositionColumns
 
@@ -68,25 +69,25 @@ def build(self) -> None:
     self.notice.setTextFormat(Qt.TextFormat.PlainText)
     self.notice.setObjectName('trading_notice')
     self.notice.setWordWrap(True)
-    header = QHBoxLayout()
-    header.addWidget(self.context, 1)
-    self.chatgpt_button = button('redesign.header.connection', 'unified_chatgpt_connection')
-    self.chatgpt_button.setMaximumWidth(270)
-    header.addWidget(self.chatgpt_button)
-    outer.addLayout(header)
-    self.research_job = QLabel()
+    # context, summary and notice are shown in the detail dialog that the top bar badges open.
+    self.top_bar = QWidget()
+    self.top_bar.setObjectName('trading_top_bar')
+    self.top_bar.setMaximumHeight(48)
+    header = QHBoxLayout(self.top_bar)
+    header.setContentsMargins(0, 0, 0, 0)
+    header.setSpacing(6)
+    outer.addWidget(self.top_bar)
+    self.feedback_bar = FeedbackBar()
+    outer.addWidget(self.feedback_bar)
+    self.research_job = WholeOrNothingLabel()
     self.research_job.setTextFormat(Qt.TextFormat.PlainText)
     self.research_job.setObjectName('unified_research_job')
     self.research_job.setWordWrap(False)
-    summary_row = QHBoxLayout()
-    summary_row.addWidget(self.summary, 1)
-    summary_row.addWidget(self.research_job)
+    self.research_job.hide()
     self.cancel_research_button = button('unified.cancel_research', 'unified_cancel_research')
     self.cancel_research_button.setToolTip(ui_text('unified.cancel_research_hint'))
     self.cancel_research_button.setEnabled(False)
-    summary_row.addWidget(self.cancel_research_button)
-    outer.addLayout(summary_row)
-    outer.addWidget(self.notice)
+    self.cancel_research_button.hide()
     body = QHBoxLayout()
     self.navigation = QListWidget()
     self.navigation.setObjectName('trading_navigation')
@@ -209,8 +210,15 @@ def _strategy_buttons(self, layout, definitions: tuple[tuple[str, str, object], 
 
 def _overview_page(self) -> None:
     layout = _page(self, 'overview')
+    self.overview_conclusion = ConclusionBar('overview_conclusion')  # built first: it is read and tabbed to first
+    layout.addWidget(self.overview_conclusion)
     self.dashboard = DashboardWidget(lambda action: confirm_trading_action(self, action))
     self.dashboard.strategy_setup.clicked.connect(lambda: (self.navigation.setCurrentRow(1), self.new_strategy()))
+    layout.addWidget(self.dashboard.pending_section)
+    self.daily_summary = QWidget()  # M12-B fills it; hidden until there is a summary to show
+    self.daily_summary.setObjectName('overview_daily_summary')
+    self.daily_summary.hide()
+    layout.addWidget(self.daily_summary)
     layout.addWidget(self.dashboard)
     self.overview_status = self.dashboard.status
     self.overview_deployments = self.dashboard.strategy_summary
@@ -525,6 +533,12 @@ def _settings_page(self) -> None:
     )
     self.accounts = table(('v2.account', 'v2.environment', 'v2.market', 'v2.allocation', 'v2.availability'), 'accounts')
     install_panel(self, layout)
+    chatgpt = QGroupBox(ui_text('ux2.chatgpt'))
+    chatgpt_layout = FlowLayout()
+    self.chatgpt_button = button('redesign.header.connection', 'unified_chatgpt_connection')
+    chatgpt_layout.addWidget(self.chatgpt_button)
+    chatgpt.setLayout(chatgpt_layout)
+    layout.addWidget(chatgpt)
     self.advanced = QGroupBox(ui_text('v2.advanced'))
     self.advanced.setCheckable(True)
     self.advanced.setChecked(False)
