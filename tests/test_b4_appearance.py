@@ -53,7 +53,7 @@ class AppearanceTests(unittest.TestCase):
     # focus rules. Keep an exact new app pin and the unchanged market pin.
     def test_default_stylesheets_match_reviewed_ui_bytes(self):
         for builder, digest in (
-            (theme.build_app_stylesheet, '31c9de9581027feceddee7fc1bae6f8450b6387681af596640345ad3d169f869'),
+            (theme.build_app_stylesheet, '659b744da9e278465cc25265f077d4d4097048c929339d13b4d7753369b873d7'),
             (theme.build_market_stylesheet, '7ce3a6cb5bc9c2c0eab3fdffc4fc4139327db3a3e9c546661f1b0ef5cde205cf'),
         ):
             self.assertEqual(hashlib.sha256(builder().encode()).hexdigest(), digest)
