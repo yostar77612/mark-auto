@@ -495,13 +495,16 @@ class Ds18IntradayExecutionTests(unittest.TestCase):
         self.assertEqual(fx.engine.state.automatic.forced_attempts[0].attempt, 2)
 
     def _working_entry_at_the_forced_exit(self, filled):
-        """An entry that still works at the broker when the forced exit is due, with this many contracts filled."""
+        """An entry that still works at the broker when the forced exit is due, with this many contracts filled.
+
+        Its bar is the last one evaluated, so an unknown result of the entry also reaches the evaluation.
+        """
         fx, rec, today = self._setup_active_ds18(allocation=D('1000000'), contracts=5)
         fx.set_time(datetime(today.year, today.month, today.day, 11, 16, tzinfo=TAIPEI).astimezone(UTC), price=D('19955'))
         bars = _ds18_day_bars(fx.front_spec.instrument_id, today, up_to_min=150, morning_long=False, afternoon_short=True)
         automatic.on_completed_bars(fx.engine, tuple(bars))
         entry = _ds18_orders(fx, rec, reduce_only=False)[0]
-        self.assertGreater(entry.plan.quantity, 1)
+        self.assertGreater(entry.plan.quantity, 2)
         if filled:
             _fill_order(fx, entry.order_id, filled, D('19955'))
         due = datetime(today.year, today.month, today.day, 13, 35, tzinfo=TAIPEI).astimezone(UTC)
@@ -511,20 +514,70 @@ class Ds18IntradayExecutionTests(unittest.TestCase):
     def _cancels(self, fx, order):
         return [row for row in fx.case.native._seen if row[0] == 'cancel_order' and getattr(row[1][0].order, 'id', None) == order.broker_ref]
 
-    def test_what_is_left_of_an_entry_is_cancelled_once_when_the_forced_exit_is_due(self):
-        for filled in (1, 0):
-            with self.subTest(filled=filled):
-                fx, rec, entry, due = self._working_entry_at_the_forced_exit(filled)
-                automatic.pump_automatic(fx.engine)
-                self.assertEqual(self._cancels(fx, entry), [], 'before that moment a working entry is left alone')
-                for seconds in (1, 5, 40):
-                    fx.set_time(due + timedelta(seconds=seconds), price=D('19940'))
-                    automatic.pump_automatic(fx.engine)
-                self.assertEqual(len(self._cancels(fx, entry)), 1)
-                self.assertEqual([row.plan.quantity for row in _ds18_orders(fx, rec, reduce_only=True)], [filled] * bool(filled))
+    def _pump_at(self, fx, moment, **options):
+        fx.set_time(moment, price=D('19940'), **options)
+        automatic.pump_automatic(fx.engine)
 
-    def test_a_refused_cancel_delays_no_exit_and_is_tried_again_after_the_retry_interval(self):
+    def test_an_unfilled_entry_is_cancelled_once_when_the_forced_exit_is_due(self):
+        fx, rec, entry, due = self._working_entry_at_the_forced_exit(0)
+        automatic.pump_automatic(fx.engine)
+        self.assertEqual(self._cancels(fx, entry), [], 'before that moment a working entry is left alone')
+        for seconds in (1, 5, 40):
+            self._pump_at(fx, due + timedelta(seconds=seconds))
+        self.assertEqual(len(self._cancels(fx, entry)), 1)
+        self.assertEqual(_ds18_orders(fx, rec, reduce_only=True), [])
+
+    def test_the_rest_of_an_entry_is_cancelled_only_after_its_position_is_closed(self):
+        """An unconfirmed cancel on the contract refuses every exit of it, so the exits come first."""
         fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)
+        for seconds in (1, 5, 32, 34, 36):
+            self._pump_at(fx, due + timedelta(seconds=seconds))
+        exits = _ds18_orders(fx, rec, reduce_only=True)
+        self.assertGreater(len(exits), 1, 'an exit that does not fill is replaced')
+        self.assertEqual(self._cancels(fx, entry), [])
+        working = next(row for row in reversed(exits) if row.status is OrderStatus.ACCEPTED)
+        _fill_order(fx, working.order_id, 1, D('19941'))
+        self._pump_at(fx, due + timedelta(seconds=40))
+        self.assertEqual(len(self._cancels(fx, entry)), 1)
+
+    def test_a_position_that_cannot_be_closed_in_time_no_longer_holds_the_cancel_back(self):
+        fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)
+        self._pump_at(fx, due + timedelta(seconds=1))
+        self._pump_at(fx, due + timedelta(minutes=8, seconds=1))  # after the last moment for another exit
+        self.assertEqual(len(self._cancels(fx, entry)), 1)
+
+    def test_nothing_is_cancelled_after_the_close(self):
+        fx, rec, entry, due = self._working_entry_at_the_forced_exit(0)
+        self._pump_at(fx, due + timedelta(minutes=10, seconds=1))
+        self.assertEqual(self._cancels(fx, entry), [])
+
+    def test_an_unanswered_cancel_that_crossed_a_fill_still_lets_the_position_be_closed(self):
+        fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)
+        self._pump_at(fx, due + timedelta(seconds=1))
+        _fill_order(fx, _ds18_orders(fx, rec, reduce_only=True)[0].order_id, 1, D('19941'))
+        native, record = fx.case.native, fx.case.native.cancel_order
+
+        def crossed(trade, **options):
+            record(trade, **options)
+            native.fill(trade, trade.order.quantity, D('19955'))
+            raise TimeoutError('no answer')
+
+        with patch.object(native, 'cancel_order', crossed):
+            self._pump_at(fx, due + timedelta(seconds=3))
+        automatic.pump_automatic(fx.engine)  # another round before the next report of the broker
+        self.assertTrue(fx.engine.state.automatic.auto_paused)
+        self.assertIn('entry_cancel_unknown', fx.engine.state.automatic.reasons)
+        self.assertNotIn('order_result_unknown', fx.engine.state.automatic.reasons, 'that reason stands for an exit nobody may repeat')
+        for seconds in (10, 34, 40):
+            self._pump_at(fx, due + timedelta(seconds=seconds))
+        late = _ds18_orders(fx, rec, reduce_only=True)
+        self.assertEqual([row.plan.quantity for row in late], [1, entry.plan.quantity - 1])
+        _fill_order(fx, late[-1].order_id, entry.plan.quantity - 1, D('19941'))
+        self._pump_at(fx, due + timedelta(seconds=50))
+        self.assertEqual(sum(lot.quantity for lot in fx.engine.state.positions), 0)
+
+    def test_a_refused_cancel_pauses_and_is_tried_again_after_the_retry_interval(self):
+        fx, rec, entry, due = self._working_entry_at_the_forced_exit(0)
         gateway, asked = fx.engine.gateways[entry.plan.account_ref], []
 
         def refuse(order_id):
@@ -533,30 +586,53 @@ class Ds18IntradayExecutionTests(unittest.TestCase):
 
         with patch.object(type(gateway), 'cancel', lambda self, order_id: refuse(order_id)):
             for seconds in (1, 3, 20, 32, 34):
-                fx.set_time(due + timedelta(seconds=seconds), price=D('19940'))
-                automatic.pump_automatic(fx.engine)
-                exits = _ds18_orders(fx, rec, reduce_only=True)
-                if seconds == 1:
-                    self.assertEqual(len(exits), 1)
-                    _fill_order(fx, exits[0].order_id, 1, D('19941'))
+                self._pump_at(fx, due + timedelta(seconds=seconds))
         self.assertEqual(asked, [1.0, 32.0])
-        self.assertEqual(next(row.status for row in fx.engine.state.orders if row.order_id == entry.order_id), OrderStatus.PARTIALLY_FILLED)
+        self.assertIn('capability_missing', fx.engine.state.automatic.reasons)
+        self.assertEqual(next(row.status for row in fx.engine.state.orders if row.order_id == entry.order_id), OrderStatus.ACCEPTED)
         self.assertFalse(fx.engine.storage_failed)
 
-    def test_a_position_the_recorded_fills_do_not_explain_gets_no_second_forced_exit(self):
-        fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)
-        fx.set_time(due + timedelta(seconds=1), price=D('19940'))
-        automatic.pump_automatic(fx.engine)
-        _fill_order(fx, _ds18_orders(fx, rec, reduce_only=True)[0].order_id, 1, D('19941'))
-        fx.set_time(due + timedelta(seconds=3), price=D('19940'))
+    def test_an_order_of_a_contract_that_left_the_catalogue_neither_pauses_nor_keeps_others_from_being_cancelled(self):
+        fx, rec, entry, due = self._working_entry_at_the_forced_exit(0)
+        fx.set_time(due - timedelta(seconds=5), price=D('19940'))  # the last report before the unknown order appears
+        gone = replace(entry, order_id='gone', key='gone', plan=replace(entry.plan, plan_id='gone', instrument_id='TMF:209912'))
         with fx.engine.lock:
-            lots = tuple(replace(lot, quantity=1, sellable_quantity=1) if lot.lot_id == entry.order_id else lot for lot in fx.engine.state.positions)
-            fx.engine._persist('fixture_unexplained_quantity', replace(fx.engine.state, positions=lots))
-        fx.set_time(due + timedelta(seconds=40), price=D('19940'), adopt=False)
+            fx.engine._persist('fixture_unknown_contract', replace(fx.engine.state, orders=(gone, *fx.engine.state.orders)))
         automatic.pump_automatic(fx.engine)
-        self.assertEqual(len(_ds18_orders(fx, rec, reduce_only=True)), 1)
-        attempt = fx.engine.state.automatic.forced_attempts[0]
-        self.assertEqual((attempt.attempt, attempt.status), (1, OrderStatus.FILLED), 'not even claimed; the submission check would refuse it as well')
+        self.assertFalse(fx.engine.state.automatic.auto_paused)
+        self._pump_at(fx, due + timedelta(seconds=1), adopt=False)
+        self.assertEqual(len(self._cancels(fx, entry)), 1)
+
+    def test_a_failed_journal_write_during_the_cancel_is_not_swallowed(self):
+        fx, rec, entry, due = self._working_entry_at_the_forced_exit(0)
+        fx.set_time(due + timedelta(seconds=1), price=D('19940'))
+
+        def failing(engine, order):
+            engine.storage_failed = True
+            raise DomainError('journal_failed')
+
+        with patch.object(automatic, '_cancel_exit', failing), self.assertRaises(DomainError) as failed:
+            automatic.pump_automatic(fx.engine)
+        self.assertEqual(failed.exception.code, 'journal_failed')
+
+    def test_a_position_the_recorded_fills_do_not_explain_gets_no_second_forced_exit(self):
+        for later_fill, held in ((0, 1), (1, 2)):  # nothing explains the position, or only a part of it
+            with self.subTest(later_fill=later_fill, held=held):
+                fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)
+                self._pump_at(fx, due + timedelta(seconds=1))
+                _fill_order(fx, _ds18_orders(fx, rec, reduce_only=True)[0].order_id, 1, D('19941'))
+                if later_fill:
+                    _fill_order(fx, entry.order_id, 1 + later_fill, D('19955'))
+                fx.set_time(due + timedelta(seconds=3), price=D('19940'))
+                with fx.engine.lock:
+                    lots = tuple(
+                        replace(lot, quantity=held, sellable_quantity=held) if lot.lot_id == entry.order_id else lot for lot in fx.engine.state.positions
+                    )
+                    fx.engine._persist('fixture_unexplained_quantity', replace(fx.engine.state, positions=lots))
+                self._pump_at(fx, due + timedelta(seconds=40), adopt=False)
+                self.assertEqual(len(_ds18_orders(fx, rec, reduce_only=True)), 1)
+                attempt = fx.engine.state.automatic.forced_attempts[0]
+                self.assertEqual((attempt.attempt, attempt.status), (1, OrderStatus.FILLED), 'not even claimed; the submission check would refuse it as well')
 
     def test_an_entry_fill_after_the_forced_exit_is_closed_as_well(self):
         fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)

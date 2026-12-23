@@ -43,6 +43,7 @@ class MemoryEngine:
         self.storage_failed = False
         self.snapshot_bytes = 0
         self.journal_nearly_full = False
+        self.entry_cancels = {}
         self.history = {}
         self.events = []
         self.gateways = {
