@@ -47,6 +47,7 @@ class MemoryEngine:
         self.storage_failed = False
         self.snapshot_bytes = 0
         self.journal_nearly_full = False
+        self.entry_cancels = {}
         self.history = {}
         self.events = []
         self.gateways = {
@@ -986,6 +987,38 @@ class AutomaticApplicationTests(unittest.TestCase):
         automatic.reconcile_automatic(self.engine)
         self.assertEqual(self.engine.state.automatic.evaluations[0].order_id, original_id)
         self.assertEqual(self.engine.state.automatic.evaluations[0].order_result, S.ACCEPTED)
+
+    def test_only_an_entry_the_broker_had_accepted_may_be_unknown_without_stopping_the_exits(self):
+        """An entry without a broker number may never have arrived; an exit with an unknown result must not be repeated."""
+        entry, sent, exit_order = dict(reduce_only=False, broker_ref='B1'), dict(reduce_only=False, broker_ref=''), dict(reduce_only=True, broker_ref='B2')
+        for rows, reason in (
+            ((entry,), 'entry_cancel_unknown'),
+            ((sent,), 'order_result_unknown'),
+            ((exit_order,), 'order_result_unknown'),
+            ((entry, sent), 'order_result_unknown'),
+            ((entry, exit_order), 'order_result_unknown'),
+        ):
+            with self.subTest(rows=rows):
+                self.setUp()
+                self.held()
+                self.start()
+                self.at(9, 5)
+                with patch('quantlab.trading.application.coordinator.exit_signal', return_value=True):
+                    automatic.on_completed_bars(self.engine, self.bars())
+                order = self.engine.state.orders[-1]
+                orders = tuple(
+                    replace(
+                        order,
+                        order_id=f'{order.order_id}{n or ""}',
+                        status=S.UNKNOWN,
+                        broker_ref=row['broker_ref'],
+                        plan=replace(order.plan, reduce_only=row['reduce_only']),
+                    )
+                    for n, row in enumerate(rows)
+                )
+                self.engine.state = replace(self.engine.state, orders=(*self.engine.state.orders[:-1], *orders))
+                automatic.pump_automatic(self.engine)
+                self.assertEqual({'entry_cancel_unknown', 'order_result_unknown'} & set(self.engine.state.automatic.reasons), {reason})
 
     def test_later_unknown_exit_report_pauses_and_updates_pinned_evaluation_without_new_bar(self):
         self.held()
