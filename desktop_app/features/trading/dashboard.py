@@ -25,9 +25,6 @@ class DashboardWidget(QWidget):
         self.pending_section.setObjectName('overview_pending_section')
         pending = QVBoxLayout(self.pending_section)
         pending.setContentsMargins(0, 0, 0, 0)
-        self.red_summary = self._label('dashboard_red_summary', '')
-        self.red_summary.setWordWrap(False)
-        pending.addWidget(self.red_summary)
         title = self._label('dashboard_issues_title', ui_text('v2.pending_issues'))
         title.setText(ui_text('v2.pending_issues'))
         self.issues_title = title
@@ -53,6 +50,9 @@ class DashboardWidget(QWidget):
             operations.addWidget(control, index // 2, index % 2)
             self.operation_buttons[action] = control
         layout.addLayout(operations)
+        self.red_summary = self._label('dashboard_red_summary', '')  # names the red ones of the lights below it
+        self.red_summary.setWordWrap(False)
+        layout.addWidget(self.red_summary)
         lights = QHBoxLayout()
         self.lights = {}
         for name, caption in (
@@ -186,8 +186,12 @@ class DashboardWidget(QWidget):
         """What is open, each with its next step; nothing open shows nothing."""
         texts = [item.text for item in items]
         if texts != [self.issue_details.item(index).text() for index in range(self.issue_details.count())]:
+            chosen = {entry.text().partition('\n')[0] for entry in self.issue_details.selectedItems()}
             self.issue_details.clear()
             self.issue_details.addItems(texts)
+            for index, text in enumerate(texts):
+                if text.partition('\n')[0] in chosen:  # the same item, perhaps with another next step
+                    self.issue_details.setCurrentRow(index)
         self.issues_title.setVisible(bool(texts))
         self.issue_details.setVisible(bool(texts))
 

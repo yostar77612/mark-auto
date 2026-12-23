@@ -268,7 +268,10 @@ class TradingWindow(QMainWindow):
     def _run(self, command: UiCommand | None) -> None:
         if self._priority_operation is not None:
             if command is not None:
-                self._refuse(ui_text('ux2.not_sent_stop'))  # and never later on its own
+                if command.action == UiAction.STOP_NEW:
+                    self._feedback(ui_text('ux2.stop_already_sent'))
+                else:
+                    self._refuse(ui_text('ux2.not_sent_stop'))  # and never later on its own
             return
         if self._operation is not None:
             if command is not None:
@@ -311,6 +314,7 @@ class TradingWindow(QMainWindow):
             refresh_before=True,
         )
         self._priority_operation = operation
+        self._not_sent = ''  # the answer of a stop speaks of the stop only
         operation.completed.connect(self._priority_completed)
         operation.failed.connect(self._failed)
         operation.finished.connect(self._priority_finished)
@@ -366,7 +370,8 @@ class TradingWindow(QMainWindow):
             self._feedback(message)
             self.notice.setAccessibleName(receipt.code)
             automatic = action in (UiAction.AUTO_RECONCILE, UiAction.AUTO_RESUME) and self.automatic_controls.answer
-            self.feedback_bar.show_message(' '.join(part for part in (automatic or message, self._not_sent) if part))
+            refused = '' if action is UiAction.STOP_NEW else self._not_sent  # a stop answers for itself alone
+            self.feedback_bar.show_message(' '.join(part for part in (automatic or message, refused) if part))
             if receipt.accepted and receipt.reference:
                 for row in range(self.strategies.rowCount()):
                     if self.strategies.item(row, 0).data(Qt.ItemDataRole.UserRole) == receipt.reference:

@@ -9,6 +9,7 @@ from desktop_app.features.trading.auto_preflight import REFRESH_SECONDS
 from desktop_app.features.trading.conclusion import automatic_text, engine_text, next_action_text
 from desktop_app.features.trading.flow_layout import FlowLayout
 from desktop_app.features.trading.labels import state_label
+from desktop_app.features.trading.shell_parts import WholeOrNothingLabel
 from desktop_app.features.trading.trading_page import confirm_trading_action, position_time
 from desktop_app.features.trading.widgets import button
 from desktop_app.features.trading.daily_execution import DailyExecution
@@ -40,8 +41,9 @@ class AutomaticControls:
         self.asked, self.answered_at = None, 0.0  # the scope a reconciliation waits for, while the window is busy
         self.preview = None  # (scope, view): the read-only checklist, shown only while the day has no recorded one
         self.preview_at = None  # when it arrived; one that nobody renewed stops counting
-        self.header = plain_label('automatic_header_status')
-        self.header.setWordWrap(False)
+        self.header = WholeOrNothingLabel()  # the narrowest bar gives up this line before it cuts a badge
+        self.header.setObjectName('automatic_header_status')
+        self.header.setTextFormat(Qt.TextFormat.PlainText)
         self.header.setMaximumWidth(300)
         self.header.setMaximumHeight(48)
         header.addWidget(self.header)

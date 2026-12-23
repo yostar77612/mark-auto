@@ -2,20 +2,21 @@
 
 from dataclasses import replace
 from datetime import date, datetime, timezone
+from decimal import Decimal
 import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QToolButton, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QScrollArea, QToolButton, QWidget
 
 from desktop_app.features.trading.auto_preflight import REFRESH_SECONDS
 from desktop_app.features.trading.shell_parts import ConclusionBar, SelectionActionBar, StatusBadge, WholeOrNothingLabel
 from desktop_app.research_session import UnifiedResearch
 from desktop_app.shell.theme import apply_theme, style_automatic_controls
 from desktop_app.strings.catalog import ui_text
-from quantlab.trading.application.contracts import AutomaticView, UiAction, UiReceipt
+from quantlab.trading.application.contracts import AutomaticView, MarketHealthView, OverviewMarketSummary, UiAction, UiReceipt
 from quantlab.trading.application.errors import ERROR_TABLE
 from quantlab.trading.application.preflight import PreflightCheck, PreflightView
 from quantlab.trading.application.sinopac_contracts import SinopacConnectionView
@@ -62,6 +63,9 @@ class ShellTests(unittest.TestCase):
             sinopac_connection=SinopacConnectionView(phase='CONNECTED'),
             automatic=AutomaticView('RUNNING', ()),
             preflight=(checklist(),),
+            quote_status='FRESH',
+            markets=tuple(replace(row, availability='FRESH') for row in self.window.state.markets),
+            market_health=OverviewMarketSummary((MarketHealthView('TWSE:2330', 'LIVE'),)),
         )
         facts.update(values)
         return self.apply(**facts)
@@ -254,7 +258,7 @@ class ShellTests(unittest.TestCase):
         self.ready()
         kind, text, button = self.conclusion_bar()
         self.assertEqual((kind, text, button.isHidden()), ('ready', ui_text('ux2.conclusion.ready'), True))
-        self.ready(automatic=PAUSED, reconciliation_verified=False, preflight=())
+        self.ready(automatic=PAUSED)
         kind, text, button = self.conclusion_bar()
         self.assertEqual((kind, button.text()), ('paused', ui_text('ux2.action.prepare')))
         self.assertIn(ERROR_TABLE['program_restarted'].explanation, text)
@@ -274,7 +278,8 @@ class ShellTests(unittest.TestCase):
         self.assertEqual((kind, text, button.text()), ('emergency', ui_text('ux2.conclusion.emergency'), ui_text('ux2.action.positions')))
         button.click()
         self.assertEqual(self.window.pages.currentIndex(), 3)
-        self.ready(automatic=AutomaticView('WAITING_SESSION', ()))
+        shut = OverviewMarketSummary((MarketHealthView('TWSE:2330', 'CLOSED'),))
+        self.ready(automatic=AutomaticView('WAITING_SESSION', ()), market_health=shut)
         self.assertEqual(self.conclusion_bar()[0], 'closed')
         self.assertEqual(self.facade.commands, [])
 
@@ -387,6 +392,199 @@ class ShellTests(unittest.TestCase):
             self.drain()
         self.assertEqual([command.action for command in self.facade.commands], [UiAction.RECONCILE])
         self.assertEqual(self.feedback(), (True, self.window.notice.text() + ' ' + ui_text('ux2.not_sent')))
+
+    def prepare_button(self):
+        return self.widget('overview_conclusion_prepare', QPushButton)
+
+    def test_the_preparation_stays_reachable_next_to_a_more_urgent_answer(self):
+        self.ready()
+        self.assertTrue(self.prepare_button().isHidden())
+        self.ready(automatic=PAUSED, positions=support.state_fixture().positions, reconciliation_verified=False)
+        self.assertEqual(self.conclusion_bar()[0], 'emergency')
+        self.assertEqual(self.prepare_button().text(), ui_text('ux2.action.prepare'))
+        with patch('desktop_app.features.trading.preparation_dialog.open_preparation') as opened:
+            self.prepare_button().click()
+        opened.assert_called_once_with(self.window)
+        self.ready(automatic=PAUSED, issues=(ERROR_TABLE['state_conflict'].explanation,))
+        self.assertEqual((self.conclusion_bar()[0], self.prepare_button().isHidden()), ('pending', False))
+        self.ready(automatic=PAUSED)
+        self.assertEqual(self.conclusion_bar()[0], 'paused')
+        self.assertTrue(self.prepare_button().isHidden(), 'the one button already is the preparation')
+        for environment in (Environment.LOCAL, Environment.LIVE):
+            self.ready(environment=environment, automatic=PAUSED, issues=(ERROR_TABLE['state_conflict'].explanation,))
+            self.assertTrue(self.prepare_button().isHidden(), environment.value)
+        self.assertEqual(self.facade.commands, [])
+
+    def test_the_sentence_the_badge_and_the_list_count_the_same_items(self):
+        self.ready(issues=(ERROR_TABLE['risk_rejected'].explanation,), engine_state='STOPPED', preflight=(checklist(permission='preflight_permission'),))
+        count = self.window.issue_details.count()
+        self.assertEqual(count, 3)
+        self.assertEqual(self.conclusion_bar()[1], ui_text('ux2.conclusion.pending').format(count))
+        self.assertEqual(self.widget('trading_compact_context', QToolButton).text(), ui_text('ux2.badge.pending').format(count))
+        top = self.order(('pending_issue_details', 'dashboard_red_summary', 'overview_dashboard'))
+        self.assertGreaterEqual(top[1], top[2], 'the red status line belongs to the status lights, not above the one list')
+
+    def test_the_item_next_step_points_at_a_visible_button(self):
+        self.window.show()
+        self.ready(issues=(ERROR_TABLE['outcome_unknown'].explanation,))
+        button = self.widget('overview_reconcile', QPushButton)
+        self.assertEqual(button.text(), ui_text('v2.reconcile'))
+        self.assertTrue(button.isVisible() and button.isEnabled())
+        self.assertIn(button.text(), self.window.issue_details.item(0).text())
+
+    def test_the_list_is_left_alone_while_nothing_changes_and_keeps_the_selection_when_it_does(self):
+        one, two = ERROR_TABLE['risk_rejected'].explanation, ERROR_TABLE['api_key_expired'].explanation
+        self.ready(issues=(one, two))
+        items = self.window.issue_details
+        items.setCurrentRow(1)
+        kept, chosen = items.item(1), items.item(1).text()
+        self.ready(issues=(one, two))
+        self.assertIs(items.item(1), kept)
+        self.ready(issues=(ERROR_TABLE['journal_failed'].explanation, one, two))
+        self.assertEqual(items.currentItem().text(), chosen)
+        self.assertTrue(items.currentItem().isSelected())
+
+    def test_the_connection_badge_follows_the_market_connection(self):
+        badge = self.widget('header_connection_badge', QToolButton)
+        self.ready()
+        self.assertEqual(badge.text(), ui_text('dashboard.status.connected'))
+        self.ready(market_connection='DISCONNECTED')
+        self.assertEqual(badge.text(), ui_text('ux2.connection.market').format(ui_text('dashboard.status.disconnected')))
+        self.assertEqual(badge.property('tone'), 'danger')
+
+    def test_the_badges_carry_units_and_the_live_environment_is_red(self):
+        self.ready(daily_pnl=Decimal('1250'))
+        badge = self.widget('header_pnl_badge', QToolButton)
+        self.assertEqual(badge.text(), ui_text('ux2.badge.pnl').format('+1,250.00'))
+        self.assertIn('元', badge.text())
+        self.ready(daily_pnl=Decimal('-15'))
+        self.assertEqual(badge.text(), ui_text('ux2.badge.pnl').format('-15.00'))
+        self.ready(daily_pnl=Decimal('0'))
+        self.assertEqual(badge.text(), ui_text('ux2.badge.pnl').format('0.00'))
+        self.ready(environment=Environment.LIVE)
+        self.assertEqual(self.widget('header_environment_badge', QToolButton).property('tone'), 'danger')
+
+    def test_no_badge_is_cut_at_the_narrowest_width_with_long_facts(self):
+        # Without installed fonts every offscreen glyph is a full square, so these widths are far above the real ones.
+        apply_theme(self.window)
+        self.resize(911, 512)
+        for environment in (Environment.LIVE, Environment.BROKER_SIMULATION):
+            self.ready(
+                environment=environment,
+                daily_pnl=Decimal('-1250'),
+                issues=tuple(f'item {number}' for number in range(12)),
+                automatic=AutomaticView('WAITING_SESSION', ()),
+                market_connection='DISCONNECTED',
+            )
+            self.app.processEvents()
+            for name in BADGES:
+                badge = self.widget(name, QToolButton)
+                with self.subTest(environment=environment.value, badge=name):
+                    self.assertGreaterEqual(badge.width(), badge.sizeHint().width())
+            stop = self.window.automatic_controls.stop
+            self.assertLessEqual(self.right_edge(stop)[0], 911)
+            self.assertLessEqual(self.window.width(), 911)
+
+    def test_the_top_stop_button_keeps_its_wording_per_environment(self):
+        stop = self.window.automatic_controls.stop
+        for environment, key in ((Environment.BROKER_SIMULATION, 'u4.stop_all'), (Environment.LIVE, 'm2t.live_stop'), (Environment.LOCAL, 'u4.stop_all')):
+            self.ready(environment=environment)
+            self.assertEqual(stop.text(), ui_text(key), environment.value)
+
+    def test_the_detail_dialog_scrolls(self):
+        for name in ('context_pending', 'trading_notice'):
+            label = self.window.context_pending if name == 'context_pending' else self.window.notice
+            parent = label.parentWidget()
+            while parent is not None and not isinstance(parent, QScrollArea):
+                parent = parent.parentWidget()
+            self.assertIsNotNone(parent, name)
+        self.assertTrue(self.window.context_details.isAncestorOf(self.window.context_pending))
+
+    def test_showing_the_message_line_moves_nothing(self):
+        self.window.show()
+        self.resize(1366, 768)
+        self.ready()
+        watched = [self.widget(name) for name in ('persistent_stop_all', 'overview_conclusion', 'overview_stop', 'trading_navigation')]
+
+        def places():
+            self.app.processEvents()
+            return [(control.mapTo(self.window, QPoint(0, 0)), control.size()) for control in watched]
+
+        before = places()
+        self.window.feedback_bar.show_message(ui_text('ux2.not_sent'))
+        self.app.processEvents()
+        bar = self.window.feedback_bar
+        line_end = bar.mapTo(self.window, QPoint(0, bar.height())).y()
+        self.assertLessEqual(line_end, self.widget('trading_navigation').mapTo(self.window, QPoint(0, 0)).y(), 'one line covers nothing')
+        for text in (ui_text('ux2.not_sent'), ui_text('ux2.not_sent') * 6, ''):
+            self.window.feedback_bar.show_message(text)
+            self.assertEqual(places(), before, len(text))
+        self.window.feedback_bar.show_message(ui_text('ux2.not_sent') * 6)
+        self.app.processEvents()
+        label = self.widget('trading_feedback', QLabel)
+        self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()), 'a long message is not cut')
+        self.assertLessEqual(bar.geometry().right(), bar.parentWidget().width())
+
+    def test_the_answer_of_a_stop_carries_no_other_refusal(self):
+        read_gate, snapshot = threading.Event(), self.facade.snapshot
+        stop_gate, send = threading.Event(), self.facade.execute
+
+        def execute(command):
+            stop_gate.wait(3)
+            return send(command)
+
+        def read():
+            if threading.current_thread() is not threading.main_thread() and not read_gate.is_set():
+                read_gate.wait(3)
+            return snapshot()
+
+        with (
+            patch.object(self.facade, 'snapshot', side_effect=read),
+            patch.object(self.facade, 'execute', side_effect=execute),
+            patch.object(self.window, '_confirm', return_value=True),
+        ):
+            self.window._run(None)  # a reading is running
+            self.window.reconcile_button.click()
+            self.assertEqual(self.feedback(), (True, ui_text('ux2.not_sent')))
+            self.window.automatic_controls.stop.click()
+            self.window.automatic_controls.stop.click()
+            self.assertEqual(self.feedback(), (True, ui_text('ux2.stop_already_sent')))
+            read_gate.set()
+            stop_gate.set()
+            self.drain()
+        self.assertEqual([command.action for command in self.facade.commands], [UiAction.STOP_NEW], 'no second path was opened')
+        self.assertNotIn(ui_text('ux2.not_sent'), self.feedback()[1])
+
+    def test_a_stop_answer_stays_clean_when_the_stop_went_first(self):
+        gate, send = threading.Event(), self.facade.execute
+        with (
+            patch.object(self.facade, 'execute', side_effect=lambda command: (gate.wait(3), send(command))[1]),
+            patch.object(self.window, '_confirm', return_value=True),
+        ):
+            self.window.stop_button.click()
+            self.window.reconcile_button.click()
+            self.assertEqual(self.feedback(), (True, ui_text('ux2.not_sent')))
+            gate.set()
+            self.drain()
+        self.assertEqual(self.feedback(), (True, self.window.notice.text()))
+
+    def test_a_refusal_is_forgotten_once_the_next_command_runs(self):
+        gate, send = threading.Event(), self.facade.execute
+        with patch.object(self.facade, 'execute', side_effect=lambda command: (gate.wait(3), send(command))[1]):
+            self.window.reconcile_button.click()
+            self.window.resume_button.click()
+            gate.set()
+            self.drain()
+            self.window.reconcile_button.click()
+            self.drain()
+        self.assertEqual(self.feedback(), (True, self.window.notice.text()))
+
+    def test_another_context_takes_its_message_line_with_it(self):
+        self.window.reconcile_button.click()
+        self.drain()
+        self.assertTrue(self.feedback()[0])
+        self.apply(context_id='another-book', context_epoch=self.window.state.context_epoch + 1)
+        self.assertFalse(self.feedback()[0])
 
     def test_shell_styles_come_with_the_application_theme(self):
         apply_theme(self.window)

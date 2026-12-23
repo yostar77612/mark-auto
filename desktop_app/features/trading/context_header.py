@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from desktop_app.features.trading import preparation_dialog
 from desktop_app.features.trading.conclusion import Conclusion, conclude, connection_badge
@@ -20,7 +20,12 @@ def install_context_header(window):
     window.context_details.setObjectName('trading_context_details')
     window.context_details.setWindowTitle(ui_text('m1u.header_details'))
     window.context_details.resize(720, 320)
-    details = QVBoxLayout(window.context_details)
+    content = QWidget()
+    details = QVBoxLayout(content)
+    scroll = QScrollArea()  # a long list of open items stays reachable
+    scroll.setWidgetResizable(True)
+    scroll.setWidget(content)
+    QVBoxLayout(window.context_details).addWidget(scroll)
     window.context_pending = QLabel()
     window.context_pending.setObjectName('context_pending')
     window.context_pending.setTextFormat(Qt.TextFormat.PlainText)
@@ -58,8 +63,15 @@ def open_conclusion_action(window, action: str) -> None:
 
 
 def current_conclusion(window, state) -> Conclusion:
-    preflight = window.automatic_controls.checklist(state)[0]
-    return conclude(state, reachable=window._engine_reachable, preflight=preflight, texts=window.strategy_error_texts)
+    preflight, previewing = window.automatic_controls.checklist(state)
+    return conclude(
+        state,
+        reachable=window._engine_reachable,
+        preflight=preflight,
+        texts=window.strategy_error_texts,
+        now=datetime.now(timezone.utc),
+        previewing=previewing,
+    )
 
 
 def refresh_context_header(window, state):
@@ -74,12 +86,13 @@ def refresh_context_header(window, state):
     environment = window._environment_label(state.environment)
     live = state.environment is Environment.LIVE
     window.environment_badge.show_status(  # the bar has to hold everything at the narrowest supported width
-        ui_text('ux2.badge.live') if live else environment, ui_text('ux2.name.environment').format(environment), 'warning' if live else 'neutral'
+        ui_text('ux2.badge.live') if live else environment, ui_text('ux2.name.environment').format(environment), 'danger' if live else 'neutral'
     )
     connection, tone = connection_badge(state, window._engine_reachable)
     window.connection_badge.show_status(connection, ui_text('ux2.name.connection').format(connection), tone)
     if known and state.daily_pnl is not None:
-        window.pnl_badge.show_status(ui_text('ux2.badge.pnl').format(f'{state.daily_pnl:,.2f}'), ui_text('ux2.name.pnl').format(f'{state.daily_pnl:,.2f}'))
+        amount = f'{state.daily_pnl:+,.2f}' if state.daily_pnl > 0 else f'{state.daily_pnl:,.2f}'
+        window.pnl_badge.show_status(ui_text('ux2.badge.pnl').format(amount), ui_text('ux2.name.pnl').format(amount))
     else:
         window.pnl_badge.show_status(ui_text('ux2.badge.pnl_unknown'), ui_text('ux2.badge.pnl_unknown'), 'warning')
     window.compact_context.show_status(ui_text('ux2.badge.pending').format(count), ui_text('ux2.name.pending').format(count), 'warning' if count else 'neutral')
@@ -94,4 +107,4 @@ def refresh_context_header(window, state):
     window.environment_badge.setToolTip('\n'.join((dates, state.account_ref)))
     window.dashboard.show_pending(result.items)
     caption = ui_text(_ACTION_CAPTIONS[result.action]) if result.action else ''
-    window.overview_conclusion.show_conclusion(result.kind, result.text, result.action, caption)
+    window.overview_conclusion.show_conclusion(result.kind, result.text, result.action, caption, prepare=result.prepare)

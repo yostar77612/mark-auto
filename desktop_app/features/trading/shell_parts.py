@@ -3,8 +3,8 @@
 Widgets only; they are told what to show and are styled by theme.py through object names and properties.
 """
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtCore import QEvent, QSize, Qt, Signal
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 from desktop_app.features.trading.flow_layout import FlowLayout
 from desktop_app.features.trading.widgets import button
@@ -57,7 +57,10 @@ class StatusBadge(QToolButton):
 
 
 class ConclusionBar(QFrame):
-    """One sentence and at most one button; the sentence carries the meaning, the colour only repeats it."""
+    """One sentence with its button, and the preparation of the day beside it whenever that applies as well.
+
+    The sentence carries the meaning, the colour only repeats it.
+    """
 
     requested = Signal(str)
 
@@ -72,11 +75,15 @@ class ConclusionBar(QFrame):
         self.button.clicked.connect(lambda: self.requested.emit(self.button.property('actionKey')))
         self.button.hide()
         layout.addWidget(self.button)
+        self.prepare = button('ux2.action.prepare', name + '_prepare')
+        self.prepare.clicked.connect(lambda: self.requested.emit('prepare'))
+        self.prepare.hide()
+        layout.addWidget(self.prepare)
 
     def kind(self) -> str:
         return self.property('conclusionKind')
 
-    def show_conclusion(self, kind: str, text: str, action: str = '', caption: str = '') -> None:
+    def show_conclusion(self, kind: str, text: str, action: str = '', caption: str = '', prepare: bool = False) -> None:
         self.sentence.setText(text)
         self.sentence.setAccessibleName(text)
         self.setAccessibleName(text)
@@ -86,6 +93,7 @@ class ConclusionBar(QFrame):
             self.button.setText(caption)
             self.button.setAccessibleName(caption)
         self.button.setVisible(bool(action))
+        self.prepare.setVisible(prepare and action != 'prepare')
 
 
 class SelectionActionBar(QWidget):
@@ -112,26 +120,69 @@ class SelectionActionBar(QWidget):
 
 
 class FeedbackBar(QFrame):
-    """The answer of the last command, on whichever page is open."""
+    """The answer of the last command, on whichever page is open.
+
+    It lies over `slot`, a strip one line high that the layout always keeps, instead of sitting in the layout itself:
+    showing it moves nothing, and a longer message grows downwards over the page until it is closed.
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('trading_feedback_bar')
+        self.setAutoFillBackground(True)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 4, 6, 4)
+        layout.setContentsMargins(10, 2, 6, 2)
         self.message = _sentence('trading_feedback')
         layout.addWidget(self.message, 1)
-        close = QToolButton()
-        close.setObjectName('trading_feedback_close')
-        close.setText('×')
-        close.setAccessibleName(ui_text('ux2.feedback.close'))
-        close.setToolTip(ui_text('ux2.feedback.close'))
-        close.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        close.clicked.connect(self.hide)
-        layout.addWidget(close)
+        self.close_button = QToolButton()
+        self.close_button.setObjectName('trading_feedback_close')
+        self.close_button.setText('×')
+        self.close_button.setAccessibleName(ui_text('ux2.feedback.close'))
+        self.close_button.setToolTip(ui_text('ux2.feedback.close'))
+        self.close_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.close_button.clicked.connect(self.hide)
+        layout.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)
+        self.slot = _Strip(self)
         self.hide()
+
+    def line_height(self) -> int:
+        margins = self.layout().contentsMargins()
+        line = max(self.close_button.sizeHint().height(), self.message.fontMetrics().height())
+        return line + margins.top() + margins.bottom() + 2 * self.frameWidth()
+
+    def place(self) -> None:
+        area = self.slot.geometry()
+        self.setGeometry(area.x(), area.y(), area.width(), max(area.height(), self.heightForWidth(area.width())))
+        self.raise_()
 
     def show_message(self, text: str) -> None:
         self.message.setText(text)
         self.message.setAccessibleName(text)
         self.setVisible(bool(text))
+        if text:
+            self.place()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange) and hasattr(self, 'slot'):
+            self.slot.updateGeometry()
+
+
+class _Strip(QWidget):
+    """The room the layout keeps for the feedback line, whether or not there is one."""
+
+    def __init__(self, bar: FeedbackBar):
+        super().__init__()
+        self.bar = bar
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self):
+        return QSize(0, self.bar.line_height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.bar.place()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self.bar.place()
