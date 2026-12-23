@@ -18,8 +18,9 @@ from .preflight import PreflightFacts, build_preflight, record_preflight
 from .preparation_contracts import PreparationConfirm, PreparationItem, PreparationView, StuckExitView
 from .sessions import resolve_session
 from .state import AppState
-from quantlab.trading.domain.automatic_calendar import TAIPEI
-from quantlab.trading.domain.models import Environment, OrderStatus, Side
+from quantlab.trading.domain.automatic_calendar import TAIPEI, automatic_day_calendar
+from quantlab.trading.domain.models import Environment, Market, OrderStatus, Side
+from quantlab.trading.domain.strategy import is_index_future_contract, is_research_model_parameters
 from quantlab.trading.domain.validation import DomainError
 
 if TYPE_CHECKING:
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 
 CONFLICT = 'state_conflict'
 EXIT_CLAIMS = ('CLAIMED', 'UNKNOWN')
+NAMED_ISSUES = {CONFLICT: 'state_conflict_latched', 'daily_close_unverified': 'close_withdrawn'}  # here with their own remedy
 
 
 @dataclass(frozen=True)
@@ -162,6 +164,31 @@ def earlier_locks(engine: 'TradingEngine') -> tuple[str, ...]:
     return tuple(code for code in sorted(LOSS_LOCKS) if loss_lock_age(engine.state, code) == 'EARLIER')
 
 
+def _close_gap(engine: 'TradingEngine') -> str:
+    """Why yesterday's close cannot be the baseline of today, for the reader. The rules of the evidence are not judged here."""
+    state = engine.state
+    if 'daily_close_unverified' in state.issues:
+        return NAMED_ISSUES['daily_close_unverified']
+    books = {row.account_ref for row in state.manual_books}
+    if not set(engine.gateways) <= books:
+        return 'close_needs_every_book'
+    specs = tuple(row for row in engine.catalog.instruments if row.market is Market.STOCK or is_index_future_contract(row))
+    try:
+        days = automatic_day_calendar(engine.calendar, specs).days
+    except DomainError:
+        return 'account_daily_baseline_required'
+    former = [day for day in days if day < state.trading_day][-1:]
+    sealed = {row.account_ref for row in state.daily_account_closes if [row.trade_date] == former and not row.invalidated}
+    if set(engine.gateways) <= sealed:
+        return 'close_calendar_changed'
+    models = {(row.strategy_id, row.version) for row in state.strategies if is_research_model_parameters(row.parameters)}
+    held = any(
+        lot.quantity and lot.account_ref not in sealed and lot.entry_trade_date < state.trading_day and (lot.strategy_id, lot.strategy_version) not in models
+        for lot in state.positions
+    )
+    return 'close_missing_position' if held else 'close_missing'
+
+
 def _items(engine: 'TradingEngine', owner: OwnerFacts, reconcile_code: str) -> tuple[PreparationItem, ...]:
     state = engine.state
     items = [] if state.automatic.auto_paused else [_item('automatic', 'preparation_already_running')]
@@ -170,16 +197,17 @@ def _items(engine: 'TradingEngine', owner: OwnerFacts, reconcile_code: str) -> t
         items.append(_item('settings', owner.settings_error))
     blocked = any((reference, state.trading_day) in state.preflight_blocks for reference in engine.gateways)
     baseline = _code_of(lambda: automatic.assert_book_proofs(engine))
+    shown = _close_gap(engine) if baseline in ('account_daily_baseline_required', 'manual_book_not_enabled') else baseline
     items += [
         _item('today', 'preflight_blocked' if blocked else ''),
         _item('orders', 'order_result_unknown' if _unresolved(engine) else ''),
         _item('loss', _loss_code(engine)),
-        _item('baseline', baseline),
+        _item('baseline', shown),
         _item('strategy', _strategy_code(engine)),
         _manual_stop(engine),
     ]
     left = set(state.issues) - set(LOSS_LOCKS) - {'daily_baseline_required', baseline}
-    items += [_item('state', 'state_conflict_latched' if code == CONFLICT else code) for code in sorted(left)]
+    items += [_item('state', NAMED_ISSUES.get(code, code)) for code in sorted(left) if NAMED_ISSUES.get(code, code) != shown]
     return tuple(items)
 
 

@@ -303,7 +303,9 @@ def reconcile_automatic(engine: 'TradingEngine', *, reported: frozenset[str] = f
         if records(engine):
             prepare_daily_baseline(engine)
         else:
-            missing = _missing_close(engine)  # it stops new risk below, but not the settlement of an exit that was never sent
+            # It stops new risk below. An exit that was never sent is settled all the same, unless the missing baseline is an
+            # issue of the ledger already, as it is after the first round of a day: a proof needs a ledger without open issues.
+            missing = _missing_close(engine)
         reconcile_daily(engine, unsent=unsent)
         force_keys = {row.key for row in engine.state.automatic.forced_attempts}
         owned_result = any(_owned_automatic_order(engine, row, force_keys) for row in engine.state.orders)

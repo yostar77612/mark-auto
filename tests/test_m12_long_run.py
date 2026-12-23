@@ -81,6 +81,8 @@ class LongRunTests(unittest.TestCase):
 
     def test_a_minute_of_the_next_trade_date_does_not_hide_the_day_of_the_ledger(self):
         self.trade(3)
+        self.runtime.queue.clear()
+        self.runtime._deliver_again()
         tomorrow = self.fixture.minutes(day=self.fixture.next_session().trade_date)[0]
         self.terminal.on_tick(object(), (*self.live, tomorrow))
         self.bundle.pump()

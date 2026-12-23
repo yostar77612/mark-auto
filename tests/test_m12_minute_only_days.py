@@ -9,13 +9,16 @@ from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import test_ds18_engine as ds18
 import test_m2_daily_runtime as daily
 from test_m12_preparation import failed
 from test_trading_application import failing_append
-from quantlab.trading.application import automatic, daily_execution
+from quantlab.trading.application import automatic, daily_execution, daily_retention
+from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.contracts import UiAction, UiCommand
+from quantlab.trading.application.errors import ERROR_TABLE
 from quantlab.trading.application.preparation_contracts import PreparationConfirm
 from quantlab.trading.application.preflight import record_preflight
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
@@ -88,10 +91,11 @@ class StockHost(Host):
             fixture.adopt(end + timedelta(seconds=1))
         return fixture.placed() - before
 
-    def rest_of_day(self, *, after=5, price=D('20'), quote_age=1):
+    def rest_of_day(self, *, after=5, price=D('20'), quote_age=1, untraded=0):
         """Every minute after the first ones, and the pumps around the close of both markets."""
         fixture, session = self.fixture, self.fixture.session()
         bars = [row for row in fixture.minutes(price=price) if row.start >= session.opens_at + timedelta(minutes=after)]
+        bars = bars[: len(bars) - untraded]
         automatic.remember_bars(self.engine, tuple(bars[:-1]))
         fixture.refresh(session.closes_at - timedelta(seconds=quote_age), stock_price=price)
         self.clock.value = session.closes_at
@@ -202,14 +206,14 @@ class MinuteOnlyDaysTests(unittest.TestCase):
                     host.next_morning()
                     self.assertEqual(host.prepare_and_confirm(self), {})
                 else:
-                    self.assert_stopped(host)
+                    self.assert_stopped(host, 'close_missing')
 
     def test_a_new_calendar_version_makes_the_old_close_unusable(self):
         host = StockHost(self.addCleanup, entry_below=D('19'))
         host.trade(5, D('20'))
         host.rest_of_day()
         host.engine.calendar = replace(host.engine.calendar, version='another-version')
-        self.assert_stopped(host)
+        self.assert_stopped(host, 'close_calendar_changed')
 
     def test_a_fill_that_arrives_after_the_close_was_sealed_withdraws_it(self):
         host = StockHost(self.addCleanup)
@@ -218,14 +222,100 @@ class MinuteOnlyDaysTests(unittest.TestCase):
         order = host.engine.state.orders[-1]
         changed = tuple(replace(row, costs=row.costs + 1) if row is order else row for row in host.engine.state.orders)
         host.engine._persist('fixture_late_cost', replace(host.engine.state, orders=changed))
-        self.assert_stopped(host)
+        self.assert_stopped(host, 'close_withdrawn')
 
-    def assert_stopped(self, host):
+    def test_a_fee_changed_after_the_close_withdraws_it_for_good_and_the_screen_admits_it(self):
+        host = StockHost(self.addCleanup, entry_below=D('19'))
+        host.trade(5, D('20'))
+        host.rest_of_day()
+        host.pump()  # the sealed day is proven once; only the fee changes after that
+        host.engine.fees = replace(host.engine.fees, minimum_fee=host.engine.fees.minimum_fee + 1)
+        host.pump()
+        self.assertIn('daily_close_unverified', host.engine.state.issues)
+        self.assert_stopped(host, 'close_withdrawn')
+        self.assertIn('沒有解除方法', ERROR_TABLE['close_withdrawn'].action)
+
+    def test_the_real_shape_of_a_stock_close_leaves_a_held_position_without_a_baseline(self):
+        """Nobody trades from 13:25 until the closing auction at 13:30. The rule wants every minute, so nothing is sealed."""
+        host = StockHost(self.addCleanup)
+        self.assertEqual(host.trade(5, D('20')), 1)
+        host.rest_of_day(untraded=5)
+        self.assertEqual(set(host.closes()), {'future-alias'}, 'the flat account is sealed, but one missing account stops both')
+        self.assert_stopped(host)
+        self.assertIn('最後 5 分鐘', ERROR_TABLE['close_missing_position'].explanation)
+
+    def test_a_contract_that_joins_the_catalogue_overnight_costs_the_next_day(self):
+        host = StockHost(self.addCleanup, entry_below=D('19'))
+        host.trade(5, D('20'))
+        host.rest_of_day()
+        front = host.fixture.case.spec
+        joined = replace(front, instrument_id='TMF:202612', delivery_month='202612', expiry=front.expiry + timedelta(days=28))
+        host.engine.catalog = Catalog((*host.engine.catalog.instruments, joined))
+        host.engine.quotes[joined.instrument_id] = replace(host.engine.quotes[front.instrument_id], instrument_id=joined.instrument_id)
+        self.assert_stopped(host, 'close_calendar_changed')
+
+    def test_a_last_minute_that_comes_after_the_close_still_completes_the_day(self):
+        host = StockHost(self.addCleanup)
+        self.assertEqual(host.trade(5, D('20')), 1)
+        close = host.fixture.session().closes_at
+        minutes = [row for row in host.fixture.minutes() if row.start >= host.fixture.session().opens_at + timedelta(minutes=5)]
+        automatic.remember_bars(host.engine, tuple(minutes[:-1]))
+        host.fixture.refresh(close - timedelta(seconds=1))
+        host.fixture.adopt(close + timedelta(seconds=1))
+        host.pump()
+        self.assertNotIn('stock-alias', host.closes())
+        host.pump(minutes[-1:])
+        self.assertIn('stock-alias', host.closes())
+
+    def test_a_selected_account_without_a_book_leaves_every_account_without_a_close(self):
+        host = StockHost(self.addCleanup, entry_below=D('19'))
+        host.trade(5, D('20'))
+        books = host.engine.state.manual_books
+        host.engine._persist('fixture_no_book', replace(host.engine.state, manual_books=tuple(row for row in books if row.account_ref != 'future-alias')))
+        host.rest_of_day()
+        self.assertEqual(host.closes(), {})
+        host.next_morning()
+        self.assertEqual(failed(host.prepare())['baseline'], 'close_needs_every_book')
+
+    def test_the_closes_are_observed_once_in_a_round_and_after_the_exits(self):
+        host = StockHost(self.addCleanup)
+        host.trade(5, D('20'))
+        host.fixture.refresh(host.fixture.session().closes_at + timedelta(seconds=1))
+        order, exits, observe = [], automatic.pump_automatic, daily_execution.observe_closes
+        for bar in host.bars(host.fixture.session().closes_at):
+            host.bundle.market_terminal.on_bars(bar.instrument_id, (bar,), host.clock.now(), host.day)
+        self.assertEqual(len(host.bundle.automatic_runtime.queue), 5)
+        with (
+            patch.object(automatic, 'pump_automatic', lambda engine: (order.append('exits'), exits(engine))),
+            patch.object(daily_execution, 'observe_closes', lambda engine, bars: (order.append('closes'), observe(engine, bars))),
+        ):
+            host.pump()
+        self.assertEqual(order, ['exits', 'closes'])
+
+    def test_a_sealed_day_is_only_proven_again_when_the_ledger_changes(self):
+        host = StockHost(self.addCleanup, entry_below=D('19'))
+        host.trade(5, D('20'))
+        host.rest_of_day()
+        with patch.object(daily_retention, 'compact_daily_projection', side_effect=daily_retention.compact_daily_projection) as proof:
+            host.pump()
+            proof.reset_mock()
+            for _ in range(20):
+                host.pump()
+            self.assertEqual(proof.call_count, 0)
+            state = host.engine.state
+            late = tuple(replace(row, costs=row.costs + 1) for row in state.orders)
+            host.engine._persist('fixture_late_cost', replace(state, orders=late))
+            host.pump()
+            self.assertGreaterEqual(proof.call_count, 1)
+        self.assertIn('daily_close_unverified', host.engine.state.issues)
+
+    def assert_stopped(self, host, reason='close_missing_position'):
         placed = host.fixture.placed()
         host.next_morning()
         view = host.prepare()
         self.assertFalse(view.ready)
-        self.assertEqual(failed(view)['baseline'], 'account_daily_baseline_required')
+        self.assertEqual(failed(view)['baseline'], reason)
+        self.assertIn(reason, ERROR_TABLE)
         self.assertEqual(failed(view)['reconciliation'], 'daily_close_unverified')
         self.assertFalse(host.confirm(view).accepted)
         self.assertFalse(host.send(UiAction.AUTO_RESUME).accepted)
@@ -305,16 +395,32 @@ class MinuteOnlyDaysTests(unittest.TestCase):
             self.assertEqual(host.send(UiAction.AUTO_RECONCILE).code, 'journal_failed')
         self.assertTrue(host.engine.storage_failed)
 
-    def test_a_missing_close_does_not_keep_an_unsent_exit_from_being_settled(self):
+    def unsent_exit_without_a_baseline(self):
         case = ds18.Ds18UnsentForcedExitTests()
         self.addCleanup(case.doCleanups)
         case.setUp()
-        engine = case.engine
-        engine._persist('fixture', replace(engine.state, account_daily_baselines=()))
+        case.engine._persist('fixture', replace(case.engine.state, account_daily_baselines=()))
+        return case
+
+    def test_a_missing_close_alone_does_not_keep_an_unsent_exit_from_being_settled(self):
+        """Only before the first round has written the missing baseline into the ledger as an issue."""
+        case = self.unsent_exit_without_a_baseline()
         with self.assertRaises(DomainError) as refused:
-            automatic.reconcile_automatic(engine)
+            automatic.reconcile_automatic(case.engine)
         self.assertEqual(refused.exception.code, 'daily_close_unverified')
         self.assertIs(case.attempt().status, OrderStatus.REJECTED)
+
+    def test_after_a_round_the_missing_baseline_is_an_issue_and_the_exit_stays_unknown(self):
+        """What happens in the running program: the proof needs a ledger without open issues, and that rule stays."""
+        case = self.unsent_exit_without_a_baseline()
+        automatic.pump_automatic(case.engine)
+        self.assertIn('account_daily_baseline_required', case.engine.state.issues)
+        placed = case.fx.base.placed()
+        with self.assertRaises(DomainError) as refused:
+            automatic.reconcile_automatic(case.engine)
+        self.assertEqual(refused.exception.code, 'reconciliation_required')
+        self.assertIs(case.attempt().status, OrderStatus.UNKNOWN)
+        self.assertEqual(case.fx.base.placed(), placed)
 
     def test_ds18_trades_on_the_second_day(self):
         host = Ds18Host(self.addCleanup)

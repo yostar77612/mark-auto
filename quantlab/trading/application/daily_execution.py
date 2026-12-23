@@ -115,11 +115,16 @@ def observe_closes(engine, bars):
         _simulation(engine)
         cache = automatic.remember_bars(engine, bars)
         closing_bars = []
+        built = getattr(engine, 'closing_bars_built', {})  # by instrument: from which minutes, for which session, the result
         for instrument_id, minutes in cache.items():
             calendar = calendar_for_instrument(engine.calendar, engine.catalog.resolve(instrument_id))
             session = calendar.day_session(engine.state.trading_day)
             if engine.clock.now() >= session.closes_at:
-                closing_bars.extend(complete_buckets(minutes, '1d', session, engine.clock.now()))
+                former = built.get(instrument_id)
+                if former is None or former[0] is not minutes or former[1] != session:
+                    former = built[instrument_id] = minutes, session, complete_buckets(minutes, '1d', session, engine.clock.now())
+                closing_bars.extend(former[2])
+        engine.closing_bars_built = built
         observe_daily_closes(engine, tuple(closing_bars))
         return cache
 

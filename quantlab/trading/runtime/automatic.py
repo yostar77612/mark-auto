@@ -487,22 +487,21 @@ class AutomaticRuntime:
         except DomainError:
             return False  # no verified session: there is no close to observe
 
-    def _observe_closes(self, engine, batches):
-        """The closes of a book whose strategies all run on minutes. Books with a daily strategy are routed before this."""
+    def _observe_closes(self, engine):
+        """The closes of a book whose strategies all run on minutes. Books with a daily strategy are routed before this.
+
+        Once in a round and after the exits: the writer is held meanwhile, and one market is still open when the other closes.
+        """
         from quantlab.trading.application.daily_execution import observe_closes
 
         if not engine.state.manual_books or not self._market_closed(engine):
             return
+        observations = getattr(engine, 'manual_observations', {})
+        now = engine.clock.now()
+        if set(observations) != set(engine.gateways) or any(not 0 <= (now - row.as_of).total_seconds() <= 30 for row in observations.values()):
+            return
         try:
-            for _, _, _, bars in batches:
-                observe_closes(engine, bars)
-            observations = getattr(engine, 'manual_observations', {})
-            if (
-                not batches
-                and set(observations) == set(engine.gateways)
-                and all(0 <= (engine.clock.now() - row.as_of).total_seconds() <= 30 for row in observations.values())
-            ):
-                observe_closes(engine, ())
+            observe_closes(engine, ())  # the bars of this round are remembered already
         except DomainError:
             if engine.storage_failed:
                 raise
@@ -572,4 +571,4 @@ class AutomaticRuntime:
                 for _, _, _, bars in batches:
                     automatic.on_completed_bars(engine, bars)
             automatic.pump_automatic(engine)
-            self._observe_closes(engine, batches)
+            self._observe_closes(engine)
