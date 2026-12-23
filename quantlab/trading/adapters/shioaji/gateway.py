@@ -95,6 +95,7 @@ class ShioajiAdapter:
         self.subscriptions: dict[str, tuple[str, ...]] = {}
         self.subscribed_at: dict[str, datetime] = {}
         self.subscription_counter = 0
+        self.waiting_quotes: dict[str, Quote] = {}
         # Legacy injected account-only clients keep their original surface.
         # The pinned facade is the explicit capability for SDK tick callbacks.
         self.tick_stream = (

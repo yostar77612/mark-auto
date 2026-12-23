@@ -150,7 +150,8 @@ class MarketSession:
             self.live_settings,
             self._session_down,
             watch_instruments=self.directory.items,
-            tick_normalizer=self._watch_tick,
+            tick_normalizer=watch_tick,
+            on_accepted=self._quote_details,
         )
         self.tick_stream.start()
         self.bidask_stream = ShioajiBidAskStream(self.tick_stream.by_code)
@@ -167,9 +168,9 @@ class MarketSession:
         # is not share volume; omit it rather than mislabel index turnover.
         self.tick_stream.on_tick(None, IndexTick(raw))
 
-    def _watch_tick(self, raw, instrument_id, received_at, resolver):
-        tick = watch_tick(raw, instrument_id, received_at, resolver)
-        details = {}
+    def _quote_details(self, raw, tick):
+        """What a trade says about the day besides its price; a trade that is refused says nothing."""
+        instrument_id, details = tick.instrument_id, {}
         for name, source in (('bid', 'bid_price'), ('ask', 'ask_price'), ('open', 'open'), ('high', 'high'), ('low', 'low')):
             value = getattr(raw, source, None)
             if value is not None:
@@ -185,7 +186,6 @@ class MarketSession:
             if is_future(instrument_id) and current.setdefault('reference_date', tick.trade_date) != tick.trade_date:
                 # The reference is the previous settlement read at subscribe time; a later trade date must not reuse it.
                 current.pop('reference_price', None)
-        return tick
 
     def quote_details(self, instrument_id: str) -> dict[str, object]:
         with self._quote_lock:

@@ -717,6 +717,61 @@ class BoardAlertBarTests(unittest.TestCase):
             self.assertTrue(modes)
             self.assertNotIn(QHeaderView.ResizeMode.ResizeToContents, modes)
 
+    def test_the_stock_chart_says_live_only_while_this_stock_is(self):
+        """The board is scanned apart from the trades of the stock, so its own state says nothing about them."""
+
+        from quantlab.trading.application.contracts import MarketSeriesQuery
+        from tests.test_market_terminal_ui import FakeFacade, STOCK
+
+        series, stock = FakeFacade((STOCK.instrument_id,)), STOCK.instrument_id
+        page = series.market_series(MarketSeriesQuery(stock, '1m'))
+        answer, asked = {'accepted': True, 'error': None}, []
+
+        def submit(operation, completed):
+            name = operation.__qualname__.split('.')[-2 if operation.__name__ == 'fetch' else -3]
+            if name == 'select_stock':
+                completed(answer['accepted'], None)
+            else:
+                completed(None if answer['error'] else (page, page.bars, True, series.order_book(stock)), answer['error'])
+
+        widget = self.widget()
+        widget._submit = submit
+        widget.chart_labels = lambda key: (asked.append(key), ('永豐模擬', answer['state']))[1]
+        labels = lambda: (widget.chart.source_label, widget.chart.status_label)
+        answer['state'] = '即時'
+        widget.render_board(self.view(()))
+        self.assertEqual(asked, [], 'no stock is chosen')
+        widget.select_stock(stock)
+        self.assertEqual((labels(), len(widget.chart.bars)), (('永豐模擬', '即時'), 1))
+        answer['state'] = '延遲'
+        widget.render_board(self.view(()))
+        self.assertEqual(labels(), ('永豐模擬', '延遲'), 'the trades stopped, and no new bar tells it')
+        answer['state'] = '即時'
+        widget.render_board(self.view(()))
+        widget.render_failure()
+        self.assertEqual(labels(), ('永豐模擬', '未知'), 'the engine cannot be read')
+        widget.render_board(self.view(()))
+        self.assertEqual(labels(), ('永豐模擬', '即時'))
+        answer['error'] = DomainError('operation_failed')
+        widget._refresh_detail()
+        self.assertEqual(labels(), ('永豐模擬', '未知'), 'nor can this stock')
+        widget.render_board(self.view(()))
+        self.assertEqual(labels(), ('永豐模擬', '未知'), 'and the board does not know better')
+        answer['error'] = None
+        widget._refresh_detail()
+        self.assertEqual(labels(), ('永豐模擬', '即時'))
+        answer['accepted'], answer['state'] = False, '未知'
+        widget.stock_id = ''
+        widget.select_stock(stock)
+        self.assertEqual(labels(), ('永豐模擬', '僅歷史資料'), 'no slot was left for its trades')
+        answer['state'] = '即時'
+        widget.render_board(self.view(()))
+        self.assertEqual(labels(), ('永豐模擬', '即時'), 'it was given one meanwhile')
+        answer['accepted'], answer['state'], widget.stock_id = True, '未知', ''
+        widget.select_stock(stock)
+        self.assertEqual(labels(), ('永豐模擬', '未知'), 'a refusal is forgotten with the next answer')
+        self.assertEqual(set(asked), {stock})
+
     def test_a_switch_of_theme_reaches_the_board(self):
         from PySide6.QtWidgets import QVBoxLayout, QWidget
 

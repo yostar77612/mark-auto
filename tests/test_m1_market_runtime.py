@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from quantlab.trading.adapters.shioaji.market_session import MarketSession
 from quantlab.trading.adapters.shioaji.sdk import SDK_VERSION
@@ -58,6 +59,20 @@ class MarketRuntimeTests(unittest.TestCase):
     def request(self, operation, **kwargs):
         request = Request('offline-m1', Environment.LOCAL, 'local-stock', datetime.now(timezone.utc) + timedelta(seconds=10), operation, **kwargs)
         return loads(dumps(_dispatch(self.bundle, loads(dumps(request)))))
+
+    def test_a_slow_clock_is_named_before_the_state_of_the_history_and_after_a_lost_connection(self):
+        terminal, connection = self.bundle.market_terminal, self.bundle.market_connection
+        self.bundle.kline_store.warning_code = 'kline_store_checking'
+        self.assertEqual(terminal.status().warning_code, 'kline_store_checking')
+        with patch.object(SessionBridge, 'warning_code', 'market_clock_behind'):
+            self.assertEqual(terminal.status().warning_code, 'market_clock_behind')
+            with patch.object(connection, 'error', 'market_data_login_failed'):
+                self.assertEqual(terminal.status().warning_code, 'market_data_login_failed')
+
+    def test_the_terminal_asks_the_stream_how_far_the_clock_is_behind(self):
+        with patch.object(SessionBridge, 'connected', True), patch.object(SessionBridge, '_session') as session:
+            session.return_value.tick_stream.lag.side_effect = lambda key: (key, 'lag')
+            self.assertEqual(self.bundle.market_terminal.clock_behind('TWSE:2330'), ('TWSE:2330', 'lag'))
 
     def test_sector_flow_cooldown_marks_use_the_minute_database(self):
         monitor = self.bundle.session_bridge.monitor

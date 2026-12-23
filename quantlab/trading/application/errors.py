@@ -72,7 +72,9 @@ V2_ERROR_TEXT = {
         '日 K 自動送單尚待下一交易時段執行支援。', '目前可使用已完成驗證的分鐘策略；日 K 研究與本機交易日推進仍可使用。'
     ),
     'program_restarted': ErrorText('程式重新啟動，自動新倉保持停止。', '先完成對帳及檢查，再由使用者恢復。'),
-    'entry_cancel_unknown': ErrorText('進場單的狀態不明，自動新倉已停止。', '同一合約的平倉會在券商回報委託狀態後送出；請完成對帳、確認進場單狀態後再恢復。'),
+    'entry_cancel_unknown': ErrorText(
+        '進場單的狀態不明，自動新倉已停止。', '同一合約的平倉要等券商回報委託狀態，而且仍在可平倉時間內才會送出；請完成對帳、確認進場單狀態後再恢復。'
+    ),
     'order_result_unknown': ErrorText('自動委託結果未知。', '保留資金與委託紀錄；對帳確認前不會重送。'),
     'automatic_overdue_position': ErrorText('收盤後仍有當沖部位待處理。', '核對券商回報與剩餘部位，保持停止新倉。'),
     'automatic_bar_overflow': ErrorText('自動交易的完成 K 棒佇列已超出容量。', '核對行情與執行狀態，完成對帳後再恢復。'),
@@ -124,6 +126,7 @@ V2_ERROR_TEXT = {
     'market_data_login_failed': ErrorText('登入失敗。', '請檢查金鑰引用、連線環境與網路後重試。'),
     'market_sdk_missing': ErrorText('此安裝版未包含永豐元件，', '請安裝新版'),
     'market_data_not_connected': ErrorText('行情未連線。', '先連線，或改看本機已有的歷史 K 線。'),
+    'market_clock_behind': ErrorText('這台電腦的時鐘比交易所慢超過 2 秒，成交無法即時更新。', '請到 Windows 設定 → 時間與語言 → 日期和時間，按「立即同步」。'),
     'history_quota_low': ErrorText('今日行情流量將滿。', '歷史更新已暫停，明日或額度恢復後再試。'),
     'history_query_failed': ErrorText('歷史 K 線更新失敗。', '保留本機已有資料，恢復行情連線後按重試。'),
     'symbol_not_found': ErrorText('找不到這個商品。', '確認股號；未連線時只能搜尋本機已有資料。'),

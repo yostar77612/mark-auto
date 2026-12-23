@@ -113,14 +113,14 @@ def capture(out):
     facade.sector_board = lambda query: service.board(query.group_id)
     terminal = MarketTerminalWidget(
         facade,
-        CandlestickChart(),
+        CandlestickChart(compact_header=True),  # as trading_runtime.py builds it
         facade.state,
         layout_store=LayoutStore(panel_ids=PANEL_IDS, default_layout=terminal_preset()),
         index_chart=CandlestickChart(show_volume=False),
         panel_factory=WorkspacePanel,
         style_terminal=_apply_terminal_theme,
     )
-    board = SectorBoardWidget(facade, CandlestickChart())
+    board = SectorBoardWidget(facade, CandlestickChart(compact_header=True))
     window = TradingWindow(facade, facade.state, market_watch=terminal, sector_board=board)
     window.poll.stop()
     out.mkdir(parents=True, exist_ok=True)

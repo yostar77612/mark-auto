@@ -308,6 +308,33 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(self.widget.status.accessibleDescription(), self.widget.status.toolTip())
         self.assertEqual(self.widget.history_error.text(), ui_text('terminal.quota_paused'))
 
+    def test_a_clock_that_is_behind_is_named_with_its_repair_and_forgotten_when_it_is_right(self):
+        """Trades are refused then; before, the quotes only stood still."""
+        width = self.widget.workspace.splitter.widget(1).minimumSizeHint().width()
+        status = lambda code: SimpleNamespace(
+            subscription_count=4,
+            subscription_limit=20,
+            temporary_id='',
+            usage=None,
+            warning_code=code,
+            history_state=SimpleNamespace(paused=False),
+        )
+        self.widget._terminal_status = status('market_clock_behind')
+        self.widget._render_status()
+        for part in ('時鐘', '立即同步'):
+            self.assertIn(part, self.widget.history_error.text())
+        self.assertTrue(self.widget.history_error.wordWrap())
+        self.assertLessEqual(self.widget.workspace.splitter.widget(1).minimumSizeHint().width(), width + 40, 'the text widens no column')
+        shown = self.widget.history_error.text()
+        with patch.object(self.widget, '_submit'):
+            self.widget._series_loading = False
+            self.widget.load_series()
+            self.assertEqual(self.widget.history_error.text(), shown, 'a reading of the chart does not blink over it')
+        self.widget._series_loading = False
+        self.widget._terminal_status = status('')
+        self.widget._render_status()
+        self.assertEqual(self.widget.history_error.text(), '')
+
     def test_the_status_line_tells_a_lost_connection_and_old_quotes(self):
         views = (quote(), quote(OTHER, 'DELAYED'))
         for connection, health, expected in (

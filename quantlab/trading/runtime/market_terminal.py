@@ -1,10 +1,16 @@
 """Compose independent watch history and subscriptions without an execution capability."""
 
+from datetime import timedelta
+from time import monotonic
+
+from quantlab.trading.adapters.shioaji.tick_stream import CLOCK_BEHIND
 from quantlab.trading.adapters.storage.kline_store import KlineStore
 from .market_terminal_settings import MarketTerminalSettings
 from quantlab.trading.application.history_sync import HistorySync
 from quantlab.trading.application.market_terminal_service import MarketTerminalService
 from quantlab.trading.domain.validation import DomainError
+
+_CLOCK_WARNING_SECONDS = 60.0
 
 
 class SessionBridge:
@@ -14,6 +20,12 @@ class SessionBridge:
         self.connection = connection
         # Set by the sector board: sees every drained tick and yields slots to higher-priority users.
         self.monitor = None
+        self._clock_refused_at = float('-inf')
+
+    @property
+    def warning_code(self):
+        """While trades are refused because of the clock, only the user can repair it."""
+        return 'market_clock_behind' if self.connected and monotonic() - self._clock_refused_at < _CLOCK_WARNING_SECONDS else ''
 
     @property
     def connected(self):
@@ -55,8 +67,15 @@ class SessionBridge:
             self.monitor.on_ticks(ticks)
         return ticks
 
+    def clock_behind(self, instrument_id):
+        stream = self._session().tick_stream if self.connected else None
+        return stream.lag(instrument_id) if stream is not None else timedelta(0)
+
     def drain_tick_losses(self):
-        return self._session().drain_tick_losses()
+        losses = self._session().drain_tick_losses()
+        if any(loss.code == CLOCK_BEHIND for loss in losses):
+            self._clock_refused_at = monotonic()
+        return losses
 
     def subscribe_bidask(self, instrument):
         self._with_slot(lambda: self._session().subscribe_bidask(instrument))
@@ -90,7 +109,8 @@ def attach_terminal(bundle):
         selected=preferences.selected,
         save_watchlist=preferences.save_watchlist,
         save_selected=preferences.save_selected,
-        warning_code=lambda: connection.error or store.warning_code,
+        warning_code=lambda: connection.error or bridge.warning_code or store.warning_code,
+        clock_behind=bridge.clock_behind,
     )
     service.active = connection.settings.enabled
     connection.on_connected = lambda session: service.connected()
