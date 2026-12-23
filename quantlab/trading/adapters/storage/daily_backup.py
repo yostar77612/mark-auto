@@ -17,7 +17,6 @@ FOLDER = 'backups'
 KEEP_DAYS = 30
 _SESSION = 'engine-session-v2.json'  # the address and key of the running engine
 _MARKET = ('shadow_record.sqlite3', 'sector_groups.json', 'alert_rules.json')  # the K lines beside them can be had again
-_DAY = re.compile(r'\d{4}-\d{2}-\d{2}')
 
 
 def _sources(root: Path) -> list[Path]:
@@ -49,7 +48,7 @@ def copy_day(root: Path, day: date) -> Path | None:
         else:
             shutil.copyfile(source, copy)  # not its attributes: Windows removes no read-only file
     partial.replace(target)
-    for old in sorted(path for path in folder.iterdir() if _DAY.fullmatch(path.name))[:-KEEP_DAYS]:
+    for old in sorted(path for path in folder.iterdir() if re.fullmatch(r'\d{4}-\d{2}-\d{2}', path.name))[:-KEEP_DAYS]:
         if removed.exists():
             shutil.rmtree(removed)  # what could not be removed the last time
         old.replace(removed)  # at once: a folder with the name of a day is whole
