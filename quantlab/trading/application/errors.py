@@ -126,6 +126,7 @@ V2_ERROR_TEXT = {
     'market_data_login_failed': ErrorText('登入失敗。', '請檢查金鑰引用、連線環境與網路後重試。'),
     'market_sdk_missing': ErrorText('此安裝版未包含永豐元件，', '請安裝新版'),
     'market_data_not_connected': ErrorText('行情未連線。', '先連線，或改看本機已有的歷史 K 線。'),
+    'market_clock_behind': ErrorText('這台電腦的時鐘比交易所慢超過 2 秒，成交無法即時更新。', '請到 Windows 設定 → 時間與語言 → 日期和時間，按「立即同步」。'),
     'history_quota_low': ErrorText('今日行情流量將滿。', '歷史更新已暫停，明日或額度恢復後再試。'),
     'history_query_failed': ErrorText('歷史 K 線更新失敗。', '保留本機已有資料，恢復行情連線後按重試。'),
     'symbol_not_found': ErrorText('找不到這個商品。', '確認股號；未連線時只能搜尋本機已有資料。'),

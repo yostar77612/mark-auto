@@ -304,6 +304,27 @@ class TerminalTests(unittest.TestCase):
         self.assertIn('50.0%', self.widget.status.text())
         self.assertEqual(self.widget.history_error.text(), ui_text('terminal.quota_paused'))
 
+    def test_a_clock_that_is_behind_is_named_with_its_repair_and_forgotten_when_it_is_right(self):
+        """Trades are refused then; before, the quotes only stood still."""
+        width = self.widget.workspace.splitter.widget(1).minimumSizeHint().width()
+        status = lambda code: SimpleNamespace(
+            subscription_count=4,
+            subscription_limit=20,
+            temporary_id='',
+            usage=None,
+            warning_code=code,
+            history_state=SimpleNamespace(paused=False),
+        )
+        self.widget._terminal_status = status('market_clock_behind')
+        self.widget._render_status()
+        for part in ('時鐘', '立即同步'):
+            self.assertIn(part, self.widget.history_error.text())
+        self.assertTrue(self.widget.history_error.wordWrap())
+        self.assertLessEqual(self.widget.workspace.splitter.widget(1).minimumSizeHint().width(), width + 40, 'the text widens no column')
+        self.widget._terminal_status = status('')
+        self.widget._render_status()
+        self.assertEqual(self.widget.history_error.text(), '')
+
     def test_search_debounce_enter_before_delay_and_escape(self):
         self.widget.search.input.setFocus()
         QTest.keyClicks(self.widget.search.input, '2330')

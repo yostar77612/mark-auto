@@ -10,6 +10,7 @@ from desktop_app.features.trading.order_book_panel import OrderBookPanel
 from desktop_app.features.trading.research_strategy_panel import ResearchStrategyPanel
 from desktop_app.features.trading.screener_panel import ScreenerPanel
 from desktop_app.features.trading.market_terminal_search import SymbolSearch
+from quantlab.trading.application.market_settings import market_connection_guidance
 from quantlab.trading.domain.watch import FIXED_INDICES
 from desktop_app.features.trading.market_terminal_rows import quote_values, quota_text, market_summary
 from desktop_app.features.trading.market_terminal_rows import source_text, state_label
@@ -90,6 +91,7 @@ def chart_panel(host):
     layout.addWidget(host.chart, 1)
     errors = QHBoxLayout()
     host.history_error = identify(QLabel(), 'watch_history_error', ui_text('watch.history_error_name'))
+    host.history_error.setWordWrap(True)
     host.retry = button('watch_retry', ui_text('watch.retry'))
     errors.addWidget(host.history_error, 1)
     errors.addWidget(host.retry)
@@ -223,7 +225,9 @@ def render_status(host):
     )
     if host.latest_alert:
         host.status.setText(host.status.text() + ' · ' + ui_text('alert.latest').format(host.latest_alert))
-    if status and status.warning_code == 'kline_store_checking':
+    if status and status.warning_code == 'market_clock_behind':
+        host.history_error.setText(market_connection_guidance('market_clock_behind'))
+    elif status and status.warning_code == 'kline_store_checking':
         host.history_error.setText(ui_text('terminal.cache_checking'))
     elif status and status.warning_code == 'kline_store_temporarily_unavailable':
         host.history_error.setText(ui_text('terminal.cache_temp_unavailable'))
@@ -231,7 +235,7 @@ def render_status(host):
         host.history_error.setText(ui_text('terminal.cache_recovery_failed'))
     elif status and (status.warning_code == 'history_quota_low' or status.history_state.paused):
         host.history_error.setText(ui_text('terminal.quota_paused'))
-    elif host._last_warning in ('kline_store_checking', 'kline_store_temporarily_unavailable', 'kline_store_recovery_failed'):
+    elif host._last_warning in ('market_clock_behind', 'kline_store_checking', 'kline_store_temporarily_unavailable', 'kline_store_recovery_failed'):
         host.history_error.setText('')
     if status and status.warning_code == 'kline_store_unavailable' and host._last_warning != status.warning_code:
         host.show_message(ui_text('terminal.cache_rebuilt'))
