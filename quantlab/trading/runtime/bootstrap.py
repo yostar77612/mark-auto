@@ -311,6 +311,17 @@ class RuntimeBundle:
             manual = self.manual_runtime.snapshot(account_ref or state.account_ref) if self.manual_runtime is not None else state.manual
             connection = self.sinopac_connection.snapshot() if self.sinopac_connection is not None else state.sinopac_connection
             if self.manual_runtime is not None:
+                if self.engine is not None and self.engine.storage_failed:
+                    manual = replace(
+                        manual,
+                        halted=True,
+                        can_prepare=False,
+                        can_preview=False,
+                        can_submit=False,
+                        can_test=False,
+                        can_mutate=False,
+                        reasons=tuple(sorted({*manual.reasons, 'engine_fault'})),
+                    )
                 connection = self.manual_runtime.connection_view(connection, manual)
             allocations = (
                 {book.account_ref: book.capital for book in self.engine.state.manual_books}

@@ -81,6 +81,7 @@ V2_ERROR_TEXT = {
     'settings_unavailable': ErrorText(
         '設定檔暫時無法讀取或寫入，自動新倉已停止。', '確認磁碟空間，以及設定檔沒有損壞或被其他程式佔用；恢復後先完成對帳，再由使用者恢復自動交易。'
     ),
+    'engine_fault': ErrorText('交易引擎遇到錯誤，已停止送出所有委託，包含停損與平倉。', '有部位或委託時，先到券商端核對並處理；再重新啟動程式並完成對帳。'),
     'automatic_market_gap': ErrorText('自動交易行情序列或連線世代已改變。', '完成對帳與行情檢查後，再由使用者恢復。'),
     'intraday_force_exit': ErrorText('已到當沖強制平倉時間，自動新倉已停止。', '核對平倉委託及剩餘部位；只有已確認取消的委託才可重送。'),
     'reconciled_waiting_resume': ErrorText('自動交易已完成對帳，等待恢復。', '確認檢查結果後，由使用者恢復新倉。'),

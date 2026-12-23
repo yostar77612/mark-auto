@@ -412,6 +412,8 @@ class AutomaticRuntime:
                     and command.account_ref not in engine.gateways
                 ):
                     raise DomainError('state_conflict')
+                if engine.storage_failed:
+                    raise DomainError('engine_fault')  # only a restart helps; every other answer would name a remedy that cannot work
                 if command.action in PREPARATION_ACTIONS:
                     return self._preparation(engine, command)
                 resolved_reference = ''

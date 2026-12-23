@@ -319,13 +319,13 @@ class PreparationTests(unittest.TestCase):
             self.assertFalse(host.confirm(view).accepted)
         self.assertIn(ACCOUNT, loads(self.engine.journal.replay()[-1].payload).issues)
         self.assertTrue(self.engine.storage_failed)
-        self.assertEqual(host.send(UiAction.PREPARE_AUTOMATIC).code, 'journal_failed')
+        self.assertEqual(host.send(UiAction.PREPARE_AUTOMATIC).code, 'engine_fault')
 
     def test_a_running_day_whose_ledger_failed_is_not_reported_as_healthy(self):
         host = self.day(lock='')
         self.assertTrue(host.confirm(host.prepare()).accepted)
         self.engine.storage_failed = True
-        self.assertEqual(host.send(UiAction.PREPARE_AUTOMATIC).code, 'journal_failed')
+        self.assertEqual(host.send(UiAction.PREPARE_AUTOMATIC).code, 'engine_fault')
 
     def test_a_new_loss_of_today_found_by_the_resume_locks_again(self):
         host = self.day()
