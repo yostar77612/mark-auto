@@ -1,0 +1,217 @@
+"""Shared parts of the trading window (UX-2): status badge, conclusion bar, selected-row actions and feedback line.
+
+Widgets only; they are told what to show and are styled by theme.py through object names and properties.
+"""
+
+from PySide6.QtCore import QEvent, QSize, Qt, Signal
+from PySide6.QtGui import QPainter
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout, QWidget
+
+from desktop_app.features.trading.flow_layout import FlowLayout
+from desktop_app.features.trading.widgets import button
+from desktop_app.strings.catalog import ui_text
+
+
+def _restyle(widget: QWidget, name: str, value) -> None:
+    if widget.property(name) != value:
+        widget.setProperty(name, value)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+
+def _sentence(name: str) -> QLabel:
+    widget = QLabel()
+    widget.setObjectName(name)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setWordWrap(True)
+    return widget
+
+
+class WholeOrNothingLabel(QLabel):
+    """A line that gives up its room when a bar is too narrow: it then shows its short form, or nothing, never a part.
+
+    With `keep_short` the room of the short form is never given up. `text()` stays the whole line.
+    """
+
+    def __init__(self, text: str = '', *, keep_short: bool = False):
+        super().__init__(text)
+        self._short, self._keep_short = '', keep_short
+
+    def set_short(self, text: str) -> None:
+        if text != self._short:
+            self._short = text
+            self.updateGeometry()
+            self.update()
+
+    def _short_width(self) -> int:
+        metrics = self.fontMetrics()
+        return self.sizeHint().width() - metrics.horizontalAdvance(self.text()) + metrics.horizontalAdvance(self._short)
+
+    def shown_text(self) -> str:
+        if self.width() >= self.sizeHint().width():
+            return self.text()
+        return self._short if self._short and self.width() >= self._short_width() else ''
+
+    def minimumSizeHint(self):
+        kept = min(self._short_width(), self.sizeHint().width()) if self._keep_short and self._short else 0
+        return QSize(kept, super().minimumSizeHint().height())
+
+    def paintEvent(self, event):
+        shown = self.shown_text()
+        if shown == self.text():
+            super().paintEvent(event)
+        elif shown:
+            painter = QPainter(self)
+            self.drawFrame(painter)
+            self.style().drawItemText(painter, self.contentsRect(), int(self.alignment()), self.palette(), self.isEnabled(), shown, self.foregroundRole())
+
+
+class StatusBadge(QToolButton):
+    """One short clickable fact of the top bar."""
+
+    def __init__(self, name: str, on_click, parent=None):
+        super().__init__(parent)
+        self.setObjectName(name)
+        self.setProperty('shellBadge', True)
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMaximumHeight(36)
+        self.setMinimumHeight(32)
+        self.clicked.connect(lambda: on_click())
+
+    def show_status(self, text: str, accessible: str, tone: str = 'neutral') -> None:
+        self.setText(text)
+        self.setAccessibleName(accessible)
+        _restyle(self, 'tone', tone)
+
+
+class ConclusionBar(QFrame):
+    """One sentence with its button, and the preparation of the day beside it whenever that applies as well.
+
+    The sentence carries the meaning, the colour only repeats it.
+    """
+
+    requested = Signal(str)
+
+    def __init__(self, name: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName(name)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 8, 14, 8)
+        self.sentence = _sentence(name + '_sentence')
+        layout.addWidget(self.sentence, 1)
+        self.button = button('ux2.action.pending', name + '_action')
+        self.button.clicked.connect(lambda: self.requested.emit(self.button.property('actionKey')))
+        self.button.hide()
+        layout.addWidget(self.button)
+        self.prepare = button('ux2.action.prepare', name + '_prepare')
+        self.prepare.clicked.connect(lambda: self.requested.emit('prepare'))
+        self.prepare.hide()
+        layout.addWidget(self.prepare)
+
+    def kind(self) -> str:
+        return self.property('conclusionKind')
+
+    def show_conclusion(self, kind: str, text: str, action: str = '', caption: str = '', prepare: bool = False) -> None:
+        self.sentence.setText(text)
+        self.sentence.setAccessibleName(text)
+        self.setAccessibleName(text)
+        _restyle(self, 'conclusionKind', kind)
+        self.button.setProperty('actionKey', action)
+        if action:
+            self.button.setText(caption)
+            self.button.setAccessibleName(caption)
+        self.button.setVisible(bool(action))
+        self.prepare.setVisible(prepare and action != 'prepare')
+
+
+class SelectionActionBar(QWidget):
+    """The actions that need a selected row, above its table; hidden while nothing is selected."""
+
+    def __init__(self, name: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName(name)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.caption = _sentence(name + '_caption')
+        layout.addWidget(self.caption)
+        self._actions = FlowLayout()
+        layout.addLayout(self._actions)
+        self.hide()
+
+    def add_action(self, control: QWidget) -> None:
+        self._actions.addWidget(control)
+
+    def show_selection(self, label: str) -> None:
+        self.caption.setText(ui_text('ux2.selection.count').format(label) if label else '')
+        self.setAccessibleName(self.caption.text())
+        self.setVisible(bool(label))
+
+
+class FeedbackBar(QFrame):
+    """The answer of the last command, on whichever page is open.
+
+    It lies over `slot`, a strip one line high that the layout always keeps, instead of sitting in the layout itself:
+    showing it moves nothing, and a longer message grows downwards over the page until it is closed.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('trading_feedback_bar')
+        self.setAutoFillBackground(True)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 2, 6, 2)
+        self.message = _sentence('trading_feedback')
+        layout.addWidget(self.message, 1)
+        self.close_button = QToolButton()
+        self.close_button.setObjectName('trading_feedback_close')
+        self.close_button.setText('×')
+        self.close_button.setAccessibleName(ui_text('ux2.feedback.close'))
+        self.close_button.setToolTip(ui_text('ux2.feedback.close'))
+        self.close_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.close_button.clicked.connect(self.hide)
+        layout.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)
+        self.slot = _Strip(self)
+        self.hide()
+
+    def line_height(self) -> int:
+        margins = self.layout().contentsMargins()
+        line = max(self.close_button.sizeHint().height(), self.message.fontMetrics().height())
+        return line + margins.top() + margins.bottom() + 2 * self.frameWidth()
+
+    def place(self) -> None:
+        area = self.slot.geometry()
+        self.setGeometry(area.x(), area.y(), area.width(), max(area.height(), self.heightForWidth(area.width())))
+        self.raise_()
+
+    def show_message(self, text: str) -> None:
+        self.message.setText(text)
+        self.message.setAccessibleName(text)
+        self.setVisible(bool(text))
+        if text:
+            self.place()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange) and hasattr(self, 'slot'):
+            self.slot.updateGeometry()
+
+
+class _Strip(QWidget):
+    """The room the layout keeps for the feedback line, whether or not there is one."""
+
+    def __init__(self, bar: FeedbackBar):
+        super().__init__()
+        self.bar = bar
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self):
+        return QSize(0, self.bar.line_height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.bar.place()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self.bar.place()
