@@ -476,6 +476,61 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
                 self.tick(99, seconds=1)
                 self.assertEqual(self.market.store.read.call_count, 1)
 
+    def crossed_at_the_open(self, keys):
+        """Two trades of every instrument in the first second, the second one across the price of its rule; nothing is evaluated yet."""
+        self.market.watchlist = tuple(key for key in keys if not key.startswith('INDEX:'))
+        for key in keys:
+            self.add(AlertRule('r' + key[-4:], AlertKind.PRICE_CROSS, instrument_id=key))
+        asked, read = [], self.market.store.read
+        self.market.store.read = lambda instrument_id, *args: (asked.append(instrument_id), read(instrument_id, *args))[1]
+        for second, price in ((0, 99), (1, 101)):
+            self.market.time = BASE + timedelta(seconds=second)
+            for key in keys:
+                self.market.on_tick(Tick(key, D(price), 1, self.market.time, self.market.time, BASE.date()), ())
+        return asked
+
+    def test_one_round_reads_the_history_of_one_instrument_in_the_order_of_arrival(self):
+        """The first trade of a day reads a year of minutes. Sixteen of them in one round kept protective exits waiting for half a minute."""
+        keys = (OTHER, 'INDEX:IX0001', ID)
+        asked, progress = self.crossed_at_the_open(keys), []
+        for _ in range(4):
+            self.alerts.poll()
+            progress.append((len(asked), len(self.snapshot().events)))
+        self.assertEqual(progress, [(1, 1), (2, 2), (3, 3), (3, 3)])
+        self.assertEqual(asked, list(keys))
+
+    def test_a_trade_that_waits_for_its_turn_is_judged_as_it_arrived(self):
+        """Without another trade an instrument counts as delayed after ten seconds, which the reads of the others can take."""
+        self.crossed_at_the_open((ID, OTHER, 'INDEX:IX0001'))
+        self.alerts.poll()
+        self.market.freshness = 'DELAYED'
+        self.tick(99, seconds=20)  # evaluated in a later round, and this one did arrive late
+        self.tick(101, seconds=21)
+        for _ in range(3):
+            self.alerts.poll()
+        self.assertEqual(sorted(event.instrument_id for event in self.snapshot().events), sorted((ID, OTHER, 'INDEX:IX0001')))
+
+    def test_a_broken_scanner_stays_visible_and_holds_nobody_up(self):
+        self.crossed_at_the_open((ID, OTHER, 'INDEX:IX0001'))
+        scan = self.alerts.service.poll_scanner
+        self.alerts.service.poll_scanner = Mock(side_effect=DomainError('operation_failed', 'scanner'))
+        for events in (1, 2, 3):
+            with self.assertRaises(DomainError):
+                self.alerts.poll()
+            self.alerts.poll_failed()  # as the engine loop does
+            self.assertEqual((self.snapshot().warning, len(self.snapshot().events)), ('alert.scanner_gap', events))
+        self.alerts.service.poll_scanner = scan
+        self.alerts.poll()
+        self.assertEqual(self.snapshot().warning, '')
+
+    def test_a_broken_instrument_does_not_silence_the_scanner(self):
+        self.crossed_at_the_open((ID,))
+        self.market.store.read = Mock(side_effect=OSError('damaged'))
+        self.alerts.service.poll_scanner = Mock(return_value=())
+        with self.assertRaises(OSError):
+            self.alerts.poll()
+        self.alerts.service.poll_scanner.assert_called_once_with()
+
     def test_the_quote_table_is_built_once_for_a_whole_round(self):
         """Building it reads the bars of every row; it was built for every single tick."""
         self.add(AlertRule('r', AlertKind.PRICE_CROSS, instrument_id=ID))
