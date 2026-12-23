@@ -13,6 +13,7 @@ from heapq import heapify, heappop, heappush
 from itertools import count
 import logging
 from threading import Lock
+from time import monotonic
 from typing import Callable
 
 from quantlab.trading.domain.freshness import LiveMarketSettings
@@ -73,11 +74,12 @@ class ShioajiTickStream:
         watch_instruments: tuple[WatchInstrument, ...] = (),
         tick_normalizer: Callable = normalise_tick,
         on_accepted: Callable[[object, Tick], None] = lambda raw, tick: None,
+        elapsed: Callable[[], float] = monotonic,
     ) -> None:
         self.facade, self.clock, self.resolver, self.connected = facade, clock, resolver, connected
         self.by_code = {binding.sdk_code: binding.spec.instrument_id for binding in bindings}
         self.by_code.update((item.code, item.instrument_id) for item in watch_instruments)
-        self.tick_normalizer, self.on_accepted = tick_normalizer, on_accepted
+        self.tick_normalizer, self.on_accepted, self.elapsed = tick_normalizer, on_accepted, elapsed
         self.limit = settings.queue_limit
         self._lock = Lock()
         self._ticks: deque[Tick] = deque()
@@ -85,6 +87,7 @@ class ShioajiTickStream:
         self._waiting: list[tuple[datetime, int, Tick]] = []
         self._arrival = count()
         self._reported: set[str] = set()
+        self._since: dict[str, tuple[datetime, float]] = {}  # the subscription, by the clock and by the time that passes
         self._lags: dict[str, timedelta] = {}
         self._losses: dict[str, TickLoss] = {}
         self._active: frozenset[str] = frozenset()
@@ -104,11 +107,13 @@ class ShioajiTickStream:
             self._ticks = deque(tick for tick in self._ticks if tick.instrument_id in self._active)
             self._waiting = [row for row in self._waiting if row[2].instrument_id in self._active]
             heapify(self._waiting)
+            made = (self.clock.now(), self.elapsed())
+            self._since = {key: self._since.get(key, made) for key in self._active}
             self._lags = {key: lag for key, lag in self._lags.items() if key in self._active}
             self._losses = {key: loss for key, loss in self._losses.items() if key in self._active}
 
     def lag(self, instrument_id: str) -> timedelta:
-        """How far this clock was behind at the first trade after the subscription, which it therefore dates too early."""
+        """How much too early the clock dated the subscription: what the first trade is ahead of it, and what it was set since."""
         return self._lags.get(instrument_id, timedelta(0))
 
     def on_tick(self, *args: object) -> None:
@@ -134,7 +139,10 @@ class ShioajiTickStream:
                     return
                 self._release(now)  # what waited goes before what came later
                 ahead = tick.source_at - now
-                self._lags.setdefault(instrument_id, min(max(ahead, timedelta(0)), MAX_CLOCK_BEHIND))
+                if instrument_id not in self._lags:
+                    made, at = self._since[instrument_id]
+                    moved = now - made - timedelta(seconds=self.elapsed() - at)
+                    self._lags[instrument_id] = max(moved + min(max(ahead, timedelta(0)), MAX_CLOCK_BEHIND), timedelta(0))
                 if ahead > MAX_CLOCK_BEHIND:
                     self._lose(tick, CLOCK_BEHIND)
                 elif len(self._ticks) + len(self._waiting) >= self.limit:

@@ -4,6 +4,7 @@ from datetime import timedelta
 from threading import Thread
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from quantlab.trading.adapters.shioaji.tick_stream import MAX_CLOCK_BEHIND
 from quantlab.trading.application.live_market import LiveMarketService
@@ -127,6 +128,7 @@ class SlowClockTests(unittest.TestCase):
 
     def setUp(self):
         self.gateway, self.sdk, self.clock, self.resolver = tick_gateway()
+        self.gateway.tick_stream.elapsed = lambda: (self.clock.now() - NOW).total_seconds()
         self.gateway.subscribe(('WATCH:0', 'WATCH:1'))
         self.log = 'quantlab.trading.adapters.shioaji.tick_stream'
 
@@ -230,6 +232,28 @@ class SlowClockTests(unittest.TestCase):
         self.later(milliseconds=30)
         self.sdk.emit('1', datetime=NOW)
         self.assertEqual((stream.lag('WATCH:0'), stream.lag('WATCH:1')), (milliseconds(100), timedelta(0)), 'subscribed again')
+
+    def test_a_clock_that_was_set_since_the_subscription_dated_it_by_that_much_too_early(self):
+        stream = self.gateway.tick_stream
+        for passed, moved, ahead, expected in (
+            (60, 0, 0.5, 0.5),
+            (60, 300, 0.5, 300.5),
+            (60, 300, 3600, 302),
+            (60, -300, 0.5, 0),
+            (60, -0.25, 0.5, 0.25),
+            (60, 300, -0.5, 300),
+        ):
+            with self.subTest(moved=moved, ahead=ahead):
+                start = self.clock.now()
+                stream.elapsed = lambda: 1000.0
+                stream.set_active(set())
+                stream.set_active({'WATCH:0'})
+                stream.elapsed = lambda: 1000.0 + passed
+                stream.set_active({'WATCH:0', 'WATCH:1'})
+                now = start + timedelta(seconds=passed + moved)
+                with patch.object(stream, 'clock', SimpleNamespace(now=lambda: now)):
+                    self.sdk.emit(datetime=now + timedelta(seconds=ahead))
+                self.assertEqual(stream.lag('WATCH:0'), timedelta(seconds=expected))
 
     def test_only_a_trade_that_is_delivered_reaches_the_quote(self):
         seen = []

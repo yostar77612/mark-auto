@@ -911,6 +911,8 @@ class NativeAutomaticRuntimeTests(unittest.TestCase):
         runtime = bundle.automatic_runtime
         start = fixture.clock.now()
         before = tuple(fixture.native._seen)
+        stream, began = adapter.tick_stream, adapter.tick_stream.elapsed()
+        stream.elapsed = lambda: began + (fixture.clock.now() - start).total_seconds()  # time passes; nobody sets the clock
         fixture.clock.value = start + timedelta(seconds=10)
         callback('TAIFEX', SimpleNamespace(code='TMFL6', datetime=fixture.clock.now(), close=25000, volume=1))
         runtime.pump_futures(adapter)

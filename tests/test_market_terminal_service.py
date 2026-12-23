@@ -86,11 +86,12 @@ class Session:
 class StreamSession(Session):
     """The real tick stream behind the port, fed by the test."""
 
-    def __init__(self, clock):
+    def __init__(self, clock, elapsed):
         super().__init__()
         self.stream = ShioajiTickStream(
             None, clock, (), WatchSessionResolver(), lambda: True, LiveMarketSettings(), None, watch_instruments=(STOCK,), tick_normalizer=watch_tick
         )
+        self.stream.elapsed = elapsed
 
     def subscribe(self, item):
         super().subscribe(item)
@@ -113,7 +114,7 @@ class SlowClockMinuteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, closing(KlineStore(Path(folder) / 'klines.sqlite3')) as store:
             true, truth, bars = [connect_at], Counter(), {}
             now = lambda: self.START + timedelta(seconds=true[0] - behind(true[0]))
-            session = StreamSession(SimpleNamespace(now=now))
+            session = StreamSession(SimpleNamespace(now=now), lambda: true[0])
             history = HistorySync(store, session, now=now, autostart=False)
             service = MarketTerminalService(
                 store, history, session, lambda: (*FIXED_INDICES, STOCK), now=now, watchlist=(STOCK.instrument_id,), clock_behind=session.stream.lag
@@ -163,6 +164,17 @@ class SlowClockMinuteTests(unittest.TestCase):
     def test_a_subscription_just_after_the_start_of_a_minute_misses_its_first_trades(self):
         """By a clock 1.5 s behind it was made before the minute began."""
         self.assertEqual(self.minutes(lambda second: 1.5, every=0.25, connect_at=61.0), [False, False, True, True])
+
+    def test_a_clock_that_is_set_between_a_subscription_and_its_first_trade(self):
+        """Only the time that passed tells how late the subscription was; the first trade comes with the right clock."""
+        for behind, connect_at, set_at, every, expected in (
+            (3.0, 62.0, 65.0, 6.0, [False, False, True, True]),
+            (300.0, 90.0, 95.0, 20.0, [False, False, True, True]),
+            (3.64, 0.5, 5.7, 9.0, [False, True, True, True]),
+            (-3.0, 62.0, 65.0, 6.0, [False, False, True, True]),
+        ):
+            with self.subTest(behind=behind, connect_at=connect_at):
+                self.assertEqual(self.minutes(lambda second: behind if second < set_at else 0.0, every=every, connect_at=connect_at), expected)
 
     def test_one_wrong_stamp_spoils_no_other_minute(self):
         """An hour ahead with an exact clock: it is refused, and says nothing about the clock of the hour before it."""
