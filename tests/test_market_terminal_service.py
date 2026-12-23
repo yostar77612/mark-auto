@@ -514,7 +514,7 @@ class TerminalServiceTests(unittest.TestCase):
         self.assertEqual(daily[0].close, Decimal('24'))
 
     def test_a_chart_gets_the_newest_minutes_that_it_can_show_from_the_start_of_a_trade_date(self):
-        """A year of futures minutes is 260,000 bars: the chart refused them, stayed empty, and the read began anew for ever."""
+        """A year of futures minutes is 260,000 bars: the chart refused them and stayed empty."""
         for days_ago in range(6):
             self.store.upsert(tuple(bar(NOW - timedelta(days=days_ago) + timedelta(minutes=i - 30), '10') for i in range(20)))
         query, starts = MarketSeriesQuery(STOCK.instrument_id, '1m'), NOW - timedelta(minutes=30)
@@ -528,7 +528,45 @@ class TerminalServiceTests(unittest.TestCase):
             self.store.upsert((bar(NOW - timedelta(minutes=10), '11'),))
             after = self.service.series(query)
             self.assertEqual(after.bars[:-1], before.bars, 'a new minute moves no other: the reader needs only the end again')
-            self.assertEqual(len(self.service.series(MarketSeriesQuery(STOCK.instrument_id, '1d')).bars), 6, 'days are never cut')
+
+    def test_a_chart_is_cut_after_its_period_is_made_and_before_its_pages(self):
+        for days_ago in range(6):
+            self.store.upsert(tuple(bar(NOW - timedelta(days=days_ago) + timedelta(minutes=i - 30), '10') for i in range(20)))
+        for period, limit, shown in (('5m', 99, 24), ('5m', 10, 8), ('1d', 3, 6), ('1m', 99, 80)):
+            with self.subTest(period=period, limit=limit), patch.object(market_terminal_service, 'CHART_BAR_LIMIT', limit):
+                whole = self.service.series(MarketSeriesQuery(STOCK.instrument_id, period))
+                self.assertEqual(whole.total, shown)
+                paged, page = (), self.service.series(MarketSeriesQuery(STOCK.instrument_id, period, limit=7))
+                while True:
+                    paged += page.bars
+                    if page.next_offset is None:
+                        break
+                    page = self.service.series(
+                        MarketSeriesQuery(STOCK.instrument_id, period, limit=7, offset=page.next_offset, market_revision=page.market_revision)
+                    )
+                self.assertEqual(paged, whole.bars)
+
+    def test_a_night_session_is_cut_at_its_start_and_not_at_midnight(self):
+        """A trade date of a future is the night before and the day: 20 minutes around midnight in Taipei, then 10 in the morning."""
+        midnight = datetime(2026, 10, 29, 16, tzinfo=timezone.utc)
+        for ago in (2, 1, 0):
+            starts = (*(midnight + timedelta(minutes=i - 10) for i in range(20)), *(NOW + timedelta(minutes=i - 30) for i in range(10)))
+            self.store.upsert(tuple(replace(bar(at - timedelta(days=ago), '10'), trade_date=(NOW - timedelta(days=ago)).date()) for at in starts))
+        for limit, ago in ((65, 1), (60, 1), (55, 0), (35, 0)):
+            with self.subTest(limit=limit), patch.object(market_terminal_service, 'CHART_BAR_LIMIT', limit):
+                first = self.service.series(MarketSeriesQuery(STOCK.instrument_id, '1m')).bars[0].start
+                self.assertEqual(first, midnight - timedelta(days=ago, minutes=10))
+
+    def test_the_beginning_of_a_chart_does_not_move_with_every_minute(self):
+        """The reader reads everything again, and the chart jumps back to its end, whenever the first bar changes."""
+        year = timedelta(days=self.history.settings.daily_lookback_days)
+        self.store.upsert(tuple(bar(NOW - year + timedelta(minutes=i), '10') for i in range(-5, 30)))
+        self.store.upsert((bar(NOW - timedelta(minutes=1), '11'),))
+        first = []
+        for minutes in (0, 1, 7, 20):
+            self.now = NOW + timedelta(minutes=minutes)
+            first.append(self.service.series(MarketSeriesQuery(STOCK.instrument_id, '1m')).bars[0].start)
+        self.assertEqual(first, [NOW - year - timedelta(minutes=5)] * 4)
 
     def oracle_days(self, start, end, instrument_id=STOCK.instrument_id):
         """The trade dates of the stored minutes aggregated one by one from a plain read, finality as the engine decides it."""
