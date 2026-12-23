@@ -72,7 +72,9 @@ V2_ERROR_TEXT = {
         '日 K 自動送單尚待下一交易時段執行支援。', '目前可使用已完成驗證的分鐘策略；日 K 研究與本機交易日推進仍可使用。'
     ),
     'program_restarted': ErrorText('程式重新啟動，自動新倉保持停止。', '先完成對帳及檢查，再由使用者恢復。'),
-    'entry_cancel_unknown': ErrorText('進場單的狀態不明，自動新倉已停止。', '同一合約的平倉會在券商回報委託狀態後送出；請完成對帳、確認進場單狀態後再恢復。'),
+    'entry_cancel_unknown': ErrorText(
+        '進場單的狀態不明，自動新倉已停止。', '同一合約的平倉要等券商回報委託狀態，而且仍在可平倉時間內才會送出；請完成對帳、確認進場單狀態後再恢復。'
+    ),
     'order_result_unknown': ErrorText('自動委託結果未知。', '保留資金與委託紀錄；對帳確認前不會重送。'),
     'automatic_overdue_position': ErrorText('收盤後仍有當沖部位待處理。', '核對券商回報與剩餘部位，保持停止新倉。'),
     'automatic_bar_overflow': ErrorText('自動交易的完成 K 棒佇列已超出容量。', '核對行情與執行狀態，完成對帳後再恢復。'),

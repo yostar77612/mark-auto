@@ -229,6 +229,14 @@ class AutomaticEngineTests(unittest.TestCase):
                     self.assertEqual(shown.expiry_conflict, (spec.expiry, spec.expiry + timedelta(days=days)))
                     self.assertNotEqual(shown.activity_state, 'RUNNING')
 
+    def test_a_contract_the_catalogue_does_not_know_has_no_expiry_to_compare(self):
+        self.setUp()
+        self.deploy(rule='EXACT')
+        self.engine.official_expiries = {self.case.spec.delivery_month: self.case.spec.expiry + timedelta(days=1)}
+        self.assertIsNotNone(self.engine.expiry_conflict(self.case.spec.instrument_id))
+        for unknown in ('TMF:209912', ''):  # '' stands for a near month that could not be resolved
+            self.assertIsNone(self.engine.expiry_conflict(unknown))
+
     def broker_expiry_on_a_holiday(self):
         """The broker names a day without trading, as a plain third Wednesday would be in 2027-09; TAIFEX names a trading day."""
         spec, days = self.case.spec, self.engine.calendar.days
