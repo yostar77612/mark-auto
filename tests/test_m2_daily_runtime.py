@@ -724,6 +724,9 @@ class BuiltDailyRuntimeTests(unittest.TestCase):
         callback = next(row[1][0] for row in fixture.native._seen if row[0] == 'set_on_tick_fop_v1_callback')
         session = calendar_for_instrument(engine.calendar, spec).day_session(engine.state.trading_day)
         before = sum(row[0] == 'place_order' for row in fixture.native._seen)
+        stream, subscribed = bundle.manual_runtime.adapter.tick_stream, clock.now()
+        began = stream.elapsed()
+        stream.elapsed = lambda: began + (clock.now() - subscribed).total_seconds()  # time passes; nobody sets the clock
         for minute in range((session.closes_at - session.opens_at) // timedelta(minutes=1)):
             clock.value = session.opens_at + timedelta(minutes=minute, seconds=10)
             callback('TAIFEX', SimpleNamespace(code='TMFL6', datetime=clock.now(), close=25000, volume=1))

@@ -440,6 +440,39 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(bridge.drain_ticks(10), ticks)
         self.assertEqual(value.side_ratio('1101'), Decimal(1))
 
+    def test_the_bridge_passes_on_how_far_the_clock_is_behind(self):
+        bridge, _, _ = self.make(capacity=4)
+        session = bridge.connection.session
+        lag = {'TWSE:2330': timedelta(seconds=1.5)}
+        for stream, expected in ((None, timedelta(0)), (SimpleNamespace(lag=lag.get), timedelta(seconds=1.5))):
+            session.tick_stream = stream
+            self.assertEqual(bridge.clock_behind('TWSE:2330'), expected)
+        session.connected = False
+        self.assertEqual(bridge.clock_behind('TWSE:2330'), timedelta(0))
+
+    def test_trades_refused_because_of_the_clock_are_a_warning_until_they_stop(self):
+        from unittest.mock import patch
+
+        from quantlab.trading.ports.tick_stream import TickLoss
+
+        bridge, _, _ = self.make(capacity=4)
+        session, now = bridge.connection.session, [1000.0]
+        loss = lambda code: (TickLoss('TWSE:2330', at(9, 0), at(9, 0, 1), 5, code),)
+        with patch('quantlab.trading.runtime.market_terminal.monotonic', lambda: now[0]):
+            session.drain_tick_losses = lambda: loss('tick_queue_overflow')
+            self.assertEqual((len(bridge.drain_tick_losses()), bridge.warning_code), (1, ''))
+            session.drain_tick_losses = lambda: loss('tick_clock_behind')
+            self.assertEqual((len(bridge.drain_tick_losses()), bridge.warning_code), (1, 'market_clock_behind'))
+            session.drain_tick_losses = lambda: ()
+            now[0] += 59.0
+            bridge.drain_tick_losses()
+            self.assertEqual(bridge.warning_code, 'market_clock_behind', 'a quiet minute repairs no clock')
+            session.connected = False
+            self.assertEqual(bridge.warning_code, '')
+            session.connected = True
+            now[0] += 1.0
+            self.assertEqual(bridge.warning_code, '')
+
     def test_terminal_taking_over_a_monitored_stock_is_not_resubscribed_or_released(self):
         bridge, value, subscriptions = self.make(capacity=40)
         value.on_round(at(9, 0), STATS)

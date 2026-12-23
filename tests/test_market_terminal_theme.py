@@ -18,7 +18,9 @@ from desktop_app.features.market.workspace import WorkspacePanel
 from desktop_app.features.trading.market_terminal import MarketTerminalWidget
 from desktop_app.features.trading.market_terminal_layout import PANEL_IDS, terminal_preset
 from desktop_app.shell import theme
+from desktop_app.strings.catalog import ui_text
 from quantlab.research_core.adapters.market_layout import LayoutStore
+from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.watch import FIXED_INDICES, WatchInstrument, WatchKind
 from tests.test_b4_appearance import contrast_ratio
 from tests.test_market_terminal_ui import FakeFacade, STOCK, quote
@@ -243,6 +245,10 @@ class ColourCompositionTests(unittest.TestCase):
             self.assertRaises(Assembled),
         ):
             trading_runtime._run_window(Path('unused'))
+        terminal.return_value._market_environment.return_value = Environment.BROKER_SIMULATION
+        terminal.return_value._view.side_effect = lambda key: quote(replace(STOCK, instrument_id=key), 'DELAYED')
+        self.assertEqual(board.call_args.kwargs['chart_labels']('TWSE:2330'), (ui_text('terminal.source_sim'), '延遲'))
+        terminal.return_value._view.assert_called_once_with('TWSE:2330')
         self.assertEqual([call.args[1]._compact_header for call in (terminal.call_args, board.call_args)], [True, True])
         host = QWidget()
         self.addCleanup(host.deleteLater)

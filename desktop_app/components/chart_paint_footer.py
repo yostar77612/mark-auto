@@ -44,6 +44,9 @@ def _paint_chart_footer(self, p, fm, text, start, end, r, x, y, volume_bottom, m
     else:
         self.setToolTip(footer_detail)
     p.setPen(self.TEXT)
+    if self.trace is None and fm.horizontalAdvance(first_time) + fm.horizontalAdvance(last_time) + 8 > r.width():
+        zone = ui_text('charts.display_time.taipei_time').format('')  # which the tooltip keeps
+        first_time, last_time = first_time.replace(zone, ''), last_time.replace(zone, '')
     for offset, width, label in _footer_items(r.width(), fm, first_time, last_time, self.trace):
         p.save()
         p.setClipRect(QRectF(r.left() + offset, self.height() - 12 - fm.ascent(), width, fm.height()))

@@ -567,7 +567,9 @@ class Ds18IntradayExecutionTests(unittest.TestCase):
                 with patch.object(native, 'cancel_order', crossed):
                     self._pump_at(fx, due + timedelta(seconds=3))
                 if restarted:
-                    fx.engine.entry_cancels.clear()
+                    _reopen_engine(fx)
+                    self.assertEqual(fx.engine.entry_cancels, {})
+                    fx.set_time(due + timedelta(seconds=4), price=D('19940'), adopt=False)
                 automatic.pump_automatic(fx.engine)  # another round before the next report of the broker
                 self.assertTrue(fx.engine.state.automatic.auto_paused)
                 self.assertIn('entry_cancel_unknown', fx.engine.state.automatic.reasons)
@@ -698,6 +700,33 @@ class Ds18IntradayExecutionTests(unittest.TestCase):
         self.assertEqual(len(_ds18_orders(fx, rec, reduce_only=True)), 2)
 
 
+def _reopen_engine(fx):
+    """A new engine on the ledger of the old one, with nothing carried over in memory but the ports."""
+    old = fx.engine
+    engine = TradingEngine(
+        old.journal,
+        fx.clock,
+        old.calendar,
+        old.catalog,
+        old.gateways,
+        configuration=old.configuration,
+        fees=old.fees,
+        source_profile=old.profile,
+    )
+    for name in (
+        'manual_markets',
+        'automatic_observation_validator',
+        'automatic_entry_validator',
+        'automatic_submission_guard',
+        'automatic_owner_stamp',
+        'automatic_entry_check',
+        'research_model_source',
+    ):
+        setattr(engine, name, getattr(old, name))
+    fx.engine = fx.base.engine = fx.bundle.engine = fx.case.service.engine = engine
+    return engine
+
+
 class InjectedCrash(BaseException):
     """Process death right after a durable append."""
 
@@ -738,29 +767,8 @@ class Ds18UnsentForcedExitTests(unittest.TestCase):
         self.fx.set_time(self.due + timedelta(seconds=5), price=D('20140'))
         with self.assertRaises(InjectedCrash):
             automatic.pump_automatic(old)
-        engine = TradingEngine(
-            old.journal,
-            self.fx.clock,
-            old.calendar,
-            old.catalog,
-            old.gateways,
-            configuration=old.configuration,
-            fees=old.fees,
-            source_profile=old.profile,
-        )
-        for name in (
-            'manual_markets',
-            'automatic_observation_validator',
-            'automatic_entry_validator',
-            'automatic_submission_guard',
-            'automatic_owner_stamp',
-            'automatic_entry_check',
-            'research_model_source',
-        ):
-            setattr(engine, name, getattr(old, name))
         fx = self.fx
-        fx.engine = fx.base.engine = fx.bundle.engine = fx.case.service.engine = engine
-        self.engine = engine
+        self.engine = _reopen_engine(fx)
         self.placed = fx.base.placed()
         fx.set_time(self.due + timedelta(seconds=40), price=D('20140'))
 
