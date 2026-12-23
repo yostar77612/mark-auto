@@ -2,12 +2,12 @@
 
 ENTRIES = (
     (78, 4100, 'prepare.title', '準備今天的自動交易'),
-    (78, 4101, 'prepare.intro', '這裡先對帳並檢查，不會下單，也不會恢復交易。全部通過後，按「確認並恢復」才會恢復。'),
+    (78, 4101, 'prepare.intro', '檢查時只會對帳，不會開新倉，也不會恢復交易；已有部位的停損與平倉仍照常送出。全部通過後，按「確認並恢復」才會恢復。'),
     (78, 4102, 'prepare.checking', '正在對帳並檢查…'),
     (78, 4103, 'prepare.ready', '全部通過，可以恢復自動交易。'),
     (78, 4104, 'prepare.not_ready', '還有 {0} 項沒通過，處理後按「重新檢查」。'),
     (78, 4105, 'prepare.checked_at', '檢查時間 {0}'),
-    (78, 4106, 'prepare.passed', '通過'),
+    (78, 4106, 'prepare.passed', '✓ 通過'),
     (78, 4107, 'prepare.items', '檢查結果'),
     (78, 4108, 'prepare.item.automatic', '自動交易'),
     (78, 4109, 'prepare.item.connection', '永豐連線'),
@@ -32,7 +32,12 @@ ENTRIES = (
     (78, 4128, 'prepare.stuck_settled', '已證明從未送出，對帳已結案。出場仍照原本的檢查與時間進行。'),
     (78, 4129, 'prepare.stuck_open', '結果不明，程式不會重送。'),
     (78, 4130, 'prepare.conflict', '帳本的「交易日倒退」標記'),
-    (78, 4131, 'prepare.conflict_clearable', '這本帳本從未有過委託、部位或虛擬帳本，可以由您確認後清除。清除前會先備份帳本，只移除這一個標記。'),
+    (
+        78,
+        4131,
+        'prepare.conflict_clearable',
+        '這本帳本從未有過委託、部位或虛擬帳本，可以由您確認後清除。清除前會先備份帳本，只移除這一個標記。請先清除，再建立虛擬帳本或下單；之後就不能清除。',
+    ),
     (78, 4132, 'prepare.conflict_clear', '備份後清除標記'),
     (
         78,
@@ -50,4 +55,10 @@ ENTRIES = (
     (78, 4141, 'prepare.close', '關閉'),
     (78, 4142, 'prepare.simulation_only', '只有券商模擬環境可以準備自動交易。請先切換到券商模擬。'),
     (78, 4143, 'prepare.unanswered', '交易引擎沒有回應，不確定這次有沒有完成。請按「重新檢查」。'),
+    (78, 4144, 'prepare.moved', '帳戶或環境已切換，不確定剛才的操作有沒有完成。請按「重新檢查」。'),
+    (78, 4145, 'prepare.moved_look', '帳戶或環境已切換，剛才的檢查結果不能用。請按「重新檢查」。'),
+    (78, 4146, 'prepare.item.manual', '人工停止'),
+    (78, 4147, 'prepare.failed', '✕ 未通過'),
+    (78, 4148, 'prepare.unknown', '？ 無法確認'),
+    (78, 4149, 'prepare.account', '（帳戶 {0}）'),
 )

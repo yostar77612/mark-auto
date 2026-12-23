@@ -6,7 +6,9 @@ The native SDK is an offline double. Only its fake orders are counted; nothing h
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 import sqlite3
+import tempfile
 from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
@@ -45,7 +47,7 @@ ACCOUNT, MODEL = 'account_daily_loss_limit', 'research_model_daily_loss_limit'
 class PreparedDay:
     """A strategy book one day after a loss lock, through the public host command route."""
 
-    def __init__(self, add_cleanup, *, lock=ACCOUNT, lock_today=False, dated=True):
+    def __init__(self, add_cleanup, *, lock=ACCOUNT):
         self.fixture = daily.native.DailyNativeFixture(add_cleanup)
         self.bundle = daily.public_bundle(self.fixture)
         self.engine = self.fixture.engine
@@ -53,16 +55,14 @@ class PreparedDay:
         fixture.deploy()
         self.record = daily.DailyRuntimeTests.deploy_future_with_normal_five_minute_exit(self)
         fixture.start()
-        if lock and not lock_today:
-            self.latch(lock, dated)
+        if lock:
+            self.latch(lock)
         if not lock:
             automatic.pause_automatic(self.engine, 'program_restarted')
         fixture.close()
         fixture.close_other_accounts()
         fixture.refresh(fixture.next_session().opens_at + timedelta(minutes=1))
         self.bundle.pump()
-        if lock and lock_today:
-            self.latch(lock, dated)
 
     def latch(self, code, dated=True):
         state = self.engine.state
@@ -154,20 +154,116 @@ class PreparationTests(unittest.TestCase):
         return self.host.bundle
 
     def test_condition_1_a_lock_of_today_or_without_a_provable_day_is_never_released(self):
-        for options, code in (
-            (dict(lock_today=True), None),
-            (dict(lock_today=True, dated=False), 'loss_lock_undated'),
-            (dict(dated=False), 'loss_lock_undated'),
+        host = self.day(lock='')
+        clean = self.engine.state
+        for name, dated, code in (
+            ('today', True, None),
+            ('today without a date', False, 'loss_lock_undated'),
+            ('left without a date', False, 'loss_lock_undated'),
         ):
             for lock in (ACCOUNT, MODEL):
-                with self.subTest(lock=lock, **options):
-                    host = self.day(lock=lock, **options)
+                with self.subTest(name, lock=lock):
+                    self.engine._persist('fixture_back', replace(clean, version=self.engine.state.version))
+                    if name == 'left without a date':
+                        host.persist(issues=tuple(sorted({*clean.issues, lock})))
+                    else:
+                        host.latch(lock, dated)
                     view = host.prepare()
                     self.assertEqual((view.ready, view.old_loss_locks), (False, ()))
                     self.assertEqual(failed(view)['loss'], code or lock)
                     self.assertEqual(host.confirm(view).code, code or lock)
                     self.assertIn(lock, self.engine.state.issues)
                     self.assert_not_resumed()
+
+    def test_condition_1_the_platform_lock_of_today_blocks_and_one_of_yesterday_does_not(self):
+        host = self.day()
+        day = self.engine.state.trading_day
+        host.persist(daily_locks=(day - timedelta(days=1),))
+        self.assertTrue(host.prepare().ready)
+        host.persist(daily_locks=(day,))
+        view = host.prepare()
+        self.assertEqual(failed(view)['loss'], ACCOUNT)
+        self.assertFalse(host.confirm(view).accepted)
+        self.assert_not_resumed()
+
+    def test_the_confirmation_reconciles_again_and_looks_again_after_it(self):
+        host = self.day()
+        reconcile_now = automatic.reconcile_automatic
+
+        def refuses(engine, **values):
+            raise DomainError('reconciliation_required')
+
+        def finds_a_change(engine, **values):
+            reconcile_now(engine, **values)
+            host.persist(account_daily_locks=(*engine.state.account_daily_locks, ('stock-alias', engine.state.trading_day - timedelta(days=9))))
+
+        for found, code in ((refuses, 'reconciliation_required'), (finds_a_change, 'preparation_changed')):
+            with self.subTest(code):
+                view = host.prepare()
+                self.assertTrue(view.ready)
+                with patch.object(automatic, 'reconcile_automatic', found):
+                    self.assertEqual(host.confirm(view).code, code)
+                self.assert_not_resumed()
+
+    def test_an_unreadable_settings_file_is_an_item_of_its_own(self):
+        host = self.day(lock='')
+        host.bundle.sinopac_connection.settings_error = 'settings_unavailable'
+        view = host.prepare()
+        self.assertEqual(failed(view), {'settings': 'settings_unavailable'})
+        self.assertEqual(host.confirm(view).code, 'settings_unavailable')
+
+    def test_a_manual_stop_is_named_and_only_the_owner_removes_it(self):
+        host = self.day(lock='')
+        self.assertTrue(host.prepare().ready)
+        books = self.engine.state.manual_books
+        halted = tuple(replace(row, halted=True, reasons=('risk_rejected',)) for row in books)
+        for name, change in (('stopped', dict(manual_stopped=True)), ('halted', dict(manual_books=halted))):
+            with self.subTest(name):
+                host.persist(manual_stopped=False, manual_books=books)
+                host.persist(**change)
+                view = host.prepare()
+                self.assertEqual(failed(view), {'manual': 'manual_stop_active'})
+                self.assertEqual(host.confirm(view).code, 'manual_stop_active')
+                for key, value in change.items():
+                    self.assertEqual(getattr(self.engine.state, key), value)
+        minutes = tuple(row for row in self.engine.state.strategies if row.parameters.bar_interval != '1d')
+        host.persist(strategies=minutes)
+        self.assertNotIn('manual', failed(host.prepare()), 'a halted manual book does not end a run on minutes')
+        self.assertIn('恢復人工新單', ERROR_TABLE['manual_stop_active'].action)
+        self.assertNotIn('停止所有新倉', ERROR_TABLE['preparation_already_running'].action)
+
+    def test_with_several_accounts_the_failing_one_is_named(self):
+        host = self.day(lock='')
+        base = self.fixture.base
+        accounts = tuple(replace(row, signed=False) if row.alias == 'stock-alias' else row for row in base.owner_view.accounts)
+        base.owner_view = replace(base.owner_view, accounts=accounts)
+        rows = {row.key: row for row in host.prepare().items}
+        self.assertEqual((rows['account'].state, rows['account'].account_ref), ('FAIL', 'stock-alias'))
+        self.assertEqual(rows['service'].account_ref, '')
+
+    def test_an_owner_that_left_reads_as_a_connection_and_not_as_a_conflict(self):
+        host = self.day(lock='')
+        host.bundle.manual_runtime.stamp = ('former', *host.bundle.manual_runtime.stamp[1:])
+        self.assertEqual(failed(host.prepare())['connection'], 'preflight_connection')
+
+    def test_the_digest_covers_the_facts_behind_the_decision(self):
+        self.day()
+        owner = preparation.OwnerFacts('stamp', '', ())
+        state = self.engine.state
+        digest = lambda: preparation._facts_digest(self.engine, owner, ())
+        before, order = digest(), state.orders[-1]
+        for name, change in {
+            'day': dict(trading_day=state.trading_day + timedelta(days=1)),
+            'order': dict(orders=(*state.orders[:-1], replace(order, filled=order.filled + 1))),
+            'status': dict(orders=(*state.orders[:-1], replace(order, status=OrderStatus.UNKNOWN))),
+            'issues': dict(issues=(*state.issues, 'x')),
+            'strategy': dict(strategies=state.strategies[:-1]),
+        }.items():
+            with self.subTest(name):
+                self.engine.state = replace(state, **change)
+                self.assertNotEqual(digest(), before)
+        self.engine.state = state
+        self.assertEqual(digest(), before)
 
     def test_condition_1_an_earlier_and_a_present_lock_together_stay(self):
         host = self.day()
@@ -283,7 +379,7 @@ class PreparationTests(unittest.TestCase):
                 view = host.prepare()
                 self.assertTrue(view.ready)
                 host.persist(**change)
-                self.assertEqual(host.confirm(view).code, 'preparation_changed')
+                self.assertEqual(host.confirm(view).code, 'manual_stop_active' if name == 'stop' else 'preparation_changed')
                 self.assert_not_resumed()
                 self.engine._persist('fixture_back', replace(state, version=self.engine.state.version))
 
@@ -449,6 +545,18 @@ class StuckExitTests(unittest.TestCase):
                 for text in (row.ledger_code, row.broker_code):
                     self.assertIn(text, ERROR_TABLE)
 
+    def test_the_long_ledger_is_read_once_and_the_digest_covers_the_position(self):
+        journal = self.engine.journal
+        with patch.object(journal, 'replay', side_effect=journal.replay) as read:
+            self.case.observe(positions=lambda rows: ())
+            (row,) = self.look()
+        self.assertEqual((read.call_count, row.ledger_code), (1, 'exit_never_journaled'))
+        self.assertIs(self.engine.journal, journal)
+        state = self.engine.state
+        before = preparation._facts_digest(self.engine, self.owner, ())
+        self.engine.state = replace(state, positions=tuple(replace(lot, quantity=lot.quantity + 1) for lot in state.positions))
+        self.assertNotEqual(preparation._facts_digest(self.engine, self.owner, ()), before)
+
     def test_a_recorded_order_and_an_unverified_ledger_are_told_apart(self):
         entry = next(row for row in self.engine.state.orders if row.order_id == self.case.lot.lot_id)
         state = self.engine.state
@@ -610,11 +718,18 @@ class ConflictTests(unittest.TestCase):
     def test_a_history_that_cannot_be_read_completely_keeps_it(self):
         self.open()
         replay = self.engine.journal.replay
+
+        def rewritten(**changes):
+            first, *others = replay()
+            return (replace(first, payload=dumps(replace(loads(first.payload), **changes))), *others)
+
         for name, read in (
             ('empty', lambda: ()),
             ('cut', lambda: replay()[:-1]),
             ('hole', lambda: (*replay()[:1], *replay()[2:])),
             ('foreign', lambda: (replace(replay()[0], payload=dumps(())), *replay()[1:])),
+            ('environment', lambda: rewritten(environment=Environment.LIVE)),
+            ('version', lambda: rewritten(version=9)),
             ('damaged', lambda: (_ for _ in ()).throw(DomainError('journal_failed'))),
         ):
             with self.subTest(name), patch.object(self.engine.journal, 'replay', read):
@@ -642,20 +757,44 @@ class ConflictTests(unittest.TestCase):
         def full(_path):
             raise OSError('disk full')
 
-        for fault in (differing, damaged, full):
+        def locked(path):
+            backup(path)
+            raise sqlite3.OperationalError('database is locked')
+
+        for fault in (differing, damaged, full, locked):
             with self.subTest(fault.__name__):
                 view, version = self.look(), self.engine.state.version
                 with patch.object(journal, 'backup', fault):
                     self.assertEqual(self.clear(view).code, 'state_conflict_backup_failed')
                 self.assertEqual(self.engine.state.version, version)
                 self.assertIn('state_conflict', self.engine.state.issues)
-                self.assertFalse([path for path in self.backups() if path.suffix != '.partial'], 'no unverified copy may look like a good one')
+                self.assertEqual(self.backups(), [], 'an unverified copy is taken away again')
 
     def test_a_ledger_day_ahead_of_the_calendar_is_a_real_rollback_and_stays(self):
         self.open()
         self.clock.value -= timedelta(days=2)
         synchronize_session(self.engine)
         self.assertEqual(preparation.assess_conflict(self.engine), ('BLOCKED', 'state_conflict_day_ahead'))
+
+    def test_a_failed_ledger_a_forbidden_engine_or_another_token_clears_nothing(self):
+        self.open()
+        view, version = self.look(), self.engine.state.version
+        copies = []
+
+        def clear(token=view.token):
+            with self.assertRaises(DomainError) as refused:
+                preparation.clear_conflict(self.engine, PreparationConfirm(token, True), lambda: copies.append(1))
+            return refused.exception.code
+
+        first, second = view.token.split('.')
+        self.assertEqual(clear(first + '.' + 'f' * 64), 'preparation_changed')
+        self.engine.storage_failed = True
+        self.assertEqual(clear(), 'journal_failed')
+        self.engine.storage_failed = False
+        with patch.object(self.engine, 'assert_execution_allowed', side_effect=DomainError('production_orders_disabled')):
+            self.assertEqual(clear(), 'production_orders_disabled')
+        self.assertEqual((copies, self.engine.state.version), ([], version))
+        self.assertEqual(preparation.clear_conflict(self.engine, PreparationConfirm('0' * 64 + '.' + second, True), lambda: 'copy'), 'copy')
 
     def test_a_failed_append_removes_nothing(self):
         self.open()
@@ -729,8 +868,13 @@ class ConflictCauseTests(unittest.TestCase):
     def test_the_account_reconciliation_of_other_hosts_does_not_drop_the_flag(self):
         import test_trading_broker_sessions as sessions
 
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        (root / 't').mkdir()  # that fixture works in the folder t two levels above its own file
         case = sessions.BrokerSessionLifecycleTests()
-        case.setUp()
+        with patch.object(sessions, '__file__', str(root / 'repository' / 'tests' / 'module.py')):
+            case.setUp()
         self.addCleanup(case.tearDown)
         case.engine._persist('fixture', replace(case.engine.state, issues=(*case.engine.state.issues, 'state_conflict')))
         reconcile(case.engine)
@@ -739,9 +883,6 @@ class ConflictCauseTests(unittest.TestCase):
 
 class RefusedEnvironmentTests(unittest.TestCase):
     def test_local_and_live_refuse_all_three_everywhere(self):
-        import tempfile
-        from pathlib import Path
-
         actions = (UiAction.PREPARE_AUTOMATIC, UiAction.CONFIRM_AUTOMATIC, UiAction.CLEAR_STATE_CONFLICT)
         form = PreparationConfirm('a.b', True)
         for environment, account, sinopac, code in (

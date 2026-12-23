@@ -4,7 +4,10 @@ The dialog shows what the engine found and sends what the owner pressed. The eng
 It is not modal: the button that stops all new entries stays within reach.
 """
 
-from PySide6.QtCore import Qt
+from dataclasses import replace
+from threading import Thread
+
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from desktop_app.features.trading.trading_page import position_time
@@ -28,6 +31,7 @@ ITEMS = {
     'baseline': 'prepare.item.baseline',
     'strategy': 'prepare.item.strategy',
     'state': 'prepare.item.state',
+    'manual': 'prepare.item.manual',
 }
 LOCKS = {
     'account_daily_loss_limit': 'prepare.lock.account_daily_loss_limit',
@@ -38,6 +42,29 @@ WORKING = {
     UiAction.CONFIRM_AUTOMATIC: 'prepare.confirming',
     UiAction.CLEAR_STATE_CONFLICT: 'prepare.clearing',
 }
+
+
+# The facade answers a lost connection and a time-out with these: the engine may have done it all the same.
+UNCERTAIN = ('outcome_unknown', 'operation_failed')
+
+
+class _Request:
+    """One command on a thread of its own, which touches no widget. The dialog looks for the answer.
+
+    A daemon: a window that is closed meanwhile neither waits for the answer nor destroys a thread that still runs.
+    """
+
+    def __init__(self, facade, command):
+        self.facade, self.command, self.receipt = facade, command, None
+        self.thread = Thread(target=self._run, name='markauto-preparation', daemon=True)
+
+    def _run(self) -> None:
+        try:
+            # The token names what the owner saw, so the version may be the newest one: the engine writes several events a minute.
+            command = replace(self.command, expected_version=self.facade.snapshot().version)
+            self.receipt = self.facade.execute(command)
+        except Exception:
+            self.receipt = None  # no answer; the dialog says that the outcome is not known
 
 
 def open_preparation(window) -> None:
@@ -63,7 +90,7 @@ def _plain(name: str, text: str = '') -> QLabel:
 class PreparationDialog(QDialog):
     def __init__(self, window):
         super().__init__(window)
-        self.window_, self.view, self.operation, self.scope = window, None, None, None
+        self.window_, self.view, self.request, self.scope = window, None, None, None
         self.note = ''  # the result of a clearing, kept above the check that follows it
         self.setObjectName('preparation_dialog')
         self.setWindowTitle(ui_text('prepare.title'))
@@ -102,7 +129,9 @@ class PreparationDialog(QDialog):
         footer.addWidget(self.confirm_button)
         root.addLayout(footer)
         close.setDefault(True)
-        window.close_ui_requested.connect(self._window_closing)
+        self.answer = QTimer(self)
+        self.answer.setInterval(50)
+        self.answer.timeout.connect(self._look_for_answer)
         self._render()
 
     @staticmethod
@@ -136,9 +165,7 @@ class PreparationDialog(QDialog):
             self._send(UiAction.CLEAR_STATE_CONFLICT, PreparationConfirm(view.token, True))
 
     def _send(self, action: UiAction, form: PreparationConfirm | None = None) -> None:
-        from desktop_app.features.trading.window import _Operation
-
-        if self.operation is not None:
+        if self.request is not None:
             return
         scope = self._current_scope()
         if scope[2] is not Environment.BROKER_SIMULATION:
@@ -147,51 +174,40 @@ class PreparationDialog(QDialog):
             return
         if form is not None and scope != self.scope:
             self.view = None
-            self._render(self._text('preparation_changed'))
+            self._render(ui_text('prepare.moved_look'))
             return
         self.scope = scope
         if action is not UiAction.PREPARE_AUTOMATIC:
             self.note = ''
         state = self.window_.state
         command = UiCommand(action, state.version, context_id=state.context_id, context_epoch=state.context_epoch if state.contexts else None, preparation=form)
-        # The token names what the owner saw, so the version may be the newest one: the engine writes several events a minute.
-        operation = self.operation = _Operation(self.window_.facade, command, self, refresh_before=True)
-        operation.completed.connect(self._answered)
-        operation.failed.connect(self._unanswered)
-        operation.finished.connect(self._finished)
+        self.request = _Request(self.window_.facade, command)
         self._render(ui_text(WORKING[action]))
-        operation.start()
+        self.request.thread.start()
+        self.answer.start()
 
-    def _answered(self, _state, receipt) -> None:
-        action = self.operation.command.action
-        self.view, message = None, ''
+    def _look_for_answer(self) -> None:
+        request = self.request
+        if request is None or request.thread.is_alive():
+            return
+        self.answer.stop()
+        self.request, self.view = None, None
+        action, receipt = request.command.action, request.receipt
         if self.scope != self._current_scope():
-            message = self._text('preparation_changed')
+            message = ui_text('prepare.moved_look' if action is UiAction.PREPARE_AUTOMATIC else 'prepare.moved')
+        elif receipt is None or not receipt.accepted and receipt.code in UNCERTAIN:
+            message = ui_text('prepare.unanswered')
         elif not receipt.accepted:
             message = self._text(receipt.code)
         elif action is UiAction.PREPARE_AUTOMATIC:
-            self.view = receipt.preparation
+            self.view, message = receipt.preparation, ''
         elif action is UiAction.CONFIRM_AUTOMATIC:
             message = ui_text('prepare.resumed')
         else:
             self.note = message = ui_text('prepare.conflict_cleared').format(receipt.reference)
-        self._message = message
-
-    def _unanswered(self, _reason) -> None:
-        self.view, self._message = None, ui_text('prepare.unanswered')
-
-    def _finished(self) -> None:
-        operation, self.operation = self.operation, None
-        cleared = operation.command.action is UiAction.CLEAR_STATE_CONFLICT and bool(self.note)
-        operation.deleteLater()
-        self._render(self._message)
-        if cleared:
+        self._render(message)
+        if self.note and action is UiAction.CLEAR_STATE_CONFLICT:
             self.prepare()
-
-    def _window_closing(self) -> None:
-        """A thread that still runs must not be destroyed with the window. Every request has a deadline of its own."""
-        if self.operation is not None:
-            self.operation.wait()
 
     def _status(self, message: str) -> str:
         view = self.view
@@ -202,14 +218,18 @@ class PreparationDialog(QDialog):
         return result + ' ' + ui_text('prepare.checked_at').format(position_time(view.checked_at.isoformat()))
 
     def _render(self, message: str = '') -> None:
-        view, idle = self.view, self.operation is None
+        view, idle = self.view, self.request is None
         status = self._status(message)
         self.status.setText(status if not self.note or self.note == status else self.note + '\n' + status)
         for layout in (self.items_layout, self.locks_layout, self.stuck_layout):
             while layout.count():
                 layout.takeAt(0).widget().deleteLater()
-        for index, row in enumerate(view.items if view is not None else ()):
-            text = ui_text('prepare.passed') if row.state == 'PASS' else self._text(row.code)
+        items = sorted(view.items, key=lambda row: row.state == 'PASS') if view is not None else ()  # what needs work comes first
+        for index, row in enumerate(items):
+            text = ui_text('prepare.passed')
+            if row.state != 'PASS':
+                account = ui_text('prepare.account').format(row.account_ref) if row.account_ref else ''
+                text = ui_text('prepare.failed' if row.state == 'FAIL' else 'prepare.unknown') + account + '\n' + self._text(row.code)
             label = _plain(f'preparation_item_{row.key}', text)
             label.setAccessibleName(ui_text(ITEMS[row.key]) + ' ' + text)
             self.items_layout.addRow(_plain(f'preparation_caption_{index}', ui_text(ITEMS[row.key])), label)

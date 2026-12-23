@@ -90,9 +90,12 @@ V2_ERROR_TEXT = {
     'account_position_limit': ErrorText('帳戶已達最大同時持倉數。', '未成交進場單也占用名額；核對後明確恢復。'),
     'account_daily_baseline_required': ErrorText('缺少帳戶前一交易日的可靠結算紀錄。', '新倉保持暫停；取得對應日期的結算證據後再恢復。'),
     'preparation_required': ErrorText('要先重新檢查今天的狀態才能確認。', '請按「重新檢查」，看過結果後再確認。'),
-    'preparation_changed': ErrorText('檢查之後狀態已經改變，這次沒有恢復。', '請重新檢查，看過新的結果後再確認。'),
+    'preparation_changed': ErrorText('檢查之後狀態已經改變，這次沒有執行。', '請重新檢查，看過新的結果後再確認。'),
     'preparation_confirmation_required': ErrorText('這項操作需要您明確確認。', '請在畫面上核對內容後按確認。'),
-    'preparation_already_running': ErrorText('自動交易正在執行，不需要準備。', '想重新準備時，先停止所有新倉再檢查。'),
+    'preparation_already_running': ErrorText('自動交易正在執行，不需要準備。', '目前不用做任何事；自動交易暫停後才需要準備。'),
+    'manual_stop_active': ErrorText(
+        '人工停止仍然有效，日線策略會在下一個交易日停下來。', '到交易頁核對人工模擬帳本，按「恢復人工新單」解除，再重新檢查；程式不會自動解除。'
+    ),
     'preparation_no_strategy': ErrorText('沒有啟用中的自動策略，恢復後也不會有動作。', '到策略頁啟用策略；程式更新後要先重新研究。'),
     'loss_lock_undated': ErrorText('有每日虧損鎖，但帳本沒有紀錄能證明是哪一天，所以不能解除。', '保持停止新倉，保留帳本並回報這個狀況。'),
     'state_conflict_latched': ErrorText('帳本留有「交易日倒退」標記，自動交易不能恢復。', '下方說明能不能清除；清除前會先備份帳本。'),

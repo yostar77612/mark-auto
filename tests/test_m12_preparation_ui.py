@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
@@ -13,10 +14,12 @@ from PySide6.QtWidgets import QLabel, QMessageBox
 from desktop_app.features.trading.preparation_dialog import ITEMS, LOCKS, PreparationDialog, open_preparation
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.account_risk import LOSS_LOCKS
+from quantlab.trading.application.contextnavigation import CompositeFacade
 from quantlab.trading.application.contracts import UiAction, UiReceipt
 from quantlab.trading.application.errors import ERROR_TABLE
 from quantlab.trading.application.preparation_contracts import PreparationItem, PreparationView, StuckExitView
 from quantlab.trading.domain.models import Environment
+from quantlab.trading.domain.validation import DomainError
 from tests import test_trading_ui as support
 
 READY = PreparationView(
@@ -50,7 +53,7 @@ class PreparationDialogTests(unittest.TestCase):
 
     def settle(self):
         dialog, deadline = self.window.findChild(PreparationDialog), time.monotonic() + 5
-        while dialog is not None and dialog.operation is not None and time.monotonic() < deadline:
+        while dialog is not None and dialog.request is not None and time.monotonic() < deadline:
             self.app.processEvents()
             QTest.qWait(5)
         self.app.processEvents()
@@ -174,7 +177,7 @@ class PreparationDialogTests(unittest.TestCase):
         dialog.confirm_button.click()
         self.settle()
         self.assertEqual(self.sent(), [UiAction.PREPARE_AUTOMATIC])
-        self.assertIn(ERROR_TABLE['preparation_changed'].explanation, dialog.status.text())
+        self.assertEqual(dialog.status.text(), ui_text('prepare.moved_look'))
         for environment, key in ((Environment.LOCAL, 'prepare.simulation_only'), (Environment.LIVE, 'm2t.orders_disabled')):
             self.switch(environment=environment)
             open_preparation(self.window)
@@ -182,15 +185,77 @@ class PreparationDialogTests(unittest.TestCase):
             self.assertEqual(self.sent(), [UiAction.PREPARE_AUTOMATIC])
             self.assertEqual(dialog.status.text(), ui_text(key))
 
-    def test_the_window_can_be_closed_while_the_engine_is_still_answering(self):
+    def test_closing_the_window_does_not_wait_for_an_answer(self):
         dialog, gate = self.open(), threading.Event()
-        read = self.facade.snapshot
-        with patch.object(self.facade, 'snapshot', side_effect=lambda: (gate.wait(3), read())[1]):
-            dialog.again.click()
-            operation = dialog.operation
-            threading.Timer(0.1, gate.set).start()
-            self.window.close()
-            self.assertTrue(operation.isFinished())
+        self.addCleanup(gate.set)
+        execute = self.facade.execute
+        self.facade.execute = lambda command: (gate.wait(20), execute(command))[1]
+        dialog.confirm_button.click()
+        request = dialog.request
+        started = time.monotonic()
+        self.window.close()
+        self.assertFalse(self.window.isVisible())
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertTrue(request.thread.is_alive() and request.thread.daemon)
+        gate.set()
+        request.thread.join(5)
+        self.assertTrue(request.receipt.accepted)
+
+    def test_an_account_changed_during_the_confirmation_never_reads_as_not_resumed(self):
+        for receipt in (UiReceipt(True, 'completed', ''), UiReceipt(False, 'preparation_changed', '')):
+            with self.subTest(accepted=receipt.accepted):
+                dialog, gate = self.open(), threading.Event()
+                self.answers[UiAction.CONFIRM_AUTOMATIC] = receipt
+                execute = self.facade.execute
+                with patch.object(self.facade, 'execute', side_effect=lambda command: (gate.wait(5), execute(command))[1]):
+                    dialog.confirm_button.click()
+                    self.switch(account_ref='another-' + receipt.code)
+                    gate.set()
+                    self.settle()
+                self.assertEqual(dialog.status.text(), ui_text('prepare.moved'))
+                self.assertFalse(dialog.confirm_button.isEnabled())
+
+    def test_the_answers_of_the_real_facade_to_a_lost_engine_say_that_the_outcome_is_unknown(self):
+        class Lost(support.RecordingFacade):
+            fault = None
+
+            def execute(self, command):
+                if self.fault is not None:
+                    raise self.fault
+                return UiReceipt(True, 'completed', '', preparation=READY)
+
+        host = Lost()
+        host.state = replace(host.state, environment=Environment.BROKER_SIMULATION, manual=type(host.state.manual)())
+        option = SimpleNamespace(context_id='sim', environment=host.state.environment, account_refs=(host.state.account_ref,))
+        self.window.facade = CompositeFacade(SimpleNamespace(list_contexts=lambda: (option,)), 'sim', host)
+        self.switch(context_id='sim')
+        for fault in (DomainError('outcome_unknown'), ConnectionResetError(), EOFError()):
+            with self.subTest(fault=type(fault).__name__):
+                host.fault = None
+                open_preparation(self.window)
+                self.settle()
+                dialog = self.window.findChild(PreparationDialog)
+                self.assertTrue(dialog.confirm_button.isEnabled(), dialog.status.text())
+                host.fault = fault
+                dialog.confirm_button.click()
+                self.settle()
+                self.assertEqual(dialog.status.text(), ui_text('prepare.unanswered'))
+        self.window.facade = self.facade
+
+    def test_what_needs_work_comes_first_and_is_told_apart_by_words(self):
+        items = (
+            PreparationItem('connection', 'PASS'),
+            PreparationItem('market', 'UNKNOWN', 'preflight_market'),
+            PreparationItem('account', 'FAIL', 'preflight_account', 'future-alias'),
+        )
+        dialog = self.open(ready=False, items=items)
+        rows = [label.text() for label in dialog.items.findChildren(QLabel) if label.objectName().startswith('preparation_item_')]
+        self.assertTrue(rows[0].startswith(ui_text('prepare.unknown')))
+        self.assertTrue(rows[1].startswith(ui_text('prepare.failed') + ui_text('prepare.account').format('future-alias')))
+        self.assertEqual(rows[2], ui_text('prepare.passed'))
+
+    def test_the_words_about_the_flag_say_when_it_can_no_longer_be_cleared(self):
+        self.assertIn('先清除，再建立虛擬帳本或下單', ui_text('prepare.conflict_clearable'))
 
 
 if __name__ == '__main__':

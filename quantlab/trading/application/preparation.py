@@ -47,8 +47,8 @@ def _code_of(check: Callable[[], object]) -> str:
     return ''
 
 
-def _item(key: str, code: str) -> PreparationItem:
-    return PreparationItem(key, 'FAIL' if code else 'PASS', code)
+def _item(key: str, code: str, account_ref: str = '') -> PreparationItem:
+    return PreparationItem(key, 'FAIL' if code else 'PASS', code, account_ref)
 
 
 def _exit_claims(engine: 'TradingEngine') -> dict[str, object]:
@@ -114,16 +114,18 @@ def _preflight_items(engine: 'TradingEngine', owner: OwnerFacts, reconcile_code:
     """The worst answer of any account for each check. ca is not needed for simulated orders."""
     day, now = engine.state.trading_day, engine.clock.now()
     views = tuple(build_preflight(reference, day, now, engine.configuration.environment, facts) for reference, facts in owner.preflight)
-    extra = {'connection': owner.code or ('' if views else 'preflight_connection'), 'reconciliation': reconcile_code}
+    # An owner that changed or left is a matter of the connection for the reader, not a conflict of commands.
+    absent = 'preflight_connection' if owner.code == 'state_conflict' or not views and not owner.code else owner.code
+    extra = {'connection': absent, 'reconciliation': reconcile_code}
     result = []
     for key in ('connection', 'account', 'permission', 'market', 'service', 'reconciliation'):
-        failed = [row for view in views for row in view.checks if row.key == key and row.state != 'PASS']
-        worst = next((row for row in failed if row.state == 'FAIL'), failed[0] if failed else None)
+        failed = [(view.account_ref, row) for view in views for row in view.checks if row.key == key and row.state != 'PASS']
+        account, worst = next((pair for pair in failed if pair[1].state == 'FAIL'), failed[0] if failed else ('', None))
         code = extra.get(key, '')
         if key == 'permission' and worst is not None and any(lot.quantity for lot in engine.state.positions):
             worst = replace(worst, code='preflight_permission_position')
         if worst is not None and not (key == 'reconciliation' and code):
-            result.append(PreparationItem(key, worst.state, worst.code))
+            result.append(PreparationItem(key, worst.state, worst.code, account if len(views) > 1 else ''))
         elif views or key in extra:
             result.append(_item(key, code))
         else:
@@ -148,6 +150,14 @@ def _strategy_code(engine: 'TradingEngine') -> str:
     return '' if held or any(row.state == 'ACTIVE' for row in typed.values()) else 'preparation_no_strategy'
 
 
+def _manual_stop(engine: 'TradingEngine') -> PreparationItem:
+    """What the owner stopped by hand stays stopped. A run on daily bars would end tonight on it, although it resumed today."""
+    state = engine.state
+    daily = any(row.parameters is not None and row.parameters.bar_interval == '1d' for row in state.strategies)
+    book = next((row.account_ref for row in state.manual_books if row.halted), '') if daily else ''
+    return _item('manual', 'manual_stop_active' if state.manual_stopped or book else '', book if len(state.manual_books) > 1 else '')
+
+
 def earlier_locks(engine: 'TradingEngine') -> tuple[str, ...]:
     return tuple(code for code in sorted(LOSS_LOCKS) if loss_lock_age(engine.state, code) == 'EARLIER')
 
@@ -166,6 +176,7 @@ def _items(engine: 'TradingEngine', owner: OwnerFacts, reconcile_code: str) -> t
         _item('loss', _loss_code(engine)),
         _item('baseline', baseline),
         _item('strategy', _strategy_code(engine)),
+        _manual_stop(engine),
     ]
     left = set(state.issues) - set(LOSS_LOCKS) - {'daily_baseline_required', baseline}
     items += [_item('state', 'state_conflict_latched' if code == CONFLICT else code) for code in sorted(left)]
@@ -184,7 +195,7 @@ def _facts_digest(engine: 'TradingEngine', owner: OwnerFacts, items: tuple[Prepa
             state.trading_day,
             owner.stamp,
             tuple(engine.gateways),
-            tuple((row.key, row.state, row.code) for row in items),
+            tuple((row.key, row.state, row.code, row.account_ref) for row in items),
             state.issues,
             state.account_daily_locks,
             state.automatic.research_model_daily_locks,
@@ -261,6 +272,7 @@ def assess_conflict(engine: 'TradingEngine') -> tuple[str, str]:
 
 
 def survey(engine: 'TradingEngine', owner: OwnerFacts, *, reconcile_code: str = '', before: dict[str, object] | None = None) -> PreparationView:
+    """before holds the exit claims from ahead of the reconciliation; without it the evidence about them is not collected."""
     items = _items(engine, owner, reconcile_code)
     conflict, reason = assess_conflict(engine)
     return PreparationView(
@@ -270,7 +282,7 @@ def survey(engine: 'TradingEngine', owner: OwnerFacts, *, reconcile_code: str = 
         all(row.state == 'PASS' for row in items),
         items,
         earlier_locks(engine),
-        _stuck_exits(engine, before or {}),
+        () if before is None else _stuck_exits(engine, before),
         conflict,
         reason,
         _facts_digest(engine, owner, items) + '.' + _digest((engine.state.trading_day, conflict, reason)),
@@ -282,7 +294,40 @@ def _reconcile(engine: 'TradingEngine') -> None:
     automatic.reconcile_automatic(engine, reported=frozenset((*LOSS_LOCKS, CONFLICT, 'account_daily_baseline_required')))
 
 
+class _JournalReadOnce:
+    """A long ledger takes seconds to verify while the writer is held; the proof and its display share one reading.
+
+    Only used under the engine lock, so nobody else appends meanwhile.
+    """
+
+    def __init__(self, journal):
+        self.journal, self.events = journal, None
+
+    def append(self, kind, payload, now, *, expected_sequence):
+        event = self.journal.append(kind, payload, now, expected_sequence=expected_sequence)
+        if self.events is not None:
+            self.events = (*self.events, event)
+        return event
+
+    def replay(self):
+        if self.events is None:
+            self.events = self.journal.replay()
+        return self.events
+
+    def __getattr__(self, name):
+        return getattr(self.journal, name)
+
+
 def prepare(engine: 'TradingEngine', read: Callable[[], OwnerFacts]) -> PreparationView:
+    journal = engine.journal
+    engine.journal = _JournalReadOnce(journal)
+    try:
+        return _prepare(engine, read)
+    finally:
+        engine.journal = journal
+
+
+def _prepare(engine: 'TradingEngine', read: Callable[[], OwnerFacts]) -> PreparationView:
     before, code = _exit_claims(engine), ''
     if engine.state.automatic.auto_paused:  # looking must not stop a run that is going on, and reconciling pauses it
         code = _code_of(lambda: _reconcile(engine))

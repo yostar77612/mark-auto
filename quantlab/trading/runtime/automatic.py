@@ -57,6 +57,11 @@ def back_up_ledger(journal: Ledger, now) -> str:
             raise DomainError('journal_failed', 'the copy differs from the ledger')
         partial.rename(target)  # never over an existing file
     except (OSError, sqlite3.Error, DomainError) as error:
+        for leftover in target.parent.glob(partial.name + '*'):  # with the write-ahead files beside it
+            try:
+                leftover.unlink()
+            except OSError:
+                pass  # its name says that it is no copy
         raise DomainError('state_conflict_backup_failed') from error
     return target.name
 
