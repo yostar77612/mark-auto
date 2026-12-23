@@ -179,8 +179,8 @@ class TerminalThemeTests(unittest.TestCase):
                     self.widget.tabs.setFixedWidth(column)
                     self.app.processEvents()
                     arrows = [item for item in bar.findChildren(QToolButton) if item.isVisible()]
-                    if column == 220:
-                        self.assertTrue(arrows, 'a tab that is not on screen can be reached')
+                    if column == 220:  # the font decides whether the shortened names fit
+                        self.assertTrue(arrows or bar.tabRect(4).right() <= column, 'a tab that is not on screen can be reached')
                     else:
                         self.assertLessEqual(bar.tabRect(4).right(), column)
                         self.assertFalse(arrows, 'every tab is on screen')
@@ -216,15 +216,21 @@ class TerminalThemeTests(unittest.TestCase):
 
 
 class ColourCompositionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
     def test_the_application_gives_every_market_panel_the_colours_of_its_theme(self):
-        """Nothing is started: the window is replaced by the first thing that would need it."""
-        QApplication.instance() or QApplication([])
+        """Nothing is started: the window is replaced by the first thing that would need it. The application is a stand-in
+        too, because the start writes its name, its icon and its services into the one all tests share."""
 
         class Assembled(Exception):
             pass
 
         alerts, terminal, board = Mock(), Mock(), Mock(side_effect=Assembled)
         with (
+            patch('PySide6.QtWidgets.QApplication'),
+            patch('desktop_app.components.icon.application_icon'),
             patch('quantlab.autostart.installed_autostart'),
             patch('quantlab.autostart.repair_autostart', return_value=''),
             patch.object(trading_runtime, 'RuntimeContextManager'),
