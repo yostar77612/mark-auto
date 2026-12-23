@@ -78,14 +78,36 @@ def _session_close_at(day: date, settlement: bool) -> datetime:
     return datetime.combine(day, time(13, 30) if settlement else time(13, 45), tzinfo=TAIPEI).astimezone(timezone.utc)
 
 
-def _today_session_complete(snapshot, today: date) -> bool:
+def _today_session_complete(source, snapshot, today: date) -> bool:
     sessions = snapshot.sessions.sessions
     if len(sessions) <= WARMUP_SESSIONS:
         return False
     today_session = next((row for row in reversed(sessions) if row.trade_date == today), None)
-    if today_session is None or not today_session.minutes:
+    if today_session is None or not today_session.minutes or today_session.minutes[-1].index != today_session.expected - 1:
         return False
-    return today_session.minutes[-1].index == today_session.expected - 1
+    if len(today_session.minutes) == today_session.expected:
+        return True
+    # A minute is missing. The official history has no bar for one without trades; a day that was joined late looks the same.
+    return _official_history_agrees(source, snapshot.cache_key[0], today_session)
+
+
+def _official_history_agrees(source, instrument_id: str, session) -> bool:
+    """The whole session was downloaded, and the store holds no other minutes of it than the ones decided on."""
+    query = getattr(getattr(source, 'store', None), 'missing_ranges', None)
+    if query is None:
+        return False
+    opens = datetime.combine(session.trade_date, SESSION_OPEN, tzinfo=TAIPEI).astimezone(timezone.utc)
+    closes = _session_close_at(session.trade_date, session.settlement)
+    try:
+        if query(instrument_id, opens, closes):
+            return False
+        stored = sum(bar.session.upper() == 'DAY' and bar.trade_date == session.trade_date for bar in source.store.read(instrument_id, opens, closes))
+    except DomainError:
+        return False
+    if stored != len(session.minutes):
+        source.forget_sessions()  # downloaded since they were read; the next round decides on the whole day
+        return False
+    return True
 
 
 def is_research_model_record(record: StrategyRecord | None) -> bool:
@@ -426,6 +448,8 @@ def observe_models(engine: 'TradingEngine') -> None:
             raise DomainError('research_model_source_unavailable', 'research model data source required')
         today, now = engine.state.trading_day, engine.clock.now()
         evaluations = _evaluate_candidates(engine, source, candidates, now)
+        with engine.lock.suspended():  # may ask the store; everything it could race with is checked again below
+            whole = {key: _today_session_complete(source, snapshot, today) for key, (_, snapshot) in evaluations.items()}
         if (
             engine.state.engine_closed
             or engine.storage_failed
@@ -439,7 +463,8 @@ def observe_models(engine: 'TradingEngine') -> None:
             owned = _owned_lots(engine, record)
             if current != record or owned != prior_owned:
                 continue
-            model_result, snapshot = evaluations[(record.parameters.research_model, record.form.allocation, record.form.risk_fraction)]
+            key = record.parameters.research_model, record.form.allocation, record.form.risk_fraction
+            model_result, snapshot = evaluations[key]
             settle = snapshot.settlement_days
             is_settlement = today in settle
             if not session_closed(today, is_settlement, now):
@@ -453,7 +478,7 @@ def observe_models(engine: 'TradingEngine') -> None:
             next_day = next((row for row in calendar.sessions if row.kind == 'DAY' and row.trade_date > origin.trade_date), None)
             if next_day is None or not close_at <= now < next_day.opens_at:
                 continue
-            if model_result.last_date != today or not _today_session_complete(snapshot, today):
+            if model_result.last_date != today or not whole[key]:
                 _set_signal(engine, current, 'research_model_data_missing')
                 continue
             planned, signal = _plan_record_actions(
