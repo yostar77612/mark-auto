@@ -2671,7 +2671,7 @@
       "terminal.chart": "主圖",
       "terminal.status": "行情狀態與進階診斷",
       "terminal.default": "終端預設",
-      "terminal.status_line": "{0} · 訂閱 {1}/{2} · 自選可用 {3} · {4} · {5}",
+      "terminal.status_line": "{0} · {1} · 訂閱 {2}/{3}",
       "terminal.quota_unknown": "今日流量 未知",
       "terminal.others": "等 {0} 檔",
       "terminal.up": "上移",
@@ -3633,7 +3633,9 @@
       "desktop.v2.already_starting": "MarkAuto 已在啟動中，請稍候",
       "desktop.v2.engine_startup_failed": "無法啟動交易引擎，原資料已保留。請確認沒有其他 MarkAuto 視窗正在執行，稍候再重新開啟。",
       "desktop.v2.already_closing": "MarkAuto 正在關閉，請稍後再開啟",
-      "m2.connection.settings_unavailable": "設定檔暫時無法讀取或寫入，請確認檔案沒有損壞或被其他程式佔用。"
+      "m2.connection.settings_unavailable": "設定檔暫時無法讀取或寫入，請確認檔案沒有損壞或被其他程式佔用。",
+      "terminal.status_free": "自選還可以加入 {0} 檔",
+      "terminal.status_click": "點一下可看{0}"
     }
   },
   "aliases": {
@@ -7632,7 +7634,7 @@
       "terminal.chart": "主圖",
       "terminal.status": "行情狀態與進階診斷",
       "terminal.default": "終端預設",
-      "terminal.status_line": "{0} · 訂閱 {1}/{2} · 自選可用 {3} · {4} · {5}",
+      "terminal.status_line": "{0} · {1} · 訂閱 {2}/{3}",
       "terminal.quota_unknown": "今日流量 未知",
       "terminal.others": "等 {0} 檔",
       "terminal.up": "上移",
@@ -8595,6 +8597,8 @@
       "desktop.v2.engine_startup_failed": "無法啟動交易引擎，原資料已保留。請確認沒有其他 MarkAuto 視窗正在執行，稍候再重新開啟。",
       "desktop.v2.already_closing": "MarkAuto 正在關閉，請稍後再開啟",
       "m2.connection.settings_unavailable": "設定檔暫時無法讀取或寫入，請確認檔案沒有損壞或被其他程式佔用。",
+      "terminal.status_free": "自選還可以加入 {0} 檔",
+      "terminal.status_click": "點一下可看{0}",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
       "ui.campaign_generator.text_1": "模型研究僅支援官方 ChatGPT 訂閱；不提供本機模型或付費 API 備援",
@@ -13552,7 +13556,9 @@
     "desktop.v2.already_starting",
     "desktop.v2.engine_startup_failed",
     "desktop.v2.already_closing",
-    "m2.connection.settings_unavailable"
+    "m2.connection.settings_unavailable",
+    "terminal.status_free",
+    "terminal.status_click"
   ],
   "alias_order": [
     "ui.research_controls.text_1",
