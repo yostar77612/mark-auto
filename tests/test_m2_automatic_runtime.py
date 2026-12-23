@@ -99,6 +99,7 @@ class AutomaticRuntimeTests(unittest.TestCase):
             pause_automatic=Mock(side_effect=self.pause),
             resume_automatic=Mock(),
             reconcile_automatic=Mock(),
+            remember_bars=Mock(),
             on_completed_bars=Mock(side_effect=lambda *args: self.events.append('evaluate')),
             pump_automatic=Mock(side_effect=lambda *args: self.events.append('protective')),
         )
@@ -128,7 +129,7 @@ class AutomaticRuntimeTests(unittest.TestCase):
         self.runtime.attach_terminal()
         bars = [self.bar(), self.bar(final=False), self.bar(incomplete=True)]
         self.terminal.on_tick(object(), bars)
-        self.terminal.on_bars('TMF', bars, self.clock.now(), self.clock.now().date())
+        self.terminal.on_bars('TMF', [*bars, self.bar(volume=2)], self.clock.now(), self.clock.now().date())  # only the new one is queued
         bars.clear()
         self.assertEqual(self.events, ['alert_tick', 'alert_bars'])
         self.assertEqual(len(self.runtime.queue), 2)
@@ -211,6 +212,7 @@ class AutomaticRuntimeTests(unittest.TestCase):
         self.application.on_completed_bars.assert_not_called()
         self.assertEqual(self.application.pause_automatic.call_count, 12)
         self.assertEqual(self.application.pump_automatic.call_count, 12)
+        self.assertEqual(self.application.remember_bars.call_count, 12)  # kept for the resume, decided on by nobody
 
     def test_healthy_recovery_does_not_resume_and_ca_is_not_required(self):
         self.facts = replace(self.facts, realtime=False)

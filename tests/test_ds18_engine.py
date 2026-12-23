@@ -1198,19 +1198,19 @@ class Ds18QaFollowupTests(unittest.TestCase):
         fx.set_time(t_resume, price=D('19945'))
         automatic.resume_automatic(fx.engine)
 
-        # Deliver 10 morning anchor bars (0..9, starting at minute_idx=0 so N1 anchor passes and t=10 >= 10 passes warmup)
-        # plus the FIRST qualifying afternoon bar in the post-restart cache at minute 152 (index t=10).
-        anchor_bars = [_live_bar(inst, today, m, 20000, 20010, 19990, 20000) for m in range(10)]
+        # Deliver every earlier minute (a hole would refuse the entry by itself) plus the FIRST qualifying afternoon bar in
+        # the post-restart cache at minute 152.
+        anchor_bars = [_live_bar(inst, today, m, 20000, 20010, 19990, 20000) for m in range(152)]
         bar_152 = _live_bar(inst, today, 152, 19945, 19955, 19935, 19945)
         post_bars = (*anchor_bars, bar_152)
         post_session = IntradaySession(
             today,
             False,
             NORMAL_MINUTES,
-            tuple(IntradayBar(idx if idx < 10 else 152, b.open, b.high, b.low, b.close) for idx, b in enumerate(post_bars)),
+            tuple(IntradayBar(idx, b.open, b.high, b.low, b.close) for idx, b in enumerate(post_bars)),
         )
-        # Verify ds18_signal alone WOULD trigger ds18_aft_S at index t=10 -> ONLY intraday_afternoon_days blocks it!
-        raw_sig = ds18_signal(post_session, 10)
+        # Verify ds18_signal alone WOULD trigger ds18_aft_S at index t=152 -> ONLY intraday_afternoon_days blocks it!
+        raw_sig = ds18_signal(post_session, 152)
         self.assertIsNotNone(raw_sig)
         self.assertEqual(raw_sig.leg, 'ds18_aft_S')
 
@@ -1231,7 +1231,8 @@ class Ds18QaFollowupTests(unittest.TestCase):
         bar_153 = _live_bar(inst, today, 153, 19940, 19950, 19930, 19940)
         t_154 = datetime(today.year, today.month, today.day, 11, 19, tzinfo=TAIPEI).astimezone(UTC)
         fx.set_time(t_154, price=D('19940'))
-        automatic.on_completed_bars(fx.engine, (*anchor_bars, bar_153))
+        quiet_152 = _live_bar(inst, today, 152, 20000, 20010, 19990, 20000)  # the model only takes the first break of an afternoon
+        automatic.on_completed_bars(fx.engine, (*anchor_bars, quiet_152, bar_153))
         self.assertEqual(len(_ds18_orders(fx, rec, reduce_only=False)), 2)
 
     def test_n3_submit_ds18_decision_matching_rejects_wrong_side_date_version_and_accepts_exact(self):

@@ -81,6 +81,7 @@ V2_ERROR_TEXT = {
     'settings_unavailable': ErrorText(
         '設定檔暫時無法讀取或寫入，自動新倉已停止。', '確認磁碟空間，以及設定檔沒有損壞或被其他程式佔用；恢復後先完成對帳，再由使用者恢復自動交易。'
     ),
+    'engine_fault': ErrorText('交易引擎遇到錯誤，已停止送出所有委託，包含停損與平倉。', '有部位或委託時，先到券商端核對並處理；再重新啟動程式並完成對帳。'),
     'automatic_market_gap': ErrorText('自動交易行情序列或連線世代已改變。', '完成對帳與行情檢查後，再由使用者恢復。'),
     'intraday_force_exit': ErrorText('已到當沖強制平倉時間，自動新倉已停止。', '核對平倉委託及剩餘部位；只有已確認取消的委託才可重送。'),
     'reconciled_waiting_resume': ErrorText('自動交易已完成對帳，等待恢復。', '確認檢查結果後，由使用者恢復新倉。'),
@@ -88,10 +89,55 @@ V2_ERROR_TEXT = {
     'account_order_limit': ErrorText('委託金額超過帳戶單筆上限。', '調整策略新版本的數量或帳戶上限，再明確恢復。'),
     'account_position_limit': ErrorText('帳戶已達最大同時持倉數。', '未成交進場單也占用名額；核對後明確恢復。'),
     'account_daily_baseline_required': ErrorText('缺少帳戶前一交易日的可靠結算紀錄。', '新倉保持暫停；取得對應日期的結算證據後再恢復。'),
+    'preparation_required': ErrorText('要先重新檢查今天的狀態才能確認。', '請按「重新檢查」，看過結果後再確認。'),
+    'preparation_changed': ErrorText('檢查之後狀態已經改變，這次沒有執行。', '請重新檢查，看過新的結果後再確認。'),
+    'preparation_confirmation_required': ErrorText('這項操作需要您明確確認。', '請在畫面上核對內容後按確認。'),
+    'preparation_already_running': ErrorText('自動交易正在執行，不需要準備。', '目前不用做任何事；自動交易暫停後才需要準備。'),
+    'close_missing': ErrorText(
+        '缺少昨天的收盤結算：收盤時程式沒有開著，或沒有完成對帳。', '今天整天不能恢復。讓程式開著並保持連線，完整經過今天的收盤，下一個交易日就能再檢查。'
+    ),
+    'close_missing_position': ErrorText(
+        '缺少昨天的收盤結算：當時持有部位，但收盤行情不完整。現股收盤前最後 5 分鐘通常沒有成交，也會這樣。',
+        '程式不會猜損益，所以保持停止；停損仍照常送出。部位平倉後，再完整經過一次收盤，下一個交易日才能恢復。',
+    ),
+    'close_calendar_changed': ErrorText(
+        '昨天收盤之後，可交易的合約或交易日曆有變動（例如結算後換月），昨天的結算不能沿用。',
+        '不需要處理，但今天整天不能恢復。讓程式開著經過今天的收盤，下一個交易日就能再檢查。',
+    ),
+    'close_needs_every_book': ErrorText(
+        '有選取的帳戶還沒啟用虛擬帳本，所以沒有完整的收盤結算。',
+        '到交易頁替每個選取的帳戶啟用虛擬帳本，或到設定頁取消選取不用的帳戶；完整經過一次收盤後，下一個交易日才能恢復。',
+    ),
+    'close_withdrawn': ErrorText(
+        '已封存的收盤結算後來和帳本對不上，已經作廢。收盤後修改手續費也會造成這個結果。',
+        '目前沒有解除方法，自動交易會一直停住。停損仍照常送出；請保留帳本並回報。',
+    ),
+    'manual_stop_active': ErrorText(
+        '人工停止仍然有效，日線策略會在下一個交易日停下來。', '到交易頁核對人工模擬帳本，按「恢復人工新單」解除，再重新檢查；程式不會自動解除。'
+    ),
+    'preparation_no_strategy': ErrorText('沒有啟用中的自動策略，恢復後也不會有動作。', '到策略頁啟用策略；程式更新後要先重新研究。'),
+    'loss_lock_undated': ErrorText('有每日虧損鎖，但帳本沒有紀錄能證明是哪一天，所以不能解除。', '保持停止新倉，保留帳本並回報這個狀況。'),
+    'state_conflict_latched': ErrorText('帳本留有「交易日倒退」標記，自動交易不能恢復。', '下方說明能不能清除；清除前會先備份帳本。'),
+    'state_conflict_has_history': ErrorText('這本帳本有過委託、部位、虛擬帳本或自動交易紀錄，不能清除標記。', '保留帳本並回報；不會自動清除。'),
+    'state_conflict_day_ahead': ErrorText('帳本日期仍比交易日曆晚，現在清除會再次被標記。', '確認電腦日期；若是開盤前，等開盤後再檢查。'),
+    'state_conflict_unproven': ErrorText('無法確認整本帳本的歷史，所以不能清除標記。', '保留帳本並回報；不會自動清除。'),
+    'state_conflict_backup_failed': ErrorText('帳本備份失敗，標記沒有清除。', '確認磁碟空間與資料夾權限後，重新檢查再試。'),
+    'exit_never_journaled': ErrorText('帳本：整本歷史沒有這張出場委託。', '還要券商端證據一致，才能認定從未送出。'),
+    'exit_order_recorded': ErrorText('帳本：已寫入這張出場委託，可能送出過。', '核對券商委託與成交；程式不會重送。'),
+    'exit_ledger_unverified': ErrorText('帳本：無法確認這張出場委託有沒有寫入。', '保留帳本；程式不會重送。'),
+    'exit_broker_no_order': ErrorText('券商：沒有這張出場委託，部位與帳本一致。', '與帳本證據一致時，對帳會認定從未送出。'),
+    'exit_broker_order_found': ErrorText('券商：有可能是這張出場的委託。', '到券商端核對這張委託與成交。'),
+    'exit_broker_position_differs': ErrorText('券商：部位與帳本不同，可能已經成交。', '到券商端核對成交與剩餘部位。'),
+    'exit_broker_history_missing': ErrorText('券商：委託清單已經查不到那個交易日。', '到券商端查歷史委託；程式保留為結果不明。'),
+    'exit_broker_unverified': ErrorText('券商：還沒有 30 秒內的對帳資料。', '等連線與帳戶查詢恢復後重新檢查。'),
     'preflight_blocked': ErrorText('今日開盤檢查尚未通過。', '查看檢查清單；當日失敗紀錄會保留，保護性出場不受影響。'),
     'preflight_connection': ErrorText('開盤檢查：連線未就緒。', '確認永豐連線；今日自動新倉保持停止。'),
     'preflight_account': ErrorText('開盤檢查：帳戶未就緒。', '確認已選帳戶及簽署狀態。'),
     'preflight_permission': ErrorText('開盤檢查：交易權限尚未證實。', '完成目前連線的模擬下單測試；登入不代表有交易權限。'),
+    'preflight_permission_position': ErrorText(
+        '這次登入還沒完成測試委託。目前有未平倉部位，會占用風險額度，額度不夠時測試委託會被拒絕。',
+        '停損與當沖強制平倉仍會照常送出；依策略訊號的出場，要恢復後才會執行。部位平倉後再做測試委託，然後重新檢查。',
+    ),
     'preflight_ca': ErrorText('開盤檢查：憑證狀態未就緒。', '模擬環境不需要 CA；正式環境仍不能送單。'),
     'preflight_market': ErrorText('開盤檢查：行情不是即時資料。', '確認目前連線的行情時間與資料完整性。'),
     'preflight_service': ErrorText('開盤檢查：目前不在可驗證的模擬服務時段。', '核對交易日曆與券商回應。'),

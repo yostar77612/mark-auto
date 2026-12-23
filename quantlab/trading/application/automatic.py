@@ -77,17 +77,18 @@ def _assert_reconciled_ledger(engine, tolerated) -> None:
         raise DomainError('reconciliation_required', 'automatic execution requires a healthy reconciled ledger')
 
 
-def _healthy(engine) -> None:
+def _healthy(engine, reported=frozenset()) -> None:
     # The native manual ledger has dated per-account baselines. Its legacy
     # aggregate marker is preserved, never cleared or replaced with invented PnL.
-    _assert_reconciled_ledger(engine, {'daily_baseline_required'})
+    _assert_reconciled_ledger(engine, {'daily_baseline_required'} | reported)
     if engine.state.trading_day in engine.state.daily_locks:
         raise DomainError('risk_rejected')
     if any(job.status != 'APPLIED' for job in engine.state.corporate_actions) or any(job.status == 'FROZEN' for job in engine.state.rolls):
         raise DomainError('reconciliation_required', 'lifecycle work remains unresolved')
 
 
-def _entry_proofs(engine) -> None:
+def assert_book_proofs(engine) -> None:
+    """The confirmed virtual books and their baselines of today. Reads only."""
     supported = tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_index_future_contract(spec))
     context = resolve_session(automatic_day_calendar(engine.calendar, supported), engine.clock.now())
     if context.trade_date != engine.state.trading_day:
@@ -96,6 +97,10 @@ def _entry_proofs(engine) -> None:
     if not set(_accounts(engine)) <= {row.account_ref for row in allocations}:
         raise DomainError('manual_book_not_enabled', 'every automatic account needs a confirmed virtual book')
     automatic_daily_pnl(engine)  # Every shared book needs its own current dated baseline.
+
+
+def _entry_proofs(engine) -> None:
+    assert_book_proofs(engine)
     validator = getattr(engine, 'automatic_entry_validator', None)
     if not callable(validator):
         raise DomainError('capability_missing', 'current server-side automatic entry proofs are required')
@@ -127,6 +132,20 @@ def _assert_entry_window(engine) -> None:
             raise DomainError('intraday_force_exit')
 
 
+def _missing_close(engine) -> DomainError | None:
+    """Apply yesterday's sealed closes to a book with minute strategies only, or say why they cannot be used."""
+    from .daily_execution import baseline_due, prepare_daily_baseline
+
+    if baseline_due(engine):
+        try:
+            prepare_daily_baseline(engine)
+        except DomainError as error:
+            if engine.storage_failed:
+                raise
+            return error
+    return None
+
+
 def resume_automatic(engine: 'TradingEngine') -> None:
     """Explicit user action after current reconciliation, preflight and loss checks."""
     with engine.lock:
@@ -135,6 +154,8 @@ def resume_automatic(engine: 'TradingEngine') -> None:
 
         if records(engine):
             prepare_daily_baseline(engine)
+        else:
+            _missing_close(engine)  # what is missing then is refused by the entry proofs below
         observe_research_model_limits(engine)
         if engine.state.trading_day in engine.state.automatic.research_model_daily_locks and any(
             is_research_model_record(row) and row.state == 'ACTIVE' for row in engine.state.strategies
@@ -260,8 +281,11 @@ def _revalue_positions(engine) -> None:
         observe_research_model_limits(engine)
 
 
-def reconcile_automatic(engine: 'TradingEngine') -> None:
-    """Use the runtime worker's accepted cache; reconciliation never resumes trading."""
+def reconcile_automatic(engine: 'TradingEngine', *, reported: frozenset[str] = frozenset()) -> None:
+    """Use the runtime worker's accepted cache; reconciliation never resumes trading.
+
+    reported names issues the caller shows and judges by itself; they stay in the ledger and the resume still refuses them.
+    """
     with engine.lock:
         _assert_simulation(engine)
         if engine.storage_failed or engine.state.engine_closed:
@@ -275,8 +299,13 @@ def reconcile_automatic(engine: 'TradingEngine') -> None:
 
         _revalue_positions(engine)
         unsent = unsent_exit_claims(engine)
+        missing = None
         if records(engine):
             prepare_daily_baseline(engine)
+        else:
+            # It stops new risk below. An exit that was never sent is settled all the same, unless the missing baseline is an
+            # issue of the ledger already, as it is after the first round of a day: a proof needs a ledger without open issues.
+            missing = _missing_close(engine)
         reconcile_daily(engine, unsent=unsent)
         force_keys = {row.key for row in engine.state.automatic.forced_attempts}
         owned_result = any(_owned_automatic_order(engine, row, force_keys) for row in engine.state.orders)
@@ -292,7 +321,9 @@ def reconcile_automatic(engine: 'TradingEngine') -> None:
             engine._persist(
                 'automatic_outcome_confirmed', replace(engine.state, issues=tuple(code for code in engine.state.issues if code != 'outcome_unknown'))
             )
-        _healthy(engine)
+        if missing is not None:
+            raise missing
+        _healthy(engine, reported)
         if any(row.status in UNCERTAIN for row in engine.state.automatic.forced_attempts):
             raise DomainError('order_result_unknown', 'a forced exit could not be proven sent or unsent')
         pause_automatic(engine, 'reconciled_waiting_resume')
