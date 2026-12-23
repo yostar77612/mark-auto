@@ -101,6 +101,9 @@ class MarketTerminalService:
         self.lock = RLock()
         self.subscriptions: dict[str, WatchInstrument] = {}
         self.background: tuple[WatchInstrument, ...] = ()
+        # Received for the shadow record, which gives up its slot to anything the user asks for.
+        self.observed: WatchInstrument | None = None
+        self._observed_refusal = ''
         self._background_after_close_day: date | None = None
         self.temporary_id = ''
         self.active = False
@@ -129,6 +132,10 @@ class MarketTerminalService:
         self._days: dict[str, tuple[int, datetime, tuple[LiveBar, ...]]] = {}
         self.on_tick: Callable[[Tick, tuple[LiveBar, ...]], None] = lambda tick, bars: None
         self.on_bars: Callable[[str, tuple[LiveBar, ...], datetime, date], None] = lambda key, bars, now, day: None
+        # The observed instrument's own feed: the last finished minutes and the forming one. While only the shadow record
+        # asks for the instrument, nothing else hears of it, so alerts and automatic trading behave as without it.
+        self.on_observed_tick: Callable[[Tick, tuple[LiveBar, ...]], None] = lambda tick, bars: None
+        self.on_observed_bars: Callable[[str, tuple[LiveBar, ...], datetime, date], None] = lambda key, bars, now, day: None
 
     @contextmanager
     def store_access(self) -> Iterator[None]:
@@ -197,6 +204,38 @@ class MarketTerminalService:
         with self.lock:
             self.background = tuple(dict.fromkeys(instruments))
 
+    def observe(self, instrument: WatchInstrument) -> None:
+        """Also receive the trades of one instrument, after everything the user sees and only while a slot is free."""
+        with self.lock:
+            self.observed = instrument
+            self._sync_observed()
+
+    @property
+    def observed_code(self) -> str:
+        """Why the observed instrument is not being received, or ''."""
+        if self.observed is None or self.observed.instrument_id in self.subscriptions:
+            return ''
+        return self._observed_refusal if self.session.connected and self._observed_refusal else 'market_data_not_connected'
+
+    def _sync_observed(self) -> None:
+        if self.observed is None or not self.session.connected:
+            return
+        try:
+            self._observed_refusal = '' if self._subscribe(self.observed) else 'subscription_limit_reached'
+        except DomainError as error:
+            self._observed_refusal = error.code
+            logger.warning('shadow subscription refused (%s)', error.code)
+
+    def _release_observed(self) -> bool:
+        """Free the slot held only for the shadow record; False when there is none to free."""
+        key = self.observed.instrument_id if self.observed is not None else ''
+        if key not in self.subscriptions or not self._shadow_only(key):
+            return False
+        self.session.unsubscribe(key)
+        self.subscriptions.pop(key)
+        self._observed_refusal = 'subscription_limit_reached'
+        return True
+
     def connected(self) -> None:
         with self.lock:
             self.active = True
@@ -213,6 +252,7 @@ class MarketTerminalService:
             if main.instrument_id not in self.subscriptions:
                 self._try(self._temporary, main)
             self._sync_bidask()
+            self._observed_refusal = ''
             if self._has_connected:
                 targets = tuple({item.instrument_id: item for item in (*self.subscriptions.values(), *self.background)}.values())
                 self.history.reconnected(targets)
@@ -224,6 +264,7 @@ class MarketTerminalService:
                     for item in self.background:
                         self.history.request(item, start, end, _BACKGROUND_PRIORITY)
             self._has_connected = self._last_connected = True
+            self._sync_observed()  # last: whatever the user sees comes first
             self._revision += 1
 
     def disconnected(self) -> None:
@@ -260,6 +301,8 @@ class MarketTerminalService:
         if self._bidask_id != wanted:
             self._release_bidask()
         if wanted and wanted != self._bidask_id:
+            if self._slots() >= self.settings.subscription_limit:
+                self._release_observed()
             try:
                 self.session.subscribe_bidask(item)
                 self._bidask_id = wanted
@@ -290,10 +333,18 @@ class MarketTerminalService:
             # One refused instrument must not fail the connection; log the fixed code only.
             logger.warning('market subscription refused (%s)', error.code)
 
+    def _is_observed(self, instrument_id: str) -> bool:
+        return self.observed is not None and self.observed.instrument_id == instrument_id
+
+    def _shadow_only(self, instrument_id: str) -> bool:
+        return (
+            self._is_observed(instrument_id) and instrument_id != self.selected and instrument_id != self.temporary_id and instrument_id not in self.watchlist
+        )
+
     def _subscribe(self, item: WatchInstrument) -> bool:
         if item.instrument_id in self.subscriptions:
             return True
-        if self._slots() >= self.settings.subscription_limit:
+        if self._slots() >= self.settings.subscription_limit and (item == self.observed or not self._release_observed()):
             return False
         self.session.subscribe(item)
         self.subscriptions[item.instrument_id] = item
@@ -316,8 +367,9 @@ class MarketTerminalService:
         item = self.resolve(instrument_id)
         with self.lock:
             if self.temporary_id and self.temporary_id != instrument_id:
-                self.session.unsubscribe(self.temporary_id)
-                self.subscriptions.pop(self.temporary_id, None)
+                if not self._is_observed(self.temporary_id):
+                    self.session.unsubscribe(self.temporary_id)
+                    self.subscriptions.pop(self.temporary_id, None)
                 self._tape.pop(self.temporary_id, None)
                 self._tape_totals.pop(self.temporary_id, None)
                 self._tape_since.pop(self.temporary_id, None)
@@ -328,6 +380,7 @@ class MarketTerminalService:
                 self._release_bidask()
             live = self._temporary(item) if self.session.connected else False
             self._sync_bidask()
+            self._sync_observed()
             if self.session.connected:
                 self.history.browse(item, period, instrument_id in self.watchlist)
             return live
@@ -348,7 +401,7 @@ class MarketTerminalService:
                 self.history.watch_removed(key)
                 if key == self.selected:
                     self.temporary_id = key if key in self.subscriptions else ''
-                elif key in self.subscriptions:
+                elif key in self.subscriptions and not self._is_observed(key):
                     self.session.unsubscribe(key)
                     self.subscriptions.pop(key)
             if self.temporary_id in requested:
@@ -358,6 +411,7 @@ class MarketTerminalService:
                     self._subscribe(item)
                     if item.instrument_id in added:
                         self.history.watch_added(item)
+                self._sync_observed()
             self._revision += 1
 
     def poll(self) -> None:
@@ -404,8 +458,16 @@ class MarketTerminalService:
                 if final.bar.final and not state.bar.final:
                     self._minutes[key] = final
                     self._retain((final.bar,))
-                    self.on_bars(key, self._live.get(key, ()), now, final.bar.trade_date)
-            instruments = tuple(self.subscriptions[key] for key in self.subscriptions if key != self.temporary_id)
+                    if self._is_observed(key):
+                        self.on_observed_bars(key, self._live.get(key, ())[-2:], now, final.bar.trade_date)
+                    if not self._shadow_only(key):
+                        self.on_bars(key, self._live.get(key, ()), now, final.bar.trade_date)
+            instruments = tuple(
+                self.subscriptions[key]
+                for key in self.subscriptions
+                # One received only for the shadow record follows the background list, not the watched stocks' close.
+                if key != self.temporary_id and (not self._is_observed(key) or key in self.watchlist)
+            )
             local = now.astimezone(_TAIPEI)
             today = local.date()
             trading_day = any(tick.trade_date == today for tick in self._ticks.values())
@@ -474,7 +536,10 @@ class MarketTerminalService:
             self._ticks[tick.instrument_id] = tick
         self._retain(update.finalized)
         self._revision += 1
-        self.on_tick(tick, (*self._live.get(tick.instrument_id, ()), update.state.bar))
+        if self._is_observed(tick.instrument_id):
+            self.on_observed_tick(tick, (*self._live.get(tick.instrument_id, ())[-2:], update.state.bar))
+        if not self._shadow_only(tick.instrument_id):
+            self.on_tick(tick, (*self._live.get(tick.instrument_id, ()), update.state.bar))
 
     def _record_tape(self, tick: Tick) -> None:
         tape = self._tape.setdefault(tick.instrument_id, deque(maxlen=TAPE_LIMIT))

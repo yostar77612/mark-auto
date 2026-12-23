@@ -130,3 +130,7 @@ def attach_terminal(bundle):
     from .research_strategies import attach_research_strategies
 
     attach_research_strategies(bundle)
+
+    from .shadow import attach_shadow
+
+    attach_shadow(bundle)  # after the board, whose settlement dates it shares
