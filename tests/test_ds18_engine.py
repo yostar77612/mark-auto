@@ -552,29 +552,68 @@ class Ds18IntradayExecutionTests(unittest.TestCase):
         self.assertEqual(self._cancels(fx, entry), [])
 
     def test_an_unanswered_cancel_that_crossed_a_fill_still_lets_the_position_be_closed(self):
-        fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)
-        self._pump_at(fx, due + timedelta(seconds=1))
-        _fill_order(fx, _ds18_orders(fx, rec, reduce_only=True)[0].order_id, 1, D('19941'))
-        native, record = fx.case.native, fx.case.native.cancel_order
+        for restarted in (False, True):  # after a restart nothing but the orders tells what was cancelled
+            with self.subTest(restarted=restarted):
+                fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)
+                self._pump_at(fx, due + timedelta(seconds=1))
+                _fill_order(fx, _ds18_orders(fx, rec, reduce_only=True)[0].order_id, 1, D('19941'))
+                native, record = fx.case.native, fx.case.native.cancel_order
 
-        def crossed(trade, **options):
-            record(trade, **options)
-            native.fill(trade, trade.order.quantity, D('19955'))
-            raise TimeoutError('no answer')
+                def crossed(trade, **options):
+                    record(trade, **options)
+                    native.fill(trade, trade.order.quantity, D('19955'))
+                    raise TimeoutError('no answer')
 
-        with patch.object(native, 'cancel_order', crossed):
-            self._pump_at(fx, due + timedelta(seconds=3))
-        automatic.pump_automatic(fx.engine)  # another round before the next report of the broker
-        self.assertTrue(fx.engine.state.automatic.auto_paused)
-        self.assertIn('entry_cancel_unknown', fx.engine.state.automatic.reasons)
-        self.assertNotIn('order_result_unknown', fx.engine.state.automatic.reasons, 'that reason stands for an exit nobody may repeat')
-        for seconds in (10, 34, 40):
-            self._pump_at(fx, due + timedelta(seconds=seconds))
-        late = _ds18_orders(fx, rec, reduce_only=True)
-        self.assertEqual([row.plan.quantity for row in late], [1, entry.plan.quantity - 1])
-        _fill_order(fx, late[-1].order_id, entry.plan.quantity - 1, D('19941'))
-        self._pump_at(fx, due + timedelta(seconds=50))
-        self.assertEqual(sum(lot.quantity for lot in fx.engine.state.positions), 0)
+                with patch.object(native, 'cancel_order', crossed):
+                    self._pump_at(fx, due + timedelta(seconds=3))
+                if restarted:
+                    fx.engine.entry_cancels.clear()
+                automatic.pump_automatic(fx.engine)  # another round before the next report of the broker
+                self.assertTrue(fx.engine.state.automatic.auto_paused)
+                self.assertIn('entry_cancel_unknown', fx.engine.state.automatic.reasons)
+                self.assertNotIn('order_result_unknown', fx.engine.state.automatic.reasons, 'that reason stands for an exit nobody may repeat')
+                self.assertNotIn('outcome_unknown', fx.engine.state.automatic.reasons)
+                for seconds in (10, 34, 40):
+                    self._pump_at(fx, due + timedelta(seconds=seconds))
+                late = _ds18_orders(fx, rec, reduce_only=True)
+                self.assertEqual([row.plan.quantity for row in late], [1, entry.plan.quantity - 1])
+                _fill_order(fx, late[-1].order_id, entry.plan.quantity - 1, D('19941'))
+                self._pump_at(fx, due + timedelta(seconds=50))
+                self.assertEqual(sum(lot.quantity for lot in fx.engine.state.positions), 0)
+
+    def test_only_an_intraday_position_of_the_same_contract_holds_the_cancel_back(self):
+        for changed, asked in ((None, False), ('policy', True), ('contract', True)):
+            with self.subTest(changed=changed):
+                fx, rec, entry, due = self._working_entry_at_the_forced_exit(1)
+                self.assertEqual(len(fx.engine.state.positions), 1)
+                lot = fx.engine.state.positions[0]
+                if changed == 'policy':
+                    lot = replace(lot, policy=replace(lot.policy, kind=HoldingKind.CUSTOM))
+                elif changed == 'contract':
+                    lot = replace(lot, instrument_id='TMF:209912')
+                with fx.engine.lock:
+                    fx.engine._persist('fixture_other_position', replace(fx.engine.state, positions=(lot,)))
+                fx.set_time(due + timedelta(seconds=1), price=D('19940'), adopt=False)
+                with patch.object(automatic, '_cancel_exit') as cancel:
+                    automatic._cancel_late_entries(fx.engine)
+                self.assertEqual([call.args[1].order_id for call in cancel.call_args_list], [entry.order_id] if asked else [])
+
+    def test_a_refused_cancel_does_not_keep_the_next_entry_from_being_cancelled(self):
+        fx, rec, entry, due = self._working_entry_at_the_forced_exit(0)
+        with fx.engine.lock:
+            fx.engine._persist(
+                'fixture_second_entry', replace(fx.engine.state, orders=(replace(entry, order_id='first', key='first'), *fx.engine.state.orders))
+            )
+        fx.set_time(due + timedelta(seconds=1), price=D('19940'), adopt=False)
+        asked = []
+
+        def refused(engine, order):
+            asked.append(order.order_id)
+            raise DomainError('capability_missing')
+
+        with patch.object(automatic, '_cancel_exit', refused):
+            automatic._cancel_late_entries(fx.engine)
+        self.assertEqual(asked, ['first', entry.order_id])
 
     def test_a_refused_cancel_pauses_and_is_tried_again_after_the_retry_interval(self):
         fx, rec, entry, due = self._working_entry_at_the_forced_exit(0)

@@ -176,10 +176,11 @@ def _sync_results(engine, *, observed: bool = False) -> None:
     for row in tuple(engine.state.automatic.evaluations):
         status, order_id = _evaluation_result(engine, row.cursor, row.order_id)
         if status is OrderStatus.UNKNOWN:
-            # 'order_result_unknown' stops the forced exits from being repeated. An entry whose cancel got no answer is no
-            # doubt about an exit, and what it may still fill has to be closed.
-            unknown = [order.order_id for order in _cursor_orders(engine, row.cursor) if order.status is OrderStatus.UNKNOWN]
-            reason = 'entry_cancel_unknown' if all(key in engine.entry_cancels for key in unknown) else 'order_result_unknown'
+            # 'order_result_unknown' stops the forced exits from being repeated. An entry the broker had accepted, whose cancel
+            # got no answer, is no doubt about an exit, and what it may still fill has to be closed.
+            unknown = [order for order in _cursor_orders(engine, row.cursor) if order.status is OrderStatus.UNKNOWN]
+            accepted_entries = all(order.broker_ref and not order.plan.reduce_only for order in unknown)
+            reason = 'entry_cancel_unknown' if accepted_entries else 'order_result_unknown'
             updated = replace(row, order_result=status, order_id=row.order_id or order_id)
             automatic = claims.pause(
                 replace(engine.state.automatic, evaluations=tuple(updated if old.cursor == row.cursor else old for old in engine.state.automatic.evaluations)),
