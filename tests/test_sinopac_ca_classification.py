@@ -77,7 +77,11 @@ class ReferenceAndClassificationTests(unittest.TestCase):
             (broken, 'classification_unavailable'),
             (b'<html>maintenance</html>', 'classification_unavailable'),
             (good.replace(b'2026/10/30', b'2026/10/20'), 'classification_unavailable'),
-            (good[: good.index(b'<tr>')] + b'<tr><td>1101 OTHER</td></tr><tr><td>23', 'classification_unavailable'),  # half a page
+            (
+                good[: good.index(b'<tr>')] + b'<tr><td>1101 OTHER</td><td>TW0001101004</td><td>ESVUFR</td></tr><tr><td>23',
+                'classification_unavailable',
+            ),  # half a page
+            (b'<table><tr><td>Date Stock Updated:2026/10/30</td></tr></table><table><tr><td>Code</td></tr></table>', 'classification_unavailable'),  # no list
             (good.replace(b'ESVUFR', b'UNKNOWN'), 'instrument_unresolved'),
             (good.replace(b'2330 TSMC', b'2331 OTHER'), 'instrument_unresolved'),
         ):

@@ -34,8 +34,9 @@ def load_classification(code, exchange, now, *, opener=_open):
         published = re.search(r'Date\s+Stock\s+Updated\s*:\s*(\d{4})/(\d{2})/(\d{2})', unescape(re.sub(r'<[^>]*>', '', document)), re.IGNORECASE)
         if published is None:
             raise ValueError('classification publication date missing')
-        if document.lower().rfind('</table>') < document.lower().rfind('<tr'):
-            raise ValueError('classification page incomplete')  # a missing row would look like a contradiction
+        # Without its list, or with half of it, a missing row would look like a contradiction.
+        if re.search(r'<td\b[^>]*>\s*[A-Z]{2}[A-Z0-9]{10}\s*</td>', document) is None or document.lower().rfind('</table>') < document.lower().rfind('<tr'):
+            raise ValueError('classification page incomplete')
         source_date = date(*(int(value) for value in published.groups()))
         if not 0 <= (now.astimezone(ZoneInfo('Asia/Taipei')).date() - source_date).days <= 7:
             raise ValueError('classification publication date stale or future')

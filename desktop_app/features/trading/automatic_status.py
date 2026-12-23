@@ -1,5 +1,7 @@
 """Automatic execution facts and explicit reconcile-then-resume controls."""
 
+from time import monotonic
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFormLayout, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout
 
@@ -10,6 +12,8 @@ from desktop_app.features.trading.daily_execution import DailyExecution
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.domain.models import Environment
+
+_PASSING_ANSWER_SECONDS = 10.0
 
 
 def error_next(code, window):
@@ -29,7 +33,7 @@ class AutomaticControls:
         self.window = window
         self.reconciled_scope = None
         self.summary, self.answer, self.answer_scope = '', '', None  # the general notice is in a dialog that is usually closed
-        self.asked = False  # for a reconciliation, while the state was being read
+        self.asked, self.answered_at = False, 0.0  # for a reconciliation, while the window was busy
         self.preview = None  # (scope, view): the read-only checklist, shown only while the day has no recorded one
         self.header = plain_label('automatic_header_status')
         self.header.setWordWrap(False)
@@ -109,28 +113,23 @@ class AutomaticControls:
         self.window.command(UiAction.CHECK_PREFLIGHT, account_ref=self.window.state.account_ref)
 
     def reconcile(self):
-        """The state is read every second; a request that meets such a reading follows it instead of being dropped."""
+        """The state is read every second, so the window is often busy; the request then follows instead of being dropped."""
         self.reconciled_scope = None
-        running = self.window._priority_operation or self.window._operation
-        self.asked = running is not None and running.command is None
-        if running is None:
+        self.asked = self.window._operation is not None or self.window._priority_operation is not None
+        if not self.asked:
             self.window.command(UiAction.AUTO_RECONCILE)
-        self._show_answer(ui_text('v2.working' if running is None or self.asked else 'v2.busy'))
+        self._show_answer(ui_text('v2.working'))
 
     def operation_finished(self):
-        if self.window._operation is not None or self.window._priority_operation is not None:
-            return
         if self.asked:
-            self.reconcile()
-        elif self.answer == ui_text('v2.busy'):
-            self._show_answer('')
+            self.reconcile()  # or it goes on waiting, when the other of the two operations still runs
 
     def _refusal(self, code):
         texts = self.window.strategy_error_texts
         return ' '.join(texts.get(code) or texts.get('operation_failed', (ui_text('watch.unknown'),)))
 
     def _show_answer(self, text, state=None):
-        self.answer, self.answer_scope = text, self.scope(state or self.window.state)
+        self.answer, self.answer_scope, self.answered_at = text, self.scope(state or self.window.state), monotonic()
         self._show_summary()
 
     def _show_summary(self):
@@ -182,6 +181,9 @@ class AutomaticControls:
             return
         if stamp != (*self.scope(window.state), window.state.version):
             window._feedback(ui_text('v2.state_conflict'))
+            return
+        if window._operation is not None or window._priority_operation is not None:
+            self._show_answer(ui_text('v2.busy'))  # not sent, and never later on its own
             return
         self.reconciled_scope = None
         window.command(UiAction.AUTO_RESUME)
@@ -259,8 +261,10 @@ class AutomaticControls:
         self.summary = '\n'.join(part for part in (status, reasons) if part)
         if self.answer_scope != self.scope(state):
             self.answer, self.asked = '', False
-        elif self.answer == ui_text('v2.connection_failed') or self.answer == ui_text('v2.event_reconciled') and not state.reconciliation_verified:
-            self.answer = ''  # the engine is back, or the reconciliation no longer holds
+        elif self.answer in (ui_text('v2.connection_failed'), ui_text('v2.busy')) and monotonic() - self.answered_at >= _PASSING_ANSWER_SECONDS:
+            self.answer = ''  # the engine is back
+        elif self.answer == ui_text('v2.event_reconciled') and not state.reconciliation_verified:
+            self.answer = ''
         self._show_summary()
         for _, evaluation, reconcile, resume in self.panels:
             evaluation.setText(details)

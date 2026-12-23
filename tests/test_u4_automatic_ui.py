@@ -162,21 +162,25 @@ class AutomaticUiTests(unittest.TestCase):
         ):
             self.assertIn(code, ERROR_TABLE)
 
-    def test_a_request_that_got_no_answer_says_so_until_the_engine_is_back(self):
+    def test_a_request_that_got_no_answer_says_so_long_enough_to_be_read(self):
+        """One time-out is followed by a good reading within a second; the text was gone before anybody saw it."""
         self.apply(environment=Environment.BROKER_SIMULATION)
-        for action in ('reconcile', 'resume'):
-            with self.subTest(action=action):
-                self.facade.failure = False
-                self.accepted_reconciliation()
-                self.facade.failure = True
-                with patch.object(self.window, '_confirm', return_value=True):
-                    getattr(self.window.automatic_controls, action)()
-                    self.drain()
-                self.assertTrue(all(ui_text('v2.connection_failed') in text for text in self.answers()))
-        self.facade.failure = False
-        self.window._run(None)
-        self.drain()
-        self.assertFalse(any(ui_text('v2.connection_failed') in text for text in self.answers()))
+        now = [1000.0]
+        with patch('desktop_app.features.trading.automatic_status.monotonic', lambda: now[0]):
+            for action in ('reconcile', 'resume'):
+                with self.subTest(action=action):
+                    self.facade.failure = False
+                    self.accepted_reconciliation()
+                    self.facade.failure = True
+                    with patch.object(self.window, '_confirm', return_value=True):
+                        getattr(self.window.automatic_controls, action)()
+                        self.drain()
+                    self.facade.failure = False
+                    for waited, shown in ((0.0, True), (9.9, True), (0.1, False)):
+                        now[0] += waited
+                        self.window._run(None)
+                        self.drain()
+                        self.assertEqual([ui_text('v2.connection_failed') in text for text in self.answers()], [shown, shown], waited)
 
     def test_a_reconciliation_asked_for_during_the_reading_of_the_state_follows_it(self):
         """The state is read every second. A click that met such a reading was dropped."""
@@ -195,24 +199,83 @@ class AutomaticUiTests(unittest.TestCase):
         self.assertEqual(self.facade.commands[0].expected_version, self.window.state.version)
         self.assertFalse(any(ui_text('v2.working') in text for text in self.answers()))
 
-    def test_a_reconciliation_that_meets_another_command_is_refused_and_the_note_goes_with_that_command(self):
+    def held(self, start, click):
+        """Run `click` while the operation of `start` waits for the engine; returns what was sent, in its order."""
+        gate, sent = threading.Event(), []
+
+        def execute(command):
+            if command.action is not UiAction.AUTO_RECONCILE:
+                gate.wait(3)
+            sent.append(command.action)
+            return UiReceipt(True, 'completed', '')
+
+        with patch.object(self.facade, 'execute', side_effect=execute):
+            start()
+            click()
+            before = list(sent)
+            gate.set()
+            for _ in range(3):
+                self.drain()
+                self.app.processEvents()
+        self.assertEqual(before, [])
+        return sent
+
+    def test_a_reconciliation_follows_whatever_the_window_is_doing(self):
+        """Also the checklist in the background and the stop, which goes first and which no reconciliation takes back."""
+        self.apply(environment=Environment.BROKER_SIMULATION, reconciliation_verified=True)
+        window = self.window
+
+        def background():
+            window._quiet_next = True
+            window.command(UiAction.PREVIEW_PREFLIGHT)
+
+        def reading_then_stop():
+            window._run(None)
+            window._priority_stop()
+
+        for name, start, first in (
+            ('command', lambda: window.command(UiAction.RECONCILE), [UiAction.RECONCILE]),
+            ('background', background, [UiAction.PREVIEW_PREFLIGHT]),
+            ('stop', window._priority_stop, [UiAction.STOP_NEW]),
+            ('reading and stop', reading_then_stop, [UiAction.STOP_NEW]),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.held(start, window.automatic_controls.reconcile), [*first, UiAction.AUTO_RECONCILE])
+                self.assertTrue(all(ui_text('v2.event_reconciled') in text for text in self.answers()))
+
+    def test_a_reconciliation_that_waits_is_forgotten_when_the_account_or_day_changes(self):
         self.apply(environment=Environment.BROKER_SIMULATION)
-        before, gate = self.answers(), threading.Event()
-        for start in (lambda: self.window.command(UiAction.RECONCILE), self.window._priority_stop):
-            with self.subTest(start=start):
-                gate.clear()
-                sent = []
-                with patch.object(
-                    self.facade, 'execute', side_effect=lambda command: (gate.wait(3), sent.append(command.action), UiReceipt(True, 'ok', ''))[2]
-                ):
-                    start()
+        for number, change in enumerate(({'trading_day': '2026-10-27'}, {'account_ref': 'other-account'}, {'environment': Environment.LOCAL})):
+            with self.subTest(change=change):
+                gate, read = threading.Event(), self.facade.snapshot
+                with patch.object(self.facade, 'snapshot', side_effect=lambda: (gate.wait(3), read())[1]):
+                    self.window._run(None)
                     self.window.automatic_controls.reconcile()
-                    self.assertTrue(all(ui_text('v2.busy') in text for text in self.answers()))
+                    self.facade.state = replace(self.facade.state, version=self.facade.state.version + 1, **change)
                     gate.set()
                     self.drain()
-                    self.app.processEvents()
-                self.assertNotIn(UiAction.AUTO_RECONCILE, sent)
-                self.assertEqual(self.answers(), before)
+                    self.drain()
+                self.assertEqual(self.facade.commands, [])
+                self.assertFalse(any(ui_text('v2.working') in text for text in self.answers()))
+
+    def test_a_resume_that_meets_a_reading_says_so_and_can_be_pressed_again(self):
+        """It is never sent later on its own: resuming is the user's decision of that moment."""
+        self.apply(environment=Environment.BROKER_SIMULATION)
+        self.accepted_reconciliation()
+        controls, sent = self.window.automatic_controls, len(self.facade.commands)
+        gate, read = threading.Event(), self.facade.snapshot
+        with patch.object(self.facade, 'snapshot', side_effect=lambda: (gate.wait(3), read())[1]), patch.object(self.window, '_confirm', return_value=True):
+            self.window._run(None)
+            controls.resume()
+            gate.set()
+            self.drain()
+        self.assertEqual(len(self.facade.commands), sent)
+        self.assertTrue(all(ui_text('v2.busy') in text for text in self.answers()))
+        self.assertTrue(controls.panels[0][3].isEnabled())
+        with patch.object(self.window, '_confirm', return_value=True):
+            controls.resume()
+            self.drain()
+        self.assertEqual([command.action for command in self.facade.commands[sent:]], [UiAction.AUTO_RESUME])
 
     def test_a_failed_stop_does_not_answer_for_a_reconciliation_that_still_runs(self):
         self.apply(environment=Environment.BROKER_SIMULATION)
