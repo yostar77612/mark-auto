@@ -367,6 +367,7 @@ class RuntimeBundle:
         return self.engine.state.engine_closed if self.engine is not None else self.facade.state.engine_closed
 
     def execute(self, command: UiCommand) -> UiReceipt:
+        from .automatic import PREPARATION_ACTIONS
         from .sinopac_connection import SINOPAC_ACTIONS
 
         if isinstance(command, UiCommand) and (type(command.manual_no_admission) is not bool or command.manual_no_admission):
@@ -385,6 +386,8 @@ class RuntimeBundle:
             from .minute_research_command import run_minute_command
 
             return run_minute_command(self, command)
+        if isinstance(command, UiCommand) and command.action in PREPARATION_ACTIONS and self.automatic_runtime is None:
+            return UiReceipt(False, 'production_orders_disabled' if self.launch.environment is Environment.LIVE else 'capability_missing', '')
         if self.automatic_runtime is not None and self.automatic_runtime.handles(command):
             if self.closing or self.closed or self.control_failed:
                 return UiReceipt(False, 'state_conflict', '')

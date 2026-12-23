@@ -3,10 +3,13 @@
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from datetime import timedelta
+from datetime import timedelta, timezone
 from threading import Lock
 from hashlib import sha256
+from pathlib import Path
+import sqlite3
 
+from quantlab.trading.adapters.storage.ledger import Ledger
 from quantlab.trading.application.contracts import UiAction, UiCommand, UiReceipt
 from quantlab.trading.application.codec import dumps
 from quantlab.trading.domain.live_bars import LiveBar, compose_minute, finalize_minute
@@ -18,7 +21,8 @@ from .preflight import sinopac_preflight_facts
 
 MAX_QUEUED_BATCHES = 4096
 MAX_BATCH_BARS = 4096
-AUTOMATIC_ACTIONS = frozenset((UiAction.AUTO_RESUME, UiAction.AUTO_RECONCILE, UiAction.DECLARE_DAILY_NOT_SENT))
+PREPARATION_ACTIONS = frozenset((UiAction.PREPARE_AUTOMATIC, UiAction.CONFIRM_AUTOMATIC, UiAction.CLEAR_STATE_CONFLICT))
+AUTOMATIC_ACTIONS = frozenset((UiAction.AUTO_RESUME, UiAction.AUTO_RECONCILE, UiAction.DECLARE_DAILY_NOT_SENT)) | PREPARATION_ACTIONS
 
 
 def _facts_reason(facts):
@@ -35,6 +39,27 @@ def _facts_reason(facts):
     return ''
 
 
+def back_up_ledger(journal: Ledger, now) -> str:
+    """A copy beside the daily ones. It gets its name only after it was opened again and every event of it was verified."""
+    source: Path = journal.path
+    target = source.parent / 'backups' / f'{source.stem}-before-conflict-clear-{now.astimezone(timezone.utc):%Y%m%dT%H%M%S%f}{source.suffix}'
+    partial = target.with_name(target.name + '.partial')
+    try:
+        target.parent.mkdir(exist_ok=True)
+        journal.backup(partial)
+        copy = Ledger(partial, 'conflict-clear-check', now)
+        try:
+            same = copy.replay() == journal.replay()
+        finally:
+            copy.close()
+        if not same:
+            raise DomainError('journal_failed', 'the copy differs from the ledger')
+        partial.rename(target)  # never over an existing file
+    except (OSError, sqlite3.Error, DomainError) as error:
+        raise DomainError('state_conflict_backup_failed') from error
+    return target.name
+
+
 class AutomaticRuntime:
     """Market callbacks hold only the queue lock; engine work follows terminal.poll."""
 
@@ -49,6 +74,7 @@ class AutomaticRuntime:
         self.future_minutes = {}
         self.future_losses = {}
         self.future_since = None
+        self.prepared = ''  # the token of the last preparation of this process; a confirmation uses it up
 
     def owner_stamp(self):
         """Bind a run to the authenticated owner; closed-market quotes are irrelevant."""
@@ -316,6 +342,38 @@ class AutomaticRuntime:
                 return reason
         return ''
 
+    def _owner_facts(self):
+        """Cached facts of every account. An owner that is not available is an answer here, not a fault."""
+        from quantlab.trading.application.preparation import OwnerFacts
+
+        engine = self.bundle.engine
+        settings_error = self.bundle.sinopac_connection.settings_error
+        rows = []
+        try:
+            for reference in sorted(engine.gateways):
+                rows.append((reference, sinopac_preflight_facts(self.bundle, reference)))
+            return OwnerFacts(self.owner_stamp(), '', tuple(rows), settings_error)
+        except DomainError as error:
+            return OwnerFacts('', error.code, tuple(rows), settings_error)
+
+    def _preparation(self, engine, command):
+        """Runs with the composition, engine and owner locks held, so nothing changes between the checks and the resume."""
+        from quantlab.trading.application import preparation
+
+        if command.action is UiAction.PREPARE_AUTOMATIC:
+            self.prepared = ''
+            view = preparation.prepare(engine, self._owner_facts)
+            self.prepared = view.token
+            return UiReceipt(True, 'completed', '', preparation=view)
+        prepared, self.prepared = self.prepared, ''
+        if not prepared or command.preparation is not None and command.preparation.token != prepared:
+            raise DomainError('preparation_required')
+        if command.action is UiAction.CONFIRM_AUTOMATIC:
+            preparation.confirm(engine, command.preparation, self._owner_facts)
+            return UiReceipt(True, 'completed', '')
+        copy = preparation.clear_conflict(engine, command.preparation, lambda: back_up_ledger(engine.journal, engine.ownership_clock()))
+        return UiReceipt(True, 'completed', '', copy)
+
     def execute(self, command):
         from quantlab.trading.application import automatic
 
@@ -353,6 +411,8 @@ class AutomaticRuntime:
                     and command.account_ref not in engine.gateways
                 ):
                     raise DomainError('state_conflict')
+                if command.action in PREPARATION_ACTIONS:
+                    return self._preparation(engine, command)
                 resolved_reference = ''
                 if command.action is UiAction.DECLARE_DAILY_NOT_SENT:
                     from quantlab.trading.application.daily_resolution import declare_daily_not_sent

@@ -1,0 +1,341 @@
+"""The owner's preparation of today's automatic trading, its confirmation, and the owner's removal of a false state_conflict.
+
+Preparing reconciles and looks; it permits nothing. Confirming proves everything again and only then releases the loss locks
+of earlier days and resumes. Every function runs under the engine writer lock of its caller.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from typing import TYPE_CHECKING
+
+from . import automatic
+from .account_risk import LOSS_LOCKS, loss_lock_age
+from .automatic_state import ForcedAttempt
+from .codec import dumps, loads
+from .daily_resolution import _broker_match, _broker_shows_no_exit, _lists_every_order_since, _never_journaled
+from .preflight import PreflightFacts, build_preflight, record_preflight
+from .preparation_contracts import PreparationConfirm, PreparationItem, PreparationView, StuckExitView
+from .sessions import resolve_session
+from .state import AppState
+from quantlab.trading.domain.automatic_calendar import TAIPEI
+from quantlab.trading.domain.models import Environment, OrderStatus, Side
+from quantlab.trading.domain.validation import DomainError
+
+if TYPE_CHECKING:
+    from .engine import TradingEngine
+
+CONFLICT = 'state_conflict'
+EXIT_CLAIMS = ('CLAIMED', 'UNKNOWN')
+
+
+@dataclass(frozen=True)
+class OwnerFacts:
+    """What the runtime reads from its caches about the authenticated owner. Nothing here queries the broker."""
+
+    stamp: str
+    code: str  # why the owner is not available
+    preflight: tuple[tuple[str, PreflightFacts], ...]
+    settings_error: str = ''
+
+
+def _code_of(check: Callable[[], object]) -> str:
+    try:
+        check()
+    except DomainError as error:
+        return error.code
+    return ''
+
+
+def _item(key: str, code: str) -> PreparationItem:
+    return PreparationItem(key, 'FAIL' if code else 'PASS', code)
+
+
+def _exit_claims(engine: 'TradingEngine') -> dict[str, object]:
+    state = engine.state.automatic
+    claims = {row.key: row for row in state.forced_attempts if row.status in automatic.UNCERTAIN}
+    claims.update({row.key: row for row in state.daily.intents if row.action == 'EXIT' and row.phase in EXIT_CLAIMS})
+    return claims
+
+
+def _unresolved(engine: 'TradingEngine') -> bool:
+    state = engine.state
+    return (
+        any(order.status in automatic.UNCERTAIN for order in state.orders)
+        or any(not request.outcome_known for request in state.manual_requests)
+        or any(row.phase != 'COMPLETED' or row.order_result in automatic.UNCERTAIN for row in state.automatic.evaluations)
+        or any(row.status in automatic.UNCERTAIN for row in state.automatic.forced_attempts)
+        or any(row.phase in EXIT_CLAIMS for row in state.automatic.daily.intents)
+    )
+
+
+def _broker_evidence(engine: 'TradingEngine', claim, lot) -> str:
+    observation = engine.manual_observations.get(lot.account_ref) if lot is not None else None
+    if observation is None or not 0 <= (engine.clock.now() - observation.as_of).total_seconds() <= 30:
+        return 'exit_broker_unverified'
+    known = next((row.order_id for row in engine.state.orders if row.key == claim.key), '')
+    side = Side.SELL if lot.direction is Side.BUY else Side.BUY
+    if any(row.local_order_id == known if known else _broker_match(engine, lot.instrument_id, side, row) for row in observation.orders):
+        return 'exit_broker_order_found'
+    if not _broker_shows_no_exit(engine, lot):
+        return 'exit_broker_position_differs'
+    if isinstance(claim, ForcedAttempt):
+        covered = any(row.local_order_id == lot.lot_id for row in observation.orders)
+    else:
+        covered = claim.not_before <= observation.as_of < claim.deadline and _lists_every_order_since(engine, observation, claim.not_before)
+    return 'exit_broker_no_order' if covered else 'exit_broker_history_missing'
+
+
+def _stuck_view(engine: 'TradingEngine', key: str, claim, ledger: str, broker: str, *, settled: bool = False) -> StuckExitView:
+    lot = next((row for row in engine.state.positions if row.lot_id == claim.lot_id), None)
+    day = claim.attempted_at.astimezone(TAIPEI).date() if isinstance(claim, ForcedAttempt) else claim.target_trade_date
+    return StuckExitView(key, lot.instrument_id if lot is not None else '', day, ledger, broker or _broker_evidence(engine, claim, lot), settled)
+
+
+def _stuck_exits(engine: 'TradingEngine', before: dict[str, object]) -> tuple[StuckExitView, ...]:
+    """Claims that are still open, and those the reconciliation has just proven never sent."""
+    now = _exit_claims(engine)
+    absent = _never_journaled(engine, frozenset(now)) if now else frozenset()
+    ordered = {row.key for row in engine.state.orders}
+    ledger = {key: 'exit_order_recorded' if key in ordered else 'exit_never_journaled' if key in absent else 'exit_ledger_unverified' for key in now}
+    rows = [_stuck_view(engine, key, row, ledger[key], '') for key, row in now.items()]
+    state = engine.state.automatic
+    unsent = {row.key for row in state.forced_attempts if row.status is OrderStatus.REJECTED and not row.order_id}
+    unsent |= {row.key for row in state.daily.intents if row.phase == 'KNOWN_NO_ORDER' and not row.order_id}
+    rows.extend(
+        _stuck_view(engine, key, row, 'exit_never_journaled', 'exit_broker_no_order', settled=True)
+        for key, row in before.items()
+        if key not in now and key in unsent
+    )
+    return tuple(rows)
+
+
+def _preflight_items(engine: 'TradingEngine', owner: OwnerFacts, reconcile_code: str) -> list[PreparationItem]:
+    """The worst answer of any account for each check. ca is not needed for simulated orders."""
+    day, now = engine.state.trading_day, engine.clock.now()
+    views = tuple(build_preflight(reference, day, now, engine.configuration.environment, facts) for reference, facts in owner.preflight)
+    extra = {'connection': owner.code or ('' if views else 'preflight_connection'), 'reconciliation': reconcile_code}
+    result = []
+    for key in ('connection', 'account', 'permission', 'market', 'service', 'reconciliation'):
+        failed = [row for view in views for row in view.checks if row.key == key and row.state != 'PASS']
+        worst = next((row for row in failed if row.state == 'FAIL'), failed[0] if failed else None)
+        code = extra.get(key, '')
+        if worst is not None and not (key == 'reconciliation' and code):
+            result.append(PreparationItem(key, worst.state, worst.code))
+        elif views or key in extra:
+            result.append(_item(key, code))
+        else:
+            result.append(PreparationItem(key, 'UNKNOWN', 'preflight_' + key))
+    return result
+
+
+def _loss_code(engine: 'TradingEngine') -> str:
+    state = engine.state
+    ages = {code: loss_lock_age(state, code) for code in LOSS_LOCKS}
+    for code, age in ages.items():
+        if age == 'CURRENT':
+            return code
+    if state.trading_day in state.daily_locks:
+        return 'account_daily_loss_limit'
+    return 'loss_lock_undated' if 'UNDATED' in ages.values() else ''
+
+
+def _strategy_code(engine: 'TradingEngine') -> str:
+    typed = {(row.strategy_id, row.version): row for row in engine.state.strategies if row.parameters is not None}
+    held = any(lot.quantity and lot.origin == 'MANAGED' and (lot.strategy_id, lot.strategy_version) in typed for lot in engine.state.positions)
+    return '' if held or any(row.state == 'ACTIVE' for row in typed.values()) else 'preparation_no_strategy'
+
+
+def earlier_locks(engine: 'TradingEngine') -> tuple[str, ...]:
+    return tuple(code for code in sorted(LOSS_LOCKS) if loss_lock_age(engine.state, code) == 'EARLIER')
+
+
+def _items(engine: 'TradingEngine', owner: OwnerFacts, reconcile_code: str) -> tuple[PreparationItem, ...]:
+    state = engine.state
+    items = [] if state.automatic.auto_paused else [_item('automatic', 'preparation_already_running')]
+    items += _preflight_items(engine, owner, reconcile_code)
+    if owner.settings_error:
+        items.append(_item('settings', owner.settings_error))
+    blocked = any((reference, state.trading_day) in state.preflight_blocks for reference in engine.gateways)
+    baseline = _code_of(lambda: automatic.assert_book_proofs(engine))
+    items += [
+        _item('today', 'preflight_blocked' if blocked else ''),
+        _item('orders', 'order_result_unknown' if _unresolved(engine) else ''),
+        _item('loss', _loss_code(engine)),
+        _item('baseline', baseline),
+        _item('strategy', _strategy_code(engine)),
+    ]
+    left = set(state.issues) - set(LOSS_LOCKS) - {'daily_baseline_required', baseline}
+    items += [_item('state', 'state_conflict_latched' if code == CONFLICT else code) for code in sorted(left)]
+    return tuple(items)
+
+
+def _digest(value: object) -> str:
+    return sha256(dumps(value).encode()).hexdigest()
+
+
+def _facts_digest(engine: 'TradingEngine', owner: OwnerFacts, items: tuple[PreparationItem, ...]) -> str:
+    """Everything the owner's decision rests on, without times that change every second."""
+    state = engine.state
+    return _digest(
+        (
+            state.trading_day,
+            owner.stamp,
+            tuple(engine.gateways),
+            tuple((row.key, row.state, row.code) for row in items),
+            state.issues,
+            state.account_daily_locks,
+            state.automatic.research_model_daily_locks,
+            state.manual_stopped,
+            state.automatic.reasons,
+            tuple((row.strategy_id, row.version, row.state, row.evidence_hash) for row in state.strategies),
+            tuple((row.lot_id, row.quantity) for row in state.positions),
+            tuple((row.order_id, row.status.value, row.filled) for row in state.orders),
+            tuple((row.key, row.status.value) for row in state.automatic.forced_attempts),
+            tuple((row.key, row.phase) for row in state.automatic.daily.intents),
+        )
+    )
+
+
+def _acted(state: AppState) -> bool:
+    """Any sign that this ledger ever had an order, a position, a virtual book, or something that leads to one."""
+    claims = state.automatic
+    return bool(
+        state.orders
+        or state.positions
+        or state.manual_books
+        or state.manual_requests
+        or state.manual_receivables
+        or state.manual_acquisitions
+        or state.corporate_actions
+        or state.rolls
+        or state.protection_stops
+        or state.reconciliation
+        or state.event_ids
+        or state.event_hashes
+        or state.last_remote_sequence
+        or any(row.sequence for row in state.cursors)
+        or state.realized_pnl
+        or state.costs
+        or state.daily_locks
+        or state.account_daily_locks
+        or claims.resumed_at is not None
+        or claims.evaluations
+        or claims.forced_attempts
+        or claims.intraday_decisions
+        or claims.intraday_afternoon_days
+        or claims.research_model_daily_locks
+        or claims.daily.intents
+        or claims.daily.authorized_run
+    )
+
+
+def _never_acted(engine: 'TradingEngine') -> str:
+    """'' only when every single event of the verified ledger shows that nothing ever happened in it."""
+    if _acted(engine.state):
+        return 'state_conflict_has_history'
+    sequence, last = 0, None
+    for event in engine.journal.replay():
+        sequence += 1
+        last = loads(event.payload)
+        if event.sequence != sequence or not isinstance(last, AppState) or last.version != sequence or last.environment is not Environment.BROKER_SIMULATION:
+            return 'state_conflict_unproven'
+        if _acted(last):
+            return 'state_conflict_has_history'
+    return '' if last == engine.state else 'state_conflict_unproven'
+
+
+def assess_conflict(engine: 'TradingEngine') -> tuple[str, str]:
+    """NONE, CLEARABLE or BLOCKED, and the reason. Reads only."""
+    if CONFLICT not in engine.state.issues:
+        return 'NONE', ''
+    try:
+        if resolve_session(engine.calendar, engine.clock.now(), night_enabled=engine.state.settings.night_enabled).trade_date < engine.state.trading_day:
+            return 'BLOCKED', 'state_conflict_day_ahead'  # the ledger is still ahead of the calendar: it would be flagged again
+        reason = _never_acted(engine)
+    except DomainError:
+        reason = 'state_conflict_unproven'
+    return ('BLOCKED', reason) if reason else ('CLEARABLE', 'state_conflict_latched')
+
+
+def survey(engine: 'TradingEngine', owner: OwnerFacts, *, reconcile_code: str = '', before: dict[str, object] | None = None) -> PreparationView:
+    items = _items(engine, owner, reconcile_code)
+    conflict, reason = assess_conflict(engine)
+    return PreparationView(
+        engine.state.account_ref,
+        engine.state.trading_day,
+        engine.clock.now(),
+        all(row.state == 'PASS' for row in items),
+        items,
+        earlier_locks(engine),
+        _stuck_exits(engine, before or {}),
+        conflict,
+        reason,
+        _facts_digest(engine, owner, items) + '.' + _digest((engine.state.trading_day, conflict, reason)),
+    )
+
+
+def _reconcile(engine: 'TradingEngine') -> None:
+    """The ordinary reconciliation. What the survey reports by itself does not hide whether the accounts agree."""
+    automatic.reconcile_automatic(engine, reported=frozenset((*LOSS_LOCKS, CONFLICT, 'account_daily_baseline_required')))
+
+
+def prepare(engine: 'TradingEngine', read: Callable[[], OwnerFacts]) -> PreparationView:
+    before, code = _exit_claims(engine), ''
+    if engine.state.automatic.auto_paused:  # looking must not stop a run that is going on, and reconciling pauses it
+        code = _code_of(lambda: _reconcile(engine))
+    if engine.storage_failed:
+        raise DomainError('journal_failed')
+    return survey(engine, read(), reconcile_code=code, before=before)
+
+
+def _assert_ready(view: PreparationView, token: str) -> None:
+    failed = next((row for row in view.items if row.state != 'PASS'), None)
+    if failed is not None:
+        raise DomainError(failed.code)
+    if view.token.partition('.')[0] != token.partition('.')[0]:
+        raise DomainError('preparation_changed')
+
+
+def _assert_confirmed(form: PreparationConfirm | None) -> PreparationConfirm:
+    if not isinstance(form, PreparationConfirm) or form.confirmed is not True:
+        raise DomainError('preparation_confirmation_required')
+    return form
+
+
+def _release_earlier_locks(engine: 'TradingEngine') -> None:
+    """The dated records stay. Trading stays stopped until the resume that follows has passed all of its own checks."""
+    codes = earlier_locks(engine)
+    if codes:
+        issues = tuple(code for code in engine.state.issues if code not in codes)
+        engine._persist('earlier_loss_locks_released', replace(engine.state, issues=issues, stopped=True))
+
+
+def confirm(engine: 'TradingEngine', form: PreparationConfirm | None, read: Callable[[], OwnerFacts]) -> None:
+    form = _assert_confirmed(form)
+    _assert_ready(survey(engine, read()), form.token)
+    _reconcile(engine)
+    owner = read()
+    _assert_ready(survey(engine, owner), form.token)
+    _release_earlier_locks(engine)
+    recorded = {row.account_ref for row in engine.state.preflight if row.trade_date == engine.state.trading_day}
+    for reference, facts in owner.preflight:
+        if reference not in recorded:
+            record_preflight(engine, reference, facts)  # the very facts that have just passed: a failing record would lock the day
+    automatic.resume_automatic(engine)
+
+
+def clear_conflict(engine: 'TradingEngine', form: PreparationConfirm | None, back_up: Callable[[], str]) -> str:
+    """One event, one code less, and only after a verified copy of the ledger exists. Returns the name of the copy."""
+    form = _assert_confirmed(form)
+    if engine.storage_failed:
+        raise DomainError('journal_failed')
+    engine.assert_execution_allowed()
+    conflict, reason = assess_conflict(engine)
+    if conflict != 'CLEARABLE':
+        raise DomainError(reason or 'preparation_changed')
+    if form.token.partition('.')[2] != _digest((engine.state.trading_day, conflict, reason)):
+        raise DomainError('preparation_changed')
+    copy = back_up()
+    engine._persist('state_conflict_cleared_by_owner', replace(engine.state, issues=tuple(code for code in engine.state.issues if code != CONFLICT)))
+    return copy
