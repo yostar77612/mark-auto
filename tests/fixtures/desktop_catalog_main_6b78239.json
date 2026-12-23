@@ -2975,7 +2975,7 @@
       "m2.maintenance.calendar_days": "已確認未來 {} 個交易日；日曆版本：{}",
       "m2.maintenance.calendar_missing": "交易日曆不足未來 30 個交易日，自動新倉停止。",
       "m2.maintenance.expiries_missing": "期貨到期月份未完整覆蓋，自動新倉停止。",
-      "m2.maintenance.annual_reminder": "十二月起請核對並更新下一年度交易日曆與期貨到期資料。",
+      "m2.maintenance.annual_reminder": "交易日曆剩不到 40 個交易日，請核對並更新下一年度的交易日曆與期貨到期資料。",
       "m2.maintenance.unknown": "開盤前維護狀態：未知；請確認設定並重新取得資料。",
       "m2.maintenance.ready": "維護資料已涵蓋檢查範圍；這不代表已取得下單權限。",
       "u2.candidates": "券商委託候選",
@@ -3633,7 +3633,8 @@
       "desktop.v2.already_starting": "MarkAuto 已在啟動中，請稍候",
       "desktop.v2.engine_startup_failed": "無法啟動交易引擎，原資料已保留。請確認沒有其他 MarkAuto 視窗正在執行，稍候再重新開啟。",
       "desktop.v2.already_closing": "MarkAuto 正在關閉，請稍後再開啟",
-      "m2.connection.settings_unavailable": "設定檔暫時無法讀取或寫入，請確認檔案沒有損壞或被其他程式佔用。"
+      "m2.connection.settings_unavailable": "設定檔暫時無法讀取或寫入，請確認檔案沒有損壞或被其他程式佔用。",
+      "m2.maintenance.expiry_mismatch": "{0} 的最後交易日不一致：券商為 {1}，期交所公告為 {2}。這個合約已停止自動新倉，既有部位的出場照常執行；請核對期交所公告。"
     }
   },
   "aliases": {
@@ -7936,7 +7937,7 @@
       "m2.maintenance.calendar_days": "已確認未來 {} 個交易日；日曆版本：{}",
       "m2.maintenance.calendar_missing": "交易日曆不足未來 30 個交易日，自動新倉停止。",
       "m2.maintenance.expiries_missing": "期貨到期月份未完整覆蓋，自動新倉停止。",
-      "m2.maintenance.annual_reminder": "十二月起請核對並更新下一年度交易日曆與期貨到期資料。",
+      "m2.maintenance.annual_reminder": "交易日曆剩不到 40 個交易日，請核對並更新下一年度的交易日曆與期貨到期資料。",
       "m2.maintenance.unknown": "開盤前維護狀態：未知；請確認設定並重新取得資料。",
       "m2.maintenance.ready": "維護資料已涵蓋檢查範圍；這不代表已取得下單權限。",
       "u2.candidates": "券商委託候選",
@@ -8595,6 +8596,7 @@
       "desktop.v2.engine_startup_failed": "無法啟動交易引擎，原資料已保留。請確認沒有其他 MarkAuto 視窗正在執行，稍候再重新開啟。",
       "desktop.v2.already_closing": "MarkAuto 正在關閉，請稍後再開啟",
       "m2.connection.settings_unavailable": "設定檔暫時無法讀取或寫入，請確認檔案沒有損壞或被其他程式佔用。",
+      "m2.maintenance.expiry_mismatch": "{0} 的最後交易日不一致：券商為 {1}，期交所公告為 {2}。這個合約已停止自動新倉，既有部位的出場照常執行；請核對期交所公告。",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
       "ui.campaign_generator.text_1": "模型研究僅支援官方 ChatGPT 訂閱；不提供本機模型或付費 API 備援",
@@ -13552,7 +13554,8 @@
     "desktop.v2.already_starting",
     "desktop.v2.engine_startup_failed",
     "desktop.v2.already_closing",
-    "m2.connection.settings_unavailable"
+    "m2.connection.settings_unavailable",
+    "m2.maintenance.expiry_mismatch"
   ],
   "alias_order": [
     "ui.research_controls.text_1",

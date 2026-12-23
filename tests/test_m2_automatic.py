@@ -17,6 +17,7 @@ from quantlab.trading.application.contracts import StrategyForm
 from quantlab.trading.application.manual_book import ManualBook
 from quantlab.trading.application.preflight import PreflightFacts, build_preflight
 from quantlab.trading.application.state import AppState, LocalOrder, StrategyRecord, replace_order
+from quantlab.trading.application.engine import TradingEngine
 from quantlab.trading.domain.auto_cycle import EvaluationCursor
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
 from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
@@ -34,7 +35,10 @@ SIM = Environment.BROKER_SIMULATION
 
 
 class MemoryEngine:
+    expiry_conflict = TradingEngine.expiry_conflict  # the real rule, on this catalogue
+
     def __init__(self):
+        self.official_expiries = {}
         self.lock = RLock()
         self.clock = MutableClock()
         self.calendar = synthetic_calendar()

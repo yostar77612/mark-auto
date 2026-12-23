@@ -1,12 +1,14 @@
 """Offline cost identity, date reminders and fail-closed coverage acceptance."""
 
-from dataclasses import fields
+from dataclasses import fields, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal as D
+import json
 from pathlib import Path
 import tempfile
 import unittest
 
+from quantlab.taifex_expiries import load_expiries
 from quantlab.trading.application.codec import dumps, register
 from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.application.sinopac_contracts import SinopacConnectionSettings
@@ -15,6 +17,7 @@ from quantlab.trading.domain.costs import FeeSchedule
 from quantlab.trading.domain.maintenance import ExpiryCoverage, key_expiry_status, maintenance_check
 from quantlab.trading.domain.models import Side, Market
 from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
 from quantlab.trading.runtime.stock_maintenance import StockMaintenanceStore, StockMaintenanceSettings
 from test_trading_domain import instrument
 import test_sinopac_connection as connection_tests
@@ -113,8 +116,37 @@ class MaintenanceRulesTests(unittest.TestCase):
             with self.assertRaises(DomainError):
                 bad.require_automatic_entry()
 
-    def test_december_reminder_and_stock_does_not_require_futures_data(self):
-        status = maintenance_check(calendar(date(2026, 12, 1)), date(2026, 12, 1), expires_on=date(2027, 3, 1), expiries=None, futures_required=False)
+    def test_the_shipped_data_covers_the_turn_of_the_year_and_neither_half_can_be_missing(self):
+        with tempfile.TemporaryDirectory() as root:
+            store, reference = StockMaintenanceStore(Path(root)), 'MarkAuto/v2/broker/fixture'
+            store.set_key_expiry(reference, date(2027, 12, 31))
+            shipped, scheduled = built_in_calendar(), load_expiries()['scheduled_expiries']
+            until_2026 = replace(shipped, sessions=tuple(row for row in shipped.sessions if row.trade_date.year == 2026))
+            settled_only = Path(root) / 'settled.json'
+            settled_only.write_text(json.dumps(load_expiries() | {'scheduled_expiries': []}), encoding='utf-8')
+            self.assertEqual(len(scheduled), 12)
+            for today in (date(2026, 12, 23), date(2026, 12, 31), date(2027, 1, 4), date(2027, 6, 1)):
+                for futures in (True, False):
+                    with self.subTest(today=today, futures=futures):
+                        self.assertEqual(store.pre_open(shipped, today, reference, futures_required=futures).issues, ())
+                        self.assertIn('calendar_coverage_missing', store.pre_open(until_2026, today, reference, futures_required=futures).issues)
+                        issues = store.pre_open(shipped, today, reference, futures_required=futures, expiries_path=settled_only).issues
+                        self.assertEqual(issues, ('expiry_coverage_missing',) if futures else ())
+
+    def test_the_update_reminder_comes_before_new_entries_stop(self):
+        with tempfile.TemporaryDirectory() as root:
+            store, reference, shipped = StockMaintenanceStore(Path(root)), 'MarkAuto/v2/broker/fixture', built_in_calendar()
+            store.set_key_expiry(reference, date(2028, 6, 1))
+            left = {count: shipped.days[-1 - count] for count in (40, 39, 30, 29)}
+            for count, reminded, blocked in ((40, False, False), (39, True, False), (30, True, False), (29, True, True)):
+                with self.subTest(remaining=count):
+                    status = store.pre_open(shipped, left[count], reference)
+                    self.assertEqual('calendar_annual_update_due' in status.reminders, reminded)
+                    self.assertEqual('calendar_coverage_missing' in status.issues, blocked)
+            self.assertEqual(store.pre_open(shipped, date(2026, 12, 1), reference).reminders, (), 'December itself is no reason any more')
+
+    def test_short_coverage_reminder_and_stock_does_not_require_futures_data(self):
+        status = maintenance_check(calendar(date(2026, 12, 1), count=40), date(2026, 12, 1), expires_on=date(2027, 3, 1), expiries=None, futures_required=False)
         self.assertTrue(status.can_open_new)
         self.assertIn('calendar_annual_update_due', status.reminders)
 
@@ -132,9 +164,6 @@ class MaintenanceRulesTests(unittest.TestCase):
                 self.assertEqual(store.store.path.read_bytes(), before)
 
     def test_runtime_uses_versioned_expiry_file_and_never_infers_missing_months(self):
-        import json
-        from quantlab.taifex_expiries import load_expiries
-
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             store = StockMaintenanceStore(root)
@@ -205,17 +234,17 @@ class ExpiryConnectionTests(unittest.TestCase):
         self.assertEqual((view.api_key_remaining_days, view.api_key_expiry_state), (14, 'DUE'))
         self.assertEqual(view.phase, 'CONNECTED')
 
-    def test_pre_open_snapshot_carries_renewal_and_december_reminder(self):
+    def test_pre_open_snapshot_carries_renewal_and_calendar_reminder(self):
         from quantlab.trading.application.codec import loads
         from quantlab.trading.application.registry import initialize
 
         initialize()
-        self.clock.now = lambda: datetime(2026, 12, 1, tzinfo=timezone.utc)
+        self.clock.now = lambda: datetime(2027, 12, 1, tzinfo=timezone.utc)
         unknown = self.owner.snapshot()
         self.assertIsNone(unknown.pre_open.key.remaining_days)
         self.assertIn('api_key_expiry_unknown', unknown.pre_open.issues)
         self.assertEqual(self.creations, [])
-        settings = SinopacConnectionSettings(api_key_expires_on=date(2026, 12, 15))
+        settings = SinopacConnectionSettings(api_key_expires_on=date(2027, 12, 15))
         self.owner.execute(self.command(UiAction.SAVE_AND_CONNECT_SINOPAC, sinopac_settings=settings))
         self.owner.worker.join(2)
         view = self.owner.snapshot()
@@ -238,10 +267,12 @@ class AutomaticMaintenanceCompositionTests(unittest.TestCase):
         case.ready()  # unknown expiry does not block explicit manual book operations
         owner, engine = case.bundle.sinopac_connection, case.bundle.engine
         self.assertTrue(callable(engine.automatic_entry_check))
+        self.assertEqual((engine.official_expiries['202612'], engine.official_expiries['202709']), (date(2026, 12, 16), date(2027, 9, 16)))
         months = {day.strftime('%Y%m'): day for day in engine.calendar.days}
         recorded = {
             'data_version': 'synthetic-maintenance-only',
             'expiries': [{'contract_month': month, 'expiry_date': day.isoformat()} for month, day in sorted(months.items())],
+            'scheduled_expiries': [],
         }
         with patch('quantlab.trading.runtime.stock_maintenance.load_expiries', return_value=recorded):
             with self.assertRaises(DomainError) as unknown:

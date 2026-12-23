@@ -1,5 +1,6 @@
 """M11-A tests: platform MXF recognition, binding, calendar, per-product fees, settings UI, and LIVE/LOCAL guards."""
 
+import ast
 from dataclasses import replace
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
@@ -65,6 +66,7 @@ from quantlab.trading.domain.strategy import (
 )
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime.build import synthetic_calendar
+from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
 from quantlab.trading.runtime.manual_trading import _needs_next_future
 from quantlab.trading.runtime.sinopac_resources import _future_binding, generated_resources
 from quantlab.trading.runtime.stock_maintenance import StockMaintenanceSettings, StockMaintenanceStore
@@ -205,6 +207,16 @@ class M11aDomainProductAndCalendarTests(unittest.TestCase):
         self.assertIs(effective_strategy_spec(mxf_explicit), mxf_explicit)
         tmf_missing = tmf_spec(margin=None)
         self.assertEqual(effective_strategy_spec(tmf_missing).margin, D('50000'))
+
+    def test_a_broker_expiry_on_a_holiday_rolls_with_the_next_trading_day(self):
+        calendar, october = built_in_calendar(), tmf_spec('TMF:202710', month='202710', expiry=date(2027, 10, 20))
+        for expiry in (date(2027, 9, 15), date(2027, 9, 16)):  # the third Wednesday is a holiday; the exchange settles on the 16th
+            contracts = (tmf_spec('TMF:202709', month='202709', expiry=expiry), october)
+            near = [resolve_tmf_near(contracts, calendar, day).instrument_id for day in (date(2027, 9, 1), date(2027, 9, 13), date(2027, 9, 14))]
+            self.assertEqual(near, ['TMF:202709', 'TMF:202709', 'TMF:202710'])
+        with self.assertRaises(DomainError) as unknown:
+            resolve_tmf_near((tmf_spec('TMF:202801', month='202801', expiry=date(2028, 1, 19)),), calendar, date(2027, 12, 20))
+        self.assertEqual(unknown.exception.code, 'calendar_missing', 'a date after the verified calendar is still unknown')
 
     def test_resolve_near_mxf_rolls_on_prior_trading_day_and_blocks_settlement_day(self):
         cal = expiry_calendar()
@@ -773,6 +785,23 @@ class RequiredMxfFeeTests(unittest.TestCase):
         del engine.mxf_fee_per_contract
         with self.assertRaises(AttributeError):
             fit_risk_budget(*args)
+
+    def test_every_calculation_with_the_fees_of_the_engine_names_the_mini_fee_too(self):
+        """A forgotten argument silently means the default of 40, whatever the owner has set."""
+        found, missing = 0, []
+        for path in sorted((Path(__file__).resolve().parents[1] / 'quantlab/trading/application').rglob('*.py')):
+            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+                if not isinstance(node, ast.Call):
+                    continue
+                direct = isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) in ('engine.fees', 'self.fees')
+                handed_on = isinstance(node.func, ast.Name) and node.func.id in ('liquidation_value', 'RiskService')
+                if not (direct and node.func.attr not in ('slippage', 'futures_fee_for')) and not handed_on:
+                    continue
+                found += 1
+                if not any(word.arg == 'mxf_fee_per_contract' for word in node.keywords):
+                    missing.append(f'{path.name}:{node.lineno} {ast.unparse(node.func)}')
+        self.assertGreater(found, 10)
+        self.assertEqual(missing, [])
 
 
 if __name__ == '__main__':

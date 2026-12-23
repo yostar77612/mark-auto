@@ -284,6 +284,7 @@ class StrategyView:
     entry_block_code: str = ''
     research_summary: str = ''
     model_notice_code: str = ''
+    expiry_conflict: tuple[date, date] | None = None  # the last trading day of the broker and of TAIFEX when they differ
 
 
 @dataclass(frozen=True)

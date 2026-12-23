@@ -59,7 +59,7 @@ def _encode(value: object, depth: int = 0) -> object:
                 ('intraday_decisions', ()),
                 ('intraday_afternoon_days', ()),
             ),
-            'quantlab.trading.application.contracts.StrategyView': (('research_summary', ''), ('model_notice_code', '')),
+            'quantlab.trading.application.contracts.StrategyView': (('research_summary', ''), ('model_notice_code', ''), ('expiry_conflict', None)),
             'quantlab.trading.application.contracts.DailyIntentView': (('side', ''), ('stop_points', None), ('model_reason', '')),
             'quantlab.trading.application.research_strategy_contracts.ResearchStrategyView': (('ds18', None),),
             'quantlab.trading.application.sinopac_contracts.SinopacConnectionSettings': (('mxf_fee_per_contract', Decimal('40')),),
