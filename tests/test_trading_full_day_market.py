@@ -40,6 +40,7 @@ class LockedStoreTests(unittest.TestCase):
         self.assertIn('market poll failed', logged.output[0])
         self.assertEqual(app.orders(), [ENTRY, (55, 'Sell', 4, 19899)])  # in the very round the charts failed
         self.assertEqual(app.broker.net(), 0)
+        self.assertEqual(app.broker.requests, 3)  # the test order, the entry, the stop
         self.assertIn('automatic_market_gap', app.automatic().reasons)  # new entries wait for the owner
         app.run(DAY, path, 58, 63)
         self.assertTrue(stored(59, 63))

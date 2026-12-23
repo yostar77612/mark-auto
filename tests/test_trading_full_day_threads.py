@@ -40,6 +40,7 @@ class UnexpectedExceptionTests(unittest.TestCase):
         self.assertIn('market poll failed with KeyError', logged.output[0])
         self.assertEqual(app.orders()[-1], (51, 'Sell', 4, 19899))
         self.assertEqual(app.broker.net(), 0)
+        self.assertEqual(app.broker.requests, 3)
         self.assertIn('automatic_market_gap', app.automatic().reasons)
         self.assertEqual(self.screen()[1], 'PAUSED_WAITING_RESUME')
         self.assert_every_loop_still_runs()
@@ -59,6 +60,7 @@ class UnexpectedExceptionTests(unittest.TestCase):
         self.assertIn('broker query failed with KeyError', logged.output[0])
         self.assertEqual(app.orders(), [(46, 'Buy', 4, 20121), (290, 'Sell', 4, 20149)])
         self.assertEqual(app.broker.net(), 0)
+        self.assertEqual(app.broker.requests, 3)
         self.assert_every_loop_still_runs()
 
     def test_trading_cycle_fault_leaves_the_thread_running_and_the_screen_says_so(self):

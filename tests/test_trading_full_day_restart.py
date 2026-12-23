@@ -28,7 +28,7 @@ class RestartEveryMorningTests(unittest.TestCase):
         for day in DAYS:
             with self.subTest(day=day):
                 app.restart(rehearsal.taipei(day, 8, 30))
-                first = app.open_after_restart(day, path, baseline=baseline)  # every step must be accepted
+                first = app.open_after_restart(day, path)  # every step must be accepted
                 app.run(day, path, first, 60)  # the morning signal, whether or not it can be taken
                 app.silence(day, 60, 285)
                 app.broker.quotes_down = False
@@ -69,7 +69,6 @@ class RestartWithAPositionOpenTests(unittest.TestCase):
         app.restart(rehearsal.taipei(day, 8, 30))
         app.before_open(day)
         app.run(day, path, 0, 16)
-        app.previous_close_verified(day)
         app.resume_manual()
         app.diagnostic()
         app.query()

@@ -1,7 +1,7 @@
 """M12-C: a whole day session on the real engine threads; an ordinary day, a settlement day and a short session."""
 
 import unittest
-from datetime import time
+from datetime import date, time
 from unittest.mock import patch
 
 import full_day_rehearsal as rehearsal
@@ -10,6 +10,8 @@ from quantlab.trading.domain import automatic_calendar
 DAY, SETTLEMENT = rehearsal.TODAY, rehearsal.SETTLEMENT_DAY
 FORCED_EXIT, SETTLEMENT_FORCED_EXIT = 290, 275  # 13:35, and 13:20 because that contract closes at 13:30
 SHORT_FORCED_EXIT = 95  # 10:20, ten minutes before a 10:30 close
+# The morning long, closed by its 95 bar limit; the afternoon short, closed by its stop.
+EXPECTED = [(46, 'Buy', 4, 20121), (141, 'Sell', 4, 20119), (151, 'Sell', 4, 19954), (200, 'Buy', 4, 20155)]
 
 
 class NormalDayTests(unittest.TestCase):
@@ -20,19 +22,19 @@ class NormalDayTests(unittest.TestCase):
         self.assertFalse(app.automatic().auto_paused, app.automatic().reasons)
         app.run(DAY, path, FORCED_EXIT, rehearsal.MINUTES)
 
-        expected = rehearsal.model_orders(DAY, path)
-        self.assertEqual(len(expected), 4)  # two trades of two different legs
-        self.assertEqual(app.orders(), expected)
-        self.assertEqual(app.broker.requests, 1 + len(expected))  # the one-lot test order of yesterday, and no other
+        self.assertEqual(app.orders(), EXPECTED)
+        self.assertEqual(rehearsal.model_orders(DAY, path), EXPECTED)  # and the research model says the same
+        self.assertEqual(app.broker.requests, 1 + len(EXPECTED))  # the one-lot test order of yesterday, and no other
         self.assertEqual(app.broker.net(), 0)
         self.assertEqual([lot.quantity for lot in app.engine.state.positions if lot.quantity], [])
         automatic = [order for order in app.engine.state.orders if order.plan.strategy_id.startswith('strategy-')]
-        self.assertEqual([order.status.value for order in automatic], ['FILLED'] * len(expected))
+        self.assertEqual([order.status.value for order in automatic], ['FILLED'] * len(EXPECTED))
         self.assertEqual(app.automatic().reasons, ('intraday_force_exit',))
 
     def test_settlement_day_opens_nothing_and_uses_the_early_close(self):
-        app, path = rehearsal.installed(self, on=rehearsal.date(2026, 11, 16)), rehearsal.day_path()
+        app, path = rehearsal.installed(self, on=date(2026, 11, 16)), rehearsal.day_path()
         self.assertTrue(rehearsal.model_orders(SETTLEMENT, path, settlement=True))  # the day does have signals
+        app.close_of_day(date(2026, 11, 17))
         app.open_running(SETTLEMENT, path)
         app.run(SETTLEMENT, path, 1, SETTLEMENT_FORCED_EXIT)
         self.assertFalse(app.automatic().auto_paused, app.automatic().reasons)

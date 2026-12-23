@@ -13,6 +13,7 @@ from collections import deque
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Condition, Thread
@@ -30,17 +31,13 @@ from quantlab.trading.adapters.shioaji.account_discovery import discover_account
 from quantlab.trading.adapters.shioaji.sdk import InstrumentBinding
 from quantlab.trading.adapters.shioaji.sdk_facade import ShioajiSDKFacade
 from quantlab.trading.adapters.shioaji.shared_session import SharedSDKSession
-from quantlab.trading.application.automatic_baseline import confirm_automatic_baseline
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.contracts import StrategyForm, UiAction, UiCommand
-from quantlab.trading.application.daily_closes import SOURCE_ID
 from quantlab.trading.application.manual_contracts import ManualBookForm, ManualOrderForm
 from quantlab.trading.application.research_strategy_board import ResearchStrategyBoard
-from quantlab.trading.application.sessions import DailyBaselineEvidence, fee_fingerprint
 from quantlab.trading.application.sinopac_contracts import SinopacAccountView
 from quantlab.trading.application.workflows import run_research
-from quantlab.trading.domain.automatic_calendar import automatic_day_calendar
 from quantlab.trading.domain.costs import FeeSchedule
 from quantlab.trading.domain.intraday_models import IntradayBar, IntradaySession, run_ds18
 from quantlab.trading.domain.models import CapabilitySnapshot, Environment, HoldingKind, Market, Side
@@ -132,7 +129,7 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
         self.clock = clock
         self.price = 20000
         self.quotes_down = self.offline = False
-        self.arrived: list[tuple[datetime, str, int, Decimal]] = []  # every order the broker holds, as trades is
+        self.arrived: list[tuple[datetime, str, int, Decimal, SimpleNamespace]] = []  # every order the application got to it
         self.requests = 0  # every order the application sent, held or not
         self.lose_request: BaseException | None = None  # raised instead of the broker ever receiving the order
         self.callbacks: dict[str, object] = {}
@@ -176,7 +173,7 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
             trade = super().place_order(contract, order, timeout=timeout, cb=cb)
         finally:  # an order without a reply is at the broker all the same
             if len(self.trades) > held:
-                self.arrived.append((self.clock.now(), order.action, order.quantity, D(str(order.price))))
+                self.arrived.append((self.clock.now(), order.action, order.quantity, D(str(order.price)), self.trades[-1]))
         if self.before_reply is not None:
             fault, self.before_reply = self.before_reply, None
             raise fault
@@ -317,6 +314,13 @@ class Gate:
 
 
 # ---------------------------------------------------------------- one computer, several application runs
+
+
+@lru_cache(maxsize=None)
+def research_board(day: date) -> ResearchStrategyBoard:
+    """The deployment evidence of ``day``. It only depends on the synthetic history, so the rehearsals share it."""
+    history = model_fixtures._FakeKlineStore(_synthetic_ds18_history(day, total_days=125))
+    return ResearchStrategyBoard(history, frozenset, lambda: taipei(day, 10))
 
 
 def rehearsal_spec():
@@ -506,21 +510,24 @@ class Rehearsal:
         self.query()
 
     def open_running(self, day: date, path):
-        """The application stayed open since yesterday: at 08:45 the owner releases the book and resumes."""
+        """The application stayed open since the last close: at 08:45 the owner reconciles, releases the book and resumes."""
         self.before_open(day)
         self.minute(day, 0, path[0])
-        self.previous_close_verified(day)
-        self.resume_manual()
+        self.morning()
         self.resume()
 
-    def open_after_restart(self, day: date, path, *, baseline: bool = True) -> int:
+    def morning(self):
+        """What the owner does every morning before anything else: reconcile, then release the book."""
+        self.query()
+        self.accepted(UiAction.AUTO_RECONCILE)
+        self.resume_manual()
+
+    def open_after_restart(self, day: date, path) -> int:
         """The application was started before the open. A new login needs the one-lot test order, which the
         application only accepts from 09:00; the minute after which automatic execution runs is returned."""
         self.before_open(day)
         self.run(day, path, 0, 16)
-        if baseline:
-            self.previous_close_verified(day)
-        self.resume_manual()
+        self.morning()
         self.diagnostic()
         self.resume()
         return 16
@@ -596,8 +603,7 @@ class Rehearsal:
 
     def deploy_ds18(self):
         engine = self.engine
-        history = model_fixtures._FakeKlineStore(_synthetic_ds18_history(engine.state.trading_day, total_days=125))
-        engine.research_model_source = ResearchStrategyBoard(history, frozenset, self.clock.now)
+        engine.research_model_source = research_board(engine.state.trading_day)
         form = StrategyForm(
             'DS18 rehearsal',
             Market.INDEX_FUTURE,
@@ -621,34 +627,6 @@ class Rehearsal:
             engine.deploy(reference)
         engine.research_model_source = self.bundle.research_strategies
 
-    def previous_close_verified(self, day: date):
-        """Stands in for the previous day's verified close.
-
-        The application records one only for strategies that decide on daily bars, so with DS18 alone the second day
-        never gets a baseline (test_trading_full_day_restart.py shows that). The other rehearsals are not about that,
-        and supply the evidence through the same function the application would use.
-        """
-        self.query()
-        engine = self.engine
-        calendar = automatic_day_calendar(engine.calendar, engine.catalog.instruments)
-        previous = calendar.days[calendar.index(day) - 1]
-        accounts = tuple(sorted(engine.gateways))
-        evidence = DailyBaselineEvidence(
-            SIM,
-            accounts,
-            previous,
-            day,
-            calendar.calendar_id,
-            calendar.version,
-            engine.fees.version,
-            fee_fingerprint(engine.fees),
-            D('0'),
-            calendar.day_session(previous).closes_at,
-            SOURCE_ID,
-            account_previous_close=tuple((reference, D('0')) for reference in accounts),
-        )
-        confirm_automatic_baseline(engine, evidence, trusted_sources=frozenset((SOURCE_ID,)))
-
     def automatic(self):
         return self.engine.state.automatic
 
@@ -663,7 +641,7 @@ class Rehearsal:
         """What reached the broker and was not cancelled (the one-lot test orders are): (minute, action, quantity, price)."""
         return [
             (minute_index(when), action, quantity, int(price))
-            for (when, action, quantity, price), trade in zip(self.broker.arrived, self.broker.trades)
+            for when, action, quantity, price, trade in self.broker.arrived
             if trade.status.status != 'Cancelled'
         ]
 
@@ -678,7 +656,8 @@ def temporary_root(case) -> Path:
 
 
 def installed(case, *, on: date = YESTERDAY) -> Rehearsal:
-    """During the session of ``on`` the owner enabled the book, proved the key and deployed DS18. Still running."""
+    """During the session of ``on`` the owner enabled the book, proved the key and deployed DS18. The application stayed
+    open over the 13:45 close and is still running."""
     app = Rehearsal(case, root=temporary_root(case), now=taipei(on, 10))
     app.start()
     app.tick(20000)
@@ -686,6 +665,7 @@ def installed(case, *, on: date = YESTERDAY) -> Rehearsal:
     app.enable_book()
     app.diagnostic()
     app.deploy_ds18()
+    app.close_of_day(on)
     return app
 
 
