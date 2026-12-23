@@ -84,6 +84,7 @@ class TradingEngine:
         self.daily_signal_cached_only = False
         self.research_model_source = None
         self.auto_runtime = None
+        self.entry_cancels: dict[str, datetime] = {}  # when a late intraday entry was last asked to be cancelled
         if historical_bars is not None and (type(historical_bars) is not dict or len(historical_bars) > len(catalog.instruments)):
             raise DomainError('validation_failed', 'bounded typed market history mapping required')
         self.history: dict[str, tuple[CompletedBar, ...]] = {}

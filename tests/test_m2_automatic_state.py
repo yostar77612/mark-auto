@@ -162,6 +162,16 @@ class AutomaticStateTests(unittest.TestCase):
             self.assertEqual(state.forced_attempts[0].key, 'forced-exit:lot:5')
             self.assertEqual(len(state.forced_attempts), 1)
 
+    def test_a_filled_attempt_is_repeated_only_for_a_proven_later_entry_fill(self):
+        again = lambda status, seconds=30, now=None: claim_force_attempt(
+            self.attempt(status), 'lot', W, now or T + timedelta(seconds=seconds), entry_filled_later=True
+        )
+        self.assertEqual(again(S.FILLED).forced_attempts[0].key, 'forced-exit:lot:2')
+        self.assertIsNone(again(S.FILLED, 29))
+        self.assertIsNone(again(S.FILLED, now=W.retry_cutoff + timedelta(seconds=1)))
+        for status in (S.SUBMITTING, S.ACCEPTED, S.PARTIALLY_FILLED, S.CANCEL_PENDING, S.UNKNOWN):
+            self.assertIsNone(again(status), 'an exit that may still fill is never doubled')
+
     def test_force_timing_guard(self):
         self.assertIsNone(claim_force_attempt(AutomaticState(), 'lot', W, T - timedelta(seconds=1)))
         self.assertIsNone(claim_force_attempt(AutomaticState(), 'lot', W, W.retry_cutoff + timedelta(seconds=1)))

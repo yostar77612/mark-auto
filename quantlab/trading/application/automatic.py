@@ -20,6 +20,7 @@ from .research_model_execution import (
 from .sessions import resolve_session
 from .state import ACTIVE
 from quantlab.trading.domain.auto_cycle import (
+    RETRY_INTERVAL,
     EvaluationCursor,
     complete_buckets,
     evaluation_key,
@@ -175,10 +176,15 @@ def _sync_results(engine, *, observed: bool = False) -> None:
     for row in tuple(engine.state.automatic.evaluations):
         status, order_id = _evaluation_result(engine, row.cursor, row.order_id)
         if status is OrderStatus.UNKNOWN:
+            # 'order_result_unknown' stops the forced exits from being repeated. An entry the broker had accepted, whose cancel
+            # got no answer, is no doubt about an exit, and what it may still fill has to be closed.
+            unknown = [order for order in _cursor_orders(engine, row.cursor) if order.status is OrderStatus.UNKNOWN]
+            accepted_entries = all(order.broker_ref and not order.plan.reduce_only for order in unknown)
+            reason = 'entry_cancel_unknown' if accepted_entries else 'order_result_unknown'
             updated = replace(row, order_result=status, order_id=row.order_id or order_id)
             automatic = claims.pause(
                 replace(engine.state.automatic, evaluations=tuple(updated if old.cursor == row.cursor else old for old in engine.state.automatic.evaluations)),
-                'order_result_unknown',
+                reason,
             )
             if automatic != engine.state.automatic or not engine.state.stopped:
                 engine._persist('automatic_evaluation_unknown', replace(engine.state, stopped=True, automatic=automatic))
@@ -402,6 +408,40 @@ def on_completed_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> Non
                         return
 
 
+def _cancel_late_entries(engine) -> None:
+    """An intraday entry still working when the forced exit is due could open a position again after it was closed.
+
+    Until a cancel is confirmed every exit of the contract is refused. So nothing is cancelled there while an intraday
+    position can still be closed.
+    """
+    now = engine.clock.now()
+    for order in engine.state.orders:
+        plan = order.plan
+        if plan.reduce_only or order.policy.kind is not HoldingKind.INTRADAY or order.status not in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
+            continue
+        spec = next((row for row in engine.catalog.instruments if row.instrument_id == plan.instrument_id), None)
+        automatic = any(
+            (row.strategy_id, row.version) == (plan.strategy_id, plan.strategy_version) and row.parameters is not None for row in engine.state.strategies
+        )
+        if spec is None or not automatic:  # the account report refuses an order of an unknown contract
+            continue
+        try:
+            window = force_exit_window(order.policy.kind, spec.market, calendar_for_instrument(engine.calendar, spec).day_session(engine.state.trading_day))
+            held = any(
+                lot.quantity and lot.policy.kind is HoldingKind.INTRADAY and (lot.account_ref, lot.instrument_id) == (plan.account_ref, plan.instrument_id)
+                for lot in engine.state.positions
+            )
+            tried = engine.entry_cancels.get(order.order_id)
+            if not window.due_at <= now <= window.closes_at or held and now <= window.retry_cutoff or tried is not None and now - tried < RETRY_INTERVAL:
+                continue
+            engine.entry_cancels[order.order_id] = now
+            _cancel_exit(engine, order)
+        except DomainError as error:
+            if engine.storage_failed:
+                raise
+            pause_automatic(engine, 'entry_cancel_unknown' if error.code == 'outcome_unknown' else error.code)
+
+
 def _cancel_exit(engine, order) -> None:
     if order.status not in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
         return
@@ -436,7 +476,10 @@ def _force_lot(engine, lot, window) -> None:
         return  # A cancel receipt is not terminal cancellation evidence.
     if previous is not None and 'order_result_unknown' in engine.state.automatic.reasons:
         return
-    automatic = claims.claim_force_attempt(engine.state.automatic, lot.lot_id, window, now)
+    entry_filled = next((order.filled for order in engine.state.orders if order.order_id == lot.lot_id), 0)
+    closed = sum(order.filled for order in engine.state.orders if order.plan.exit_lot_id == lot.lot_id)
+    # The recorded fills themselves explain the position, so it is not a report that is still missing.
+    automatic = claims.claim_force_attempt(engine.state.automatic, lot.lot_id, window, now, entry_filled_later=entry_filled - closed == lot.quantity)
     if automatic is None:
         return
     _store(engine, 'automatic_force_claimed', automatic)
@@ -506,3 +549,4 @@ def pump_automatic(engine: 'TradingEngine') -> None:
                 if engine.storage_failed:
                     raise
                 pause_automatic(engine, error.code)
+        _cancel_late_entries(engine)  # after the exits: a slow cancel must not delay them
