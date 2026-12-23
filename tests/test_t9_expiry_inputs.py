@@ -93,6 +93,9 @@ class ExpiryDataTests(unittest.TestCase):
         self.assertEqual(merged['scheduled_expiries'], current['scheduled_expiries'][1:])
         self.assertEqual(notes, ['202701: settled on 2027-01-21, scheduled for 2027-01-20'])
         self.assertEqual((merged['data_version'], merged['verified_date']), ('v-next', '2027-02-20'))
+        self.assertEqual(merge_settled(merged, page, source, 'v-again'), (merged, []), 'nothing new: neither another source nor another version')
+        with self.assertRaisesRegex(ValueError, '202702'):  # a contract settles in its own month
+            merge_settled(current, [page[0] | {'contract_month': '202702', 'expiry_date': '2026-02-17'}], source, 'v-next')
         with self.assertRaisesRegex(ValueError, '202612'):  # a settled date never changes; a different page is not believed
             merge_settled(current, [page[0] | {'expiry_date': '2026-12-17'}], source, 'v-next')
 

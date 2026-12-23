@@ -611,7 +611,7 @@ class Ds18MxfEngineE2ETests(unittest.TestCase):
         self.assertEqual((shown.entry_block_code, shown.expiry_conflict), ('contract_expiry_mismatch', (near.expiry, official)))
         self.assertEqual(loads(dumps(shown)), shown)
         reason = strategy_block_reason(shown, texts)
-        for part in (near.instrument_id, near.expiry.isoformat(), official.isoformat()):
+        for part in (near.instrument_id, f'券商為 {near.expiry.isoformat()}', f'期交所公告為 {official.isoformat()}'):
             self.assertIn(part, reason)
 
     def test_roll_stability_and_mutual_exclusion(self):

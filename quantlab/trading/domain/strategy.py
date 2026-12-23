@@ -285,7 +285,11 @@ def strategy_quantity(
 
 
 def resolve_near(instruments: tuple[InstrumentSpec, ...], calendar: TradingCalendar, day: date, root: str) -> InstrumentSpec:
-    """Roll on the preceding verified trading day; block every settlement day."""
+    """Roll on the preceding verified trading day; block every settlement day.
+
+    A broker can name a holiday as the expiry. The roll then follows the next trading day, where TAIFEX settles; raising
+    here would pause every strategy, while the comparison with the official date stops entries of that contract only.
+    """
     if root not in INDEX_FUTURE_PRODUCTS:
         raise DomainError('instrument_unresolved', f'unsupported futures product {root}')
     day_index = calendar.index(day)
@@ -295,7 +299,7 @@ def resolve_near(instruments: tuple[InstrumentSpec, ...], calendar: TradingCalen
     front = contracts[0]
     if day == front.expiry:
         raise DomainError('strategy_settlement_day')
-    expiry_index = calendar.index(front.expiry)
+    expiry_index = calendar.index_from(front.expiry)
     if day_index >= expiry_index - 1:
         if len(contracts) < 2:
             raise DomainError('instrument_unresolved', f'{root} next-month contract unavailable')

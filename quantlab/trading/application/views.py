@@ -124,10 +124,10 @@ def _resolved_instruments(engine: 'TradingEngine', state):
                     resolved[reference] = resolve_tmf_near(engine.catalog.instruments, engine.calendar, state.trading_day).instrument_id
                 else:
                     resolved[reference] = resolve_near(engine.catalog.instruments, engine.calendar, state.trading_day, 'MXF').instrument_id
-                if engine.expiry_conflict(resolved[reference]) is not None:
-                    blocked[reference] = 'contract_expiry_mismatch'
             except DomainError as error:
                 resolved[reference], blocked[reference] = '', error.code
+        if engine.expiry_conflict(resolved[reference]) is not None:
+            blocked[reference] = 'contract_expiry_mismatch'
     return resolved, blocked
 
 

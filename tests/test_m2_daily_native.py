@@ -592,7 +592,10 @@ class DailyNativeTests(unittest.TestCase):
                 self.assert_only_the_exit_is_sent(fixture, ('INVALIDATED', 'contract_expiry_mismatch'))
 
     def test_a_new_calendar_version_keeps_the_book_and_retires_only_the_saved_signals(self):
-        """An update between a close and the next session: positions stay protected, the saved EXIT is decided again at the next close."""
+        """An update after the baseline of the day was taken: positions stay protected and the saved EXIT is decided again.
+
+        Taken before that, the closes of the old version are no baseline either (test_m2_daily_closes), and the run waits one more day.
+        """
         fixture, _ = self.saved_exit_on_its_day()
         engine, before = fixture.engine, fixture.placed()
         held, orders, issues = engine.state.positions, engine.state.orders, engine.state.issues

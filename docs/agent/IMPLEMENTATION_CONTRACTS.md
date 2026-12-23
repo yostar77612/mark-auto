@@ -7265,8 +7265,8 @@ Unaccepted UI date/reference drafts never display the old healthy countdown.
 
 Automatic non-LOCAL new entries require an injected maintenance check, 30 future
 explicit calendar dates and, for futures, verified expiry-month coverage using
-the existing TAIFEX data format. Missing checks fail closed. December produces an
-annual calendar reminder. Protective/reducing exits and manual paths retain
+the existing TAIFEX data format. Missing checks fail closed. Fewer than 40 remaining
+trading days produce a calendar reminder (M12-0; before that, December did). Protective/reducing exits and manual paths retain
 existing guards and are not blocked by this new automatic-entry check. No LIVE
 execution path is added. All tests use fakes; Windows remains CI/native evidence.
 
@@ -7353,7 +7353,7 @@ fictitious loss. Flat-before-event and same-day positions may still be studied.
 The existing Sinopac connection snapshot now carries PreOpenMaintenance, including
 remaining key days, future-session coverage, issues and reminders. Its existing
 readiness group presents a minimal pre-open checklist with 14-day renewal and
-December annual reminders. A dirty settings draft or unavailable snapshot shows
+calendar reminders (fewer than 40 remaining trading days since M12-0). A dirty settings draft or unavailable snapshot shows
 unknown instead of an old healthy checklist. The four original readiness facts,
 manual/protective exits and all production-order refusals remain unchanged.
 

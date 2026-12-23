@@ -78,19 +78,25 @@ def parse_expiries(html):
 def merge_settled(current, rows, source, data_version):
     """Add the newly settled months of one retrieval; returns the new data and notes about a changed schedule.
 
-    Older months keep the retrieval they were verified with. A settled month leaves the schedule.
+    Older months keep the retrieval they were verified with. A settled month leaves the schedule. A page without a new
+    month changes nothing.
     """
     value = deepcopy(current)
     known = {row['contract_month']: row['expiry_date'] for row in value['expiries']}
     scheduled = {row['contract_month']: row['expiry_date'] for row in value['scheduled_expiries']}
     notes = []
-    value['sources'].append(source)
     for row in rows:
         month, day = row['contract_month'], row['expiry_date']
         if known.get(month, day) != day:
             raise ValueError(f'{month}: settled date {known[month]} is now shown as {day}')
-        if month in known:
-            continue
+        if day.replace('-', '')[:6] != month:
+            raise ValueError(f'{month}: settled in another month, on {day}')
+    rows = [row for row in rows if row['contract_month'] not in known]
+    if not rows:
+        return value, notes
+    value['sources'].append(source)
+    for row in rows:
+        month, day = row['contract_month'], row['expiry_date']
         if scheduled.get(month, day) != day:
             notes.append(f'{month}: settled on {day}, scheduled for {scheduled[month]}')
         value['expiries'].append({**row, 'source_index': len(value['sources']) - 1})

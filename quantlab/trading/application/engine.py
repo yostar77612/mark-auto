@@ -892,8 +892,8 @@ class TradingEngine:
 
     def expiry_conflict(self, instrument_id: str) -> tuple[date, date] | None:
         """The last trading day of the broker and of TAIFEX when they differ; automatic entries of that contract stop, exits do not."""
-        spec = self.catalog.resolve(instrument_id)
-        official = self.official_expiries.get(spec.delivery_month or '')
+        spec = next((row for row in self.catalog.instruments if row.instrument_id == instrument_id), None)
+        official = self.official_expiries.get(spec.delivery_month or '') if spec is not None else None
         return None if official is None or spec.expiry is None or official == spec.expiry else (spec.expiry, official)
 
     def require_quote(self, instrument_id: str) -> Quote:

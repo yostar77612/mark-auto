@@ -66,6 +66,7 @@ from quantlab.trading.domain.strategy import (
 )
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime.build import synthetic_calendar
+from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
 from quantlab.trading.runtime.manual_trading import _needs_next_future
 from quantlab.trading.runtime.sinopac_resources import _future_binding, generated_resources
 from quantlab.trading.runtime.stock_maintenance import StockMaintenanceSettings, StockMaintenanceStore
@@ -206,6 +207,16 @@ class M11aDomainProductAndCalendarTests(unittest.TestCase):
         self.assertIs(effective_strategy_spec(mxf_explicit), mxf_explicit)
         tmf_missing = tmf_spec(margin=None)
         self.assertEqual(effective_strategy_spec(tmf_missing).margin, D('50000'))
+
+    def test_a_broker_expiry_on_a_holiday_rolls_with_the_next_trading_day(self):
+        calendar, october = built_in_calendar(), tmf_spec('TMF:202710', month='202710', expiry=date(2027, 10, 20))
+        for expiry in (date(2027, 9, 15), date(2027, 9, 16)):  # the third Wednesday is a holiday; the exchange settles on the 16th
+            contracts = (tmf_spec('TMF:202709', month='202709', expiry=expiry), october)
+            near = [resolve_tmf_near(contracts, calendar, day).instrument_id for day in (date(2027, 9, 1), date(2027, 9, 13), date(2027, 9, 14))]
+            self.assertEqual(near, ['TMF:202709', 'TMF:202709', 'TMF:202710'])
+        with self.assertRaises(DomainError) as unknown:
+            resolve_tmf_near((tmf_spec('TMF:202801', month='202801', expiry=date(2028, 1, 19)),), calendar, date(2027, 12, 20))
+        self.assertEqual(unknown.exception.code, 'calendar_missing', 'a date after the verified calendar is still unknown')
 
     def test_resolve_near_mxf_rolls_on_prior_trading_day_and_blocks_settlement_day(self):
         cal = expiry_calendar()

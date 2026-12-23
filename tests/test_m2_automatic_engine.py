@@ -16,6 +16,7 @@ from quantlab.trading.application import automatic
 from quantlab.trading.application.account_risk import seed_account_baseline
 from quantlab.trading.application.contracts import SettingsForm, StrategyForm, UiAction, UiCommand
 from quantlab.trading.application.context import Catalog
+from quantlab.trading.application.views import snapshot as build_snapshot
 from quantlab.trading.application.events import cursor
 from quantlab.trading.application.manual_contracts import ManualBookForm, ManualOrderForm
 from quantlab.trading.application.engine import TradingEngine
@@ -91,7 +92,7 @@ class AutomaticEngineTests(unittest.TestCase):
         self.engine.automatic_submission_guard = self.runtime.submission_guard
         self.engine.automatic_owner_stamp = self.runtime.owner_stamp
 
-    def deploy(self, *, stock=False, intraday=False, activate=True):
+    def deploy(self, *, stock=False, intraday=False, activate=True, rule='EXACT'):
         spec = self.stock if stock else self.case.spec
         account = 'stock-alias' if stock else 'future-alias'
         kind = HoldingKind.INTRADAY if intraday else HoldingKind.CUSTOM
@@ -100,7 +101,12 @@ class AutomaticEngineTests(unittest.TestCase):
             'actual-native-auto', spec.market, kind, 0, 0 if intraday else 10, Side.BUY, spec.instrument_id, account, SIM, allocation, D('.02'), 'BUY_AND_HOLD'
         )
         parameters = StrategyParameters(
-            '1m', D('.001'), D('25000') if stock else allocation, stock_intraday_enabled=intraday and stock, stock_intraday_confirmed=intraday and stock
+            '1m',
+            D('.001'),
+            D('25000') if stock else allocation,
+            stock_intraday_enabled=intraday and stock,
+            stock_intraday_confirmed=intraday and stock,
+            instrument_rule=rule,
         )
         reference = self.engine.create_strategy(form, parameters)
         with self.engine.lock:
@@ -192,6 +198,55 @@ class AutomaticEngineTests(unittest.TestCase):
         self.assertEqual(self.placed(), before + 1)
         self.assertEqual(len(self.engine.state.automatic.evaluations), 1)
         self.assertEqual(self.case.native.financial_queries, 0)
+
+    def test_a_differing_official_expiry_is_shown_with_both_dates_whatever_picks_the_contract(self):
+        for rule in ('EXACT', 'TMF_NEAR'):
+            for days in (-1, 1):
+                with self.subTest(rule=rule, days=days):
+                    self.setUp()
+                    self.deploy(rule=rule)
+                    spec = self.case.spec
+                    view = lambda: build_snapshot(self.engine).strategies[-1]
+                    self.assertEqual((view().entry_block_code, view().expiry_conflict), ('', None))
+                    self.engine.official_expiries = {spec.delivery_month: spec.expiry + timedelta(days=days)}
+                    shown = view()
+                    self.assertEqual((shown.resolved_instrument_id, shown.entry_block_code), (spec.instrument_id, 'contract_expiry_mismatch'))
+                    self.assertEqual(shown.expiry_conflict, (spec.expiry, spec.expiry + timedelta(days=days)))
+                    self.assertNotEqual(shown.activity_state, 'RUNNING')
+
+    def broker_expiry_on_a_holiday(self):
+        """The broker names a day without trading, as a plain third Wednesday would be in 2027-09; TAIFEX names a trading day."""
+        spec, days = self.case.spec, self.engine.calendar.days
+        holiday = next(spec.expiry + timedelta(days=n) for n in range(-10, 10) if spec.expiry + timedelta(days=n) not in days)
+        self.assertEqual(holiday.month, spec.expiry.month)
+        self.engine.official_expiries = {spec.delivery_month: spec.expiry}
+        self.engine.catalog = Catalog(
+            tuple(replace(row, expiry=holiday) if row.instrument_id == spec.instrument_id else row for row in self.engine.catalog.instruments)
+        )
+
+    def test_a_broker_expiry_on_a_holiday_stops_only_that_contract(self):
+        self.deploy(rule='TMF_NEAR')
+        self.start()
+        self.at(9, 1)
+        before = self.placed()
+        self.broker_expiry_on_a_holiday()
+        automatic.on_completed_bars(self.engine, (self.bar(),))
+        automatic.pump_automatic(self.engine)
+        self.assertEqual(self.placed(), before)
+        self.assertFalse(self.engine.state.automatic.auto_paused or self.engine.state.stopped)
+        self.assertIsNotNone(build_snapshot(self.engine).strategies[-1].expiry_conflict)
+
+    def test_a_position_whose_broker_expiry_became_a_holiday_keeps_its_protective_stop(self):
+        _, lot = self.open_and_fill()
+        self.broker_expiry_on_a_holiday()
+        stop = next(order for order in self.engine.state.orders if order.order_id == lot.lot_id).plan.stop_price
+        self.at(9, 5)
+        quote = self.engine.quotes[lot.instrument_id]
+        self.engine.quote(replace(quote, bid=stop - 2, ask=stop - 1, last=stop - 1, source_at=self.clock.now(), received_at=self.clock.now()))
+        before = self.placed()
+        automatic.pump_automatic(self.engine)
+        self.assertEqual(self.placed(), before + 1)
+        self.assertTrue(self.engine.state.orders[-1].plan.reduce_only)
 
     def test_a_contract_with_another_official_expiry_gets_no_automatic_entry(self):
         record, spec = self.deploy(), self.case.spec
