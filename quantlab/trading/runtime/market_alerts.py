@@ -137,7 +137,8 @@ class RuntimeAlerts:
         """Evaluate what the market poll handed over, and the scanner.
 
         A fault ends the round and costs that instrument its waiting facts; the others wait for the next round. A lasting
-        fault therefore neither silences the others nor lets the facts pile up.
+        fault therefore neither silences the others nor lets the facts pile up. Without a quote table nothing can be judged, so
+        a market that cannot give one costs the facts of that round, and what already waits keeps its own.
 
         A round also ends after it has read the history of one instrument. That takes seconds, happens for every watched
         instrument when the market opens, and this thread sends the protective exits between two rounds. A fact that waits

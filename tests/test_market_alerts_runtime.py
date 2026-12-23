@@ -510,6 +510,40 @@ class MarketAlertsRuntimeTests(unittest.TestCase):
             self.alerts.poll()
         self.assertEqual(sorted(event.instrument_id for event in self.snapshot().events), sorted((ID, OTHER, 'INDEX:IX0001')))
 
+    def test_every_waiting_trade_of_one_instrument_keeps_the_table_of_its_own_round(self):
+        for live, delayed, events in (((99, 101), (99,), 1), ((99,), (101,), 0)):
+            with self.subTest(live=live, delayed=delayed):
+                self.setUp()
+                self.crossed_at_the_open((ID, 'INDEX:IX0001'))
+                self.add(AlertRule('last', AlertKind.PRICE_CROSS, instrument_id=OTHER))
+                self.market.watchlist = (ID, OTHER)
+                for second, price in enumerate(live):
+                    self.market.on_tick(Tick(OTHER, D(price), 1, BASE + timedelta(seconds=second), BASE + timedelta(seconds=second), BASE.date()), ())
+                self.alerts.poll()
+                self.market.freshness = 'DELAYED'
+                for second, price in enumerate(delayed, 20):
+                    self.tick(price, instrument_id=OTHER, seconds=second)
+                self.alerts.poll()
+                self.assertEqual(sum(event.instrument_id == OTHER for event in self.snapshot().events), events)
+
+    def test_a_disconnect_also_drops_what_waited_for_its_turn(self):
+        self.crossed_at_the_open((ID, OTHER))
+        self.alerts.poll()  # the second instrument waits
+        self.connection.on_disconnected()
+        self.alerts.poll()
+        self.assertEqual([event.instrument_id for event in self.snapshot().events], [ID])
+
+    def test_a_missing_quote_table_costs_only_the_trades_of_that_round(self):
+        self.crossed_at_the_open((ID, OTHER))
+        self.alerts.poll()
+        views, self.market.views = self.market.views, Mock(side_effect=DomainError('operation_failed', 'views'))
+        with self.assertRaises(DomainError):
+            self.tick(99, seconds=5)
+        self.market.views = views
+        self.alerts.poll()
+        self.assertEqual([event.instrument_id for event in self.snapshot().events], [ID, OTHER])
+        self.assertEqual((self.alerts._arrived, self.alerts._pending), ({}, {}))
+
     def test_a_broken_scanner_stays_visible_and_holds_nobody_up(self):
         self.crossed_at_the_open((ID, OTHER, 'INDEX:IX0001'))
         scan = self.alerts.service.poll_scanner
