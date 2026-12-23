@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt
 
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import UiState
-from desktop_app.features.trading.labels import policy_label, state_label
+from desktop_app.features.trading.labels import policy_label, protection_label, state_label
 from desktop_app.features.trading.widgets import rows
 from desktop_app.features.trading.reconciliation_rows import reconciliation_cells
 from desktop_app.features.trading.trading_page import refresh_position_details, position_quantity, position_time
@@ -78,7 +78,7 @@ def _render_positions(self, state: UiState) -> None:
                     item.entry_day,
                     str(item.held_days),
                     state_label(item.exit_window),
-                    state_label(item.protection),
+                    protection_label(item.protection),
                     state_label(item.source),
                     position_time(item.quote_time),
                 ),

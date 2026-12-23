@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFormLayout, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from desktop_app.features.trading.auto_preflight import REFRESH_SECONDS
-from desktop_app.features.trading.conclusion import automatic_text, engine_text, next_action_text, short_automatic_text
+from desktop_app.features.trading.conclusion import automatic_status, engine_text, next_action_text
 from desktop_app.features.trading.flow_layout import FlowLayout
 from desktop_app.features.trading.labels import state_label
 from desktop_app.features.trading.shell_parts import WholeOrNothingLabel
@@ -266,7 +266,7 @@ class AutomaticControls:
             reasons = '\n'.join(state.issues)
             explanation = state.issues[0] if state.issues else ''
         else:
-            status, short = automatic_text(state.automatic.state), short_automatic_text(state.automatic.state)
+            status, short = automatic_status(state.automatic)
             reasons = '\n'.join(error_next(code, self.window) for code in state.automatic.reasons)
             explanation = self.window.strategy_error_texts.get(state.automatic.reasons[0], (ui_text('watch.unknown'), ''))[0] if state.automatic.reasons else ''
         # One short status in the bar; the sentence that explains it is already in the cards below and in the tooltip.

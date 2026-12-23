@@ -61,4 +61,9 @@ ENTRIES = (
     (78, 4147, 'prepare.failed', '✕ 未通過'),
     (78, 4148, 'prepare.unknown', '？ 無法確認'),
     (78, 4149, 'prepare.account', '（帳戶 {0}）'),
+    (78, 4150, 'prepare.unprotected', '目前沒有保護'),
+    (78, 4151, 'prepare.fault_status', '引擎故障，已停止'),
+    (78, 4152, 'prepare.fault_short', '故障'),
+    (78, 4153, 'prepare.fault_local_next', '重新啟動程式，再完成對帳。'),
+    (78, 4154, 'prepare.fault_manual', '交易引擎遇到錯誤，已停止送出所有委託。有部位或委託時，先到券商端處理，再重新啟動程式並完成對帳。'),
 )

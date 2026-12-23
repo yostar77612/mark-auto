@@ -36,6 +36,7 @@ _CHECK_KEYS = {
     'service': 'u4.check_service',
     'reconciliation': 'u4.check_reconciliation',
 }
+ENGINE_FAULT = 'engine_fault'  # derived by the engine in every environment
 _URGENT_ISSUES = ('journal_failed', 'exit_unavailable')
 _UNKNOWN_RESULTS = ('outcome_unknown', 'order_result_unknown', 'entry_cancel_unknown')  # one fact, listed once
 _UNSENT_EXIT_PHASES = ('EXPIRED', 'INVALIDATED', 'KNOWN_NO_ORDER')
@@ -84,6 +85,13 @@ def short_automatic_text(code: str) -> str:
     return ui_text(_SHORT_AUTOMATIC_KEYS[code]) if code in _SHORT_AUTOMATIC_KEYS else automatic_text(code)
 
 
+def automatic_status(automatic) -> tuple[str, str]:
+    """(text, short text). The state after a fault is a pause too, but one that no resume can end."""
+    if ENGINE_FAULT in automatic.reasons:
+        return ui_text('prepare.fault_status'), ui_text('prepare.fault_short')
+    return automatic_text(automatic.state), short_automatic_text(automatic.state)
+
+
 def connection_text(code: str) -> str:
     return ui_text(_CONNECTION_KEYS[code]) if code in _CONNECTION_KEYS else _unknown(code, 'connection')
 
@@ -130,6 +138,8 @@ def conclude(state, *, reachable: bool, preflight, texts, now: datetime, preview
     there is none. `texts` maps an engine code to its (explanation, next step). `now` tells the session of each
     instrument that trades, and a next session that lies ahead from one that has passed.
     """
+    if ENGINE_FAULT in state.automatic.reasons:
+        return _faulted(state, reachable, texts, now)
     broker = state.environment is Environment.BROKER_SIMULATION  # the automatic state of another environment is stale
     paused = broker and state.automatic.state == 'PAUSED_WAITING_RESUME'
     waiting = broker and state.automatic.state == 'WAITING_SESSION'
@@ -158,6 +168,18 @@ def conclude(state, *, reachable: bool, preflight, texts, now: datetime, preview
     if closed:
         return Conclusion('closed', ui_text('ux2.conclusion.closed').format(_moment_text(ahead)))
     return Conclusion('ready', ui_text('ux2.conclusion.ready'))
+
+
+def _faulted(state, reachable: bool, texts, now: datetime) -> Conclusion:
+    """Nothing is sent any more until a restart, not even an exit. Whatever asks to reconcile, prepare or resume cannot help."""
+    explanation, action = texts.get(ENGINE_FAULT) or (_unknown(ENGINE_FAULT, 'pause'), '')
+    if state.environment is Environment.LOCAL:  # there is no broker to look at
+        action = ui_text('prepare.fault_local_next')
+    others = _engine_items(state, reachable, texts) + _result_items(state, texts) + _market_items(state, texts, judge_market(state, now, False))
+    items = _distinct((PendingItem(explanation, action), *(item for item in others if item.impact != explanation)))
+    if any(row.quantity for row in state.positions):
+        return Conclusion('emergency', explanation, 'positions', items)
+    return Conclusion('pending', explanation, 'pending', items)
 
 
 def _distinct(items: tuple[PendingItem, ...]) -> tuple[PendingItem, ...]:
