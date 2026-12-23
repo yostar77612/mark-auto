@@ -89,7 +89,7 @@ def _exit_decision(
     entry = next(o for o in engine.state.orders if o.order_id == lot.lot_id)
     stop = dict(engine.state.protection_stops).get(lot.lot_id, entry.plan.stop_price)
     protective = fresh and (quote.last <= stop if lot.direction is Side.BUY else quote.last >= stop)
-    expiry = spec.expiry is not None and engine.state.trading_day >= engine.calendar.advance(spec.expiry, 0)
+    expiry = spec.expiry is not None and engine.state.trading_day >= spec.expiry  # also when the broker names a holiday
     intraday = intraday_timer and lot.policy.kind is HoldingKind.INTRADAY and _intraday_due(engine, lot)
     age = engine.calendar.age(lot.holding_origin, engine.state.trading_day)
     deadline = lot.policy.kind is not HoldingKind.INTRADAY and age >= lot.policy.max_days
@@ -165,6 +165,8 @@ def _entry_decision(
         from quantlab.trading.domain.strategy import resolve_tmf_near
 
         spec = resolve_tmf_near(engine.catalog.instruments, engine.calendar, engine.state.trading_day)
+    if engine.expiry_conflict(spec.instrument_id) is not None:
+        return  # an error here would pause the exits of every strategy; the view names both dates
     decision_at = as_of or engine.clock.now()
     bars = (
         tuple(b for b in history.get(spec.instrument_id, ()) if b.available_at <= decision_at)

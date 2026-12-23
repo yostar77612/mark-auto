@@ -576,6 +576,14 @@ class RuntimeAttachmentTests(unittest.TestCase):
         self.assertNotIn(date(2026, 2, 18), days)
         self.assertFalse(any((d.year, d.month) == (2027, 2) for d in days))
 
+        # The third Wednesday of 2027-09 is a holiday, so the contract settles on the next trading day; a schedule is not read here.
+        autumn = attach_research_strategies(empty_bundle, now=lambda: datetime(2027, 9, 20, 2, 0, tzinfo=UTC)).settlement_days()
+        self.assertEqual({d for d in autumn if (d.year, d.month) == (2027, 9)}, {date(2027, 9, 16)})
+        self.assertEqual(
+            sorted(d for d in autumn if d.year == 2027),
+            [date.fromisoformat(row['expiry_date']) for row in load_expiries()['scheduled_expiries'][:10]],
+        )
+
         # 2. Catalog supplies a different 202701 date (2027-01-21) -> catalog wins over third Wednesday 2027-01-20.
         effective = datetime(2026, 1, 1, tzinfo=TAIPEI)
         custom_jan = InstrumentSpec(

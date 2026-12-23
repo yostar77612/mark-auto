@@ -56,6 +56,14 @@ class TradingCalendar:
         except ValueError as exc:
             raise DomainError('calendar_missing', day.isoformat()) from exc
 
+    def index_from(self, day: date) -> int:
+        """The first trading day on or after this one, which may itself be a holiday but not lie after the verified coverage."""
+        trading_date(day)
+        found = next((index for index, known in enumerate(self.days) if known >= day), None)
+        if found is None:
+            raise DomainError('calendar_missing', day.isoformat())
+        return found
+
     def age(self, entry_day: date, current_day: date) -> int:
         value = self.index(current_day) - self.index(entry_day)
         if value < 0:

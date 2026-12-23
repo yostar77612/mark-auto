@@ -45,7 +45,8 @@ def _next_month(year: int, month: int) -> tuple[int, int]:
     return (year + 1, 1) if month == 12 else (year, month + 1)
 
 
-def _fallback_settlement_days(bundled: frozenset[date], known: frozenset[date], today: date) -> frozenset[date]:
+def _fallback_settlement_days(bundled: frozenset[date], known: frozenset[date], today: date, days: tuple[date, ...]) -> frozenset[date]:
+    """The third Wednesday, or the next trading day after it when that one is a holiday, for months not settled yet."""
     if not bundled:
         return frozenset()
     last = max(bundled)
@@ -55,7 +56,8 @@ def _fallback_settlement_days(bundled: frozenset[date], known: frozenset[date], 
     extra: set[date] = set()
     while (year, month) <= end_ym:
         if (year, month) not in covered:
-            extra.add(third_wednesday(year, month))
+            usual = third_wednesday(year, month)
+            extra.add(next((day for day in days if day >= usual), usual))
         year, month = _next_month(year, month)
     return frozenset(extra)
 
@@ -80,7 +82,7 @@ def attach_research_strategies(bundle, *, now: Callable[[], datetime] | None = N
             bundled = _bundled_settlement_days()
         known = bundled | _catalog_tmf_expiries(bundle)
         today = clock().astimezone(TAIPEI).date()
-        return known | _fallback_settlement_days(bundled, known, today)
+        return known | _fallback_settlement_days(bundled, known, today, default_calendar.days)
 
     def is_trading_day(day: date) -> bool:
         calendar = _resolve_calendar(bundle, default_calendar)

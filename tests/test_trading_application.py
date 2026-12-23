@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
+import sqlite3
 import tempfile
 from threading import Event, Thread
 import unittest
@@ -1073,6 +1074,16 @@ class LedgerReplayEndsTests(unittest.TestCase):
         closing.join(5)
         self.assertEqual(faults, [])
         Ledger(ledger.path, ledger.scope, self.NOW).close()  # a lease left behind would refuse this for thirty seconds
+
+    def test_closing_ends_the_connection_even_when_the_lease_cannot_be_released(self):
+        ledger = Ledger(Path(self.directory.name).resolve() / 'locked.sqlite', 'ends', self.NOW)
+        ledger._db.execute('PRAGMA busy_timeout=0')
+        with closing(sqlite3.connect(ledger.path, isolation_level=None)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            with self.assertRaises(sqlite3.OperationalError):
+                ledger.close()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            ledger.heartbeat(self.NOW)
 
     def test_returns_the_first_and_last_event_of_the_replayed_chain(self):
         for count, positions in ((0, ()), (1, (0,)), (2, (0, 1)), (5, (0, 4))):

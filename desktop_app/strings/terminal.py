@@ -51,8 +51,8 @@ ENTRIES = (
     (56, 2679, 'terminal.cache_rebuilt', '本機 K 線庫已重建，原檔已保留；歷史 K 線會自動重新下載'),
     # Weekly chart period (2026-11-26), appended to the latest lane.
     (78, 3465, 'terminal.period_1w', '週K'),
-    (78, 3633, 'terminal.status_free', '自選還可以加入 {0} 檔'),
-    (78, 3634, 'terminal.status_click', '點一下可看{0}'),
+    (78, 3634, 'terminal.status_free', '自選還可以加入 {0} 檔'),
+    (78, 3635, 'terminal.status_click', '點一下可看{0}'),
     (78, 3626, 'terminal.cache_checking', 'K 線資料檢查中，完成前圖表與下載暫停'),
     (78, 3627, 'terminal.cache_temp_unavailable', '本機 K 線庫暫時無法使用，原檔未變動，請確認磁碟狀態後重試'),
     (78, 3628, 'terminal.cache_recovery_failed', '本機 K 線庫復原失敗，原檔已保留未刪除，請確認磁碟空間與權限後重試'),

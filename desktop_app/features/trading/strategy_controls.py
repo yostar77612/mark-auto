@@ -35,6 +35,9 @@ _MODEL_INFORMATIONAL_CODES = frozenset(
 
 
 def strategy_block_reason(strategy, error_texts):
+    if strategy.expiry_conflict is not None:
+        broker, official = strategy.expiry_conflict
+        return ui_text('m2.maintenance.expiry_mismatch').format(strategy.resolved_instrument_id, broker.isoformat(), official.isoformat())
     if strategy.entry_block_code and not (is_research_model_view(strategy) and strategy.entry_block_code in _MODEL_INFORMATIONAL_CODES):
         return ' '.join(error_texts[strategy.entry_block_code]) if strategy.entry_block_code in error_texts else ui_text('u3.research_needed')
     if strategy.state not in ('RESEARCHED', 'DISABLED', 'ACTIVE') or strategy.evidence in (

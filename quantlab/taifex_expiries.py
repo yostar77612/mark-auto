@@ -1,4 +1,8 @@
-"""Offline, validated final settlement dates; never derive a calendar or date."""
+"""Offline, validated final settlement dates; never derive a calendar or date.
+
+``expiries`` holds months that have settled. ``scheduled_expiries`` holds the last trading days that TAIFEX announced for
+later months: they answer whether a month is covered and whether the broker agrees, and are never offered as settled data.
+"""
 
 from copy import deepcopy
 from datetime import date
@@ -53,6 +57,14 @@ def validate_data(value):
             _iso(row['expiry_date'])
             if row['status'] != 'verified' or type(row['source_index']) is not int or not 0 <= row['source_index'] < len(sources):
                 raise ValueError('unverified expiry row')
+        for row in value['scheduled_expiries']:
+            month = row['contract_month']
+            _iso(row['expiry_date'])
+            if month in months or row['expiry_date'].replace('-', '')[:6] != month:
+                raise ValueError('invalid, duplicate or already settled scheduled month')
+            months.add(month)
+            if row['status'] != 'scheduled' or type(row['source_index']) is not int or not 0 <= row['source_index'] < len(sources):
+                raise ValueError('unverified scheduled row')
         calendar = value['trading_calendar']
         if calendar['status'] != 'not_bundled' or not calendar['reason'].strip():
             raise ValueError('trading calendar must not be inferred')

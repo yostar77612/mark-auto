@@ -1,7 +1,9 @@
 """Derived date displays never replace the current owner admission authority."""
 
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+import tempfile
 from threading import RLock
 from types import SimpleNamespace
 import unittest
@@ -12,6 +14,7 @@ from quantlab.trading.domain.maintenance import KeyExpiryStatus, PreOpenMaintena
 from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.runtime.sinopac_connection import SinopacConnection
 from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
+from quantlab.trading.runtime.stock_maintenance import StockMaintenanceStore
 from quantlab.trading.runtime.sinopac_connection import _maintenance_fallback_calendar
 
 
@@ -93,8 +96,26 @@ class DailyOwnerMaintenanceTests(unittest.TestCase):
             self.assertIs(_maintenance_fallback_calendar(Mock(return_value=calendar)), calendar)
         self.assertEqual(_maintenance_fallback_calendar.cache_info().maxsize, 1)
         self.assertEqual(_maintenance_fallback_calendar.cache_info().currsize, 1)
-        self.assertEqual(len(calendar.days), 242)
-        self.assertEqual(max(calendar.days), date(2026, 12, 31))
+        self.assertEqual(len(calendar.days), 484)
+        self.assertEqual(max(calendar.days), date(2027, 12, 30))
+
+    def test_midnight_does_not_change_the_connection_while_the_calendar_covers_thirty_days(self):
+        """2026-12-23 had five verified days left: the countdown replaced the connection version every midnight."""
+        owner = self.snapshot_owner()
+        with tempfile.TemporaryDirectory() as root:
+            owner.maintenance = StockMaintenanceStore(Path(root))
+            owner.maintenance.set_key_expiry(owner.configuration.key_ref, date(2027, 6, 1))
+            owner.accounts = (SimpleNamespace(alias='account', market=Market.INDEX_FUTURE),)
+            for evening in (date(2026, 12, 23), date(2026, 12, 31), date(2027, 1, 3)):
+                with self.subTest(evening=evening):
+                    self.now = datetime.combine(evening, time(15, 59), timezone.utc)
+                    before = owner.snapshot()
+                    owner.preferences.advance_revision.reset_mock()
+                    self.now += timedelta(minutes=2)
+                    after = owner.snapshot()
+                    owner.preferences.advance_revision.assert_not_called()
+                    self.assertEqual((before.pre_open.issues, after.pre_open.issues, after.pre_open.reminders), ((), (), ()))
+                    self.assertEqual(after.api_key_remaining_days, before.api_key_remaining_days - 1)
 
     def test_cached_calendar_does_not_hide_session_or_callback_health_change(self):
         owner = self.snapshot_owner()
