@@ -5,22 +5,28 @@ A refresh keeps the selected row, the scroll positions and the focus: rows are r
 
 import csv
 from io import StringIO
+import logging
 
 from PySide6.QtCore import QIODevice, QSaveFile, Qt
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QHeaderView, QLabel, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
-from desktop_app.features.trading.widgets import measured_once
+from desktop_app.features.trading.widgets import button, measured_once
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.shadow_contracts import ShadowQuery
+from quantlab.trading.domain.models import Environment, Market
 
+logger = logging.getLogger(__name__)
 # The judgement thresholds of the specification: a starting point, not a statistical guarantee.
 OBSERVED_DAYS_NEEDED = 20
 CLOSED_TRADES_NEEDED = 60
-_VISIBLE_ROWS = 6
+_VISIBLE_ROWS = 4  # of two lines each: the header stays in sight in the smallest window
 _OPEN_MINUTE = 8 * 60 + 45
-_COLUMNS = ('col_date', 'col_result', 'col_side', 'col_model', 'col_shadow', 'col_gap', 'col_delay', 'col_leg', 'col_reason')
+# Five columns of two lines fit the narrow column of the market page; everything else of a trade is in its details.
+_COLUMNS = ('col_day', 'col_result', 'col_seen', 'col_gap', 'col_reason')
+_GAP_COLUMN = _COLUMNS.index('col_gap')
+_NUMBER_COLUMNS = (_COLUMNS.index('col_seen'), _GAP_COLUMN)
 _MINUTE_COLUMNS = ('col_minute', 'col_live', 'col_stored', 'col_note')
 _REASONS = (
     'market_data_not_connected',
@@ -33,6 +39,7 @@ _REASONS = (
     'shadow_queue_overflow',
     'shadow_history_pending',
     'research_model_data_insufficient',
+    'shadow_previous_day_missing',
     'shadow_store_damaged',
     'journal_failed',
     'kline_store_unavailable',
@@ -62,13 +69,19 @@ _LEG_KEYS = {
 }
 
 
+def _unknown(code: str) -> str:
+    logger.warning('shadow record code without words: %s', code)
+    return ui_text('shadow.unknown')
+
+
 def _known(keys: dict, value: str) -> str:
+    """'' stays '': a trade that has not left has no reason yet."""
     key = keys.get(value)
-    return ui_text(key) if key else value
+    return ui_text(key) if key else _unknown(value) if value else ''
 
 
 def reason_text(code: str) -> str:
-    return ui_text('shadow.reason_' + code) if code in _REASONS else code
+    return ui_text('shadow.reason_' + code) if code in _REASONS else _unknown(code)
 
 
 def _side_text(side: int) -> str:
@@ -87,7 +100,20 @@ def _number(value, spec: str = ',.0f') -> str:
 
 
 def _signed(value) -> str:
-    return ui_text('shadow.none') if value is None else f'{value:+,.0f}' if value else '0'
+    if value is None:
+        return ui_text('shadow.none')
+    return f'{value:+,.0f}' if round(value) else '0'
+
+
+def _gap_text(value, unit: str, spec: str = ',.0f') -> str:
+    """In words, not by a sign: a positive gap is a worse price, the opposite of a profit."""
+    if value is None:
+        return ui_text('shadow.none')
+    amount = format(abs(value), spec)
+    text = ui_text(unit).format(amount)
+    if not float(amount.replace(',', '')):
+        return text
+    return ui_text('shadow.worse' if value > 0 else 'shadow.better').format(text)
 
 
 def _result_text(result: str) -> str:
@@ -98,8 +124,12 @@ def _fill(minute: int | None, price) -> str:
     return ui_text('shadow.none') if price is None else ui_text('shadow.fill').format(_clock(minute), _number(price))
 
 
-def _pair(entry: str, leave: str) -> str:
-    return ui_text('shadow.side_pair').format(entry, leave)
+def _bar_text(values: tuple) -> str:
+    """Open and high above low and close."""
+    if not values:
+        return ui_text('shadow.none')
+    texts = [_number(value) for value in values]
+    return '/'.join(texts[:2]) + '\n' + '/'.join(texts[2:])
 
 
 def _identity(row) -> tuple:
@@ -114,19 +144,35 @@ def _day_of(row):
 
 
 def _cells(row) -> tuple[str, ...]:
-    later = row.exit_date is not None and row.exit_date != row.trade_date
-    date_text = row.trade_date.isoformat() + (' → ' + row.exit_date.strftime('%m-%d') if later else '')
-    gap = ui_text('shadow.none') if row.price_gap_points is None else ui_text('shadow.gap').format(_signed(row.price_gap_points), _signed(row.price_gap_twd))
+    gap = ui_text('shadow.none')
+    if row.price_gap_points is not None:
+        gap = _gap_text(row.price_gap_points, 'shadow.points_value') + '\n' + _gap_text(row.price_gap_twd, 'shadow.money_value')
     return (
-        date_text,
+        row.trade_date.strftime('%m-%d') + '\n' + _side_text(row.side),
         _result_text(row.result),
-        _side_text(row.side),
-        _pair(_fill(row.model_entry_minute, row.model_entry_price), _fill(row.model_exit_minute, row.model_exit_price)),
-        _pair(_fill(row.shadow_entry_minute, row.shadow_entry_price), _fill(row.shadow_exit_minute, row.shadow_exit_price)),
+        _fill(row.shadow_entry_minute, row.shadow_entry_price) + '\n' + _fill(row.shadow_exit_minute, row.shadow_exit_price),
         gap,
-        _pair(_number(row.entry_delay_seconds, '.1f'), _number(row.exit_delay_seconds, '.1f')),
+        _known(_EXIT_KEYS, row.reason) or ui_text('shadow.none'),
+    )
+
+
+def _detail_text(row) -> str:
+    """Everything of one trade that the table has no room for."""
+    day = row.trade_date.isoformat()
+    if row.exit_date is not None and row.exit_date != row.trade_date:
+        day += ' → ' + row.exit_date.isoformat()
+    return ui_text('shadow.detail').format(
+        day,
+        _side_text(row.side),
         _known(_LEG_KEYS, row.leg),
-        _known(_EXIT_KEYS, row.reason) if row.reason else ui_text('shadow.none'),
+        _fill(row.model_entry_minute, row.model_entry_price),
+        _fill(row.model_exit_minute, row.model_exit_price),
+        _fill(row.shadow_entry_minute, row.shadow_entry_price),
+        _fill(row.shadow_exit_minute, row.shadow_exit_price),
+        _number(row.entry_delay_seconds, '.1f'),
+        _number(row.exit_delay_seconds, '.1f'),
+        _gap_text(row.price_gap_points, 'shadow.points_value'),
+        _gap_text(row.price_gap_twd, 'shadow.money_value'),
     )
 
 
@@ -148,11 +194,18 @@ _CSV_COLUMNS = (
     ('shadow.csv_shadow_exit_time', lambda row: _clock(row.shadow_exit_minute)),
     ('shadow.csv_shadow_exit_price', lambda row: row.shadow_exit_price),
     ('shadow.csv_shadow_pnl', lambda row: row.shadow_net_pnl),
-    ('shadow.csv_gap_points', lambda row: row.price_gap_points),
+    ('shadow.csv_gap_points', lambda row: row.price_gap_points),  # positive: worse, as the header says
     ('shadow.csv_gap_money', lambda row: row.price_gap_twd),
     ('shadow.csv_entry_delay', lambda row: row.entry_delay_seconds),
     ('shadow.csv_exit_delay', lambda row: row.exit_delay_seconds),
 )
+
+
+def _cell_text(value):
+    """A spreadsheet runs a text that starts like a formula; numbers stay numbers."""
+    if value is None:
+        return ''
+    return "'" + value if isinstance(value, str) and value.startswith(('=', '+', '-', '@', '\t', '\r')) else value
 
 
 def csv_text(view) -> str:
@@ -161,7 +214,7 @@ def csv_text(view) -> str:
     writer = csv.writer(out, lineterminator='\r\n')
     writer.writerow([*(ui_text(key) for key, _ in _CSV_COLUMNS), ui_text('shadow.csv_version')])
     for row in (*view.today, *view.comparisons):
-        writer.writerow(['' if (value := read(row)) is None else value for _, read in _CSV_COLUMNS] + [view.version])
+        writer.writerow([_cell_text(value) for value in (*(read(row) for _, read in _CSV_COLUMNS), view.version)])
     return '\ufeff' + out.getvalue()
 
 
@@ -180,7 +233,8 @@ class ShadowPanel(QWidget):
         self.host = host
         self.strategy_id = 'ES10'
         self.selected = None  # the identity of the selected row and the day whose minutes it asks for
-        self.view = None
+        self.view = None  # the last view that was read
+        self._failed = False  # the newest read gave nothing
         self._requests, self._serial, self._inflight, self._again = PendingRequests(), 0, False, False
         self.destroyed.connect(self._requests.cancel)
         self.setObjectName('shadow_panel')
@@ -189,7 +243,7 @@ class ShadowPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
-        title = self._label('shadow_title', 'shadow.title')
+        title = self._label('shadow_title')
         title.setText(ui_text('shadow.title'))
         bold = title.font()
         bold.setBold(True)
@@ -201,36 +255,36 @@ class ShadowPanel(QWidget):
             ('shadow_threshold', 'threshold'),
             ('shadow_simulated', 'simulated'),
         ):
-            label = self._label(name, 'shadow.panel_name')
+            label = self._label(name)
             setattr(self, attribute, label)
             layout.addWidget(label)
         self.table = self._table('shadow_trades', 'shadow.table_name', _COLUMNS)
         self.table.itemSelectionChanged.connect(self._selected_row)
         layout.addWidget(self.table)
-        buttons = QHBoxLayout()
-        self.export = QPushButton(ui_text('shadow.export'))
-        self.export.setObjectName('shadow_export')
-        self.export.setAccessibleName(ui_text('shadow.export'))
-        self.export.clicked.connect(self.export_csv)
-        buttons.addWidget(self.export)
-        self.export_status = self._label('shadow_export_status', 'shadow.export')
-        buttons.addWidget(self.export_status, 1)
-        layout.addLayout(buttons)
-        self.minutes_title = self._label('shadow_minutes_title', 'shadow.minutes_name')
+        self.detail = self._label('shadow_detail')
+        layout.addWidget(self.detail)
+        self.minutes_title = self._label('shadow_minutes_title')
         layout.addWidget(self.minutes_title)
         self.minutes = self._table('shadow_minutes', 'shadow.minutes_name', _MINUTE_COLUMNS)
         layout.addWidget(self.minutes)
-        self.note = self._label('shadow_note', 'shadow.panel_name')
+        buttons = QHBoxLayout()
+        self.export = button('shadow.export', 'shadow_export')
+        self.export.clicked.connect(self.export_csv)
+        buttons.addWidget(self.export)
+        self.export_status = self._label('shadow_export_status')
+        buttons.addWidget(self.export_status, 1)
+        layout.addLayout(buttons)
+        self.note = self._label('shadow_note')
         self.note.setText(ui_text('shadow.note'))
         layout.addWidget(self.note)
         self.choose_path = lambda default: QFileDialog.getSaveFileName(self, ui_text('shadow.export_title'), default, ui_text('shadow.export_filter'))[0]
         self._clear()
 
     @staticmethod
-    def _label(name: str, access_key: str) -> QLabel:
+    def _label(name: str) -> QLabel:
+        """No accessible name of its own: a screen reader reads what the label says."""
         label = QLabel()
         label.setObjectName(name)
-        label.setAccessibleName(ui_text(access_key))
         label.setTextFormat(Qt.TextFormat.PlainText)
         label.setWordWrap(True)
         label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
@@ -245,11 +299,15 @@ class ShadowPanel(QWidget):
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(len(columns) - 1, QHeaderView.ResizeMode.Stretch)  # the words wrap in what is left
+        header.setMinimumSectionSize(36)
         table.verticalHeader().hide()
+        table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         table.setMinimumWidth(220)
-        row = max(table.verticalHeader().defaultSectionSize(), table.fontMetrics().height())
-        table.setMinimumHeight((_VISIBLE_ROWS + 2) * row)  # the header and a horizontal scroll bar beside the rows
+        line = table.fontMetrics().height()
+        table.setMinimumHeight((_VISIBLE_ROWS + 1) * (2 * line + 8))  # the rows and the header
         return table
 
     # ---- Requests.
@@ -287,7 +345,7 @@ class ShadowPanel(QWidget):
                 if error is None:
                     self.render_view(value)
                 else:
-                    self.state_line.setText(ui_text('shadow.load_failed'))
+                    self._unread()
             if self._again:
                 self._again = False
                 self.refresh()
@@ -298,10 +356,11 @@ class ShadowPanel(QWidget):
         items = self.table.selectedItems()
         chosen = None
         if items and self.view is not None:
-            row = (*self.view.today, *self.view.comparisons)[items[0].row()]
+            row = self._rows()[items[0].row()]
             chosen = _identity(row), _day_of(row)
         if chosen != self.selected:
             self.selected = chosen
+            self._render_detail()
             self._render_minutes()
             self.refresh()
 
@@ -312,32 +371,68 @@ class ShadowPanel(QWidget):
             return
 
         def completed(value, error):
-            if error is None and write_file(path, csv_text(value)):
-                self.export_status.setText(ui_text('shadow.export_done').format(len(value.today) + len(value.comparisons)))
-            else:
-                self.export_status.setText(ui_text('shadow.export_failed'))
+            text = self._exported(path, value, error)
+            if strategy_id == self.strategy_id:  # not under the figures of another strategy
+                self.export_status.setText(text)
 
         self._submit(ShadowQuery(strategy_id, all_rows=True), completed)
 
+    @staticmethod
+    def _exported(path: str, value, error) -> str:
+        """Nothing is written over an earlier file unless there is something to write."""
+        if error is not None or not value.version:
+            return ui_text('shadow.export_unread')
+        if not (value.today or value.comparisons):
+            return ui_text('shadow.export_empty')
+        if not write_file(path, csv_text(value)):
+            return ui_text('shadow.export_failed')
+        return ui_text('shadow.export_done').format(len(value.today) + len(value.comparisons))
+
     # ---- Display.
 
+    def _rows(self) -> tuple:
+        return (*self.view.today, *self.view.comparisons) if self.view is not None else ()
+
     def _clear(self) -> None:
-        for label in (self.state_line, self.summary, self.threshold, self.simulated, self.export_status):
+        self._failed = False
+        for label in (self.state_line, self.summary, self.threshold, self.simulated, self.export_status, self.detail):
             label.setText('')
+        self.detail.setVisible(False)
         self.table.setRowCount(0)
         self.export.setEnabled(False)
         self._render_minutes()
 
+    def _unread(self, code: str = '') -> None:
+        """The record gave nothing. What was read before stays as it was; without that there are no figures, not zeros."""
+        self._failed = True
+        text = ui_text('shadow.load_failed')
+        self.state_line.setText(text + ' · ' + reason_text(code) if code else text)
+        if self.view is None:
+            self.summary.setText(ui_text('shadow.none'))
+            self._render_minutes()
+
+    def _simulated_text(self, simulated: str) -> str:
+        if simulated != 'UNSUPPORTED':
+            return ui_text('shadow.simulated_' + simulated.lower())
+        state = self.host.state
+        has_futures = any(account.market is Market.INDEX_FUTURE and account.environment is Environment.BROKER_SIMULATION for account in state.accounts)
+        # Only where the accounts of the broker's simulation are the ones listed can it be said that there is none.
+        if state.environment is Environment.BROKER_SIMULATION and not has_futures:
+            return ui_text('shadow.simulated_no_account')
+        return ui_text('shadow.simulated_unsupported')
+
     def render_view(self, view) -> None:
         if view.strategy_id != self.strategy_id:
             return
-        self.view = view
+        if not view.version:  # the answer of a record that could not be read
+            self._unread(view.code)
+            return
+        self.view, self._failed = view, False
         state = ui_text('shadow.state_' + view.state.lower())
         if view.code:
             state += ' · ' + reason_text(view.code)
         self.state_line.setText(ui_text('shadow.state_line').format(state))
         rate = ui_text('shadow.none') if view.match_rate is None else f'{view.match_rate * 100:.0f}%'
-        gap = ui_text('shadow.none') if view.mean_price_gap is None else ui_text('shadow.points_value').format(f'{view.mean_price_gap:+.1f}')
         both = view.model_net_pnl is not None and view.shadow_net_pnl is not None
         self.summary.setText(
             ui_text('shadow.summary').format(
@@ -345,7 +440,7 @@ class ShadowPanel(QWidget):
                 view.unobserved_days,
                 view.trade_count,
                 rate,
-                gap,
+                _gap_text(view.mean_price_gap, 'shadow.points_value', '.1f'),
                 _signed(view.model_net_pnl),
                 _signed(view.shadow_net_pnl),
                 _signed(view.shadow_net_pnl - view.model_net_pnl) if both else ui_text('shadow.none'),
@@ -362,11 +457,15 @@ class ShadowPanel(QWidget):
             else ui_text('shadow.trades_enough').format(view.trade_count)
         )
         self.threshold.setText(days + '\n' + trades)
-        self.simulated.setText(ui_text('shadow.simulated_' + view.simulated.lower()))
-        rows = (*view.today, *view.comparisons)
+        self.simulated.setText(self._simulated_text(view.simulated))
+        rows = self._rows()
         self.export.setEnabled(bool(rows))
+        asked = self.selected
         self._render_rows(rows)
+        self._render_detail()
         self._render_minutes()
+        if asked is not None and self.selected is not None and self.selected != asked:
+            self.refresh()  # the trade left on another day: the minutes of that day are the ones to show
 
     def _render_rows(self, rows) -> None:
         table = self.table
@@ -385,10 +484,13 @@ class ShadowPanel(QWidget):
                         table.setItem(index, column, item)
                     item.setText(text)
                     item.setToolTip(text)
-                    colour = (up if gap < 0 else down) if column == 5 and gap else ''
+                    colour = (up if gap < 0 else down) if column == _GAP_COLUMN and gap else ''  # a better price as a profit
                     item.setData(Qt.ItemDataRole.ForegroundRole, QColor(colour) if colour else None)
+                    if column in _NUMBER_COLUMNS:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if self.selected is not None and _identity(row) == self.selected[0]:
                     chosen = index
+                    self.selected = _identity(row), _day_of(row)
         if chosen is None:
             self.selected = None
             table.clearSelection()
@@ -400,16 +502,26 @@ class ShadowPanel(QWidget):
         table.verticalScrollBar().setValue(down_by)
         table.viewport().update()
 
+    def _render_detail(self) -> None:
+        row = next((row for row in self._rows() if self.selected and _identity(row) == self.selected[0]), None)
+        self.detail.setText('' if row is None else _detail_text(row))
+        self.detail.setVisible(row is not None)
+
+    def _minutes_heading(self, day, differences: tuple) -> str:
+        if self.view is None:
+            return ui_text('shadow.load_failed' if self._failed else 'shadow.loading')
+        if day is None:
+            return ui_text('shadow.hint' if self.table.rowCount() else 'shadow.empty')
+        if self.view.differences_date != day:
+            return ui_text('shadow.minutes_loading').format(day.isoformat())
+        return ui_text('shadow.minutes_title' if differences else 'shadow.minutes_same').format(day.isoformat())
+
     def _render_minutes(self) -> None:
         day = self.selected[1] if self.selected else None
         differences = self.view.differences if self.view is not None and self.view.differences_date == day else ()
-        if day is None:
-            self.minutes_title.setText(ui_text('shadow.hint') if self.table.rowCount() else ui_text('shadow.empty'))
-        elif differences:
-            self.minutes_title.setText(ui_text('shadow.minutes_title').format(day.isoformat()))
-        else:
-            self.minutes_title.setText(ui_text('shadow.minutes_same').format(day.isoformat()))
-        self.minutes.setVisible(bool(differences))
+        self.minutes_title.setText(self._minutes_heading(day, differences))
+        # Shown for as long as a row is chosen, so that choosing another does not move the page.
+        self.minutes.setVisible(day is not None)
         scrolled = self.minutes.verticalScrollBar().value()
         with measured_once(self.minutes):
             self.minutes.setRowCount(len(differences))
@@ -422,7 +534,11 @@ class ShadowPanel(QWidget):
                     note = 'shadow.minute_missing_stored'
                 else:
                     note = 'shadow.minute_differs'
-                prices = ['/'.join(_number(value) for value in values) if values else ui_text('shadow.none') for values in (row.live, row.stored)]
+                prices = [_bar_text(values) for values in (row.live, row.stored)]
                 for column, text in enumerate((_clock(row.minute), *prices, ui_text(note))):
-                    self.minutes.setItem(index, column, QTableWidgetItem(text))
+                    item = QTableWidgetItem(text)
+                    item.setToolTip(text)
+                    if column in (1, 2):
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    self.minutes.setItem(index, column, item)
         self.minutes.verticalScrollBar().setValue(scrolled)
