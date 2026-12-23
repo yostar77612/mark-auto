@@ -127,13 +127,30 @@ class CandlestickChart(_ChartAnnotationMixin, _order_lines.PaperOrderChartMixin,
         return 22 + 21 * row
 
     @property
+    def _price_top(self):
+        return (86 if not self._compact_header else 22 + 21 * self._collect_header_rows()) if self.show_volume else 12
+
+    def _collect_bottoms(self):
+        """Where the prices and the volume end; the volume is None in a chart without one.
+
+        The time labels stay clear of both. In a low chart first the prices give way to the volume, which lies 30 pixels
+        below them, and where that leaves them less than 50 pixels there is no volume.
+        """
+        height = self.height()
+        if self.panes:
+            return height * 0.55, height * 0.76
+        labels = height - 12 - self.fontMetrics().height()
+        if self.show_volume:
+            prices = min(height * 0.71, labels - 30 - 16)
+            if prices - self._price_top >= 50:
+                return prices, min(height * 0.91, labels)
+            return labels, None
+        return min(height * 0.88, labels), None
+
+    @property
     def price_rect(self):
-        lower = 0.55 if self.panes else 0.71 if self.show_volume else 0.88
-        top = (86 if not self._compact_header else 22 + 21 * self._collect_header_rows()) if self.show_volume else 12
-        bottom = self.height() * lower
-        if not self.show_volume:  # nothing lies between the plot and the time labels, which a low chart would otherwise cross out
-            bottom = min(bottom, self.height() - 12 - self.fontMetrics().height())
-        return QRectF(12, top, max(40, self.width() - 102), max(50, bottom - top))
+        top = self._price_top
+        return QRectF(12, top, max(40, self.width() - 102), max(16, self._collect_bottoms()[0] - top))
 
     @property
     def visible_range(self):

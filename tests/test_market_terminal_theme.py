@@ -185,6 +185,7 @@ class TerminalThemeTests(unittest.TestCase):
                         self.assertLessEqual(bar.tabRect(4).right(), column)
                         self.assertFalse(arrows, 'every tab is on screen')
             self.assertEqual(bar.tabToolTip(3), title)
+        self.assertEqual([bar.tabToolTip(index) for index in range(5)], [bar.tabText(index) for index in range(5)])
         self.widget.screener.list_id = 'SURGE'
         self.widget.screener.on_list_changed()
         self.assertLessEqual(sum(bar.tabSizeHint(index).width() for index in range(5)), 350, 'the default list is not shortened')
@@ -242,6 +243,7 @@ class ColourCompositionTests(unittest.TestCase):
             self.assertRaises(Assembled),
         ):
             trading_runtime._run_window(Path('unused'))
+        self.assertEqual([call.args[1]._compact_header for call in (terminal.call_args, board.call_args)], [True, True])
         host = QWidget()
         self.addCleanup(host.deleteLater)
         terminal.return_value.property, terminal.return_value.parentWidget = host.property, host.parentWidget

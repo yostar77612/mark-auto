@@ -593,7 +593,7 @@ def _run_window(
 
     sector_board = SectorBoardWidget(
         facade,
-        CandlestickChart(),
+        CandlestickChart(compact_header=True),  # it may be 90 pixels high
         colours=rise_fall_colors,
         open_in_watch=lambda key: (window.market_tabs.setCurrentWidget(terminal), terminal.select_instrument(key)),
         add_to_watch=lambda key: terminal.add_watch(key),

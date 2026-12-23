@@ -139,18 +139,19 @@ def build_terminal(host, layout_store, alerts_panel, panel_factory):
     host.tabs.addTab(host.future_table, ui_text('terminal.tab_future'))
     host.screener = ScreenerPanel(host)
     screener_tab = host.tabs.addTab(host.screener, host.screener.tab_title())
-
-    def show_list_name():
-        host.tabs.setTabText(screener_tab, host.screener.tab_title())
-        host.tabs.setTabToolTip(screener_tab, host.screener.tab_title())
-
-    show_list_name()
-    host.screener.on_list_changed = show_list_name
     host.tabs.setElideMode(Qt.TextElideMode.ElideRight)  # names are shortened before a tab is scrolled away
     # Clicking the tab opens its drop-down (the lists and the settings); the tab itself switches as usual.
     host.tabs.tabBar().tabBarClicked.connect(lambda index: host.screener.show_menu(host.tabs.tabBar(), index) if index == screener_tab else None)
     host.research = ResearchStrategyPanel(host)
     host.tabs.addTab(host.research, host.research.tab_label)
+
+    def name_tabs():
+        host.tabs.setTabText(screener_tab, host.screener.tab_title())
+        for index in range(host.tabs.count()):
+            host.tabs.setTabToolTip(index, host.tabs.tabText(index))
+
+    name_tabs()
+    host.screener.on_list_changed = name_tabs
     host.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
     host.table.customContextMenuRequested.connect(host._context_menu)
     host.alerts_content = alerts_panel or QWidget()

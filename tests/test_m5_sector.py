@@ -639,6 +639,8 @@ class BoardWidgetTests(unittest.TestCase):
         self.assertIn('前 5 個交易日', widget.rank.horizontalHeaderItem(column).toolTip())
 
     def test_replay_dialog_loads_newest_day_steps_plays_and_keeps_only_the_latest_answer(self):
+        from PySide6.QtWidgets import QHeaderView
+
         from desktop_app.features.trading.sector_replay import SectorReplayDialog
         from quantlab.trading.application.sector_contracts import HistoryRow, SectorHistoryQuery, SectorHistoryView
 
@@ -677,6 +679,14 @@ class BoardWidgetTests(unittest.TestCase):
         stale_completed(stale_operation(), None)  # an older answer arriving last must not overwrite the newer one
         self.assertEqual(dialog.table.item(0, 1).text(), '+0.10%')  # 09:00 (A +0.10%), not the stale 09:01 (B +0.20%)
         self.assertEqual(dialog.time.text(), '2026-11-12 09:00')
+        header, fill, modes = dialog.table.horizontalHeader(), dialog.table.setItem, set()
+        dialog.table.setItem = lambda *args: (modes.update(header.sectionResizeMode(n) for n in range(header.count())), fill(*args))
+        dialog.step(1)
+        answer_all()
+        self.assertTrue(modes)
+        self.assertNotIn(QHeaderView.ResizeMode.ResizeToContents, modes)  # the replay fills it several times a second
+        dialog.step(-1)
+        answer_all()
         dialog.toggle_play()
         self.assertTrue(dialog.timer.isActive())
         dialog._advance()

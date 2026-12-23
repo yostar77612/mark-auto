@@ -712,6 +712,27 @@ class BoardAlertBarTests(unittest.TestCase):
             self.assertTrue(modes)
             self.assertNotIn(QHeaderView.ResizeMode.ResizeToContents, modes)
             self.assertEqual([header.sectionResizeMode(n) for n in range(header.count())], before)
+            modes.clear()
+            header.sectionClicked.emit(2)  # sorting fills it again
+            self.assertTrue(modes)
+            self.assertNotIn(QHeaderView.ResizeMode.ResizeToContents, modes)
+
+    def test_a_switch_of_theme_reaches_the_board(self):
+        from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+        from desktop_app.shell import theme
+
+        host = release(self, QWidget())
+        widget = self.widget()
+        QVBoxLayout(host).addWidget(widget)
+        widget.colours = theme.rise_fall_colors
+        for name, convention in (('dark', 'red_up'), ('light', 'red_up'), ('light', 'green_up'), ('dark', 'red_up')):
+            host.setProperty('appearanceTheme', name)
+            host.setProperty('appearanceConvention', convention)
+            theme.apply_theme(host)
+            if widget.rank.rowCount() == 0:
+                widget.render_board(self.view(()))
+            self.assertEqual(widget.rank.item(0, 2).foreground().color().name(), theme.up_down_colors(convention, theme=name)[0], (name, convention))
 
     def test_marked_rows_stay_readable_in_both_themes_and_conventions(self):
         from PySide6.QtGui import QColor

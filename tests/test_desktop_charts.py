@@ -23,6 +23,7 @@ if HAS_QT:
     from PySide6.QtTest import QTest
     from quantlab.market import InstrumentRef, MarketBar
     from desktop_app.components.charts import CandlestickChart
+    from desktop_app.strings.catalog import ui_text
     from desktop_app.components.chart_annotations import ChartTrace, ChartMarker, ReferenceLine
 
 
@@ -199,13 +200,35 @@ class ChartTests(unittest.TestCase):
         self.addCleanup(chart.close)
         chart.setMinimumSize(100, 90)
         chart.set_series(fixture())
-        original, bottoms = charts_module._paint_chart_bars, []
-        with patch('desktop_app.components.charts._paint_chart_bars', lambda *args: bottoms.append(original(*args)) or bottoms[-1]):
-            for height in (200, 270, 340, 600):
-                chart.resize(480, height)
-                chart.grab()
-                self.assertLessEqual(bottoms[-1], height - 12 - QFontMetrics(chart.font()).ascent(), height)
-        self.assertAlmostEqual(bottoms[-1], 600 * 0.91)
+        original, drawn = charts_module._paint_chart_bars, []
+
+        def recording(self, p, text, *args):
+            labels = []
+            bottom = original(self, p, lambda x, y, value: (labels.append((y, value)), text(x, y, value)), *args)
+            drawn.append((bottom, labels))
+            return bottom
+
+        line, room = QFontMetrics(chart.font()).height(), {}
+        with patch('desktop_app.components.charts._paint_chart_bars', recording):
+            for height in (90, 120, 150, 200, 226, 270, 340, 600):
+                with self.subTest(height=height):
+                    chart.resize(480, height)
+                    chart.grab()
+                    bottom, labels = drawn[-1]
+                    price, times = chart.price_rect, height - 12 - QFontMetrics(chart.font()).ascent()
+                    volume = [y for y, value in labels if value == ui_text('charts.paint_event.volume')]
+                    self.assertGreaterEqual(price.height(), 16)
+                    self.assertLessEqual(price.bottom(), times, 'the price is what a low chart keeps')
+                    if volume:
+                        room[height] = bottom - price.bottom() - 30  # below the line that names it
+                        self.assertGreaterEqual(room[height], 16)
+                        self.assertLessEqual(bottom, times)
+                    rows = sorted(y for y, value in labels if value != ui_text('charts.paint_event.volume'))
+                    self.assertGreaterEqual(min((b - a for a, b in zip(rows, rows[1:])), default=line), line - 1)
+        self.assertIn(270, room)
+        self.assertNotIn(90, room)
+        self.assertAlmostEqual(drawn[-1][0], 600 * 0.91)
+        self.assertAlmostEqual(chart.price_rect.bottom(), 600 * 0.71)
 
     def test_price_labels_of_a_low_chart_leave_room_for_each_other(self):
         from unittest.mock import patch
@@ -285,6 +308,32 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(
             _prepare_bar_line(metrics, '2026/12/22 09:00 台北時間 開 1', {'time': '2026/12/22 09:00 台北時間'}, 0, daily=False), '12/22 09:00 開 1'
         )
+
+    def test_the_period_of_the_bars_decides_what_a_narrow_header_keeps(self):
+        from unittest.mock import patch
+
+        chart = CandlestickChart(compact_header=True)
+        self.addCleanup(chart.close)
+        chart.setMinimumSize(100, 90)
+        start = datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc)
+        for interval, daily in (('1m', False), ('15m', False), ('1d', True), ('1w', True), ('session', True)):
+            with self.subTest(interval=interval), patch('desktop_app.components.chart_geometry._prepare_bar_line', return_value='') as line:
+                chart.set_series(
+                    [
+                        SimpleNamespace(
+                            **{
+                                **{name: getattr(bar, name) for name in ('open', 'high', 'low', 'close', 'volume', 'trade_date', 'contract_id')},
+                                'interval': interval,
+                            },
+                            timestamp=start + timedelta(minutes=index),
+                            partial=False,
+                        )
+                        for index, bar in enumerate(fixture(3))
+                    ]
+                )
+                chart.resize(480, 300)
+                chart.grab()
+                self.assertEqual(line.call_args.kwargs['daily'], daily)
 
     def test_unavailable_legend_does_not_hide_zero(self):
         self.widget.set_overlays({'MA60': (None,) * 100, '零值': (Decimal(0),) * 100}, panes={'RSI14': (None,) * 100})

@@ -183,15 +183,39 @@ class AlertUiTests(unittest.TestCase):
             self.assertIsNot(panel.table.item(0, 0), kept)
         self.assertEqual((panel.table.item(0, 1).text(), panel.table.item(0, 1).foreground().color().name()), ('別名', '#010203'))
 
-    def test_a_new_alert_keeps_the_selected_event_selected(self):
-        service, panel = self.log(5)
-        panel.table.selectRow(2)
-        chosen = panel.table.item(2, 0).data(Qt.ItemDataRole.UserRole).event_id
-        service.events = (*service.events, replace(service.events[-1], event_id='new'))
+    @staticmethod
+    def shown(panel, row):
+        return panel.table.item(row, 0).data(Qt.ItemDataRole.UserRole).event_id
+
+    def test_a_new_alert_moves_neither_the_selection_nor_the_view(self):
+        """The newest is on top, so every row below it shifts. Reading an older one must not be interrupted."""
+        service, panel = self.log(100)
+        table, model = panel.table, panel.table.selectionModel()
+        for row in (2, 4):
+            model.select(table.model().index(row, 0), model.SelectionFlag.Select | model.SelectionFlag.Rows)
+        model.setCurrentIndex(table.model().index(4, 1), model.SelectionFlag.NoUpdate)
+        chosen, current = {self.shown(panel, 2), self.shown(panel, 4)}, self.shown(panel, 4)
+        table.verticalScrollBar().setValue(50)
+        read = self.shown(panel, table.rowAt(0))
+        for number in range(3):
+            service.events = (*service.events, replace(service.events[-1], event_id=f'new{number}'))
+            panel.refresh()
+            QApplication.processEvents()
+            self.assertEqual(self.shown(panel, table.rowAt(0)), read)
+            self.assertEqual({self.shown(panel, index.row()) for index in model.selectedRows()}, chosen)
+            self.assertEqual((self.shown(panel, table.currentRow()), table.currentColumn()), (current, 1))
+        table.verticalScrollBar().setValue(0)
+        service.events = (*service.events, replace(service.events[-1], event_id='newest'))
         panel.refresh()
-        self.assertEqual(
-            [panel.table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole).event_id for index in panel.table.selectionModel().selectedRows()], [chosen]
-        )
+        QApplication.processEvents()
+        self.assertEqual(self.shown(panel, table.rowAt(0)), 'newest', 'at the top the newest one is what the user watches')
+
+    def test_an_alert_that_left_the_log_leaves_no_other_one_selected(self):
+        service, panel = self.log(5)
+        panel.table.selectRow(4)
+        service.events = (*service.events[1:], replace(service.events[-1], event_id='new'))
+        panel.refresh()
+        self.assertEqual((panel.table.selectionModel().selectedRows(), panel.table.currentRow()), ([], -1))
 
     def test_a_long_name_leaves_the_content_its_room(self):
         _, panel = self.log(2, name='二十個字的族群名稱二十個字的族群名稱長度')

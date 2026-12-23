@@ -4,7 +4,7 @@ from datetime import timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QItemSelection, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -348,8 +348,10 @@ class AlertPanel(QWidget):
         shown = (tuple(event.event_id for event in events), names, colours)
         if shown != self._shown:  # this runs every second, and an alert is rare
             self._shown = shown
+            kept = self._reading()
             with measured_once(self.table):
                 self._fill(events, names, *colours)
+            self._read_on(kept, [event.event_id for event in events])
             self._name_width = max(self.table.sizeHintForColumn(1), self.table.horizontalHeader().sectionSizeHint(1))
             self._fit_name()
         if events and events[0].event_id != self._latest:
@@ -360,9 +362,27 @@ class AlertPanel(QWidget):
             if self.notify is not None:
                 self.notify(text)
 
+    def _reading(self):
+        """What the user has selected and looks at, by event: the newest one goes on top and moves every row below it."""
+        table = self.table
+        key = lambda row: table.item(row, 0).data(Qt.ItemDataRole.UserRole).event_id if row >= 0 else None
+        selected = {key(index.row()) for index in table.selectionModel().selectedRows()}
+        return selected, key(table.currentRow()), table.currentColumn(), key(table.rowAt(0)) if table.verticalScrollBar().value() else None
+
+    def _read_on(self, kept, keys):
+        selected, current, column, top = kept
+        rows, model, chosen = {key: row for row, key in enumerate(keys)}, self.table.model(), QItemSelection()
+        for row in sorted(rows[key] for key in selected if key in rows):
+            chosen.select(model.index(row, 0), model.index(row, 2))
+        selection = self.table.selectionModel()
+        self.table.setAutoScroll(False)  # else the view jumps to the current row
+        selection.setCurrentIndex(model.index(rows.get(current, -1), column), selection.SelectionFlag.NoUpdate)
+        self.table.setAutoScroll(True)
+        selection.select(chosen, selection.SelectionFlag.ClearAndSelect)
+        if top in rows:
+            self.table.scrollTo(model.index(rows[top], 0), QTableWidget.ScrollHint.PositionAtTop)
+
     def _fill(self, events, names, rise, fall):
-        selected = self.table.item(self.table.currentRow(), 0)
-        selected_id = selected.data(Qt.ItemDataRole.UserRole).event_id if selected is not None else None
         self.table.setRowCount(len(events))
         for row, event in enumerate(events):
             sector = event.kind in SECTOR_KINDS
@@ -379,8 +399,6 @@ class AlertPanel(QWidget):
                 if direction in ('UP', 'DOWN'):
                     item.setForeground(QColor(rise if direction == 'UP' else fall))
                 self.table.setItem(row, col, item)
-            if event.event_id == selected_id:
-                self.table.setCurrentCell(row, self.table.currentColumn())
 
     def _fit_name(self):
         """A group name may have 20 characters. It is shortened, and complete in the tooltip, before the content is."""
