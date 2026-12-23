@@ -2,6 +2,7 @@
 
 import ast
 from datetime import datetime, time, timedelta
+from decimal import Decimal
 from pathlib import Path
 import tempfile
 from time import perf_counter
@@ -11,15 +12,17 @@ import unittest
 from test_shadow_events import NORMAL_DAY, ds18_day
 from test_shadow_record import ticks_of
 from quantlab.trading.adapters.storage.kline_store import KlineStore
+from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.history_sync import HistorySync
 from quantlab.trading.application.market_terminal_service import MarketTerminalService
-from quantlab.trading.application.shadow_contracts import ShadowQuery
+from quantlab.trading.application.shadow_contracts import ShadowComparison, ShadowMinuteDifference, ShadowQuery, ShadowView
 from quantlab.trading.domain import shadow_events as rules
 from quantlab.trading.domain.freshness import LiveMarketSettings
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import FIXED_INDICES, WatchInstrument, WatchKind, watch_future
 from quantlab.trading.ports.history import HistoryUsage
+from quantlab.trading.runtime.protocol import Response
 from quantlab.trading.runtime.shadow import attach_shadow
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -253,6 +256,24 @@ class RuntimeTests(Terminal):
         shadow.close()
         self.assertLess(perf_counter() - started, 2)
         self.assertFalse(shadow._thread.is_alive())
+
+    def test_the_screen_gets_every_field_over_the_wire(self):
+        row = ShadowComparison(
+            NORMAL_DAY, 'PRICE', 1, leg='ds18_morn_L', exit_date=NORMAL_DAY, quantity=1, price_gap_points=Decimal('2'), price_gap_twd=Decimal('100')
+        )
+        view = ShadowView(
+            'DS18',
+            'RECORDING',
+            comparisons=(row,),
+            today=(row,),
+            version='D-0043.abcd1234',
+            differences=(ShadowMinuteDifference(3, (), (Decimal('1'),) * 4),),
+            differences_date=NORMAL_DAY,
+        )
+        query = ShadowQuery('DS18', NORMAL_DAY, all_rows=True)
+        response = loads(dumps(Response('request', shadow=view)))
+        self.assertEqual(response.shadow, view)
+        self.assertEqual(loads(dumps(query)), query)
 
     def test_attaching_writes_nothing(self):
         shadow = attach_shadow(self.bundle(self.service()), autostart=False)
