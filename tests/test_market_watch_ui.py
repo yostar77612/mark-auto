@@ -438,7 +438,7 @@ class WatchSeriesReadTests(unittest.TestCase):
         deadline = time.monotonic() + 3
         while not (self.chart.bars and not self.widget._requests) and time.monotonic() < deadline:
             self.app.processEvents()
-            QTest.qWait(5)
+            time.sleep(0.005)  # QTest.qWait keeps the interpreter lock while it waits and starves the thread that reads the bars
         self.assertTrue(self.chart.bars)
         self.widget._submit = simulator.run_inline  # from here on every request completes at once: one deterministic step per call
         self.clock = [1000.0]
