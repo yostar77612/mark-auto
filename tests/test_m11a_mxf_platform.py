@@ -290,7 +290,7 @@ class M11aDomainProductAndCalendarTests(unittest.TestCase):
             Tick(mxf.instrument_id, D('22000'), 1, t0, t0, date(2026, 11, 2), 'DAY', 1, 'SHIOAJI'),
             Tick(mxf.instrument_id, D('22010'), 2, t1, t1, date(2026, 11, 2), 'DAY', 2, 'SHIOAJI'),
         ]
-        stream = SimpleNamespace(limit=100, behind=timedelta(0), drain_tick_losses=lambda: (), drain_ticks=lambda n: tuple(ticks))
+        stream = SimpleNamespace(limit=100, lag=lambda key: timedelta(0), drain_tick_losses=lambda: (), drain_ticks=lambda n: tuple(ticks))
         adapter = SimpleNamespace(
             tick_stream=stream,
             connected=True,

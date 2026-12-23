@@ -260,6 +260,17 @@ class MarketSessionTests(unittest.TestCase):
             self.api.callbacks['stock'](traded(2.5, 11))
             self.assertEqual(10, self.session.quote_details(STOCK.instrument_id)['total_volume'])
 
+    def test_a_trade_with_a_broken_detail_is_refused_as_a_whole(self):
+        self.session.connect()
+        self.session.subscribe(STOCK)
+        raw = dict(code='2330', datetime=datetime(2026, 10, 30, 9, 0, 0), close=101, volume=1, total_volume=5)
+        with self.assertLogs('quantlab.trading.adapters.shioaji.tick_stream', 'ERROR'):
+            self.api.callbacks['stock'](SimpleNamespace(**raw, high='broken'))
+        self.assertEqual((), self.session.drain_ticks(10))
+        self.assertNotIn('total_volume', self.session.quote_details(STOCK.instrument_id))
+        self.api.callbacks['stock'](SimpleNamespace(**raw, high=102))
+        self.assertEqual(1, len(self.session.drain_ticks(10)))
+
     def test_reconnect_logs_out_before_new_client_and_subscriptions_deduplicate(self):
         self.session.connect()
         self.session.subscribe(STOCK)

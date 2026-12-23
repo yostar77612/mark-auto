@@ -85,7 +85,7 @@ class ShioajiTickStream:
         self._waiting: list[tuple[datetime, int, Tick]] = []
         self._arrival = count()
         self._reported: set[str] = set()
-        self.behind = timedelta(0)  # the most this clock was seen to be behind the exchange
+        self._lags: dict[str, timedelta] = {}
         self._losses: dict[str, TickLoss] = {}
         self._active: frozenset[str] = frozenset()
         self._registered = False
@@ -104,7 +104,12 @@ class ShioajiTickStream:
             self._ticks = deque(tick for tick in self._ticks if tick.instrument_id in self._active)
             self._waiting = [row for row in self._waiting if row[2].instrument_id in self._active]
             heapify(self._waiting)
+            self._lags = {key: lag for key, lag in self._lags.items() if key in self._active}
             self._losses = {key: loss for key, loss in self._losses.items() if key in self._active}
+
+    def lag(self, instrument_id: str) -> timedelta:
+        """How far this clock was behind at the first trade after the subscription, which it therefore dates too early."""
+        return self._lags.get(instrument_id, timedelta(0))
 
     def on_tick(self, *args: object) -> None:
         """The single callback guard; never expose vendor exception text."""
@@ -129,7 +134,7 @@ class ShioajiTickStream:
                     return
                 self._release(now)  # what waited goes before what came later
                 ahead = tick.source_at - now
-                self.behind = max(self.behind, ahead)
+                self._lags.setdefault(instrument_id, min(max(ahead, timedelta(0)), MAX_CLOCK_BEHIND))
                 if ahead > MAX_CLOCK_BEHIND:
                     self._lose(tick, CLOCK_BEHIND)
                 elif len(self._ticks) + len(self._waiting) >= self.limit:

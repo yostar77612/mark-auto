@@ -443,11 +443,12 @@ class BridgeTests(unittest.TestCase):
     def test_the_bridge_passes_on_how_far_the_clock_is_behind(self):
         bridge, _, _ = self.make(capacity=4)
         session = bridge.connection.session
-        for stream, expected in ((None, timedelta(0)), (SimpleNamespace(behind=timedelta(seconds=1.5)), timedelta(seconds=1.5))):
+        lag = {'TWSE:2330': timedelta(seconds=1.5)}
+        for stream, expected in ((None, timedelta(0)), (SimpleNamespace(lag=lag.get), timedelta(seconds=1.5))):
             session.tick_stream = stream
-            self.assertEqual(bridge.clock_behind(), expected)
+            self.assertEqual(bridge.clock_behind('TWSE:2330'), expected)
         session.connected = False
-        self.assertEqual(bridge.clock_behind(), timedelta(0))
+        self.assertEqual(bridge.clock_behind('TWSE:2330'), timedelta(0))
 
     def test_trades_refused_because_of_the_clock_are_a_warning_until_they_stop(self):
         from unittest.mock import patch

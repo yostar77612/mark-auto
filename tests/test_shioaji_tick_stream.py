@@ -216,11 +216,20 @@ class SlowClockTests(unittest.TestCase):
         (tick,) = self.gateway.drain_ticks(9)
         self.assertEqual((tick.source_at, tick.received_at), (NOW, NOW + timedelta(milliseconds=250)))
 
-    def test_the_stream_knows_how_far_the_clock_is_behind(self):
-        self.assertEqual(self.gateway.tick_stream.behind, timedelta(0))
+    def test_the_lag_of_the_clock_is_that_of_the_first_trade_after_a_subscription(self):
+        """It dates that subscription. One wrong stamp of another instrument, or a clock that was right later, must not."""
+        stream, milliseconds = self.gateway.tick_stream, lambda number: timedelta(milliseconds=number)
+        self.assertEqual(stream.lag('WATCH:0'), timedelta(0))
         for ahead in (100, 3000, 40):
-            self.sdk.emit(datetime=NOW + timedelta(milliseconds=ahead))
-        self.assertEqual(self.gateway.tick_stream.behind, timedelta(seconds=3))
+            self.sdk.emit(datetime=NOW + milliseconds(ahead))
+        self.assertEqual((stream.lag('WATCH:0'), stream.lag('WATCH:1')), (milliseconds(100), timedelta(0)))
+        self.sdk.emit('1', datetime=NOW + timedelta(hours=1))
+        self.assertEqual(stream.lag('WATCH:1'), MAX_CLOCK_BEHIND, 'a trade beyond the bound is lost, and marked as such')
+        stream.set_active({'WATCH:0'})
+        stream.set_active({'WATCH:0', 'WATCH:1'})
+        self.later(milliseconds=30)
+        self.sdk.emit('1', datetime=NOW)
+        self.assertEqual((stream.lag('WATCH:0'), stream.lag('WATCH:1')), (milliseconds(100), timedelta(0)), 'subscribed again')
 
     def test_only_a_trade_that_is_delivered_reaches_the_quote(self):
         seen = []
@@ -272,6 +281,11 @@ class SlowClockTests(unittest.TestCase):
         self.assertIsNone(self.snapshot(milliseconds=1400))
         self.later(milliseconds=1000)
         self.assertEqual(self.snapshot(milliseconds=1900).source_at, NOW + timedelta(milliseconds=900))
+
+    def test_a_snapshot_that_waited_for_a_slow_round_is_still_good(self):
+        self.assertIsNone(self.snapshot(milliseconds=100))
+        self.later(seconds=9)
+        self.assertEqual(self.snapshot(seconds=9, milliseconds=100).source_at, NOW + timedelta(milliseconds=100))
 
     def test_a_snapshot_that_waited_through_an_interruption_is_dropped(self):
         self.assertIsNone(self.snapshot(milliseconds=100))

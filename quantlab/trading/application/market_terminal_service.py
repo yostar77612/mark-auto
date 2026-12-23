@@ -78,7 +78,7 @@ class MarketTerminalService:
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         settings: LiveMarketSettings = LiveMarketSettings(),
         warning_code: Callable[[], str] = lambda: '',
-        clock_behind: Callable[[], timedelta] = lambda: timedelta(0),
+        clock_behind: Callable[[str], timedelta] = lambda instrument_id: timedelta(0),
     ):
         self.store, self.history, self.session = store, history, session
         self.directory = directory
@@ -96,7 +96,8 @@ class MarketTerminalService:
         self._last_connected = False
         self._await_tick: set[str] = set()
         self._gap: set[str] = set()
-        self._lost: dict[str, tuple[datetime, datetime]] = {}  # the first and the last trade that got lost, until a later minute begins
+        # The first and the last trade of every stretch of lost ones, until a later minute begins.
+        self._lost: dict[str, tuple[tuple[datetime, datetime], ...]] = {}
         self._shown_warning = ''
         self._store_retry_at = 0.0
         self._store_faults: dict[str, str] = {}
@@ -423,10 +424,19 @@ class MarketTerminalService:
             self.history.request(item, start, end, _BACKGROUND_PRIORITY, force=True)
 
     def _remember_loss(self, loss: TickLoss) -> None:
-        """No trade that was lost comes in the round, or even in the minute, of one that was not."""
-        key = loss.instrument_id
-        first, last = self._lost.get(key, (loss.first_source_at, loss.last_source_at))
-        first, last = self._lost[key] = min(first, loss.first_source_at), max(last, loss.last_source_at)
+        """No trade that was lost comes in the round, or even in the minute, of one that was not.
+
+        Losses within a minute of each other are one stretch, or a clock that is behind for hours would leave thousands.
+        A single wrong stamp far ahead stays one of its own, and spoils nothing between now and then.
+        """
+        key, near, apart = loss.instrument_id, timedelta(minutes=1), []
+        first, last = loss.first_source_at, loss.last_source_at
+        for stretch in self._lost.get(key, ()):
+            if first <= stretch[1] + near and last >= stretch[0] - near:
+                first, last = min(first, stretch[0]), max(last, stretch[1])
+            else:
+                apart.append(stretch)
+        self._lost[key] = (*apart, (first, last))
         state = self._minutes.get(key)
         if state is not None and first < state.bar.end and last >= state.bar.start:
             self._minutes[key] = replace(state, bar=replace(state.bar, incomplete=True))
@@ -435,13 +445,11 @@ class MarketTerminalService:
         if tick.instrument_id not in self.subscriptions:
             return
         start = tick.source_at.replace(second=0, microsecond=0)
-        lost = self._lost.get(tick.instrument_id)
-        if lost is not None and start > lost[1]:
-            del self._lost[tick.instrument_id]
-        elif lost is not None and lost[0] < start + timedelta(minutes=1):
-            incomplete = True
+        if tick.instrument_id in self._lost:
+            lost = self._lost[tick.instrument_id] = tuple(stretch for stretch in self._lost[tick.instrument_id] if stretch[1] >= start)
+            incomplete = incomplete or any(first < start + timedelta(minutes=1) for first, _ in lost)
         # The trades of this minute from before the subscription are missing, whose time is that of a clock that may be behind.
-        incomplete = incomplete or start < self._subscribed_at[tick.instrument_id] + self.clock_behind()
+        incomplete = incomplete or start < self._subscribed_at[tick.instrument_id] + self.clock_behind(tick.instrument_id)
         update = compose_minute(self._minutes.get(tick.instrument_id), tick, incomplete=incomplete)
         self._minutes[tick.instrument_id] = update.state
         if not update.accepted:

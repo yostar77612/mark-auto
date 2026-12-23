@@ -67,9 +67,9 @@ class SessionBridge:
             self.monitor.on_ticks(ticks)
         return ticks
 
-    def clock_behind(self):
+    def clock_behind(self, instrument_id):
         stream = self._session().tick_stream if self.connected else None
-        return stream.behind if stream is not None else timedelta(0)
+        return stream.lag(instrument_id) if stream is not None else timedelta(0)
 
     def drain_tick_losses(self):
         losses = self._session().drain_tick_losses()

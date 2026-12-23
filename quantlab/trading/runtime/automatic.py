@@ -174,8 +174,8 @@ class AutomaticRuntime:
                 start = tick.source_at.replace(second=0, microsecond=0)
                 loss = self.future_losses.get(tick.instrument_id)
                 incomplete = (
-                    start < adapter.subscribed_at[tick.instrument_id] + stream.behind
-                    or (self.future_since is not None and start < self.future_since + stream.behind)
+                    start < adapter.subscribed_at[tick.instrument_id] + stream.lag(tick.instrument_id)
+                    or (self.future_since is not None and start < self.future_since + stream.lag(tick.instrument_id))
                     or (loss is not None and loss[0] < start + timedelta(minutes=1) and loss[1] >= start)
                 )
                 update = compose_minute(self.future_minutes.get(tick.instrument_id), tick, incomplete=incomplete)

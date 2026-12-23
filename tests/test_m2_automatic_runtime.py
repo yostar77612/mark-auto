@@ -1179,6 +1179,7 @@ class FakeTickQueue:
         self.limit = 100
         self.ticks, self.losses = deque(), deque()
         self.behind = timedelta(0)
+        self.lag = lambda instrument_id: self.behind
         self.drains = 0
 
     def drain_ticks(self, limit):

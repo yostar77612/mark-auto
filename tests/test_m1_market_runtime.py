@@ -69,6 +69,11 @@ class MarketRuntimeTests(unittest.TestCase):
             with patch.object(connection, 'error', 'market_data_login_failed'):
                 self.assertEqual(terminal.status().warning_code, 'market_data_login_failed')
 
+    def test_the_terminal_asks_the_stream_how_far_the_clock_is_behind(self):
+        with patch.object(SessionBridge, 'connected', True), patch.object(SessionBridge, '_session') as session:
+            session.return_value.tick_stream.lag.side_effect = lambda key: (key, 'lag')
+            self.assertEqual(self.bundle.market_terminal.clock_behind('TWSE:2330'), ('TWSE:2330', 'lag'))
+
     def test_sector_flow_cooldown_marks_use_the_minute_database(self):
         monitor = self.bundle.session_bridge.monitor
         self.assertIs(monitor.marks, self.bundle.sector_minute_store)

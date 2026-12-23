@@ -116,7 +116,7 @@ class SlowClockMinuteTests(unittest.TestCase):
             session = StreamSession(SimpleNamespace(now=now))
             history = HistorySync(store, session, now=now, autostart=False)
             service = MarketTerminalService(
-                store, history, session, lambda: (*FIXED_INDICES, STOCK), now=now, watchlist=(STOCK.instrument_id,), clock_behind=lambda: session.stream.behind
+                store, history, session, lambda: (*FIXED_INDICES, STOCK), now=now, watchlist=(STOCK.instrument_id,), clock_behind=session.stream.lag
             )
             service.on_bars = lambda key, live, now, day: bars.update((row.start, row) for row in live)
             service.on_tick = lambda tick, live: bars.update((row.start, row) for row in live)
@@ -164,8 +164,26 @@ class SlowClockMinuteTests(unittest.TestCase):
         """By a clock 1.5 s behind it was made before the minute began."""
         self.assertEqual(self.minutes(lambda second: 1.5, every=0.25, connect_at=61.0), [False, False, True, True])
 
+    def test_one_wrong_stamp_spoils_no_other_minute(self):
+        """An hour ahead with an exact clock: it is refused, and says nothing about the clock of the hour before it."""
+        original = ShioajiTickStream.on_tick
+
+        def with_a_wrong_one(stream, raw):
+            original(stream, raw)
+            if raw.datetime.minute == 1 and raw.datetime.second == 10:
+                original(stream, SimpleNamespace(**{**vars(raw), 'datetime': raw.datetime + timedelta(hours=1)}))
+
+        with patch.object(ShioajiTickStream, 'on_tick', with_a_wrong_one):
+            self.assertEqual(self.minutes(lambda second: 0.0), [True] * 4)
+            self.assertEqual(self.minutes(lambda second: 0.171), [True] * 4)
+
+    def test_a_clock_that_was_far_behind_and_was_set_spoils_only_the_minute_of_a_later_subscription(self):
+        for connect_at, expected in ((95.0, [False, False, True, True]), (119.9, [False, False, True, True])):
+            with self.subTest(connect_at=connect_at):
+                self.assertEqual(self.minutes(lambda second: 300.0 if second < 90 else 0.0, connect_at=connect_at), expected)
+
     def test_a_loss_concerns_the_minutes_between_its_first_and_its_last_trade(self):
-        """Also of several losses, before any trade is accepted; the minutes before and after them stay whole."""
+        """Also of several losses, before any trade is accepted; the minutes before, between and after them stay whole."""
         at = lambda minute, second: self.START + timedelta(minutes=minute, seconds=second)
         with tempfile.TemporaryDirectory() as folder, closing(KlineStore(Path(folder) / 'klines.sqlite3')) as store:
             session, now = Session(), [at(0, 0)]
@@ -175,14 +193,31 @@ class SlowClockMinuteTests(unittest.TestCase):
             session.connected = True
             service.connected()
             whole = []
-            for minute, lost in ((0, ()), (1, ((2, 40), (4, 10))), (2, ()), (3, ()), (4, ()), (5, ()), (6, ())):
+            for minute, lost in (
+                (0, ()),
+                (1, ((2, 40), (4, 0))),
+                (2, ()),
+                (3, ()),
+                (4, ()),
+                (5, ((63, 5),)),
+                (6, ()),
+                (7, ((7, 50), (8, 40))),
+                (8, ()),
+                (9, ()),
+            ):
                 now[0] = at(minute, 30)
                 losses.extend(TickLoss(STOCK.instrument_id, at(*moment), at(*moment), 1) for moment in lost)
                 session.pending = [Tick(STOCK.instrument_id, Decimal('100'), 1, at(minute, 20), now[0], NOW.date())]
                 service.poll()
                 whole.append(not service._minutes[STOCK.instrument_id].bar.incomplete)
+            for second in range(0, 600, 20):
+                service._remember_loss(TickLoss(STOCK.instrument_id, at(20, second), at(20, second), 1))
+            self.assertEqual(service._lost[STOCK.instrument_id], ((at(20, 0), at(29, 40)),), 'one stretch, however long it lasts')
+            service.subscriptions.pop(STOCK.instrument_id)
+            service.poll()
+            self.assertEqual(service._lost, {}, 'an instrument that is no longer watched leaves nothing behind')
             history.close()
-        self.assertEqual(whole, [True, True, False, False, False, True, True])
+        self.assertEqual(whole, [True, True, False, True, False, True, True, False, False, True], 'one stamp an hour ahead spoils nothing before it')
 
     def test_a_new_warning_repaints_an_idle_screen(self):
         """Nothing is traded or stored when every trade is refused, and the page draws only a new revision."""
