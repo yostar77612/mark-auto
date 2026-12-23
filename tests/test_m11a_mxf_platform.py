@@ -508,6 +508,7 @@ class M11aSinopacResourcesMxfBindingTests(unittest.TestCase):
             shared=SimpleNamespace(facade=self.facade),
             clock=SimpleNamespace(now=lambda: NOW),
             query_ready=True,
+            classifications={},
         )
         evidence = StockGridEvidence(
             '2330',

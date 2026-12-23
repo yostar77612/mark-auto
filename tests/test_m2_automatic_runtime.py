@@ -715,6 +715,17 @@ class AutomaticRuntimeTests(unittest.TestCase):
         self.assertFalse(self.runtime.execute(command).accepted)
         self.application.resume_automatic.assert_not_called()
 
+    def test_a_missing_engine_is_answered_with_the_reason_it_is_missing(self):
+        command = self.command(UiAction.AUTO_RECONCILE)
+        self.bundle.engine = None
+        for code, answered in (('classification_unavailable', 'classification_unavailable'), ('not_connected', 'not_connected'), ('', 'capability_missing')):
+            with self.subTest(code=code):
+                self.bundle.manual_runtime = SimpleNamespace(error=code)
+                receipt = self.runtime.execute(command)
+                self.assertEqual((receipt.accepted, receipt.code), (False, answered))
+        self.bundle.manual_runtime = None
+        self.assertEqual(self.runtime.execute(command).code, 'capability_missing')
+
     def test_execute_rechecks_engine_owner_and_version_offset_inside_composition_lock(self):
         for attribute, value in (('engine', object()), ('sinopac_connection', object()), ('version_offset', 6)):
             with self.subTest(attribute=attribute):

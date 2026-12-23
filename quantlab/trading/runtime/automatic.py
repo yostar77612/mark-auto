@@ -336,8 +336,9 @@ class AutomaticRuntime:
         if command.environment is not None and command.environment is not bundle.launch.environment:
             return UiReceipt(False, 'state_conflict', '')
         engine, owner, offset = bundle.engine, bundle.sinopac_connection, bundle.version_offset
-        if engine is None:
-            return UiReceipt(False, 'capability_missing', '')
+        if engine is None:  # the refresh of the broker facts knows why it did not start
+            manual = bundle.manual_runtime
+            return UiReceipt(False, manual is not None and manual.error or 'capability_missing', '')
         try:
             with bundle.lock, engine.lock, owner.lock if owner is not None else nullcontext():
                 if (

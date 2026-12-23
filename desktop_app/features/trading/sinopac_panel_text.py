@@ -52,6 +52,7 @@ def reason_text(code):
         'risk_resized': ui_text('m2m.risk_resized'),
         'insufficient_funds': ui_text('m2m.insufficient_funds'),
         'instrument_unresolved': ui_text('m2m.instrument_unknown'),
+        'classification_unavailable': ui_text('m2m.instrument_unknown'),
         'calendar_missing': ui_text('m2m.calendar_missing'),
         'stale_quote': ui_text('m2m.stale_quote'),
         'session_closed': ui_text('m2m.session_closed'),
