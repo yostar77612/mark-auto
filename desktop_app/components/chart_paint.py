@@ -10,15 +10,22 @@ from desktop_app.components.chart_footer import _display_time
 
 def _paint_chart_bars(self, p, text, start, end, visible, r, low, high, x, y, step, paint_drawings):
     p.setPen(QPen(QColor(_theme.chart_color(self, 'grid')), 1))
+    # A low chart names every other line, or only the outer ones, or the prices would run into each other.
+    named = next((step for step in (1, 2, 4) if r.height() * step / 4 >= p.fontMetrics().height()), 5)
     for tick in range(5):
         value = low + (high - low) * tick / 4
         yy = y(value)
         p.drawLine(QPointF(r.left(), yy), QPointF(r.right(), yy))
+        if tick % named:
+            continue
         p.setPen(self.TEXT)
         text(r.right() + 6, yy + 4, self.price_text(f'{value:,.2f}'))
         p.setPen(QColor(_theme.chart_color(self, 'grid')))
     volume_top = r.bottom() + 30
-    volume_bottom = self.height() * (0.76 if self.panes else 0.91)
+    volume_bottom = self._collect_bottoms()[1]
+    has_volume = self.show_volume and volume_bottom is not None
+    if volume_bottom is None:
+        volume_bottom = r.bottom()
     volume_max = max((b.volume or 0 for b in visible), default=0) or 1
     for i, b in enumerate(visible, start):
         color = self.UP if b.close > b.open else self.DOWN if b.close < b.open else QColor(_theme.chart_color(self, 'flat'))
@@ -26,11 +33,11 @@ def _paint_chart_bars(self, p, text, start, end, visible, r, low, high, x, y, st
         p.setBrush(color)
         p.drawLine(QPointF(x(i), y(b.high)), QPointF(x(i), y(b.low)))
         p.drawRect(QRectF(x(i) - max(0.7, step * 0.3), min(y(b.open), y(b.close)), max(1, step * 0.6), max(1, abs(y(b.open) - y(b.close)))))
-        if self.show_volume and b.volume is not None:
+        if has_volume and b.volume is not None:
             vh = (volume_bottom - volume_top) * b.volume / volume_max
             p.fillRect(QRectF(x(i) - step * 0.3, volume_bottom - vh, max(1, step * 0.6), vh), color)
     p.setPen(self.TEXT)
-    if self.show_volume:
+    if has_volume:
         text(12, volume_top - 5, ui_text('charts.paint_event.volume'))
     self._draw_lines(p, self.overlays, start, end, x, y, r)
     paint_drawings(p, self.drawings, self.bars, r, x, y)

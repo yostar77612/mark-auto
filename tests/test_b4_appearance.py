@@ -53,7 +53,7 @@ class AppearanceTests(unittest.TestCase):
     # focus rules. Keep an exact new app pin and the unchanged market pin.
     def test_default_stylesheets_match_reviewed_ui_bytes(self):
         for builder, digest in (
-            (theme.build_app_stylesheet, '31c9de9581027feceddee7fc1bae6f8450b6387681af596640345ad3d169f869'),
+            (theme.build_app_stylesheet, '659b744da9e278465cc25265f077d4d4097048c929339d13b4d7753369b873d7'),
             (theme.build_market_stylesheet, '7ce3a6cb5bc9c2c0eab3fdffc4fc4139327db3a3e9c546661f1b0ef5cde205cf'),
         ):
             self.assertEqual(hashlib.sha256(builder().encode()).hexdigest(), digest)
@@ -125,8 +125,11 @@ class AppearanceTests(unittest.TestCase):
                 host.setProperty('appearanceConvention', convention)
                 theme.apply_theme(host)
                 pair = theme.up_down_colors(convention, theme=name, context='market')
-                self.assertEqual(chart.UP.name(), theme.up_down_colors(convention)[0])
-                self.assertEqual(chart.DOWN.name(), theme.up_down_colors(convention)[1])
+                self.assertEqual((chart.UP.name(), chart.DOWN.name()), theme.up_down_colors(convention, theme=name))
+                self.assertEqual(theme.rise_fall_colors(chart), theme.up_down_colors(convention, theme=name))
+                for colour in theme.rise_fall_colors(chart):
+                    for background in (theme.CHART_COLORS[name]['background'], theme.THEMES[name]['input_background']):
+                        self.assertGreaterEqual(contrast_ratio(QColor(colour), QColor(background)), 4.5, (name, colour, background))
                 self.assertEqual(table.item(0, 0).foreground().color().name(), pair[0])
                 self.assertEqual(table.item(0, 1).foreground().color().name(), pair[1])
                 label.ensurePolished()

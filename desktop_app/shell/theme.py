@@ -2,8 +2,8 @@
 
 from decimal import Decimal, InvalidOperation
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import QApplication, QWidget, QComboBox, QLabel, QTableWidget
 from desktop_app.strings.catalog import ui_text
 
@@ -140,9 +140,17 @@ def up_down_colors(convention=DEFAULT_CONVENTION, *, theme=DEFAULT_THEME, contex
     if convention not in CONVENTIONS:
         raise ValueError('Unknown rise/fall convention')
     palette = THEMES[theme]
-    pairs = {'chart': ('#ff6575', '#35cf9b'), 'market': (palette['market_rise'], palette['market_fall']), 'status': (palette['danger'], palette['success'])}
+    # The bright pair needs a dark background: on the light one its green reaches a contrast of 1.9 only.
+    chart = ('#ff6575', '#35cf9b') if theme == 'dark' else (palette['market_rise'], palette['market_fall'])
+    pairs = {'chart': chart, 'market': (palette['market_rise'], palette['market_fall']), 'status': (palette['danger'], palette['success'])}
     pair = pairs[context]
     return pair if convention == 'red_up' else pair[::-1]
+
+
+def rise_fall_colors(widget):
+    """The candle colours of the theme and convention the widget lives in, for everything drawn beside the candles."""
+    theme, convention = appearance(widget)
+    return up_down_colors(convention, theme=theme)
 
 
 def chart_color(widget, key):
@@ -325,7 +333,7 @@ QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid @input_border@; border-radius: 3px; background: @input_background@; }
 QCheckBox::indicator:checked { background: @primary@; border-color: @focus_border@; }
 QToolButton { border: 1px solid @table_grid@; border-radius: 5px; padding: 5px 8px; }
-QTableWidget { background:@input_background@; alternate-background-color:@table_alternate@; gridline-color:@table_grid@; selection-background-color:@market_selection@; }
+QTableWidget { background:@input_background@; alternate-background-color:@table_alternate@; gridline-color:@table_grid@; selection-background-color:@market_selection@; selection-color:@text@; }
 QHeaderView::section { background:@muted_background@; color:@header_text@; padding:6px; border:0; }
 QTabWidget::pane { background:@background@; border:1px solid @table_grid@; }
 QTabBar::tab { background:@muted_background@; color:@header_text@; padding:7px 12px; border:1px solid @table_grid@; }
@@ -422,6 +430,8 @@ def apply_theme(target=None):
                 apply_market_theme(widget)
             if widget.objectName() == 'market_terminal':
                 _apply_terminal_theme(widget)
+            if widget.objectName() == 'sector_board':
+                _recolour_cells(widget, widget.colours(widget))
             if isinstance(widget, QLabel) and widget.property('financialSign') is not None:
                 _refresh_financial_label(widget)
             if isinstance(widget, QTableWidget):
@@ -460,6 +470,8 @@ def status_for_color(color):
 
 _TERMINAL_QSS = """
 QWidget#market_terminal QPushButton[terminalPeriod="true"]:checked { background:@tab_selection@; border-color:@focus_border@; }
+QWidget#market_terminal QTabWidget#terminal_quote_tabs QTabBar::tab { padding:7px 5px; }
+QWidget#market_terminal QPushButton#terminal_status { text-align:left; padding-left:12px; }
 QWidget#market_terminal QLabel#terminal_freshness { color:@disabled_text@; }
 QWidget#market_terminal QLabel#terminal_freshness[terminalFreshness="LIVE"] { color:@success@; }
 QWidget#market_terminal QLabel#terminal_freshness[terminalFreshness="DELAYED"] { color:@warning@; }
@@ -479,20 +491,44 @@ def _build_terminal_stylesheet(theme, convention, colours, flat):
     )
 
 
+def _recolour_cells(widget, pair):
+    """Cells keep the colour they were filled with. After a switch the old rise and fall colour give way to the new ones."""
+    previous = widget.property('cellColours')
+    widget.setProperty('cellColours', list(pair))
+    if previous is None or tuple(previous) == tuple(pair):
+        return
+    swap = {QColor(old).rgb(): new for old, new in zip(previous, pair)}
+    for table in widget.findChildren(QTableWidget):
+        with QSignalBlocker(table.model()):  # a colour changes no width, and a fitted column would be measured with every cell
+            for item in (table.item(row, column) for row in range(table.rowCount()) for column in range(table.columnCount())):
+                if item is None:
+                    continue
+                for role in (Qt.ItemDataRole.ForegroundRole, Qt.ItemDataRole.BackgroundRole):
+                    brush = item.data(role)
+                    if brush is not None and brush.color().rgb() in swap:
+                        colour = QColor(swap[brush.color().rgb()])
+                        colour.setAlpha(brush.color().alpha())
+                        item.setData(role, QBrush(colour))
+        table.viewport().update()
+
+
 def _apply_terminal_theme(widget):
     """Apply only the terminal's selectors and refresh changed semantic properties."""
+    _recolour_cells(widget, widget.colours(widget))
     stylesheet = _build_terminal_stylesheet(*appearance(widget), widget.colours(widget), widget.palette().text().color())
     if widget.styleSheet() != stylesheet:
         widget.setStyleSheet(stylesheet)
     for target, property_name in ((widget.title, 'terminalDirection'), (widget.index_title, 'terminalDirection'), (widget.freshness, 'terminalFreshness')):
         set_theme_property(target, property_name, target.property(property_name))
-    for table in (widget.table, widget.index_table):
-        for row in range(table.rowCount()):
-            view = widget._view(table.item(row, 0).data(Qt.ItemDataRole.UserRole))
-            for column in (2, 3, 4):
-                item = table.item(row, column)
-                if item.text() != ui_text('watch.unknown'):
-                    item.setForeground(widget._colour(view))
+    for table in (widget.table, widget.index_table, widget.future_table):
+        with QSignalBlocker(table.model()):
+            for row in range(table.rowCount()):
+                view = widget._view(table.item(row, 0).data(Qt.ItemDataRole.UserRole))
+                for column in (2, 3, 4):
+                    item = table.item(row, column)
+                    if item.text() != ui_text('watch.unknown'):
+                        item.setForeground(widget._colour(view))
+        table.viewport().update()
 
 
 _TRADING_PAGE_QSS = '''

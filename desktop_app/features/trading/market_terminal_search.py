@@ -1,10 +1,27 @@
 """Debounced directory popup; search selection never edits the watchlist."""
 
 from PySide6.QtCore import Qt, QTimer, QEvent
-from PySide6.QtGui import QPixmap, QPainter, QPen
+from PySide6.QtGui import QPainter, QPen
 from PySide6.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QLabel
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.symbol_search import search_symbols
+
+
+class SearchIcon(QLabel):
+    """Drawn with every paint: the theme is applied after the window is built and can change while it is open."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName(ui_text('terminal.search_icon'))
+        self.setFixedSize(18, 18)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(self.palette().windowText().color(), 1.5))
+        painter.drawEllipse(2, 2, 9, 9)
+        painter.drawLine(10, 10, 16, 16)
+        painter.end()
 
 
 class SymbolSearch(QWidget):
@@ -16,18 +33,8 @@ class SymbolSearch(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
-        icon = QLabel()
-        icon.setAccessibleName(ui_text('terminal.search_icon'))
-        pixmap = QPixmap(18, 18)
-        pixmap.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(self.palette().text().color(), 1.5))
-        painter.drawEllipse(2, 2, 9, 9)
-        painter.drawLine(10, 10, 16, 16)
-        painter.end()
-        icon.setPixmap(pixmap)
-        row.addWidget(icon)
+        self.icon = SearchIcon()
+        row.addWidget(self.icon)
         self.input = QLineEdit()
         self.input.setObjectName('terminal_search')
         self.input.setAccessibleName(ui_text('terminal.search_placeholder'))
