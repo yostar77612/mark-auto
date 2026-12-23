@@ -80,6 +80,7 @@ class AutomaticRuntime:
         self.future_minutes = {}
         self.future_losses = {}
         self.future_since = None
+        self.delivered, self.delivered_for = {}, None  # what the display has handed over already, by instrument
         self.prepared = ''  # the token of the last preparation of this process; a confirmation uses it up
 
     def owner_stamp(self):
@@ -120,14 +121,44 @@ class AutomaticRuntime:
 
         def on_tick(tick, bars):
             old_tick(tick, bars)
-            self._enqueue(bars)
+            self._enqueue(self._undelivered(bars))
 
         def on_bars(instrument_id, bars, now, trade_date):
             old_bars(instrument_id, bars, now, trade_date)
-            self._enqueue(bars)
+            self._enqueue(self._undelivered(bars))
 
         terminal.on_tick, terminal.on_bars = on_tick, on_bars
         self.terminal = terminal
+
+    def _undelivered(self, bars):
+        """The minutes of this call that were not queued before. The display repeats all it retains, weeks of it, with each trade.
+
+        It repeats the same objects; a minute with other content is another object and passes, so that it conflicts as ever.
+        A new connection and lost batches start over. Only the last two trade dates can still belong to the day of the ledger.
+        """
+        if not bars:
+            return ()
+        bundle, manual = self.bundle, self.bundle.manual_runtime
+        receiver = bundle.engine, bundle.sinopac_connection, manual.stamp if manual is not None else None
+        with self.queue_lock:
+            former = self.delivered_for
+            if former is None or former[0] is not receiver[0] or former[1] is not receiver[1] or former[2] != receiver[2]:
+                self.delivered, self.delivered_for = {}, receiver
+            instrument_id = bars[0].instrument_id  # one instrument in each call
+            seen = self.delivered.get(instrument_id, {})
+            fresh = [bar for bar in bars if id(bar) not in seen and isinstance(bar, LiveBar) and bar.final and not bar.incomplete]
+            if not fresh:
+                return ()
+            # Keeping the objects keeps their identities from being used again.
+            kept = {id(bar): bar for bar in bars if id(bar) in seen}
+            kept.update((id(bar), bar) for bar in fresh)
+            self.delivered[instrument_id] = kept
+            days = sorted({bar.trade_date for bar in kept.values()})[-2:]
+        return tuple(bar for bar in fresh if bar.trade_date in days)
+
+    def _deliver_again(self):
+        with self.queue_lock:
+            self.delivered = {}
 
     def _enqueue(self, bars):
         completed = tuple(bar for bar in bars if isinstance(bar, LiveBar) and bar.final and not bar.incomplete)
@@ -501,6 +532,7 @@ class AutomaticRuntime:
             manual = bundle.manual_runtime
             stamp = manual.stamp if manual is not None else None
             if overflow or any(old_engine is not engine or old_owner is not owner or old_stamp != stamp for old_engine, old_owner, old_stamp, _ in batches):
+                self._deliver_again()  # these batches are gone
                 automatic.pause_automatic(engine, 'automatic_market_gap')
                 automatic.pump_automatic(engine)
                 return
@@ -522,6 +554,8 @@ class AutomaticRuntime:
                 if route_daily(self, engine, batches):
                     for _, _, _, bars in batches:
                         automatic.on_completed_bars(engine, bars)
+                elif batches and not engine.state.automatic.auto_paused:
+                    self._deliver_again()  # nothing was decided on them, so they come with the next trade
                 automatic.pump_automatic(engine)
                 return
             try:

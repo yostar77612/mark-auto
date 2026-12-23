@@ -129,7 +129,7 @@ class AutomaticRuntimeTests(unittest.TestCase):
         self.runtime.attach_terminal()
         bars = [self.bar(), self.bar(final=False), self.bar(incomplete=True)]
         self.terminal.on_tick(object(), bars)
-        self.terminal.on_bars('TMF', bars, self.clock.now(), self.clock.now().date())
+        self.terminal.on_bars('TMF', [*bars, self.bar(volume=2)], self.clock.now(), self.clock.now().date())  # only the new one is queued
         bars.clear()
         self.assertEqual(self.events, ['alert_tick', 'alert_bars'])
         self.assertEqual(len(self.runtime.queue), 2)
