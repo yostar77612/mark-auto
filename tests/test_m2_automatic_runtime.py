@@ -71,7 +71,8 @@ class AutomaticRuntimeTests(unittest.TestCase):
         typed = SimpleNamespace(parameters=StrategyParameters('5m', Decimal('.03'), Decimal('10000')), form=SimpleNamespace(account_ref='account'))
         self.engine = SimpleNamespace(
             lock=RLock(),
-            state=replace(AppState(), environment=SIM, strategies=(typed,)),
+            state=replace(AppState(), environment=SIM, strategies=(typed,), trading_day=self.clock.now().date()),
+            catalog=SimpleNamespace(instruments=(SimpleNamespace(instrument_id='TMF'),)),
             clock=self.clock,
             storage_failed=False,
             gateways={'account': Mock()},
