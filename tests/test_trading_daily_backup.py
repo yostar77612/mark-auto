@@ -1,11 +1,14 @@
 """One copy a day of the ledgers, the settings and the shadow record; K lines can be downloaded again and are left out."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import date, datetime, timedelta, timezone
+import os
 from pathlib import Path
+import shutil
 import sqlite3
 import tempfile
 from threading import Event, Thread
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +17,7 @@ from quantlab.trading.adapters.storage.daily_backup import KEEP_DAYS, copy_day
 from quantlab.trading.adapters.storage.ledger import Ledger
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime import server
+from quantlab.trading.runtime.unix_socket import unix_endpoint
 
 NOW = datetime(2026, 12, 23, 1, tzinfo=timezone.utc)
 DAY = date(2026, 12, 23)
@@ -41,7 +45,8 @@ class DailyBackupTests(unittest.TestCase):
     def test_the_copy_holds_what_cannot_be_downloaded_again(self):
         for name in ('settings.json', 'stock_maintenance.json', '.sinopac-account-alias.key', 'engine-session-v2.json', 'engine-startup.log'):
             (self.root / name).write_text(name, encoding='utf-8')
-        (self.root / 'market' / 'sector_groups.json').write_text('{}', encoding='utf-8')
+        for name in ('sector_groups.json', 'alert_rules.json', 'alert_events.jsonl', 'symbol_directory.json'):
+            (self.root / 'market' / name).write_text('{}', encoding='utf-8')
         for name in ('shadow_record.sqlite3', 'klines.sqlite3', 'market_daily.sqlite3'):
             self.record(name)
         folder = copy_day(self.root, DAY)
@@ -51,6 +56,7 @@ class DailyBackupTests(unittest.TestCase):
             [
                 '.sinopac-account-alias.key',
                 'manual-trading-v2.sqlite',
+                'market/alert_rules.json',
                 'market/sector_groups.json',
                 'market/shadow_record.sqlite3',
                 'settings.json',
@@ -107,40 +113,68 @@ class DailyBackupTests(unittest.TestCase):
         kept = sorted(path.name for path in backups.iterdir())
         self.assertEqual(kept, ['2019-01-01-mine', *((DAY + timedelta(days=n)).isoformat() for n in range(2, KEEP_DAYS + 2)), 'notes'])
 
+    def test_an_old_copy_that_is_in_use_is_kept_whole(self):
+        """Removing it file by file would leave a folder with the name of a day and without its ledger."""
+        oldest = copy_day(self.root, DAY - timedelta(days=KEEP_DAYS))
+        for n in range(KEEP_DAYS - 1, 0, -1):
+            copy_day(self.root, DAY - timedelta(days=n))
+        original = shutil.rmtree
+
+        def held(path, *args, **kwargs):  # as when another program reads a file of the folder
+            next(path.rglob('*.sqlite')).unlink()
+            raise PermissionError(path)
+
+        with patch.object(shutil, 'rmtree', held), self.assertRaises(PermissionError):
+            copy_day(self.root, DAY)
+        self.assertTrue((self.root / 'backups' / DAY.isoformat()).exists())
+        self.assertFalse(oldest.exists())
+        self.assertIs(shutil.rmtree, original)
+        self.assertIsNotNone(copy_day(self.root, DAY + timedelta(days=1)))
+        self.assertEqual(sum(path.is_dir() for path in (self.root / 'backups').iterdir()), KEEP_DAYS, 'and the remains are gone')
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX permissions')
+    def test_the_copy_of_the_alias_key_stays_private(self):
+        key = self.root / '.sinopac-account-alias.key'
+        key.write_bytes(b'k' * 32)
+        key.chmod(0o600)
+        self.assertEqual((copy_day(self.root, DAY) / key.name).stat().st_mode & 0o777, 0o600)
+
 
 class DailyBackupThreadTests(unittest.TestCase):
     def test_a_failure_is_logged_and_tried_again(self):
         """The thread is the outermost place: a full disk must stop neither the engine nor tomorrow's copy."""
         stopped, seen = Event(), []
+        faults = [OSError('full'), sqlite3.DatabaseError('damaged'), DomainError('journal_failed', 'damaged')]
 
         def copy(root, day):
             seen.append((root, day))
-            if len(seen) == 1:
-                raise OSError('full')
+            if faults:
+                raise faults.pop(0)
             stopped.set()
 
-        with patch.object(server, 'copy_day', copy), patch.object(server, '_BACKUP_CHECK_SECONDS', 0.01):
+        clock = SimpleNamespace(now=lambda zone: datetime(2026, 12, 23, 23, 30, tzinfo=timezone.utc).astimezone(zone))
+        with patch.object(server, 'copy_day', copy), patch.object(server, '_BACKUP_CHECK_SECONDS', 0.01), patch.object(server, 'datetime', clock):
             with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logs:
                 worker = Thread(target=server._backup_daily, args=(Path('engine'), stopped), daemon=True)
                 worker.start()
                 worker.join(5)
         self.assertFalse(worker.is_alive())
-        self.assertEqual([root for root, _ in seen], [Path('engine')] * 2)
-        self.assertEqual((len(logs.output), 'daily backup' in logs.output[0]), (1, True))
+        self.assertEqual(seen, [(Path('engine'), date(2026, 12, 24))] * 4, 'the day of Taipei')
+        self.assertEqual([('daily backup' in line) for line in logs.output], [True] * 3)
 
     def test_the_engine_runs_it(self):
-        started = []
+        started = {}
 
         class Recorded(Thread):
             def start(self):
-                started.append(self.name)
+                started[self.name] = self
                 super().start()
 
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder, nullcontext() if os.name == 'nt' else unix_endpoint(Path(folder).resolve()) as endpoint:
             root = Path(folder).resolve()
             with patch.object(server, 'Thread', Recorded), patch.object(server, '_BACKUP_CHECK_SECONDS', 0.01):
                 with patch.object(server, 'copy_day', side_effect=lambda *a: None) as copied:
-                    engine = Thread(target=server._serve, args=(root,), kwargs={'launch': None, 'engine_factory': None}, daemon=True)
+                    engine = Thread(target=server._serve, args=(root,), kwargs={'launch': None, 'engine_factory': None, 'endpoint': endpoint}, daemon=True)
                     with patch.object(server, 'build_runtime') as build:
                         build.return_value.closed = False
                         with patch.object(server, '_heartbeat'), patch.object(server, '_coordinate'), patch.object(server, '_poll_broker'):
@@ -152,7 +186,7 @@ class DailyBackupThreadTests(unittest.TestCase):
                             build.return_value.closed = True
                             engine.join(10)
             self.assertFalse(engine.is_alive())
-        self.assertIn('markauto-daily-backup', started)
+        self.assertFalse(started['markauto-daily-backup'].is_alive(), 'the engine waits for it: nothing may hold its files afterwards')
         self.assertEqual(copied.call_args.args[0], root)
 
 

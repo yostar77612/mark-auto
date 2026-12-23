@@ -16,7 +16,7 @@ from quantlab.trading.domain.validation import DomainError
 FOLDER = 'backups'
 KEEP_DAYS = 30
 _SESSION = 'engine-session-v2.json'  # the address and key of the running engine
-_MARKET = ('shadow_record.sqlite3', 'sector_groups.json')  # the K lines beside them come from the exchange again
+_MARKET = ('shadow_record.sqlite3', 'sector_groups.json', 'alert_rules.json')  # the K lines beside them can be had again
 _DAY = re.compile(r'\d{4}-\d{2}-\d{2}')
 
 
@@ -36,19 +36,21 @@ def _checked(source: Path, copy: Path) -> None:
 def copy_day(root: Path, day: date) -> Path | None:
     """The folder of the new copy, or None when the day already has one. It gets its name only once it is whole."""
     folder = root / FOLDER
-    target, partial = folder / day.isoformat(), folder / '.partial'
+    target, partial, removed = folder / day.isoformat(), folder / '.partial', folder / '.removed'
     if target.exists():
         return None
-    if partial.exists():
-        shutil.rmtree(partial)  # of an attempt that failed
+    for remains in (partial, removed):  # of an attempt that failed
+        if remains.exists():
+            shutil.rmtree(remains)
     for source in _sources(root):
         copy = partial / source.relative_to(root)
         copy.parent.mkdir(parents=True, exist_ok=True)
         if source.suffix.startswith('.sqlite'):
             _checked(source, copy)
         else:
-            shutil.copyfile(source, copy)
+            shutil.copy(source, copy)  # with its permissions
     partial.replace(target)
     for old in sorted(path for path in folder.iterdir() if _DAY.fullmatch(path.name))[:-KEEP_DAYS]:
-        shutil.rmtree(old)
+        old.replace(removed)  # at once: a folder with the name of a day is whole
+        shutil.rmtree(removed)
     return target
