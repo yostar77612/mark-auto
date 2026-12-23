@@ -1,6 +1,10 @@
 """Feature partitions in original registration order."""
 
 from .m2_maintenance import ENTRIES as _part_m2_maintenance
+from .m12_shadow import ENTRIES as _part_m12_shadow
+from .m12_recovery import ENTRIES as _part_m12_recovery
+from .ux2_shell import ENTRIES as _part_ux2_shell
+from .ux2_pages import ENTRIES as _part_ux2_pages
 from .alerts import ENTRIES as _part_alerts
 from .m2_trading import ENTRIES as _part_m2_trading
 from .sinopac_connection import ENTRIES as _part_sinopac_connection
@@ -213,4 +217,8 @@ PARTS = (
     _part_unified,
     _part_watch,
     _part_dashboard,
+    _part_m12_shadow,
+    _part_m12_recovery,
+    _part_ux2_shell,
+    _part_ux2_pages,
 )

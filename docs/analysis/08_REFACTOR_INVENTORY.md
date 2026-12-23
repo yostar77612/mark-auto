@@ -1054,6 +1054,13 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `tools/check_pillow_exception.py` | 42 | tooling | `tools/check_pillow_exception.py` | temporary audit exception check, remove with the Pillow upgrade |
 | `quantlab/trading/adapters/storage/daily_backup.py` | 56 | infrastructure | `quantlab/trading/adapters/storage/daily_backup.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 | `tools/review_m12e_calculations.py` | 1008 | tooling | `tools/review_m12e_calculations.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/features/trading/preparation_dialog.py` | 5 | presentation | `desktop_app/features/trading/preparation_dialog.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/strings/m12_recovery.py` | 3 | shared | `desktop_app/strings/m12_recovery.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/strings/m12_shadow.py` | 3 | shared | `desktop_app/strings/m12_shadow.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/strings/ux2_pages.py` | 3 | shared | `desktop_app/strings/ux2_pages.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/strings/ux2_shell.py` | 3 | shared | `desktop_app/strings/ux2_shell.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/preparation_contracts.py` | 50 | application | `quantlab/trading/application/preparation_contracts.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/shadow_contracts.py` | 67 | application | `quantlab/trading/application/shadow_contracts.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 

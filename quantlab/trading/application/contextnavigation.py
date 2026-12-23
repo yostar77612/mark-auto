@@ -138,6 +138,10 @@ class CompositeFacade:
         with self._lock:
             return (self._connection or self._current).research_strategies(query)
 
+    def shadow_record(self, query):
+        with self._lock:
+            return (self._connection or self._current).shadow_record(query)
+
     def market_preferences(self) -> str:
         with self._lock:
             return (self._connection or self._current).market_preferences()

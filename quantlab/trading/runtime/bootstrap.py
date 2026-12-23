@@ -123,6 +123,7 @@ class RuntimeBundle:
     screener: object | None = None
     screener_board: object | None = None
     research_strategies: object | None = None
+    shadow: object | None = None  # M12-A: view(query) and close(); it never holds a gateway or the engine
     market_daily_store: object | None = None
     market_daily_backfill: object | None = None
     market_preferences: object | None = None
@@ -776,6 +777,8 @@ class RuntimeBundle:
                 return
             self.resources_closed = True
         self.cancel_owned_workers()
+        if self.shadow is not None:
+            self.shadow.close()
         if self.market_terminal is not None:
             history_closed = self.market_history.close()
             if self.minute_research_retiring is not None:
