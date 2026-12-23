@@ -12,8 +12,9 @@ import sqlite3
 from quantlab.trading.adapters.storage.ledger import Ledger
 from quantlab.trading.application.contracts import UiAction, UiCommand, UiReceipt
 from quantlab.trading.application.codec import dumps
+from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
 from quantlab.trading.domain.live_bars import LiveBar, compose_minute, finalize_minute
-from quantlab.trading.domain.models import Environment
+from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.strategy import is_index_future_contract
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation
@@ -438,6 +439,37 @@ class AutomaticRuntime:
         except DomainError as error:
             return UiReceipt(False, error.code, '')
 
+    @staticmethod
+    def _market_closed(engine):
+        """Any tradable market is past its close. The minutes of the others still count towards their own close."""
+        try:
+            day, now = engine.state.trading_day, engine.clock.now()
+            specs = tuple(row for row in engine.catalog.instruments if row.market is Market.STOCK or is_index_future_contract(row))
+            return any(calendar_for_instrument(engine.calendar, row).day_session(day).closes_at <= now for row in specs)
+        except DomainError:
+            return False  # no verified session: there is no close to observe
+
+    def _observe_closes(self, engine, batches):
+        """The closes of a book whose strategies all run on minutes. Books with a daily strategy are routed before this."""
+        from quantlab.trading.application.daily_execution import observe_closes
+
+        if not engine.state.manual_books or not self._market_closed(engine):
+            return
+        try:
+            for _, _, _, bars in batches:
+                observe_closes(engine, bars)
+            observations = getattr(engine, 'manual_observations', {})
+            if (
+                not batches
+                and set(observations) == set(engine.gateways)
+                and all(0 <= (engine.clock.now() - row.as_of).total_seconds() <= 30 for row in observations.values())
+            ):
+                observe_closes(engine, ())
+        except DomainError:
+            if engine.storage_failed:
+                raise
+            # Nothing is sealed without its proof. The next reconciliation names what is missing, and new risk waits for it.
+
     def pump(self):
         from quantlab.trading.application import automatic
 
@@ -495,3 +527,4 @@ class AutomaticRuntime:
                 for _, _, _, bars in batches:
                     automatic.on_completed_bars(engine, bars)
             automatic.pump_automatic(engine)
+            self._observe_closes(engine, batches)

@@ -132,6 +132,20 @@ def _assert_entry_window(engine) -> None:
             raise DomainError('intraday_force_exit')
 
 
+def _missing_close(engine) -> DomainError | None:
+    """Apply yesterday's sealed closes to a book with minute strategies only, or say why they cannot be used."""
+    from .daily_execution import baseline_due, prepare_daily_baseline
+
+    if baseline_due(engine):
+        try:
+            prepare_daily_baseline(engine)
+        except DomainError as error:
+            if engine.storage_failed:
+                raise
+            return error
+    return None
+
+
 def resume_automatic(engine: 'TradingEngine') -> None:
     """Explicit user action after current reconciliation, preflight and loss checks."""
     with engine.lock:
@@ -140,6 +154,8 @@ def resume_automatic(engine: 'TradingEngine') -> None:
 
         if records(engine):
             prepare_daily_baseline(engine)
+        else:
+            _missing_close(engine)  # what is missing then is refused by the entry proofs below
         observe_research_model_limits(engine)
         if engine.state.trading_day in engine.state.automatic.research_model_daily_locks and any(
             is_research_model_record(row) and row.state == 'ACTIVE' for row in engine.state.strategies
@@ -283,8 +299,11 @@ def reconcile_automatic(engine: 'TradingEngine', *, reported: frozenset[str] = f
 
         _revalue_positions(engine)
         unsent = unsent_exit_claims(engine)
+        missing = None
         if records(engine):
             prepare_daily_baseline(engine)
+        else:
+            missing = _missing_close(engine)  # it stops new risk below, but not the settlement of an exit that was never sent
         reconcile_daily(engine, unsent=unsent)
         force_keys = {row.key for row in engine.state.automatic.forced_attempts}
         owned_result = any(_owned_automatic_order(engine, row, force_keys) for row in engine.state.orders)
@@ -300,6 +319,8 @@ def reconcile_automatic(engine: 'TradingEngine', *, reported: frozenset[str] = f
             engine._persist(
                 'automatic_outcome_confirmed', replace(engine.state, issues=tuple(code for code in engine.state.issues if code != 'outcome_unknown'))
             )
+        if missing is not None:
+            raise missing
         _healthy(engine, reported)
         if any(row.status in UNCERTAIN for row in engine.state.automatic.forced_attempts):
             raise DomainError('order_result_unknown', 'a forced exit could not be proven sent or unsent')
