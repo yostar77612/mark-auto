@@ -36,15 +36,16 @@ class RuntimeAlerts:
         self.service.watchlist = self.market.watchlist
         self.observer = AlertTickObserver(self.service, self._facts, self._history, self._backfilling)
         self._scanner: ShioajiScannerStream | None = None
-        self._pending: dict[str, list[Callable[[], tuple]]] = {}  # by instrument, oldest first; '' is the scanner
+        self._arrived: dict[str, list[Callable[[], tuple]]] = {}  # handed over since the last round, by instrument
+        # What waits for its turn, oldest instrument first, each with the quote table of the round it arrived in.
+        self._pending: dict[str, list[tuple[dict[str, MarketWatchView], Callable[[], tuple]]]] = {}
         self._warning_before_failure: str | None = None
         self._history_retry_at: dict[str, float] = {}
-        self._views: dict[str, MarketWatchView] | None = None  # the quote table of the round, built when a rule first asks
+        self._history_was_read = False  # in this round
+        self._views: dict[str, MarketWatchView] = {}  # the quote table that belongs to the fact under evaluation
 
     def _facts(self, instrument_id):
         """None for an instrument the screen no longer shows; an edit can remove it at any moment."""
-        if self._views is None:
-            self._views = {view.instrument_id: view for view in self.market.views()}
         return self._views.get(instrument_id)
 
     def _history(self, instrument_id):
@@ -52,6 +53,7 @@ class RuntimeAlerts:
             raise DomainError('kline_store_unavailable', 'unreadable history, asked again later')
         now = self.market.now()
         with self.market.store_access():  # a refusal here costs nothing and is not remembered
+            self._history_was_read = True
             try:
                 return self.market.store.read(instrument_id, now - timedelta(days=self.market.history.settings.daily_lookback_days), now)
             except (DomainError, OSError) as error:
@@ -136,14 +138,26 @@ class RuntimeAlerts:
 
         A fault ends the round and costs that instrument its waiting facts; the others wait for the next round. A lasting
         fault therefore neither silences the others nor lets the facts pile up.
+
+        A round also ends after it has read the history of one instrument. That takes seconds, happens for every watched
+        instrument when the market opens, and this thread sends the protective exits between two rounds. A fact that waits
+        keeps the quote table of its own round: judged by a later one, a trade that was live would count as delayed.
         """
         with self.lock:
-            self._pending.setdefault('', [self.service.poll_scanner])
-            self._views = None
+            arrived, self._arrived = self._arrived, {}
+            self._history_was_read = False
             emitted = []
-            while self._pending:
-                for evaluate in self._pending.pop(next(iter(self._pending))):
-                    emitted.extend(evaluate())
+            try:
+                if arrived:
+                    views = {view.instrument_id: view for view in self.market.views()}
+                    for instrument_id, facts in arrived.items():
+                        self._pending.setdefault(instrument_id, []).extend((views, evaluate) for evaluate in facts)
+                while self._pending and not self._history_was_read:
+                    for views, evaluate in self._pending.pop(next(iter(self._pending))):
+                        self._views = views
+                        emitted.extend(evaluate())
+            finally:  # the scanner has its turn in every round, whatever happened to an instrument
+                emitted.extend(self.service.poll_scanner())
             if self._warning_before_failure is not None:
                 self.service.warning, self._warning_before_failure = self._warning_before_failure, None
             return tuple(emitted)
@@ -163,10 +177,10 @@ class RuntimeAlerts:
 
         The thread that polls the market also evaluates the alerts, so the hand-over needs no lock.
         """
-        self._pending.setdefault(tick.instrument_id, []).append(partial(self._observe_tick, tick, bars))
+        self._arrived.setdefault(tick.instrument_id, []).append(partial(self._observe_tick, tick, bars))
 
     def on_bars(self, instrument_id: str, bars: tuple[LiveBar, ...], now: datetime, trade_date):
-        self._pending.setdefault(instrument_id, []).append(partial(self._observe_bars, instrument_id, bars, now, trade_date))
+        self._arrived.setdefault(instrument_id, []).append(partial(self._observe_bars, instrument_id, bars, now, trade_date))
 
     def _observe_tick(self, tick: Tick, bars: tuple[LiveBar, ...]):
         if self._backfilling(tick.instrument_id):
@@ -188,6 +202,7 @@ class RuntimeAlerts:
         return self.observer.on_bars(instrument_id, bars, now, trade_date)
 
     def _forget_session(self):
+        self._arrived.clear()
         self._pending.clear()
         self._history_retry_at.clear()
         self.observer = AlertTickObserver(self.service, self._facts, self._history, self._backfilling)
