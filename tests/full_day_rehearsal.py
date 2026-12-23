@@ -129,6 +129,7 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
         self.clock = clock
         self.price = 20000
         self.quotes_down = self.offline = False
+        self.elsewhere = 0  # contracts the position was changed by outside this application, without an order to show for it
         self.arrived: list[tuple[datetime, str, int, Decimal, SimpleNamespace]] = []  # every order the application got to it
         self.requests = 0  # every order the application sent, held or not
         self.lose_request: BaseException | None = None  # raised instead of the broker ever receiving the order
@@ -184,12 +185,18 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
         return super().list_trades()
 
     def net(self) -> int:
-        return sum(trade.status.deal_quantity * (1 if trade.order.action == 'Buy' else -1) for trade in self.trades)
+        return self.elsewhere + sum(trade.status.deal_quantity * (1 if trade.order.action == 'Buy' else -1) for trade in self.trades)
+
+    def order_from_elsewhere(self, action: str, quantity: int):
+        """An order the owner placed with another program: the broker lists it, the application never sent it."""
+        order = SimpleNamespace(**vars(self.trades[-1].order))
+        order.action, order.quantity = action, quantity
+        return manual_fixtures.ManualSDK.place_order(self, self.item, order)
 
     def list_positions(self, account=None, unit=None, timeout=30000, cb=None):
         self._reachable()
         self._record('list_positions', account=account, unit=unit, timeout=timeout)
-        net, average = 0, 0.0
+        net, average = self.elsewhere, 0.0
         for trade in self.trades:
             quantity = trade.status.deal_quantity * (1 if trade.order.action == 'Buy' else -1)
             if quantity and (net == 0 or (net > 0) == (quantity > 0)):
