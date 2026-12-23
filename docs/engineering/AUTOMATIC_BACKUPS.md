@@ -13,3 +13,21 @@ Storage is bounded without automatic deletion: at most seven matching archives o
 Archives retain BackupManager's size/file limits, manifest hashes, schema-2 WAL runtime barrier, and raw state bytes. Credentials, cache/model files, scheduler configuration, and irreversible research controls are outside the archived research-state directory. Restoring does not refund AI budgets or reset consumed holdouts.
 
 Verification: tests/test_automatic_backup.py covers real archive/restore, raw-byte schema-2 preservation, exclusions, unsafe paths, malformed settings, day/restart/rollback handling, storage limits, failed writes and cancellations. tests/test_desktop_automatic_backup.py uses pinned Qt and a real JobManager archive worker to cover asynchronous completion, cancellation, idle admission and visible errors. Native Windows testing remains necessary for platform-specific filesystem and process behavior.
+
+## Daily copy of the trading files
+
+The trading engine keeps its own copies, without any setting. They are separate from the research archives above, which do not contain the trading ledgers.
+
+- One minute after an engine starts, and once every later day (Taipei date), it copies the ledgers, settings, maintenance data, the key behind the account aliases, the owner's sector groups and the shadow record to `backups\<date>\` beside them. K lines are left out: they can be downloaded again.
+- SQLite makes the copies, so what an open ledger still keeps in its write-ahead log is included. A folder gets its date only when every database in it passed `PRAGMA quick_check`. A failed attempt is logged in the engine log and made again after a minute.
+- The last 30 copies are kept. Only folders named exactly like a date in this folder are removed.
+- The copies are on the same disk. They help against a damaged or wrongly edited file, not against a broken disk.
+
+There is no restore in the program, on purpose: a ledger of yesterday knows nothing of the orders of today. To put a copy back by hand:
+
+1. Close MarkAuto and wait until no `MarkAuto.exe` is left.
+2. Move the damaged file away together with its `-wal` and `-shm` files. Keep them.
+3. Copy the file of the wanted day to its place.
+4. Start MarkAuto and reconcile with the broker before anything else. Orders and fills made after that day are missing from the ledger until then.
+
+Verification: tests/test_trading_daily_backup.py.
