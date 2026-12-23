@@ -33,7 +33,7 @@ class AutomaticControls:
         self.window = window
         self.reconciled_scope = None
         self.summary, self.answer, self.answer_scope = '', '', None  # the general notice is in a dialog that is usually closed
-        self.asked, self.answered_at = False, 0.0  # for a reconciliation, while the window was busy
+        self.asked, self.answered_at = None, 0.0  # the scope a reconciliation waits for, while the window is busy
         self.preview = None  # (scope, view): the read-only checklist, shown only while the day has no recorded one
         self.header = plain_label('automatic_header_status')
         self.header.setWordWrap(False)
@@ -114,14 +114,22 @@ class AutomaticControls:
 
     def reconcile(self):
         """The state is read every second, so the window is often busy; the request then follows instead of being dropped."""
+        window = self.window
+        running = window._operation.command.action if window._operation is not None and window._operation.command is not None else None
+        if running is UiAction.AUTO_RECONCILE:
+            return  # that one answers this press as well
+        if running is UiAction.AUTO_RESUME:  # reconciling pauses again what is being resumed
+            self._show_answer(self._refusal('automatic_request_not_sent'))
+            return
         self.reconciled_scope = None
-        self.asked = self.window._operation is not None or self.window._priority_operation is not None
-        if not self.asked:
-            self.window.command(UiAction.AUTO_RECONCILE)
+        self.asked = self.scope(window.state) if window._operation is not None or window._priority_operation is not None else None
+        if self.asked is None:
+            window.command(UiAction.AUTO_RECONCILE)
         self._show_answer(ui_text('v2.working'))
 
     def operation_finished(self):
-        if self.asked:
+        asked, self.asked = self.asked, None
+        if asked is not None and asked == self.scope(self.window.state):
             self.reconcile()  # or it goes on waiting, when the other of the two operations still runs
 
     def _refusal(self, code):
@@ -183,7 +191,7 @@ class AutomaticControls:
             window._feedback(ui_text('v2.state_conflict'))
             return
         if window._operation is not None or window._priority_operation is not None:
-            self._show_answer(ui_text('v2.busy'))  # not sent, and never later on its own
+            self._show_answer(self._refusal('automatic_request_not_sent'))  # and never later on its own
             return
         self.reconciled_scope = None
         window.command(UiAction.AUTO_RESUME)
@@ -260,8 +268,11 @@ class AutomaticControls:
         self.header_resume.setToolTip(resume_hint)
         self.summary = '\n'.join(part for part in (status, reasons) if part)
         if self.answer_scope != self.scope(state):
-            self.answer, self.asked = '', False
-        elif self.answer in (ui_text('v2.connection_failed'), ui_text('v2.busy')) and monotonic() - self.answered_at >= _PASSING_ANSWER_SECONDS:
+            self.answer = ''
+        elif (
+            self.answer in (ui_text('v2.connection_failed'), self._refusal('automatic_request_not_sent'))
+            and monotonic() - self.answered_at >= _PASSING_ANSWER_SECONDS
+        ):
             self.answer = ''  # the engine is back
         elif self.answer == ui_text('v2.event_reconciled') and not state.reconciliation_verified:
             self.answer = ''

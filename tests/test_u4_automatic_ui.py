@@ -243,35 +243,84 @@ class AutomaticUiTests(unittest.TestCase):
                 self.assertEqual(self.held(start, window.automatic_controls.reconcile), [*first, UiAction.AUTO_RECONCILE])
                 self.assertTrue(all(ui_text('v2.event_reconciled') in text for text in self.answers()))
 
+    def test_pressing_again_while_it_runs_asks_once(self):
+        self.apply(environment=Environment.BROKER_SIMULATION, reconciliation_verified=True)
+        gate, sent = threading.Event(), []
+        with patch.object(self.facade, 'execute', side_effect=lambda command: (gate.wait(3), sent.append(command.action), UiReceipt(True, 'completed', ''))[2]):
+            for _ in range(4):
+                self.window.automatic_controls.reconcile()
+            self.assertTrue(all(ui_text('v2.working') in text for text in self.answers()))
+            gate.set()
+            for _ in range(3):
+                self.drain()
+                self.app.processEvents()
+        self.assertEqual(sent, [UiAction.AUTO_RECONCILE])
+        self.assertTrue(all(ui_text('v2.event_reconciled') in text for text in self.answers()))
+
     def test_a_reconciliation_that_waits_is_forgotten_when_the_account_or_day_changes(self):
+        window = self.window
+        for start in (lambda: window._run(None), lambda: window.command(UiAction.RECONCILE), window._priority_stop):
+            for number, change in enumerate(({'trading_day': '2026-10-27'}, {'account_ref': 'other-account'}, {'environment': Environment.LOCAL})):
+                with self.subTest(start=number, change=change):
+                    self.apply(environment=Environment.BROKER_SIMULATION, account_ref='local-stock', trading_day='2026-10-23')
+                    gate, read, sent = threading.Event(), self.facade.snapshot, []
+
+                    def moved():
+                        gate.wait(3)
+                        return replace(read(), version=read().version + 1, **change)
+
+                    with (
+                        patch.object(self.facade, 'snapshot', side_effect=moved),
+                        patch.object(self.facade, 'execute', side_effect=lambda command: (sent.append(command.action), UiReceipt(True, 'completed', ''))[1]),
+                    ):
+                        start()
+                        window.automatic_controls.reconcile()
+                        gate.set()
+                        self.drain()
+                        self.app.processEvents()
+                        self.drain()
+                    self.assertNotIn(UiAction.AUTO_RECONCILE, sent)
+                    self.assertFalse(any(ui_text('v2.working') in text for text in self.answers()))
+                    self.facade.state = window.state
+                    self.apply(environment=Environment.BROKER_SIMULATION, account_ref='local-stock', trading_day='2026-10-23')
+                    window._run(None)
+                    self.drain()  # nor does it come back when the user returns
+                    self.assertNotIn(UiAction.AUTO_RECONCILE, [command.action for command in self.facade.commands])
+
+    NOT_SENT = ERROR_TABLE['automatic_request_not_sent']
+
+    def test_a_reconciliation_during_a_resume_is_not_sent_because_it_would_pause_again(self):
         self.apply(environment=Environment.BROKER_SIMULATION)
-        for number, change in enumerate(({'trading_day': '2026-10-27'}, {'account_ref': 'other-account'}, {'environment': Environment.LOCAL})):
-            with self.subTest(change=change):
-                gate, read = threading.Event(), self.facade.snapshot
-                with patch.object(self.facade, 'snapshot', side_effect=lambda: (gate.wait(3), read())[1]):
-                    self.window._run(None)
-                    self.window.automatic_controls.reconcile()
-                    self.facade.state = replace(self.facade.state, version=self.facade.state.version + 1, **change)
-                    gate.set()
-                    self.drain()
-                    self.drain()
-                self.assertEqual(self.facade.commands, [])
-                self.assertFalse(any(ui_text('v2.working') in text for text in self.answers()))
+        self.accepted_reconciliation()
+        controls = self.window.automatic_controls
+        with patch.object(self.window, '_confirm', return_value=True):
+            sent = self.held(controls.resume, lambda: (controls.reconcile(), self.assertTrue(all(self.NOT_SENT.action in text for text in self.answers()))))
+        self.assertEqual(sent, [UiAction.AUTO_RESUME])
 
     def test_a_resume_that_meets_a_reading_says_so_and_can_be_pressed_again(self):
         """It is never sent later on its own: resuming is the user's decision of that moment."""
         self.apply(environment=Environment.BROKER_SIMULATION)
         self.accepted_reconciliation()
-        controls, sent = self.window.automatic_controls, len(self.facade.commands)
-        gate, read = threading.Event(), self.facade.snapshot
-        with patch.object(self.facade, 'snapshot', side_effect=lambda: (gate.wait(3), read())[1]), patch.object(self.window, '_confirm', return_value=True):
-            self.window._run(None)
-            controls.resume()
-            gate.set()
-            self.drain()
-        self.assertEqual(len(self.facade.commands), sent)
-        self.assertTrue(all(ui_text('v2.busy') in text for text in self.answers()))
-        self.assertTrue(controls.panels[0][3].isEnabled())
+        controls, sent, now = self.window.automatic_controls, len(self.facade.commands), [1000.0]
+        for start in (lambda: self.window._run(None), self.window._priority_stop):
+            gate, read = threading.Event(), self.facade.snapshot
+            with (
+                patch.object(self.facade, 'snapshot', side_effect=lambda: (gate.wait(3), read())[1]),
+                patch.object(self.facade, 'execute', return_value=UiReceipt(True, 'completed', '')) as execute,
+                patch.object(self.window, '_confirm', return_value=True),
+                patch('desktop_app.features.trading.automatic_status.monotonic', lambda: now[0]),
+            ):
+                start()
+                controls.resume()
+                gate.set()
+                self.drain()
+                self.assertNotIn(UiAction.AUTO_RESUME, [call.args[0].action for call in execute.call_args_list])
+                self.assertTrue(all(self.NOT_SENT.action in text for text in self.answers()))
+                self.assertTrue(controls.panels[0][3].isEnabled())
+                now[0] += 10.0
+                self.window._run(None)
+                self.drain()
+                self.assertFalse(any(self.NOT_SENT.action in text for text in self.answers()))
         with patch.object(self.window, '_confirm', return_value=True):
             controls.resume()
             self.drain()

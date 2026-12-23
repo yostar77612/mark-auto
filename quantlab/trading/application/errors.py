@@ -159,6 +159,7 @@ V2_ERROR_TEXT = {
         '交易日已更新，前一交易日的損益基準尚未確認。', '先完成帳戶對帳並取得可信的前收盤估值；新倉保持停止，合法保護退出仍獨立核對。'
     ),
     'ownership_conflict': ErrorText('交易引擎未持有有效的執行權。', '使用目前有效引擎；舊程序不得繼續送出委託。'),
+    'automatic_request_not_sent': ErrorText('這次沒有送出，因為上一個操作還沒完成。', '請稍等一下再按一次。'),
     'not_connected': ErrorText('尚未連線到永豐模擬帳戶。', '請到設定頁儲存並連線，連線完成後再對帳。'),
     'accounts_not_selected': ErrorText('尚未選擇要使用的帳戶。', '請到設定頁勾選帳戶，再對帳。'),
     'account_not_signed': ErrorText('所選帳戶尚未完成 API 約定書。', '請向永豐金證券完成該帳戶的約定書後重新連線。'),

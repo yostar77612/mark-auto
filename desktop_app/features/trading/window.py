@@ -275,7 +275,8 @@ class TradingWindow(QMainWindow):
         if command is not None and command.action in CONNECTION_ACTIONS:
             self.broker_panel.set_busy(True)
         operation.completed.connect(self._completed)
-        operation.failed.connect(self._operation_failed)
+        operation.failed.connect(self._failed)
+        operation.failed.connect(self._unanswered)
         operation.finished.connect(self._finished)
         if command is not None and not operation.quiet:
             self._feedback(ui_text('v2.working'))
@@ -356,10 +357,10 @@ class TradingWindow(QMainWindow):
                         self.strategies.selectRow(row)
                         break
 
-    def _operation_failed(self, reason: str = '') -> None:
+    def _unanswered(self) -> None:
+        """Not for the stop: a reconciliation that runs beside it is still answered."""
         if self._operation is not None:
             self.automatic_controls.failed(self._operation.command)
-        self._failed(reason)
 
     def _failed(self, reason: str = '') -> None:
         if self._operation is not None and self._operation.command is not None and self._operation.command.action is UiAction.BUILD_AUTO_STRATEGY:
