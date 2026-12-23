@@ -109,6 +109,32 @@ class TableTests(unittest.TestCase):
         self.assertEqual(seen, 200)
 
 
+class NothingTradesTests(unittest.TestCase):
+    def test_without_any_quote_the_day_is_not_ready(self):
+        live = health((STOCK, 'LIVE'), (ROW, 'LIVE'))
+        for status, expected in (('FRESH', 'ready'), ('STALE', 'ready'), ('NO_DATA', 'pending'), ('SOMETHING', 'pending')):
+            with self.subTest(status=status):
+                result = ask('2026-12-23 09:10', market_health=live, quote_status=status)
+                self.assertEqual(result.kind, expected, result)
+                self.assertEqual(UNPROVEN in impacts(result), expected == 'pending')
+
+    def test_a_feed_that_stopped_before_nine_is_an_outage_and_no_holiday(self):
+        rows = health((STOCK, 'CLOSED'), (ROW, 'STOPPED'))
+        result = ask('2026-12-23 08:50', '2026-12-22', market_health=rows)
+        self.assertEqual(result.kind, 'pending', result)
+        self.assertIn(STOPPED, impacts(result))
+
+    def test_a_row_that_runs_outside_its_day_session_proves_nothing(self):
+        result = ask('2026-12-23 20:00', market_health=health((STOCK, 'DELAYED'), (ROW, 'LIVE')))
+        self.assertEqual(result.kind, 'pending', result)
+
+    def test_the_wait_for_a_named_session_closes_a_market_that_never_ticked(self):
+        later = datetime(2026, 12, 24, 1, 0, tzinfo=timezone.utc)
+        rows = health((STOCK, 'UNKNOWN'), (ROW, 'UNKNOWN'))
+        self.assertEqual(ask('2026-12-23 09:10', market_health=rows, waiting=later).kind, 'closed')
+        self.assertEqual(ask('2026-12-23 09:10', market_health=rows).kind, 'pending')
+
+
 class SessionTests(unittest.TestCase):
     def test_the_contract_session_hides_neither_a_stale_quote_nor_a_failed_check(self):
         for when in ('2026-12-23 08:50', '2026-12-23 13:35'):
@@ -135,6 +161,10 @@ class SessionTests(unittest.TestCase):
             with self.subTest(when=when, rows=rows, availability=availability):
                 result = ask(when, market_health=health(*rows), markets=(quote(NEAR, availability),), **holdings)
                 self.assertEqual(result.kind, expected, result)
+
+    def test_a_feed_that_stopped_everywhere_is_named_for_a_contract_without_a_row(self):
+        result = ask('2026-12-23 09:10', market_health=health((STOCK, 'STOPPED')), markets=(quote(NEAR),), **PORTFOLIOS['contract'])
+        self.assertIn(STOPPED, impacts(result))
 
     def test_a_session_named_by_the_engine_does_not_close_a_contract_that_is_open(self):
         later = datetime(2026, 12, 23, 1, 0, tzinfo=timezone.utc)

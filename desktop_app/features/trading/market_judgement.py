@@ -145,7 +145,7 @@ def judge_market(state, now: datetime, session_ahead: bool) -> MarketJudgement:
     return MarketJudgement(
         closed,
         interrupted=not closed and not live and any(row.freshness == 'STOPPED' for row in running),
-        unproven=not closed and not live,
+        unproven=not closed and not (live and state.quote_status in ('FRESH', 'STALE')),  # one old quote is normal, none at all is not
         history_error=any(row.history_error for row in facts.rows.values()),
     )
 
