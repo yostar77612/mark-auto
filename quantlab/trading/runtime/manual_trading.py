@@ -40,6 +40,7 @@ MANUAL_ACTIONS = frozenset(
         UiAction.DECLARE_MANUAL_NOT_SENT,
     )
 )
+_REPEATED_REFUSAL_LOG_SECONDS = 600.0
 logger = logging.getLogger(__name__)
 ATTEMPT_SOURCE = 'APP_CONFIRMED_SIM_MANUAL_ATTEMPT_KEY_PERMISSION_UNVERIFIED'
 
@@ -115,6 +116,7 @@ class ManualRuntime:
         self.bundle, self.owner = bundle, bundle.sinopac_connection
         self.service = self.adapter = self.stamp = None
         self.error = 'not_connected'
+        self.logged: dict[str, float] = {}  # when each code was last written to the log
         self.protective_stamp = None
         self.last_scopes = {}
         self.refresh_lock = Lock()
@@ -525,7 +527,9 @@ class ManualRuntime:
             self.protective_stamp = None
             self.error = ''
         except DomainError as error:
-            if error.code != self.error:  # this runs twice a second; the detail of other codes may name an account
+            if monotonic() - self.logged.get(error.code, float('-inf')) >= _REPEATED_REFUSAL_LOG_SECONDS:  # this runs twice a second
+                self.logged[error.code] = monotonic()
+                # The detail of the other codes may name an account.
                 logger.warning('Broker facts refused: %s %s', error.code, error.detail if error.code == 'classification_unavailable' else '')
             self._failed(error.code, validated_stamp=validated_stamp)
         except (OSError, sqlite3.Error):

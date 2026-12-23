@@ -275,7 +275,7 @@ class TradingWindow(QMainWindow):
         if command is not None and command.action in CONNECTION_ACTIONS:
             self.broker_panel.set_busy(True)
         operation.completed.connect(self._completed)
-        operation.failed.connect(self._failed)
+        operation.failed.connect(self._operation_failed)
         operation.finished.connect(self._finished)
         if command is not None and not operation.quiet:
             self._feedback(ui_text('v2.working'))
@@ -312,6 +312,7 @@ class TradingWindow(QMainWindow):
         self._priority_operation = None
         if operation is not None:
             operation.deleteLater()
+        self.automatic_controls.operation_finished()
 
     def _result(self, state: UiState, receipt: UiReceipt | None, action: UiAction | None) -> None:
         state = render_connection(self, state)
@@ -355,9 +356,12 @@ class TradingWindow(QMainWindow):
                         self.strategies.selectRow(row)
                         break
 
-    def _failed(self, reason: str = '') -> None:
+    def _operation_failed(self, reason: str = '') -> None:
         if self._operation is not None:
             self.automatic_controls.failed(self._operation.command)
+        self._failed(reason)
+
+    def _failed(self, reason: str = '') -> None:
         if self._operation is not None and self._operation.command is not None and self._operation.command.action is UiAction.BUILD_AUTO_STRATEGY:
             self.auto_strategies.failed()
         self._engine_reachable = False
@@ -372,6 +376,7 @@ class TradingWindow(QMainWindow):
                 self.broker_panel.set_busy(False)
             operation.deleteLater()
         self.manual_controls.render(self.state)
+        self.automatic_controls.operation_finished()
 
     def new_strategy(self) -> None:
         self._wizard('')

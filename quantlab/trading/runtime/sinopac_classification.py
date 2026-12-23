@@ -13,8 +13,9 @@ from quantlab.trading.domain.validation import DomainError
 
 
 def _open(uri, *, timeout):
-    # The certificate the exchange uses since November 2026 names no subject key. The default context refuses it since
-    # Python 3.13; this one, shared by the other official downloads, still verifies the chain, the period and the host.
+    # The root that signs the certificate of the exchange names no subject key. Since Python 3.13 the default context refuses
+    # such a root, unless the order of the Windows stores happens to offer it another path. This context, shared by the
+    # other official downloads, still verifies the chain, the period and the host.
     return urlopen(uri, timeout=timeout, context=build_trust_context())
 
 
@@ -33,6 +34,8 @@ def load_classification(code, exchange, now, *, opener=_open):
         published = re.search(r'Date\s+Stock\s+Updated\s*:\s*(\d{4})/(\d{2})/(\d{2})', unescape(re.sub(r'<[^>]*>', '', document)), re.IGNORECASE)
         if published is None:
             raise ValueError('classification publication date missing')
+        if document.lower().rfind('</table>') < document.lower().rfind('<tr'):
+            raise ValueError('classification page incomplete')  # a missing row would look like a contradiction
         source_date = date(*(int(value) for value in published.groups()))
         if not 0 <= (now.astimezone(ZoneInfo('Asia/Taipei')).date() - source_date).days <= 7:
             raise ValueError('classification publication date stale or future')

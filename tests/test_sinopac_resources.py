@@ -93,7 +93,7 @@ class StockClassificationTests(unittest.TestCase):
         self.now = datetime(2026, 11, 2, 1, tzinfo=timezone.utc)
         raw = SimpleNamespace(account_type='S', broker_id='F002000', account_id='1234567', signed=True)
         accounts = discover_accounts([raw], Environment.BROKER_SIMULATION, alias_key=b'fake-account-alias-key-for-tests!')
-        stock = SimpleNamespace(code='2330', exchange='TSE', currency='TWD', trading_suspended=False, unit=1000, limit_down=90, limit_up=110)
+        stock = self.stock = SimpleNamespace(code='2330', exchange='TSE', currency='TWD', trading_suspended=False, unit=1000, limit_down=90, limit_up=110)
         self.owner = SimpleNamespace(
             accounts=accounts,
             configuration=SinopacConnectionSettings(),
@@ -149,6 +149,27 @@ class StockClassificationTests(unittest.TestCase):
         with self.assertRaises(DomainError) as raised:
             self.renew(days=1)
         self.assertEqual(raised.exception.code, 'instrument_unresolved')
+        self.site.side_effect = DomainError('classification_unavailable', 'TimeoutError')
+        for later in ({'milliseconds': 500}, {'days': 5}):  # the engine asks again twice a second
+            with self.assertRaises(DomainError) as raised:
+                self.renew(**later)
+            self.assertEqual(raised.exception.code, 'classification_unavailable', 'the reading from before is gone')
+
+    def test_a_reading_from_the_future_of_a_corrected_clock_is_not_used(self):
+        self.renew(minutes=20)
+        self.assertEqual(self.renew(minutes=-20), self.now)
+        self.assertEqual(self.site.call_count, 2)
+        self.renew(minutes=20)
+        self.site.side_effect = DomainError('classification_unavailable', 'TimeoutError')
+        with self.assertRaises(DomainError):
+            self.renew(days=-1)
+
+    def test_each_market_has_its_own_reading(self):
+        self.renew()
+        self.stock.exchange = 'OTC'
+        with self.assertRaises(DomainError):  # the evidence below names the page of the other market
+            self.renew()
+        self.assertEqual([call.args[1] for call in self.site.call_args_list], ['TSE', 'OTC'])
 
 
 if __name__ == '__main__':

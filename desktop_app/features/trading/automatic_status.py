@@ -29,6 +29,7 @@ class AutomaticControls:
         self.window = window
         self.reconciled_scope = None
         self.summary, self.answer, self.answer_scope = '', '', None  # the general notice is in a dialog that is usually closed
+        self.asked = False  # for a reconciliation, while the state was being read
         self.preview = None  # (scope, view): the read-only checklist, shown only while the day has no recorded one
         self.header = plain_label('automatic_header_status')
         self.header.setWordWrap(False)
@@ -108,14 +109,28 @@ class AutomaticControls:
         self.window.command(UiAction.CHECK_PREFLIGHT, account_ref=self.window.state.account_ref)
 
     def reconcile(self):
+        """The state is read every second; a request that meets such a reading follows it instead of being dropped."""
         self.reconciled_scope = None
-        self.window.command(UiAction.AUTO_RECONCILE)
-        operation = self.window._operation
-        started = operation is not None and operation.command is not None and operation.command.action is UiAction.AUTO_RECONCILE
-        self._show_answer(ui_text('v2.working' if started else 'v2.busy'))
+        running = self.window._priority_operation or self.window._operation
+        self.asked = running is not None and running.command is None
+        if running is None:
+            self.window.command(UiAction.AUTO_RECONCILE)
+        self._show_answer(ui_text('v2.working' if running is None or self.asked else 'v2.busy'))
 
-    def _show_answer(self, text):
-        self.answer, self.answer_scope = text, self.scope(self.window.state)
+    def operation_finished(self):
+        if self.window._operation is not None or self.window._priority_operation is not None:
+            return
+        if self.asked:
+            self.reconcile()
+        elif self.answer == ui_text('v2.busy'):
+            self._show_answer('')
+
+    def _refusal(self, code):
+        texts = self.window.strategy_error_texts
+        return ' '.join(texts.get(code) or texts.get('operation_failed', (ui_text('watch.unknown'),)))
+
+    def _show_answer(self, text, state=None):
+        self.answer, self.answer_scope = text, self.scope(state or self.window.state)
         self._show_summary()
 
     def _show_summary(self):
@@ -146,8 +161,13 @@ class AutomaticControls:
         if command is not None and command.action is UiAction.AUTO_RECONCILE:
             self.reconciled_scope = self.scope(state) if receipt is not None and receipt.accepted and state.reconciliation_verified else None
         if command is not None and command.action in (UiAction.AUTO_RECONCILE, UiAction.AUTO_RESUME) and receipt is not None:
-            done = ui_text('v2.event_reconciled') if command.action is UiAction.AUTO_RECONCILE else ''
-            self._show_answer(done if receipt.accepted else error_next(receipt.code, self.window))
+            if not receipt.accepted:
+                text = self._refusal(receipt.code)
+            elif command.action is UiAction.AUTO_RESUME:
+                text = ''
+            else:
+                text = ui_text('v2.event_reconciled') if self.reconciled_scope is not None else self._refusal('manual_account_observation_required')
+            self._show_answer(text, state)
 
     def resume(self):
         window, state = self.window, self.window.state
@@ -238,7 +258,9 @@ class AutomaticControls:
         self.header_resume.setToolTip(resume_hint)
         self.summary = '\n'.join(part for part in (status, reasons) if part)
         if self.answer_scope != self.scope(state):
-            self.answer = ''
+            self.answer, self.asked = '', False
+        elif self.answer == ui_text('v2.connection_failed') or self.answer == ui_text('v2.event_reconciled') and not state.reconciliation_verified:
+            self.answer = ''  # the engine is back, or the reconciliation no longer holds
         self._show_summary()
         for _, evaluation, reconcile, resume in self.panels:
             evaluation.setText(details)

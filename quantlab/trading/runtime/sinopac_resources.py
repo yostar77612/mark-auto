@@ -50,18 +50,25 @@ def _classification(known, code, exchange, now):
     """The announcement is made once a day, while the broker facts beside it are renewed every five minutes.
 
     One reading serves its day. It also serves while the site cannot be read, as long as validate_stock_grid accepts it
-    (seven days): a running engine must not lose its protective exits to a public web page.
+    (seven days): a running engine must not lose its protective exits to a public web page. An announcement that contradicts
+    the approved classes ends the older reading for good.
     """
-    last = known.get((code, exchange))
-    taipei = ZoneInfo('Asia/Taipei')
+    key, taipei = (code, exchange), ZoneInfo('Asia/Taipei')
+    last = known.get(key)
+    if last is not None and not timedelta(0) <= now - last.as_of <= timedelta(days=7):  # also one made before the clock was put back
+        last = None
     if last is not None and last.as_of.astimezone(taipei).date() == now.astimezone(taipei).date():
         return last
     try:
-        known[code, exchange] = load_classification(code, exchange, now)
+        known[key] = load_classification(code, exchange, now)
     except DomainError as error:
-        if error.code != 'classification_unavailable' or last is None or now - last.as_of > timedelta(days=7):
+        if error.code != 'classification_unavailable':
+            known.pop(key, None)
             raise
-    return known[code, exchange]
+        if last is None:
+            raise
+        return last
+    return known[key]
 
 
 def _stock_binding(facade, now, known):
