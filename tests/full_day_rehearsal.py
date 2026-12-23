@@ -489,6 +489,12 @@ class Rehearsal:
             self.clock.value = minute_start(day, index)
             self.cycle()
 
+    def close_of_day(self, day: date):
+        """The application is still open when the market closes at 13:45; the owner shuts it down some time later."""
+        for second in (0, 3):
+            self.clock.value = taipei(day, 13, 45, second)
+            self.cycle()
+
     # -------------------------------------------------- the owner's morning
 
     def before_open(self, day: date):
