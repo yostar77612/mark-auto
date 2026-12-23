@@ -7,6 +7,7 @@ Snapshots and command scope validation never query the SDK or broker finances.
 from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
+import logging
 from threading import Lock
 from time import monotonic
 import sqlite3
@@ -39,6 +40,7 @@ MANUAL_ACTIONS = frozenset(
         UiAction.DECLARE_MANUAL_NOT_SENT,
     )
 )
+logger = logging.getLogger(__name__)
 ATTEMPT_SOURCE = 'APP_CONFIRMED_SIM_MANUAL_ATTEMPT_KEY_PERMISSION_UNVERIFIED'
 
 
@@ -523,6 +525,8 @@ class ManualRuntime:
             self.protective_stamp = None
             self.error = ''
         except DomainError as error:
+            if error.code != self.error:  # this runs twice a second; the detail of other codes may name an account
+                logger.warning('Broker facts refused: %s %s', error.code, error.detail if error.code == 'classification_unavailable' else '')
             self._failed(error.code, validated_stamp=validated_stamp)
         except (OSError, sqlite3.Error):
             self._failed('journal_failed')

@@ -356,6 +356,8 @@ class TradingWindow(QMainWindow):
                         break
 
     def _failed(self, reason: str = '') -> None:
+        if self._operation is not None:
+            self.automatic_controls.failed(self._operation.command)
         if self._operation is not None and self._operation.command is not None and self._operation.command.action is UiAction.BUILD_AUTO_STRATEGY:
             self.auto_strategies.failed()
         self._engine_reachable = False

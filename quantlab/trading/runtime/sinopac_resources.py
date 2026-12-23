@@ -46,13 +46,31 @@ class SinopacResources:
     mxf_fee_per_contract: Decimal = DEFAULT_MXF_FEE_PER_CONTRACT
 
 
-def _stock_binding(facade, now):
+def _classification(known, code, exchange, now):
+    """The announcement is made once a day, while the broker facts beside it are renewed every five minutes.
+
+    One reading serves its day. It also serves while the site cannot be read, as long as validate_stock_grid accepts it
+    (seven days): a running engine must not lose its protective exits to a public web page.
+    """
+    last = known.get((code, exchange))
+    taipei = ZoneInfo('Asia/Taipei')
+    if last is not None and last.as_of.astimezone(taipei).date() == now.astimezone(taipei).date():
+        return last
+    try:
+        known[code, exchange] = load_classification(code, exchange, now)
+    except DomainError as error:
+        if error.code != 'classification_unavailable' or last is None or now - last.as_of > timedelta(days=7):
+            raise
+    return known[code, exchange]
+
+
+def _stock_binding(facade, now, known):
     base = facade.contracts.get('2330')
     info = facade.contracts.info(base)
     exchange = sdk_text(sdk_value(base, 'exchange'))
     if exchange not in ('TSE', 'OTC') or sdk_text(sdk_value(info, 'currency')) != 'TWD' or getattr(info, 'trading_suspended', None) is not False:
         raise DomainError('instrument_unresolved', 'stock currency/exchange/trading status unavailable')
-    evidence = load_classification('2330', exchange, now)
+    evidence = _classification(known, '2330', exchange, now)
     _, rule, bands = CLASSIFICATIONS[evidence.product_class]
     lot = sdk_decimal(sdk_value(info, 'unit'), 'stock lot')
     if lot <= 0 or lot != lot.to_integral_value():
@@ -141,7 +159,7 @@ def generated_resources(owner, account_ref, *, include_next=False):
         raise DomainError('capability_missing', 'discovered account required')
     now, facade = owner.clock.now(), owner.shared.facade
     if account.market is Market.STOCK:
-        pairs = (_stock_binding(facade, now),)
+        pairs = (_stock_binding(facade, now, owner.classifications),)
     else:
         contracts = tuple(facade.execution_contracts('FUT'))
         pairs = (_future_binding(facade, now, 0, root='TMF', contracts=contracts),)

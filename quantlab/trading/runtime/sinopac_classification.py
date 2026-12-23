@@ -5,12 +5,21 @@ from datetime import date
 from html import unescape
 import re
 from urllib.request import urlopen
+from zoneinfo import ZoneInfo
 
+from quantlab.tls_trust import build_trust_context
 from quantlab.trading.adapters.shioaji.stock_grid import CLASSIFICATIONS, StockGridEvidence
 from quantlab.trading.domain.validation import DomainError
 
 
-def load_classification(code, exchange, now, *, opener=urlopen):
+def _open(uri, *, timeout):
+    # The certificate the exchange uses since November 2026 names no subject key. The default context refuses it since
+    # Python 3.13; this one, shared by the other official downloads, still verifies the chain, the period and the host.
+    return urlopen(uri, timeout=timeout, context=build_trust_context())
+
+
+def load_classification(code, exchange, now, *, opener=_open):
+    """`classification_unavailable` when the site gives no usable announcement, `instrument_unresolved` when it contradicts us."""
     uri = 'https://isin.twse.com.tw/isin/e_C_public.jsp?strMode=' + ('2' if exchange == 'TSE' else '4')
     try:
         with opener(uri, timeout=2.5) as response:
@@ -25,8 +34,12 @@ def load_classification(code, exchange, now, *, opener=urlopen):
         if published is None:
             raise ValueError('classification publication date missing')
         source_date = date(*(int(value) for value in published.groups()))
-        if not 0 <= (now.date() - source_date).days <= 7:
+        if not 0 <= (now.astimezone(ZoneInfo('Asia/Taipei')).date() - source_date).days <= 7:
             raise ValueError('classification publication date stale or future')
+    except Exception as error:  # a public web page: whatever goes wrong, it is not there
+        reason = getattr(error, 'reason', None)  # a URLError only wraps the fault
+        raise DomainError('classification_unavailable', type(reason if isinstance(reason, Exception) else error).__name__) from None
+    try:
         for row in re.findall(r'<tr\b[^>]*>(.*?)</tr>', document, re.IGNORECASE | re.DOTALL):
             cells = [unescape(re.sub(r'<[^>]*>', '', cell)).strip() for cell in re.findall(r'<td\b[^>]*>(.*?)</td>', row, re.IGNORECASE | re.DOTALL)]
             if not cells or not cells[0].split() or cells[0].split()[0] != code:
@@ -37,6 +50,6 @@ def load_classification(code, exchange, now, *, opener=urlopen):
                 raise ValueError('classification row evidence')
             product, cfi = classifications[0]
             return StockGridEvidence(code, exchange, product, isins[0], cfi, uri, source_date.isoformat(), sha256(raw).hexdigest(), now)
-    except Exception:
-        raise DomainError('instrument_unresolved', 'public cash-security classification unavailable') from None
+    except ValueError:
+        raise DomainError('instrument_unresolved', 'cash-security classification row contradicts the approved classes') from None
     raise DomainError('instrument_unresolved', 'cash-security classification row missing')

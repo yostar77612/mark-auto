@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
@@ -127,6 +128,54 @@ class AutomaticUiTests(unittest.TestCase):
         self.drain()
         self.assertIs(self.facade.commands[-1].action, UiAction.AUTO_RESUME)
         self.assertEqual(self.facade.commands[-1].expected_version, self.window.state.version)
+
+    def answers(self):
+        return [status.text() for status, _, _, _ in self.window.automatic_controls.panels]
+
+    def test_a_reconciliation_answers_where_it_was_asked_for(self):
+        """The general notice is in a dialog that is closed; a refused reconciliation looked like a dead button."""
+        self.apply(environment=Environment.BROKER_SIMULATION)
+        controls, before = self.window.automatic_controls, self.answers()
+        for receipt, expected in (
+            (UiReceipt(False, 'classification_unavailable', ''), ERROR_TABLE['classification_unavailable'].explanation),
+            (UiReceipt(True, 'completed', ''), ui_text('v2.event_reconciled')),
+            (UiReceipt(False, 'reconciliation_required', ''), ERROR_TABLE['reconciliation_required'].explanation),
+        ):
+            with self.subTest(code=receipt.code), patch.object(self.facade, 'execute', return_value=receipt):
+                controls.panels[0][2].click()
+                self.assertTrue(all(ui_text('v2.working') in text for text in self.answers()))
+                self.drain()
+                self.assertTrue(all(expected in text and ui_text('v2.working') not in text for text in self.answers()))
+                self.apply()
+                self.assertTrue(all(expected in text for text in self.answers()), 'and it stays while the state is refreshed')
+        self.apply(trading_day='2026-10-26')
+        self.assertEqual(self.answers(), before, 'an answer belongs to its day and account')
+
+    def test_a_reconciliation_that_got_no_answer_says_so(self):
+        self.apply(environment=Environment.BROKER_SIMULATION)
+        controls = self.window.automatic_controls
+        self.facade.failure = True
+        controls.reconcile()
+        self.drain()
+        self.assertTrue(all(ui_text('v2.connection_failed') in text for text in self.answers()))
+
+    def test_a_reconciliation_that_could_not_start_says_so(self):
+        self.apply(environment=Environment.BROKER_SIMULATION)
+        self.window._operation = SimpleNamespace(command=None)
+        try:
+            self.window.automatic_controls.reconcile()
+        finally:
+            self.window._operation = None
+        self.assertTrue(all(ui_text('v2.busy') in text for text in self.answers()))
+
+    def test_a_refused_resume_answers_as_well(self):
+        self.apply(environment=Environment.BROKER_SIMULATION)
+        self.accepted_reconciliation()
+        refused = UiReceipt(False, 'preflight_market', '')
+        with patch.object(self.window, '_confirm', return_value=True), patch.object(self.facade, 'execute', return_value=refused):
+            self.window.automatic_controls.resume()
+            self.drain()
+        self.assertTrue(all(ERROR_TABLE['preflight_market'].explanation in text for text in self.answers()))
 
     def test_resume_rejects_scope_change_inside_confirmation(self):
         self.accepted_reconciliation()

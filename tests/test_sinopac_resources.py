@@ -1,12 +1,14 @@
 """Generated resource provenance and exact common-window coverage, no SDK."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from quantlab.trading.adapters.shioaji.account_discovery import discover_accounts
+from quantlab.trading.adapters.shioaji.stock_grid import StockGridEvidence, validate_stock_grid
 from quantlab.trading.application.sinopac_contracts import SinopacConnectionSettings
 from quantlab.trading.domain.models import Environment, QuantityUnit
 from quantlab.trading.domain.validation import DomainError
@@ -66,6 +68,7 @@ class GeneratedResourcesTests(unittest.TestCase):
             shared=SimpleNamespace(facade=facade),
             clock=SimpleNamespace(now=lambda: now),
             query_ready=True,
+            classifications={},
         )
         resources = generated_resources(owner, accounts[0].alias)
         spec = resources.catalog.instruments[0]
@@ -81,6 +84,71 @@ class GeneratedResourcesTests(unittest.TestCase):
         info.limit_up = None
         missing = generated_resources(owner, accounts[0].alias)
         self.assertEqual(missing.limits, ())
+
+
+class StockClassificationTests(unittest.TestCase):
+    """The broker facts expire every five minutes; the classification beside them is announced once a day."""
+
+    def setUp(self):
+        self.now = datetime(2026, 11, 2, 1, tzinfo=timezone.utc)
+        raw = SimpleNamespace(account_type='S', broker_id='F002000', account_id='1234567', signed=True)
+        accounts = discover_accounts([raw], Environment.BROKER_SIMULATION, alias_key=b'fake-account-alias-key-for-tests!')
+        stock = SimpleNamespace(code='2330', exchange='TSE', currency='TWD', trading_suspended=False, unit=1000, limit_down=90, limit_up=110)
+        self.owner = SimpleNamespace(
+            accounts=accounts,
+            configuration=SinopacConnectionSettings(),
+            shared=SimpleNamespace(facade=SimpleNamespace(contracts=SimpleNamespace(get=lambda code: stock, info=lambda item: stock))),
+            clock=SimpleNamespace(now=lambda: self.now),
+            query_ready=True,
+            classifications={},
+        )
+        self.site = Mock(side_effect=self.published)
+        patcher = patch('quantlab.trading.runtime.sinopac_resources.load_classification', self.site)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def published(code, exchange, now):
+        source = (now + timedelta(hours=8)).date().isoformat()
+        return StockGridEvidence(
+            code, exchange, 'COMMON_STOCK', 'TW0002330008', 'ESVUFR', 'https://isin.twse.com.tw/isin/e_C_public.jsp?strMode=2', source, 'a' * 64, now
+        )
+
+    def renew(self, **later):
+        self.now += timedelta(**later)
+        binding = generated_resources(self.owner, self.owner.accounts[0].alias).bindings[0]
+        validate_stock_grid(binding.spec, binding.sdk_code, 'TSE', binding.stock_grid, self.now)
+        return binding.stock_grid.as_of
+
+    def test_one_reading_serves_the_renewals_of_its_day(self):
+        first = self.renew()
+        for _ in range(3):
+            self.assertEqual(self.renew(minutes=5), first)
+        self.assertEqual(self.site.call_count, 1)
+        self.assertEqual(self.renew(hours=15), self.now, 'after midnight in Taipei it is read again')
+        self.assertEqual(self.site.call_count, 2)
+
+    def test_a_site_that_cannot_be_read_does_not_take_the_exits_away(self):
+        first = self.renew()
+        self.site.side_effect = DomainError('classification_unavailable', 'TimeoutError')
+        self.assertEqual(self.renew(days=1), first)
+        self.assertEqual(self.renew(days=6), first, 'seven days is what the check of the grid accepts')
+        with self.assertRaises(DomainError) as raised:
+            self.renew(seconds=1)
+        self.assertEqual(raised.exception.code, 'classification_unavailable')
+        self.site.side_effect = self.published
+        self.assertEqual(self.renew(), self.now)
+
+    def test_a_first_reading_that_fails_and_a_contradicting_one_are_never_covered_up(self):
+        self.site.side_effect = DomainError('classification_unavailable', 'TimeoutError')
+        with self.assertRaises(DomainError):
+            self.renew()
+        self.site.side_effect = self.published
+        self.renew()
+        self.site.side_effect = DomainError('instrument_unresolved', 'classification row evidence')
+        with self.assertRaises(DomainError) as raised:
+            self.renew(days=1)
+        self.assertEqual(raised.exception.code, 'instrument_unresolved')
 
 
 if __name__ == '__main__':
