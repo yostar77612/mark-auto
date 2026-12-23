@@ -15,7 +15,7 @@ import test_ds18_engine as ds18
 import test_m2_daily_runtime as daily
 from test_m12_preparation import failed
 from test_trading_application import failing_append
-from quantlab.trading.application import automatic, daily_execution, daily_retention
+from quantlab.trading.application import automatic, daily_closes, daily_execution, daily_retention
 from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.contracts import UiAction, UiCommand
 from quantlab.trading.application.errors import ERROR_TABLE
@@ -308,6 +308,40 @@ class MinuteOnlyDaysTests(unittest.TestCase):
             host.pump()
             self.assertGreaterEqual(proof.call_count, 1)
         self.assertIn('daily_close_unverified', host.engine.state.issues)
+
+    def test_every_record_the_closes_are_proven_from_asks_for_a_new_proof(self):
+        host = StockHost(self.addCleanup)
+        host.trade(5, D('20'))
+        host.rest_of_day()
+        host.pump()
+        engine, state = host.engine, host.engine.state
+
+        def anew(value):
+            return tuple(list(value))  # equal, but another object, as every change of the ledger leaves one
+
+        # The proof looks at identities, so an empty tuple, which Python shares, gets a row nobody can confuse with the old one.
+        def changed(name):
+            rows = getattr(state, name)
+            return lambda: setattr(engine, 'state', replace(state, **{name: anew(rows) if rows else (None,)}))
+
+        ledger = ('orders', 'positions', 'strategies', 'daily_account_closes', 'daily_close_archives', 'daily_closing_quotes')
+        intents = replace(state.automatic, daily=replace(state.automatic.daily, intents=(None,)))
+        changes = {name: changed(name) for name in ledger}
+        changes['intents'] = lambda: setattr(engine, 'state', replace(state, automatic=intents))
+        changes['trading_day'] = lambda: setattr(engine, 'state', replace(state, trading_day=state.trading_day + timedelta(days=1)))
+        for name in ('fees', 'catalog', 'calendar'):
+            changes[name] = lambda name=name: setattr(engine, name, replace(getattr(engine, name)))
+        self.assertTrue(state.positions and state.orders and state.daily_closing_quotes, 'the day has something to prove')
+        for name, change in changes.items():
+            with self.subTest(name), patch.object(daily_retention, 'compact_daily_state') as proof:
+                engine.state = state
+                daily_closes._compact(engine)
+                proof.reset_mock()
+                daily_closes._compact(engine)
+                self.assertEqual(proof.call_count, 0)
+                change()
+                daily_closes._compact(engine)
+                self.assertEqual(proof.call_count, 1)
 
     def assert_stopped(self, host, reason='close_missing_position'):
         placed = host.fixture.placed()
