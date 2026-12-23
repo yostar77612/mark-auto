@@ -94,15 +94,47 @@ class DailyBackupTests(unittest.TestCase):
         (self.root / 'backups' / '.partial' / 'gone-since.json').write_text('{}', encoding='utf-8')
         self.assertEqual(self.names(copy_day(self.root, DAY)), ['manual-trading-v2.sqlite'], 'nothing of the failed attempt')
 
-    def test_a_damaged_source_is_refused(self):
-        self.record('shadow_record.sqlite3', rows=5000)
-        path = self.root / 'market' / 'shadow_record.sqlite3'
+    def damaged(self, path):
+        with closing(sqlite3.connect(path)) as db:
+            db.execute('CREATE TABLE seen(n INTEGER)')
+            db.executemany('INSERT INTO seen VALUES(?)', ((n,) for n in range(5000)))
+            db.commit()
         raw = bytearray(path.read_bytes())
         raw[8192:12288] = b'\xff' * 4096
         path.write_bytes(raw)
+        return bytes(raw)
+
+    def test_a_damaged_source_is_refused(self):
+        self.damaged(self.root / 'another-ledger.sqlite')
         with self.assertRaises((DomainError, sqlite3.DatabaseError)):
             copy_day(self.root, DAY)
         self.assertFalse((self.root / 'backups' / '2026-12-23').exists())
+
+    def test_a_damaged_shadow_record_is_left_out_and_reported_and_the_ledger_is_copied(self):
+        """It is a record beside the ledgers: they are copied without it, and the failure still reaches the engine log."""
+        for name, raw in (('torn', None), ('no database', b'not a database' * 500)):
+            with self.subTest(name):
+                day = DAY if raw is None else DAY + timedelta(days=1)
+                path = self.root / 'market' / 'shadow_record.sqlite3'
+                path.unlink(missing_ok=True)
+                before = self.damaged(path) if raw is None else raw
+                path.write_bytes(before)
+                with self.assertLogs(daily_backup.logger, 'ERROR'), self.assertRaises((DomainError, sqlite3.DatabaseError)):
+                    copy_day(self.root, day)
+                folder = self.root / 'backups' / day.isoformat()
+                self.assertEqual(self.names(folder), ['manual-trading-v2.sqlite'])
+                with closing(Ledger(folder / 'manual-trading-v2.sqlite', 'scope', NOW + timedelta(minutes=1))) as copy:
+                    self.assertEqual([event.payload for event in copy.replay()], ['first'])
+                self.assertEqual(path.read_bytes(), before)  # left as it is
+                self.assertIsNone(copy_day(self.root, day))  # the day has its copy; nothing is made again
+
+    def test_old_copies_still_go_when_the_shadow_record_is_left_out(self):
+        for n in range(KEEP_DAYS, 0, -1):
+            copy_day(self.root, DAY - timedelta(days=n))
+        (self.root / 'market' / 'shadow_record.sqlite3').write_bytes(b'not a database' * 500)
+        with self.assertLogs(daily_backup.logger, 'ERROR'), self.assertRaises(sqlite3.DatabaseError):
+            copy_day(self.root, DAY)
+        self.assertEqual(len([path for path in (self.root / 'backups').iterdir() if path.name[0] != '.']), KEEP_DAYS)
 
     def test_only_the_oldest_of_its_own_copies_are_removed(self):
         backups = self.root / 'backups'

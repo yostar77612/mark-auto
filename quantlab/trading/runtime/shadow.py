@@ -1,27 +1,98 @@
 """Compose the shadow record with the market terminal and give it a thread of its own.
 
-It receives trades and finished minutes and reads the K-line store. It is handed nothing that can order: no gateway,
-engine, execution or facade, which the architecture test proves along the imports.
+It receives trades and finished minutes and reads the K-line store. It is handed nothing that can order and no way back
+into the program: what it needs to know besides comes as plain values the market thread hands over (``Facts``). The
+architecture tests prove this along the imports and along the objects.
 
 A fault stops here: the record says STOPPED and why, and quotes, reconciliation and exits go on.
 """
 
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
+from functools import partial
 import logging
 from threading import Event, Thread
 
 from quantlab.build_info import build_commit
-from quantlab.trading.adapters.storage.shadow_store import ShadowStore
+from quantlab.trading.adapters.storage.shadow_store import ShadowStore, history_downloaded
 from quantlab.trading.application.research_strategy_board import ResearchStrategyBoard
 from quantlab.trading.application.shadow_contracts import ShadowQuery, ShadowView
 from quantlab.trading.application.shadow_record import ShadowRecorder
 from quantlab.trading.domain.research_strategies import TAIPEI, SessionSet
 from quantlab.trading.domain.shadow_events import INSTRUMENT_ID
+from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import watch_future
 
 logger = logging.getLogger(__name__)
 _IDLE_SECONDS = 0.5
 _CLOSE_SECONDS = 1.5  # the program closes within two seconds
+_CALENDAR_DAYS = 420  # more than the record looks back to judge a day
+_DATES_EVERY = timedelta(minutes=1)
+_NOT_CONNECTED = 'market_data_not_connected'
+
+
+class Facts:
+    """What the record may know of the rest of the program: values the market thread writes and the record reads."""
+
+    def __init__(self) -> None:
+        self.subscription_code = _NOT_CONNECTED
+        self.backfilling = False
+        self.settlements: frozenset[date] | None = None
+        self.first_day = date.max  # of the calendar looked up; a day before it counts by its weekday
+        self.trading_days: frozenset[date] = frozenset()
+
+    def subscription(self) -> str:
+        return self.subscription_code
+
+    def history_pending(self) -> bool:
+        return self.backfilling
+
+    def settlement_days(self) -> frozenset[date]:
+        if self.settlements is None:
+            raise DomainError('settlement_days_unavailable', 'the settlement days have not been handed over')
+        return self.settlements
+
+    def previous_trading_day(self, day: date) -> date:
+        current = day - timedelta(days=1)
+        while current not in self.trading_days and (current >= self.first_day or current.weekday() >= 5):
+            current -= timedelta(days=1)
+        return current
+
+
+class _HandOver:
+    """The one side of the facts that reaches into the program; it stays with the market thread."""
+
+    def __init__(self, facts: Facts, bundle) -> None:
+        self.facts, self.market, self.history, self.board = facts, bundle.market_terminal, bundle.market_history, bundle.research_strategies
+        self._dates_at: datetime | None = None
+        self._calendar_of: date | None = None
+        self._failed = ''
+
+    def __call__(self) -> None:
+        """Run on every round of the market thread; nothing of it may fail that round."""
+        try:
+            self._hand_over()
+        except Exception as error:  # the record's own needs: a fault of them stays out of quotes and trading
+            if type(error).__name__ != self._failed:
+                self._failed = type(error).__name__
+                logger.error('shadow record facts not handed over (%s)', self._failed)
+
+    def _hand_over(self) -> None:
+        self.facts.subscription_code = self.market.observed_code
+        progress = self.history.progress(INSTRUMENT_ID)  # without waiting for its lock
+        if progress is not None:
+            self.facts.backfilling = progress[0]
+        now = self.market.now()
+        if self._dates_at is not None and now < self._dates_at:
+            return
+        self._dates_at = now + _DATES_EVERY
+        self.facts.settlements = frozenset(self.board.settlement_days())
+        today = now.astimezone(TAIPEI).date()
+        if self._calendar_of != today:
+            is_trading_day = self.board.is_trading_day or (lambda day: day.weekday() < 5)
+            days = (today - timedelta(days=back) for back in range(_CALENDAR_DAYS))
+            self.facts.trading_days = frozenset(day for day in days if is_trading_day(day))
+            self.facts.first_day = today - timedelta(days=_CALENDAR_DAYS - 1)
+            self._calendar_of = today
 
 
 class ShadowRuntime:
@@ -62,10 +133,11 @@ class ShadowRuntime:
 
 def attach_shadow(bundle, *, autostart: bool = True) -> ShadowRuntime:
     """Record the shadow decisions of the market terminal of ``bundle``; the research board must be attached."""
-    market, connection, history = bundle.market_terminal, bundle.market_connection, bundle.market_history
-    settlement_days = bundle.research_strategies.settlement_days
+    market, connection = bundle.market_terminal, bundle.market_connection
+    facts = Facts()
+    hand_over = _HandOver(facts, bundle)
     # A board of its own: the one the screen reads keeps its caches to the threads of its readers.
-    board = ResearchStrategyBoard(bundle.kline_store, settlement_days, market.now)
+    board = ResearchStrategyBoard(bundle.kline_store, facts.settlement_days, market.now)
 
     def history_sessions(day: date) -> SessionSet:
         return board.load_sessions(INSTRUMENT_ID, now=datetime.combine(day, time(), TAIPEI)).sessions
@@ -73,10 +145,12 @@ def attach_shadow(bundle, *, autostart: bool = True) -> ShadowRuntime:
     recorder = ShadowRecorder(
         ShadowStore(bundle.launch.root / 'market' / 'shadow_record.sqlite3'),
         bundle.kline_store,
-        settlement_days=settlement_days,
+        settlement_days=facts.settlement_days,
         history_sessions=history_sessions,
-        history_pending=lambda: history.is_backfilling(INSTRUMENT_ID),
-        subscription=lambda: market.observed_code,
+        previous_trading_day=facts.previous_trading_day,
+        history_pending=facts.history_pending,
+        downloaded=partial(history_downloaded, bundle.kline_store.path),
+        subscription=facts.subscription,
         now=market.now,
         commit=build_commit(),
     )
@@ -84,11 +158,14 @@ def attach_shadow(bundle, *, autostart: bool = True) -> ShadowRuntime:
     old_disconnected = connection.on_disconnected
 
     def disconnected():
-        recorder.offer_note('market_data_not_connected')
+        facts.subscription_code = _NOT_CONNECTED
+        recorder.offer_note(_NOT_CONNECTED)
         old_disconnected()
 
     market.on_observed_tick, market.on_observed_bars = recorder.offer_tick, recorder.offer_bars
+    market.on_observed_late, market.on_observed_round = recorder.offer_late, hand_over
     connection.on_disconnected = disconnected
     market.observe(watch_future('TMFR1'))
+    hand_over()
     bundle.shadow = shadow
     return shadow

@@ -179,9 +179,15 @@ def replay(strategy_id: str, history: es.SessionSet | None, bars: Sequence[LiveB
     return es_replay(history, bars, strategy_id, day)
 
 
-def history_is_enough(history: es.SessionSet) -> bool:
-    """The daily models have no signal before their warm-up, so less history says nothing about them."""
-    return len(history.sessions) > es.WARMUP_SESSIONS
+def history_gap(history: es.SessionSet, previous_day: date) -> str:
+    """Why these closed sessions cannot say what the daily models do on the day after ``previous_day``, or ''.
+
+    The models have no signal before their warm-up, and they decide by the close of the trading day before: with an
+    earlier close in its place they would answer a different question.
+    """
+    if len(history.sessions) <= es.WARMUP_SESSIONS:
+        return 'research_model_data_insufficient'
+    return '' if history.sessions[-1].trade_date == previous_day else 'shadow_previous_day_missing'
 
 
 def touched(position: OpenPosition, bar: LiveBar) -> bool:

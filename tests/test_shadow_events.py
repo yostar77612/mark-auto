@@ -196,6 +196,14 @@ class Ds18PrefixTests(unittest.TestCase):
         self.assertLess(exit_.net_pnl, gross - 80)  # 40 a side and the tax
 
 
+class StopTouchTests(unittest.TestCase):
+    def test_a_price_exactly_at_the_stop_has_reached_it_on_both_sides(self):
+        row = bar(NORMAL_DAY, 0, 100, 105, 95, 100)
+        for side, stop, reached in ((1, 95, True), (1, 94, False), (-1, 105, True), (-1, 106, False)):
+            with self.subTest(side=side, stop=stop):
+                self.assertEqual(rules.touched(rules.OpenPosition('main', side, D(stop), NORMAL_DAY), row), reached)
+
+
 class EsPrefixTests(unittest.TestCase):
     def test_every_kind_of_day_grows_to_the_whole_day(self):
         for strategy_id in es.STRATEGY_IDS:
@@ -206,7 +214,7 @@ class EsPrefixTests(unittest.TestCase):
     def _grows(self, strategy_id, kind):
         seed, day, settlements, bars = es_day(kind)
         history = history_before(seed, day)
-        self.assertTrue(rules.history_is_enough(history))
+        self.assertEqual(rules.history_gap(history, history.sessions[-1].trade_date), '')
         whole = [short(event) for event in rules.es_replay(history, bars, strategy_id, day).events]
         expected = ('ENTER', '') if kind == 'entry' else ('EXIT', kind)
         self.assertTrue(any((row[0], row[5]) == expected or kind == 'stop' and row[5] == 'stop_gap' for row in whole), whole)

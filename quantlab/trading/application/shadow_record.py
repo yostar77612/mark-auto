@@ -37,6 +37,8 @@ QUEUE_LIMIT = 20_000
 ROWS = 20
 EXPORT_ROWS = 2_000
 FINALIZE_AFTER = timedelta(minutes=10)
+_PRELOAD_FROM = time(8, 0)  # the history is read before the open, so that the first trade does not wait for it
+_PRELOAD_EVERY = timedelta(minutes=1)  # between attempts while it is not ready
 _CHECK_EVERY = timedelta(seconds=5)
 _IDLE_FINALIZE_EVERY = timedelta(seconds=30)
 _SESSION_GUARD = time(8, 40), time(13, 50)  # no heavy work while decisions are due
@@ -105,13 +107,18 @@ class ShadowRecorder:
         *,
         settlement_days: Callable[[], frozenset[date]],
         history_sessions: Callable[[date], SessionSet],  # the closed day sessions before that date
+        previous_trading_day: Callable[[date], date],
         history_pending: Callable[[], bool],
+        downloaded: Callable[[str, datetime, datetime], bool],  # every stored minute of the range is from the history download
         subscription: Callable[[], str],  # why the futures contract is not being received, or ''
         now: Callable[[], datetime],
         commit: str = '',
     ):
         self.store, self.bars = store, bars
         self.settlement_days, self.history_sessions, self.history_pending = settlement_days, history_sessions, history_pending
+        self.previous_trading_day, self.downloaded = previous_trading_day, downloaded
+        self._preloaded: tuple[date, SessionSet] | None = None
+        self._preload_at: datetime | None = None
         self.subscription, self.now, self.commit = subscription, now, commit
         self.queue: Queue = Queue(QUEUE_LIMIT)
         self.fault = ''  # why nothing could be written the last time
@@ -134,6 +141,11 @@ class ShadowRecorder:
     def offer_bars(self, instrument_id: str, bars: tuple[LiveBar, ...], now: datetime, trade_date: date) -> None:
         if instrument_id == rules.INSTRUMENT_ID:
             self._offer(('bars', bars, now))
+
+    def offer_late(self, tick: Tick) -> None:
+        """A trade whose minute was over already: that minute, already taken as complete, lacks it."""
+        if tick.instrument_id == rules.INSTRUMENT_ID:
+            self._offer(('late', tick))
 
     def offer_note(self, code: str) -> None:
         self._offer(('note', code))
@@ -164,6 +176,8 @@ class ShadowRecorder:
             self._tick(item[1], item[2])
         elif item[0] == 'bars':
             self._closed(item[1], item[2])
+        elif item[0] == 'late':
+            self._late(item[1])
         elif self._in_session(self.now().astimezone(TAIPEI)):
             self._break(item[1])  # a disconnection after the close takes nothing from the day
         return True
@@ -184,6 +198,8 @@ class ShadowRecorder:
         self._check_at = now + _CHECK_EVERY
         self._flush_notes()
         local = now.astimezone(TAIPEI)
+        if local.weekday() < 5 and _PRELOAD_FROM <= local.time() < rules.session_open(local.date()).time():
+            self._preload(local.date(), now)
         if self._in_session(local):
             code = self.subscription()
             if not code:
@@ -201,9 +217,9 @@ class ShadowRecorder:
         day = local.date()
         return local.weekday() < 5 and rules.session_open(day) <= local < rules.session_end(day, day in self.settlement_days())
 
-    def _break(self, code: str, strategy_id: str = _ALL) -> None:
-        """No more decisions today. Outside a day session there is nothing to give up."""
-        local = self.now().astimezone(TAIPEI)
+    def _break(self, code: str, strategy_id: str = _ALL, at: datetime | None = None) -> None:
+        """No more decisions of the day of ``at`` (now). Outside a day session there is nothing to give up."""
+        local = (at or self.now()).astimezone(TAIPEI)
         day = local.date()
         state = self._day if self._day is not None and self._day.date == day else None
         if state is not None:
@@ -250,21 +266,37 @@ class ShadowRecorder:
         self._day = state
         return state
 
-    def _load_history(self, state: _Day) -> None:
-        daily = [strategy_id for strategy_id in SHADOW_STRATEGIES if strategy_id != 'DS18']
-        code = ''
+    def _history(self, day: date) -> tuple[SessionSet | None, str]:
+        """The closed sessions before ``day`` for the daily models, or why they cannot be asked."""
         if self.history_pending():
-            code = 'shadow_history_pending'
-        else:
-            try:
-                state.history = self.history_sessions(state.date)
-                if not rules.history_is_enough(state.history):
-                    code = 'research_model_data_insufficient'
-            except DomainError as error:
-                code = error.code
+            return None, 'shadow_history_pending'
+        try:
+            history = self.history_sessions(day)
+            return history, rules.history_gap(history, self.previous_trading_day(day))
+        except DomainError as error:
+            return None, error.code
+
+    def _preload(self, day: date, now: datetime) -> None:
+        if (self._preloaded is not None and self._preloaded[0] == day) or (self._preload_at is not None and now < self._preload_at):
+            return
+        self._preload_at = now + _PRELOAD_EVERY
+        history, code = self._history(day)
+        if not code:
+            self._preloaded = day, history
+
+    def _load_history(self, state: _Day) -> None:
+        if self._preloaded is not None and self._preloaded[0] == state.date:
+            state.history = self._preloaded[1]
+            return
+        state.history, code = self._history(state.date)
         if code:
-            for strategy_id in daily:
-                self._break(code, strategy_id)
+            for strategy_id in SHADOW_STRATEGIES:
+                if strategy_id != 'DS18':
+                    self._break(code, strategy_id)
+
+    def _late(self, tick: Tick) -> None:
+        if tick.session == 'DAY' and self._in_session(tick.source_at.astimezone(TAIPEI)):
+            self._break('shadow_minute_incomplete', at=tick.source_at)  # also when it arrives after the close
 
     def _tick(self, tick: Tick, bars: tuple[LiveBar, ...]) -> None:
         bar = bars[-1]
@@ -424,8 +456,8 @@ class ShadowRecorder:
             if now < end + FINALIZE_AFTER:
                 continue
             try:
-                if self.bars.missing_ranges(rules.INSTRUMENT_ID, start, end):
-                    continue  # the history sync has not asked for the whole day yet
+                if self.bars.missing_ranges(rules.INSTRUMENT_ID, start, end) or not self.downloaded(rules.INSTRUMENT_ID, start, end):
+                    continue  # the history sync has not brought the whole day yet: live trades would be compared with themselves
                 history = tuple(
                     bar
                     for bar in self.bars.read(rules.INSTRUMENT_ID, start, end)
@@ -454,8 +486,7 @@ class ShadowRecorder:
             code = noted[0] if noted else gap
             if strategy_id != 'DS18':
                 sessions = self.history_sessions(day) if sessions is None else sessions
-                if not rules.history_is_enough(sessions):
-                    code = code or 'research_model_data_insufficient'
+                code = code or rules.history_gap(sessions, self.previous_trading_day(day))
             events = rules.replay(strategy_id, sessions, history, settlement_days, day).events
             status = 'UNOBSERVED' if code else 'OBSERVED'
             self._write(self.store.finalize, day, strategy_id, rules.strategy_version(strategy_id), status, code, events, prices)
@@ -485,7 +516,7 @@ class ShadowRecorder:
         try:
             return compose_view(self.store, query, state, code, self.updated_at)
         except DomainError as error:
-            return ShadowView(strategy_id, 'STOPPED', error.code, version=rules.strategy_version(strategy_id))
+            return ShadowView(strategy_id, 'STOPPED', error.code)  # no version: nothing of the record was read
 
 
 def _trades(model: tuple, shadow: tuple) -> dict[tuple[date, str, int], rules.TradeSides]:
@@ -521,25 +552,25 @@ def _gaps(trade: rules.TradeSides) -> list[Decimal]:
     ]
 
 
-def _shadow_net(strategy_id: str, trade: rules.TradeSides) -> Decimal | None:
+def _shadow_net(strategy_id: str, trade: rules.TradeSides, quantity: int) -> Decimal | None:
     entry, leave = trade.shadow_entry, trade.shadow_exit
     if entry is None or leave is None:
         return None
     side = entry.event.side
     return rules.round_trip_net(
-        strategy_id,
-        side,
-        rules.shadow_fill('ENTER', side, entry.seen_price),
-        rules.shadow_fill('EXIT', side, leave.seen_price),
-        entry.event.quantity,
+        strategy_id, side, rules.shadow_fill('ENTER', side, entry.seen_price), rules.shadow_fill('EXIT', side, leave.seen_price), quantity
     )
 
 
 def _row(strategy_id: str, entry_date: date, leg: str, side: int, trade: rules.TradeSides, result: str) -> ShadowComparison:
     model_in, model_out, seen_in, seen_out = trade.model_entry, trade.model_exit, trade.shadow_entry, trade.shadow_exit
     closing = model_out or (seen_out.event if seen_out else None)
-    opening = model_in or (seen_in.event if seen_in else None)
-    quantity = (opening or closing).quantity
+    # One size for both sides, so that the two nets differ by the prices alone. The replay of a later day sizes the same
+    # trade from another window of history; the size of the entry stands.
+    quantity = next(event for event in (model_in, model_out, seen_in and seen_in.event, seen_out and seen_out.event) if event).quantity
+    model_net = None
+    if model_out:
+        model_net = rules.round_trip_net(strategy_id, side, model_in.price, model_out.price, quantity) if model_in else model_out.net_pnl
     gaps = _gaps(trade)
     points = sum(gaps, Decimal('0')) if gaps else None
     return ShadowComparison(
@@ -551,12 +582,12 @@ def _row(strategy_id: str, entry_date: date, leg: str, side: int, trade: rules.T
         model_in.price if model_in else None,
         model_out.minute if model_out else None,
         model_out.price if model_out else None,
-        model_out.net_pnl if model_out else None,
+        model_net,
         seen_in.event.minute if seen_in else None,
         seen_in.seen_price if seen_in else None,
         seen_out.event.minute if seen_out else None,
         seen_out.seen_price if seen_out else None,
-        _shadow_net(strategy_id, trade),
+        _shadow_net(strategy_id, trade, quantity),
         seen_in.delay_seconds if seen_in else None,
         seen_out.delay_seconds if seen_out else None,
         leg,
@@ -637,6 +668,6 @@ def compose_view(store: ShadowStorePort, query: ShadowQuery, state: str, code: s
         differences=_differences(store, query.trade_date) if query.trade_date else (),
         updated_at=updated_at,
         version=version,
-        today=tuple(waiting[:ROWS]),
+        today=tuple(waiting[: EXPORT_ROWS if query.all_rows else ROWS]),
         differences_date=query.trade_date,
     )

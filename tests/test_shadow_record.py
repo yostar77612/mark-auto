@@ -34,6 +34,7 @@ class Kline:
 
     def __init__(self):
         self.bars, self.synced, self.error = (), True, None
+        self.downloaded = True  # every stored minute came with the history download
 
     def read(self, instrument_id, start, end):
         if self.error:
@@ -60,6 +61,8 @@ class Harness:
         self.day, self.settlements, self.history = day, settlements, history
         self.clock = rules.session_open(day) - timedelta(minutes=5)
         self.kline, self.code, self.history_pending = Kline(), '', False
+        self.previous = None  # the trading day before; None takes the last day of the history to be it
+        self.loads: list[date] = []
         self.live: list[LiveBar] = []
         self.start()
 
@@ -70,13 +73,24 @@ class Harness:
             self.store,
             self.kline,
             settlement_days=lambda: self.settlements,
-            history_sessions=lambda day: self.history,
+            history_sessions=self.sessions,
+            previous_trading_day=self.previous_day,
             history_pending=lambda: self.history_pending,
+            downloaded=lambda instrument_id, start, end: self.kline.downloaded,
             subscription=lambda: self.code,
             now=lambda: self.clock,
             commit='abc1234',
         )
         self.runtime = ShadowRuntime(self.recorder, autostart=False)
+
+    def sessions(self, day):
+        self.loads.append(day)
+        return self.history
+
+    def previous_day(self, day):
+        if self.previous is not None:
+            return self.previous
+        return self.history.sessions[-1].trade_date if self.history.sessions else day - timedelta(days=1)
 
     def close(self):
         self.runtime.close()
@@ -107,6 +121,10 @@ class Harness:
             self.kline.bars = tuple(bars)
         self.clock = at or rules.session_open(self.day).replace(hour=14, minute=0)
         self.runtime.turn()
+
+    def day_notes(self):
+        """What was given up for every strategy."""
+        return [code for strategy_id, code in self.store.notes(self.day) if strategy_id == '*']
 
     def decisions(self, strategy_id='DS18'):
         return self.store.decisions(strategy_id, rules.strategy_version(strategy_id))
@@ -342,6 +360,186 @@ class UnobservedTests(RecorderTest):
         self.assertEqual(days[later], ('UNOBSERVED', 'shadow_not_running'))
 
 
+class JudgeInputTests(RecorderTest):
+    def test_a_day_is_judged_only_from_downloaded_minutes(self):
+        _, bars = ds18_day('normal')
+        h = self.harness()
+        h.feed(bars)
+        h.kline.downloaded = False  # what the live trades left in the store would be compared with itself
+        h.finalize(bars)
+        self.assertEqual(h.store.days('DS18', rules.strategy_version('DS18')), {})
+        h.kline.downloaded = True
+        h.finalize(at=h.clock + timedelta(minutes=1))
+        self.assertEqual(h.store.days('DS18', rules.strategy_version('DS18'))[NORMAL_DAY], ('OBSERVED', ''))
+
+    def test_a_day_is_judged_ten_minutes_after_its_close(self):
+        _, bars = ds18_day('normal')
+        h = self.harness()
+        h.feed(bars)
+        end = rules.session_end(NORMAL_DAY, False)
+        h.finalize(bars, at=end + timedelta(minutes=9, seconds=59))
+        self.assertEqual(h.store.days('DS18', rules.strategy_version('DS18')), {})
+        h.finalize(at=end + timedelta(minutes=10, seconds=31))
+        self.assertIn(NORMAL_DAY, h.store.days('DS18', rules.strategy_version('DS18')))
+
+    def test_without_the_day_before_the_daily_models_neither_decide_nor_are_judged(self):
+        seed, day, settlements, bars = es_day('entry')
+        h = self.harness(day=day, settlements=settlements, history=history_before(seed, day))
+        h.previous = day - timedelta(days=1)
+        while h.previous == h.history.sessions[-1].trade_date:
+            h.previous -= timedelta(days=1)
+        h.previous = h.history.sessions[-1].trade_date + timedelta(days=1)  # a trading day the store lacks
+        h.feed(bars[:3])
+        for strategy_id in es.STRATEGY_IDS:
+            self.assertEqual(h.made(strategy_id), [])
+            self.assertEqual((h.view(strategy_id).state, h.view(strategy_id).code), ('UNOBSERVED', 'shadow_previous_day_missing'))
+        self.assertEqual(h.view('DS18').state, 'RECORDING')  # it needs no earlier day
+
+    def test_the_day_before_missing_when_judged_is_unobserved(self):
+        seed, day, settlements, bars = es_day('entry')
+        h = self.harness(day=day, settlements=settlements, history=history_before(seed, day))
+        h.feed(bars)
+        h.previous = h.history.sessions[-1].trade_date + timedelta(days=1)
+        h.finalize(bars)
+        self.assertEqual(h.store.days('ES10', rules.strategy_version('ES10'))[day], ('UNOBSERVED', 'shadow_previous_day_missing'))
+
+    def test_the_history_is_loaded_before_the_open(self):
+        seed, day, settlements, bars = es_day('entry')
+        h = self.harness(day=day, settlements=settlements, history=history_before(seed, day))
+        h.clock = rules.session_open(day) - timedelta(minutes=30)
+        h.recorder.periodic()
+        self.assertEqual(h.loads, [day])
+        h.feed(bars[:2])
+        self.assertEqual(h.loads, [day])  # nothing left to load when the first trade waits
+        self.assertTrue(h.made('ES10'))
+
+    def test_history_not_ready_before_the_open_is_asked_again(self):
+        seed, day, settlements, bars = es_day('entry')
+        h = self.harness(day=day, settlements=settlements, history=history_before(seed, day))
+        h.history_pending, h.clock = True, rules.session_open(day) - timedelta(minutes=30)
+        h.recorder.periodic()
+        self.assertEqual(h.loads, [])
+        h.history_pending = False
+        h.clock += timedelta(minutes=2)
+        h.recorder.periodic()
+        self.assertEqual(h.loads, [day])
+
+
+class LateAndNotedTests(RecorderTest):
+    def test_a_late_trade_gives_up_the_day_even_after_the_close(self):
+        _, bars = ds18_day('normal')
+        for name, at in (('in the session', 100), ('after the close', 299)):
+            with self.subTest(name):
+                h = self.harness()
+                h.feed(bars[: at + 1])
+                tick, _ = next(ticks_of(bars[at]))
+                if at == 299:
+                    h.clock = rules.session_end(NORMAL_DAY, False) + timedelta(seconds=30)
+                h.recorder.offer_late(tick)
+                h.drain()
+                self.assertEqual(h.day_notes(), ['shadow_minute_incomplete'])
+
+    def test_a_late_trade_of_the_night_takes_nothing_from_the_day(self):
+        _, bars = ds18_day('normal')
+        h = self.harness()
+        h.feed(bars[:10])
+        tick, _ = next(ticks_of(bars[5]))
+        h.recorder.offer_late(replace(tick, session='NIGHT'))
+        h.drain()
+        self.assertEqual(h.day_notes(), [])
+
+    def test_a_restart_keeps_what_the_earlier_run_gave_up(self):
+        _, bars = ds18_day('normal')
+        h = self.harness()
+        h.feed(bars[:10])
+        h.recorder.offer_note('market_data_not_connected')
+        h.drain()
+        h.close()
+        h.start()
+        h.live = []
+        h.feed(bars[10:60])
+        self.assertEqual(h.made(), [])  # the entry of minute 46 is not taken up again
+        self.assertEqual(h.view().code, 'market_data_not_connected')
+
+    def test_a_fault_outside_the_session_takes_nothing_from_the_day(self):
+        _, bars = ds18_day('normal')
+        h = self.harness()
+        h.feed(bars)
+        h.clock = rules.session_open(NORMAL_DAY).replace(hour=15)
+        with self.assertLogs(shadow_record.logger, 'ERROR'):
+            h.recorder.failed(ZeroDivisionError())
+        self.assertEqual(h.day_notes(), [])
+
+    def test_a_trade_received_before_the_decision_is_not_the_price_seen(self):
+        _, bars = ds18_day('normal')
+        h = self.harness()
+        h.feed(bars[:46], poll=True)  # the close of minute 45 has decided the entry
+        first, second = tuple(ticks_of(bars[46]))[:2]
+        early = replace(first[0], source_at=bars[46].start, received_at=bars[46].start + LAG)  # in before the decision
+        h.recorder.offer_tick(early, (*h.live, first[1]))
+        h.drain()
+        self.assertEqual(h.made(), [])
+        h.tick(*second)
+        (row,) = h.decisions()
+        self.assertEqual(row.seen_price, second[0].price)
+
+    def test_the_round_that_closes_a_minute_writes_it(self):
+        _, bars = ds18_day('normal')
+        h = self.harness()
+        h.feed(bars[:2], poll=False)
+        self.assertEqual(sorted(h.store.minutes(NORMAL_DAY)), [0])  # the second is not over until something says so
+        h.live.append(replace(bars[1], final=True))
+        h.clock = bars[1].end + timedelta(seconds=1)
+        h.recorder.offer_bars(bars[1].instrument_id, tuple(h.live), h.clock, NORMAL_DAY)
+        h.drain()
+        self.assertEqual(sorted(h.store.minutes(NORMAL_DAY)), [0, 1])
+
+
+class SameQuantityTests(RecorderTest):
+    def test_the_two_nets_use_one_quantity_so_that_only_prices_differ(self):
+        h = self.harness()
+        entry_day, exit_day = NORMAL_DAY, NORMAL_DAY + timedelta(days=1)
+        version = rules.strategy_version('ES10')
+        entry = rules.ShadowEvent('ENTER', entry_day, entry_day, 'main', 1, 0, D('20001'), quantity=3)
+        # The replay of the exit day has another window, another capital and so another size.
+        exit_ = rules.ShadowEvent('EXIT', entry_day, exit_day, 'main', 1, 0, D('20099'), 'rule_exit', 5, D('99999'))
+        h.store.finalize(entry_day, 'ES10', version, 'OBSERVED', '', (entry,), {})
+        h.store.finalize(exit_day, 'ES10', version, 'OBSERVED', '', (exit_,), {})
+        for event, seen in ((entry, D('20000')), (exit_, D('20100'))):
+            h.store.add_decision(rules.ShadowDecision('ES10', version, 'p', 'c', -1, replace(event, net_pnl=None), seen, h.clock, h.clock, D('0')))
+        (row,) = h.view('ES10').comparisons
+        expected = rules.round_trip_net('ES10', 1, D('20001'), D('20099'), 3)
+        self.assertEqual((row.quantity, row.result), (3, 'MATCH'))
+        self.assertEqual((row.model_net_pnl, row.shadow_net_pnl), (expected, expected))
+
+
+class StoreEdgeTests(RecorderTest):
+    def test_the_first_bar_of_a_minute_stays(self):
+        _, bars = ds18_day('normal')
+        store = ShadowStore(Path(self.folder.name) / 'one.sqlite3')
+        store.add_minute(NORMAL_DAY, 0, bars[0], False)
+        store.add_minute(NORMAL_DAY, 0, replace(bars[0], close=bars[0].close + 1), True)
+        first = store.minutes(NORMAL_DAY)[0]
+        store.close()
+        self.assertEqual(first, ((bars[0].open, bars[0].high, bars[0].low, bars[0].close), False))
+
+    def test_a_file_that_opens_but_does_not_check_out_is_left_alone(self):
+        path = Path(self.folder.name) / 'torn.sqlite3'
+        store = ShadowStore(path)
+        for index in range(400):
+            store.add_note(NORMAL_DAY, 'DS18', f'code{index:04}' + 'x' * 80)
+        store.close()
+        raw = bytearray(path.read_bytes())
+        raw[-4096:] = b'\xff' * 4096
+        path.write_bytes(raw)
+        again = ShadowStore(path)
+        with self.assertRaises(DomainError) as caught:
+            again.add_note(NORMAL_DAY, 'ES10', 'one more')
+        again.close()
+        self.assertEqual(caught.exception.code, 'shadow_store_damaged')
+        self.assertEqual(path.read_bytes(), bytes(raw))
+
+
 class RestartTests(RecorderTest):
     def test_a_restart_records_nothing_twice_and_fills_nothing_in(self):
         _, bars = ds18_day('normal')
@@ -397,6 +595,26 @@ class VersionTests(RecorderTest):
             self.assertEqual(h.store.days('ES10', rules.strategy_version('ES10')), {})
             self.assertEqual(h.view('ES10').comparisons, ())
         self.assertIn(NORMAL_DAY, h.store.days('ES10', old))
+
+    def test_a_day_recorded_before_a_version_started_is_never_judged_with_it(self):
+        _, bars = ds18_day('normal')
+        next_day = NORMAL_DAY + timedelta(days=1)
+        after = tuple(replace(row, start=row.start + timedelta(days=1), end=row.end + timedelta(days=1), trade_date=next_day) for row in bars)
+        h = self.harness()
+        h.feed(bars)  # not yet judged
+        old = rules.strategy_version('ES10')
+        with patch.object(es, 'IBS_TH', D('0.3')):
+            h.close()
+            h.day, h.clock, h.live, h.previous = next_day, rules.session_open(next_day) - timedelta(minutes=5), [], NORMAL_DAY
+            h.start()
+            h.feed(after)
+            h.finalize((*bars, *after))
+            for _ in range(3):  # one day each time
+                h.finalize(at=h.clock + timedelta(minutes=2))
+            new = rules.strategy_version('ES10')
+            self.assertNotEqual(new, old)
+            self.assertEqual(list(h.store.days('ES10', new)), [next_day])
+        self.assertIn(NORMAL_DAY, h.store.days('ES10', old) or h.store.days('DS18', rules.strategy_version('DS18')))
 
 
 class FaultTests(RecorderTest):
@@ -459,7 +677,7 @@ class ViewTests(RecorderTest):
         view = h.view()
         self.assertEqual([row.result for row in view.comparisons], ['MATCH', 'MATCH'])
         self.assertEqual((view.today, view.observed_days, view.unobserved_days, view.trade_count), ((), 1, 0, 2))
-        self.assertEqual((view.match_rate, view.mean_price_gap, view.simulated), (D('1'), D('0'), 'NO_ACCOUNT'))
+        self.assertEqual((view.match_rate, view.mean_price_gap, view.simulated), (D('1'), D('0'), 'UNSUPPORTED'))
         self.assertEqual(view.model_net_pnl, view.shadow_net_pnl)
         newest, oldest = view.comparisons
         self.assertEqual((newest.leg, oldest.leg, oldest.quantity), ('ds18_aft_S', 'ds18_morn_L', 1))

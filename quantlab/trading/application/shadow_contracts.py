@@ -71,7 +71,7 @@ class ShadowView:
     shadow_net_pnl: Decimal | None = None
     comparisons: tuple[ShadowComparison, ...] = ()  # the newest first
     differences: tuple[ShadowMinuteDifference, ...] = ()
-    simulated: str = 'NO_ACCOUNT'  # NO_ACCOUNT, NONE or READY
+    simulated: str = 'UNSUPPORTED'  # the record compares no broker orders; NO_ACCOUNT, NONE or READY once it does
     updated_at: datetime | None = None
     version: str = ''  # of the rules and parameters; a new one starts its record again
     today: tuple[ShadowComparison, ...] = ()  # decisions of days not compared yet, the newest first

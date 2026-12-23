@@ -1,19 +1,25 @@
 """M12-A composition: the subscription that gives way, the feed nothing else hears, the thread, and no path to an order."""
 
 import ast
-from datetime import datetime, time, timedelta
+from collections import deque
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from functools import partial
+import logging
 from pathlib import Path
 import tempfile
 from time import perf_counter
-from types import SimpleNamespace
+from types import FunctionType, MethodType, ModuleType, SimpleNamespace
 import unittest
 
 from test_shadow_events import NORMAL_DAY, ds18_day
 from test_shadow_record import ticks_of
 from quantlab.trading.adapters.storage.kline_store import KlineStore
+from quantlab.trading.adapters.storage.shadow_store import history_downloaded
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.history_sync import HistorySync
+from quantlab.trading.application.contracts import MarketSeriesQuery
 from quantlab.trading.application.market_terminal_service import MarketTerminalService
 from quantlab.trading.application.shadow_contracts import ShadowComparison, ShadowMinuteDifference, ShadowQuery, ShadowView
 from quantlab.trading.domain import shadow_events as rules
@@ -34,10 +40,14 @@ class Session:
     def __init__(self):
         self.connected = False
         self.subscribed, self.unsubscribed, self.pending, self.refuse = {}, [], [], ''
+        self.stale = False  # the reference read at subscribe time serves an earlier trade date
+        self.details: dict[str, dict] = {}
 
     def subscribe(self, item):
         if self.refuse and item.instrument_id == FUTURE.instrument_id:
             raise DomainError(self.refuse)
+        if item.instrument_id not in self.subscribed:
+            self.details.setdefault(item.instrument_id, {})['reference_price'] = Decimal('20000')
         self.subscribed[item.instrument_id] = item
 
     def unsubscribe(self, key):
@@ -46,6 +56,9 @@ class Session:
 
     def drain_ticks(self, limit):
         ticks, self.pending = tuple(self.pending[:limit]), self.pending[limit:]
+        for tick in ticks:
+            if tick.instrument_id in self.subscribed:
+                self.details.setdefault(tick.instrument_id, {})['total_volume'] = tick.source_at.minute * 100 + tick.source_at.second
         return ticks
 
     def drain_tick_losses(self):
@@ -55,7 +68,8 @@ class Session:
         return HistoryUsage(0, 100)
 
     def quote_details(self, instrument_id):
-        return {}
+        """As the broker session: read when subscribed, moved by each trade and kept after the unsubscribe."""
+        return {} if self.stale else dict(self.details.get(instrument_id, {}))
 
     def subscribe_bidask(self, item):
         pass
@@ -126,6 +140,24 @@ class SubscriptionTests(Terminal):
         service.observe(FUTURE)
         service.select(STOCKS[0].instrument_id)
         self.assertIn(FUTURE.instrument_id, self.session.subscribed)
+
+    def test_a_reference_of_an_earlier_trade_date_is_read_again_for_the_one_who_views_it(self):
+        service = self.service()
+        seen = []
+        service.on_observed_tick = lambda tick, bars: seen.append(bars[-1])
+        service.observe(FUTURE)
+        self.connect(service)
+        row = ds18_day('normal')[1][2]
+        first, second, *_ = (tick for tick, _ in ticks_of(row))
+        self.clock, self.session.pending = first.received_at, [first]
+        service.poll()
+        self.session.stale = True
+        service.select(FUTURE.instrument_id)
+        self.assertEqual(self.session.unsubscribed, [FUTURE.instrument_id])  # as the broker reads it only when subscribing
+        self.assertIn(FUTURE.instrument_id, self.session.subscribed)
+        self.clock, self.session.pending = second.received_at, [second]
+        service.poll()
+        self.assertTrue(seen[-1].incomplete)  # the break may have lost trades of the record's minute
 
     def test_no_free_slot_is_unobserved_and_the_watched_come_first(self):
         indices = len(FIXED_INDICES)
@@ -204,6 +236,183 @@ class SubscriptionTests(Terminal):
         self.assertNotIn(FUTURE.instrument_id, asked)
 
 
+def _minutes(days: int, per_day: int = 4):
+    """The first minutes of as many trading days, from ``NORMAL_DAY`` on."""
+    _, bars = ds18_day('normal')
+    result, day = [], NORMAL_DAY
+    while len(result) < days * per_day:
+        if day.weekday() < 5:
+            shift = day - NORMAL_DAY
+            result.extend(replace(bar, start=bar.start + shift, end=bar.end + shift, trade_date=day) for bar in bars[:per_day])
+        day += timedelta(days=1)
+    return result
+
+
+class Heard:
+    """One run of the terminal with everything it hands to the rest of the program written down."""
+
+    def __init__(self, test: 'Terminal', observing: bool, **named):
+        self.folder = tempfile.TemporaryDirectory()
+        test.addCleanup(self.folder.cleanup)
+        self.store = KlineStore(Path(self.folder.name) / 'klines.sqlite3')
+        test.addCleanup(self.store.close)
+        self.session = Session()
+        self.clock = rules.session_open(NORMAL_DAY) - timedelta(minutes=15)
+        self.history = HistorySync(self.store, self.session, now=lambda: self.clock, autostart=False)
+        test.addCleanup(self.history.close)
+        self.service = MarketTerminalService(
+            self.store,
+            self.history,
+            self.session,
+            lambda: (*FIXED_INDICES, FUTURE, *STOCKS),
+            now=lambda: self.clock,
+            settings=LiveMarketSettings(**named),
+        )
+        self.ticks, self.bars, self.shadow = [], [], []
+        self.service.on_tick = lambda tick, bars: self.ticks.append((tick, bars))
+        self.service.on_bars = lambda key, bars, now, day: self.bars.append((key, bars, now, day))
+        self.service.on_observed_tick = lambda tick, bars: self.shadow.append(bars)
+        if observing:
+            self.service.observe(FUTURE)
+        self.session.connected = True
+        self.service.connected()
+
+    def trade(self, *minutes):
+        """The broker sends the trades of what is subscribed; a minute is closed by the clock afterwards."""
+        for row in minutes:
+            for tick, _ in ticks_of(row):
+                self.clock = tick.received_at
+                if tick.instrument_id in self.session.subscribed:
+                    self.session.pending.append(tick)
+                self.service.poll()
+            self.clock = row.end + timedelta(seconds=1)  # before the first trade of the next minute
+            self.service.poll()
+
+    def part(self, row, first: bool):
+        """One half of the trades of a minute, without closing it."""
+        for tick, _ in tuple(ticks_of(row))[:2] if first else tuple(ticks_of(row))[2:]:
+            self.clock = tick.received_at
+            if tick.instrument_id in self.session.subscribed:
+                self.session.pending.append(tick)
+            self.service.poll()
+
+    def seen(self):
+        """What the alerts, the automatic trading and the screen can read."""
+        service = self.service
+        start = rules.session_open(NORMAL_DAY) - timedelta(days=1)
+        page = service.series(MarketSeriesQuery(FUTURE.instrument_id, '1m'))
+        return {
+            'ticks': list(self.ticks),
+            'bars': list(self.bars),
+            'stored': self.store.read(FUTURE.instrument_id, start, self.clock + timedelta(days=1)),
+            'last_bar': self.store.last_bar(FUTURE.instrument_id),
+            'chart': page.bars,
+            'book': service.order_book(FUTURE.instrument_id),
+            'temporary': service.temporary_id,
+            'slots': service.status().subscription_count,
+            'views': service.views(),
+        }
+
+
+class SameAsWithoutTheShadowTests(Terminal):
+    """B1-B3: the run with the shadow record hands the rest of the program what the run without it hands it."""
+
+    def same(self, script, **named):
+        with_shadow, without = Heard(self, True, **named), Heard(self, False, **named)
+        script(with_shadow)
+        script(without)
+        expected, actual = without.seen(), with_shadow.seen()
+        for name, value in expected.items():
+            self.assertEqual(actual[name], value, name)
+        return with_shadow
+
+    def test_alone_it_reaches_neither_the_bar_store_nor_the_charts(self):
+        minutes = _minutes(4)
+        run = self.same(lambda heard: heard.trade(*minutes))
+        self.assertIsNone(run.store.last_bar(FUTURE.instrument_id))  # nothing of it on disk: the models see no new minute
+        self.assertEqual((run.ticks, run.bars, run.service._live.get(FUTURE.instrument_id, ())), ([], [], ()))
+        self.assertEqual(len(run.shadow), 64)  # while the record heard every trade
+
+    def test_viewing_it_after_days_of_shadow_shows_what_it_would_have_shown(self):
+        minutes = _minutes(5)
+
+        def script(heard):
+            heard.trade(*minutes[:16])
+            heard.part(minutes[16], True)
+            heard.service.select(FUTURE.instrument_id)  # in the middle of a minute
+            heard.part(minutes[16], False)
+            heard.trade(*minutes[17:])
+
+        run = self.same(script)
+        self.assertEqual(run.service.temporary_id, FUTURE.instrument_id)
+        self.assertLess(max(len(bars) for _, bars in run.ticks), 6)  # not the days the shadow had already seen
+
+    def test_watching_leaving_and_watching_again(self):
+        minutes = _minutes(2, 12)
+
+        def script(heard):
+            heard.trade(*minutes[:3])
+            heard.service.set_watchlist((FUTURE.instrument_id,))
+            heard.trade(*minutes[3:6])
+            heard.service.set_watchlist(())
+            heard.trade(*minutes[6:9])
+            heard.service.select(FUTURE.instrument_id)
+            heard.trade(*minutes[9:12])
+            heard.service.select(STOCKS[0].instrument_id)
+            heard.trade(*minutes[12:15])
+            heard.service.select(FUTURE.instrument_id)
+            heard.trade(*minutes[15:])
+
+        self.same(script)
+
+    def test_the_quote_table_of_a_watched_one_no_longer_subscribed_does_not_move(self):
+        minutes = _minutes(1, 6)
+
+        def script(heard):
+            heard.service.select(STOCKS[0].instrument_id)  # with its five levels every slot is taken
+            heard.service.set_watchlist((FUTURE.instrument_id,))  # so the watched future is not subscribed yet
+            heard.service.select(FUTURE.instrument_id)  # and is now held as the passing one as well
+            heard.trade(*minutes[:3])
+            heard.service.select(STOCKS[0].instrument_id)  # which lets go of it although it is watched
+            heard.trade(*minutes[3:])
+
+        run = self.same(script, subscription_limit=len(FIXED_INDICES) + 2)
+        self.assertNotIn(FUTURE.instrument_id, run.service.subscriptions)
+        self.assertIn(FUTURE.instrument_id, run.service.watchlist)
+
+    def test_a_trade_still_waiting_when_it_is_viewed_is_not_shown(self):
+        minutes = _minutes(1, 6)
+
+        def script(heard):
+            heard.trade(*minutes[:3])
+            tick = next(ticks_of(minutes[3]))[0]
+            heard.clock = tick.received_at
+            if tick.instrument_id in heard.session.subscribed:  # the broker has sent it, the market thread has not taken it
+                heard.session.pending.append(tick)
+            heard.clock += timedelta(seconds=1)
+            heard.service.select(FUTURE.instrument_id)
+            heard.service.poll()
+            heard.trade(*minutes[4:])
+
+        self.same(script)
+
+    def test_the_record_keeps_building_its_minutes_while_the_user_comes_and_goes(self):
+        minutes = _minutes(1, 6)
+
+        def script(heard):
+            heard.trade(*minutes[:2])
+            heard.service.select(FUTURE.instrument_id)
+            heard.trade(*minutes[2:4])
+            heard.service.select(STOCKS[0].instrument_id)
+            heard.trade(*minutes[4:])
+
+        run = self.same(script)
+        forming = [bars[-1] for bars in run.shadow]
+        self.assertEqual(len(forming), 24)
+        self.assertEqual({bar.incomplete for bar in forming[4:]}, {False})  # only the first minute after connecting is in doubt
+        self.assertEqual([bar.start for bar in run.shadow[-1][:-1]], [minutes[3].start, minutes[4].start])
+
+
 class RuntimeTests(Terminal):
     def bundle(self, service):
         connection = SimpleNamespace(on_disconnected=lambda: None)
@@ -211,7 +420,7 @@ class RuntimeTests(Terminal):
             market_terminal=service,
             market_connection=connection,
             market_history=self.history,
-            research_strategies=SimpleNamespace(settlement_days=lambda: frozenset()),
+            research_strategies=SimpleNamespace(settlement_days=lambda: frozenset(), is_trading_day=None),
             kline_store=self.store,
             launch=SimpleNamespace(root=self.root),
             shadow=None,
@@ -237,9 +446,56 @@ class RuntimeTests(Terminal):
         path = self.root / 'market' / 'shadow_record.sqlite3'
         self.assertTrue(path.exists())
         self.assertEqual(sorted(shadow.recorder.store.minutes(NORMAL_DAY)), [0, 1])
+        self.clock = bars[2].end + timedelta(seconds=1)  # no further trade: the round itself closes the minute
+        service.poll()
+        shadow.turn()
+        self.assertEqual(sorted(shadow.recorder.store.minutes(NORMAL_DAY)), [0, 1, 2])
+        late = next(ticks_of(bars[2]))[0]
+        self.session.pending = [replace(late, received_at=self.clock)]
+        service.poll()
+        shadow.turn()
+        self.assertIn(('*', 'shadow_minute_incomplete'), shadow.recorder.store.notes(NORMAL_DAY))
         bundle.market_connection.on_disconnected()
         shadow.turn()
         self.assertEqual(shadow.view(ShadowQuery('DS18')).code, 'market_data_not_connected')
+
+    def test_the_market_thread_hands_over_the_dates_and_the_states_as_values(self):
+        service = self.service()
+        bundle = self.bundle(service)
+        holiday = NORMAL_DAY - timedelta(days=1)
+        settles = [frozenset()]
+        bundle.research_strategies = SimpleNamespace(settlement_days=lambda: settles[0], is_trading_day=lambda day: day.weekday() < 5 and day != holiday)
+        shadow = attach_shadow(bundle, autostart=False)
+        self.closers.append(shadow.close)
+        recorder = shadow.recorder
+        self.assertEqual(recorder.subscription(), 'market_data_not_connected')
+        before = holiday - timedelta(days=1)
+        while before.weekday() >= 5:
+            before -= timedelta(days=1)
+        self.assertEqual(recorder.previous_trading_day(NORMAL_DAY), before)
+        self.assertEqual(recorder.previous_trading_day(date(2000, 1, 3)), date(1999, 12, 31))  # beyond the calendar: weekdays
+        self.connect(service)
+        settles[0] = frozenset({NORMAL_DAY})
+        self.clock += timedelta(minutes=2)
+        service.poll()
+        self.assertEqual((recorder.subscription(), recorder.settlement_days()), ('', frozenset({NORMAL_DAY})))
+        self.assertFalse(recorder.history_pending())
+
+    def test_a_fault_while_handing_over_stays_out_of_the_market_round(self):
+        service = self.service()
+        bundle = self.bundle(service)
+
+        def broken():
+            raise DomainError('settlement_days_unavailable')
+
+        bundle.research_strategies.settlement_days = broken
+        with self.assertLogs('quantlab.trading.runtime.shadow', 'ERROR'):
+            shadow = attach_shadow(bundle, autostart=False)
+        self.closers.append(shadow.close)
+        self.connect(service)
+        service.poll()  # nothing raises
+        with self.assertRaises(DomainError):
+            shadow.recorder.settlement_days()
 
     def test_the_thread_works_and_closes_within_two_seconds(self):
         service = self.service()
@@ -314,6 +570,89 @@ def import_graph(*starts: str) -> set[str]:
                 seen.add(other)
                 todo.append(other)
     return seen
+
+
+def reachable(root) -> list:
+    """Every object the given one can get hold of: by attributes, closures, bound methods and containers.
+
+    The bar store is where the walk stops: it holds bars and takes no order.
+    """
+    seen, todo = {}, [root]
+    while todo:
+        value = todo.pop()
+        if id(value) in seen or isinstance(value, (type, ModuleType, str, bytes, int, float, Decimal, date, KlineStore, logging.Logger)):
+            continue
+        seen[id(value)] = value
+        if isinstance(value, dict):
+            todo += [*value.keys(), *value.values()]
+        elif isinstance(value, (list, tuple, set, frozenset, deque)):
+            todo += value
+        elif isinstance(value, partial):
+            todo += [value.func, *value.args, *value.keywords.values()]
+        elif isinstance(value, MethodType):
+            todo += [value.__self__, value.__func__]
+        elif isinstance(value, FunctionType):
+            todo += [cell.cell_contents for cell in value.__closure__ or ()]
+            todo += [*(value.__defaults__ or ()), *(value.__kwdefaults__ or {}).values()]
+        else:
+            todo += getattr(value, '__dict__', {}).values()
+            todo += [getattr(value, name) for cls in type(value).__mro__ for name in getattr(cls, '__slots__', ()) if hasattr(value, name)]
+    return list(seen.values())
+
+
+class DownloadedTests(Terminal):
+    def test_only_the_history_download_counts_as_downloaded(self):
+        bars = tuple(replace(bar, final=True) for bar in ds18_day('normal')[1][:4])
+        start, end = rules.session_open(NORMAL_DAY), rules.session_end(NORMAL_DAY, False)
+        self.store.upsert(bars[:3])  # from the download
+        asked = partial(history_downloaded, self.store.path)
+        self.assertTrue(asked(FUTURE.instrument_id, start, end))
+        self.store.upsert((bars[3],), source='LIVE_TICKS')
+        self.assertFalse(asked(FUTURE.instrument_id, start, end))
+        self.assertTrue(asked(FUTURE.instrument_id, start, bars[3].start))
+        self.assertTrue(asked('TWSE:2330', start, end))
+        self.store.upsert((bars[3],))  # the download replaces it
+        self.assertTrue(asked(FUTURE.instrument_id, start, end))
+        with self.assertRaises(DomainError) as caught:
+            history_downloaded(self.root / 'none.sqlite3', FUTURE.instrument_id, start, end)
+        self.assertEqual(caught.exception.code, 'kline_store_unavailable')
+        self.assertFalse((self.root / 'none.sqlite3').exists())
+
+
+class NoWayBackTests(Terminal):
+    """AC6, along the objects: from what the record holds there is no way to the rest of the program."""
+
+    def test_nothing_the_record_holds_leads_to_the_program(self):
+        service = MarketTerminalService(self.store, self.history, self.session, lambda: (*FIXED_INDICES, FUTURE))
+        engine = object()
+        connection = SimpleNamespace(on_disconnected=lambda: None, engine=engine)
+        board = SimpleNamespace(settlement_days=lambda: frozenset(engine and ()), is_trading_day=None)
+        bundle = SimpleNamespace(
+            market_terminal=service,
+            market_connection=connection,
+            market_history=self.history,
+            research_strategies=board,
+            kline_store=self.store,
+            launch=SimpleNamespace(root=self.root),
+            shadow=None,
+            engine=engine,
+        )
+        shadow = attach_shadow(bundle)
+        self.closers.append(shadow.close)
+        service.on_tick = lambda tick, bars: engine  # as automatic trading hears the market
+        self.connect(service)
+        tick, forming = next(ticks_of(ds18_day('normal')[1][0]))
+        shadow.recorder.offer_tick(tick, (forming,))
+        found = reachable(shadow)
+        self.assertTrue(any(value is shadow.recorder.store for value in found))  # the walk really goes in
+        forbidden = {'engine': engine, 'bundle': bundle, 'market': service, 'connection': connection, 'history': self.history}
+        forbidden.update(session=self.session, board=board)
+        self.assertEqual([name for name, value in forbidden.items() if any(other is value for other in found)], [])
+
+    def test_the_walk_would_find_a_way_back(self):
+        engine = object()
+        holder = SimpleNamespace(call=lambda: engine)
+        self.assertIn(engine, reachable(SimpleNamespace(deep=[{'one': partial(print, holder)}])))
 
 
 class NoOrderPathTests(unittest.TestCase):
