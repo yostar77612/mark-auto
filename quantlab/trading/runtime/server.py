@@ -15,10 +15,12 @@ import traceback
 from uuid import uuid4
 
 from quantlab.runtime_support import WindowsAppMutex
+from quantlab.trading.adapters.storage.daily_backup import copy_day
 from quantlab.trading.application.contracts import UiAction, UiReceipt
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyView
 from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
+from quantlab.trading.domain.automatic_calendar import TAIPEI
 from quantlab.trading.domain.validation import DomainError
 from .bootstrap import EngineFactory, RuntimeBundle, build_runtime
 from .config import RuntimeLaunch
@@ -29,6 +31,7 @@ from .unix_socket import UnixEndpoint, unix_endpoint
 
 logger = logging.getLogger(__name__)
 _REPEATED_FAILURE_LOG_SECONDS = 600
+_BACKUP_CHECK_SECONDS = 60
 
 
 class _FailureLog:
@@ -334,6 +337,16 @@ def _poll_broker(bundle: RuntimeBundle, stopped: Event) -> None:
             failed = True
 
 
+def _backup_daily(root: Path, stopped: Event) -> None:
+    """In a thread of its own: neither a slow nor a full disk may delay an order or a reconciliation."""
+    faults = _FailureLog('daily backup')
+    while not stopped.wait(_BACKUP_CHECK_SECONDS):
+        try:
+            copy_day(root, datetime.now(TAIPEI).date())
+        except Exception as error:
+            faults.record(error)
+
+
 def serve(
     root: Path,
     *,
@@ -417,6 +430,9 @@ def _serve(
     query_worker = Thread(target=_poll_broker, args=(bundle, stopped), name='markauto-broker-query', daemon=True)
     query_worker.start()
 
+    backup_worker = Thread(target=_backup_daily, args=(root, stopped), name='markauto-daily-backup', daemon=True)
+    backup_worker.start()
+
     def accept_clients() -> None:
         while not stopped.is_set():
             try:
@@ -447,6 +463,7 @@ def _serve(
             acceptor.join(2)
             handlers.join()
             watcher.join(2)
+            backup_worker.join(2)
             coordinator.join(3)
             # A provider query without a cancellable API may still be waiting.
             # It owns only normalized port/cache state, never a core journal; the
