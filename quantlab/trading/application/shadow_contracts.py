@@ -13,18 +13,21 @@ SHADOW_STRATEGIES = ('DS18', 'ES10', 'ES18')
 class ShadowQuery:
     strategy_id: str = 'DS18'
     trade_date: date | None = None  # with a date: also the minutes in which the live and the stored bars differ
+    all_rows: bool = False  # every comparison, for the export; otherwise the newest 20
 
     def __post_init__(self) -> None:
-        if self.strategy_id not in SHADOW_STRATEGIES or self.trade_date is not None and type(self.trade_date) is not date:
+        if self.strategy_id not in SHADOW_STRATEGIES or self.trade_date is not None and type(self.trade_date) is not date or type(self.all_rows) is not bool:
             raise DomainError('validation_failed', 'shadow query')
 
 
 @dataclass(frozen=True)
 class ShadowComparison:
-    """One trade of the model, of the shadow, or of both. Prices are index points, money is TWD."""
+    """One trade of the model, of the shadow, or of both. Prices are index points, money is TWD.
 
-    trade_date: date
-    result: str  # MATCH, PRICE, TIME, MISSED, EXTRA or UNOBSERVED
+    A shadow price is the first trade seen after the decision: no bid or ask is in it and nothing was filled at it."""
+
+    trade_date: date  # of the entry
+    result: str  # MATCH, PRICE, TIME, MISSED, EXTRA or UNOBSERVED; PENDING: a day not compared yet
     side: int = 0
     reason: str = ''
     model_entry_minute: int | None = None
@@ -39,6 +42,11 @@ class ShadowComparison:
     shadow_net_pnl: Decimal | None = None
     entry_delay_seconds: Decimal | None = None
     exit_delay_seconds: Decimal | None = None
+    leg: str = ''
+    exit_date: date | None = None
+    quantity: int = 0
+    price_gap_points: Decimal | None = None  # both sides together; positive: the seen prices were worse than the model's
+    price_gap_twd: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -65,3 +73,6 @@ class ShadowView:
     differences: tuple[ShadowMinuteDifference, ...] = ()
     simulated: str = 'NO_ACCOUNT'  # NO_ACCOUNT, NONE or READY
     updated_at: datetime | None = None
+    version: str = ''  # of the rules and parameters; a new one starts its record again
+    today: tuple[ShadowComparison, ...] = ()  # decisions of days not compared yet, the newest first
+    differences_date: date | None = None
