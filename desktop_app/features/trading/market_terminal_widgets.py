@@ -215,12 +215,14 @@ def render_status(host):
         'CONNECTING': ui_text('watch.connecting'),
         'UNKNOWN': ui_text('watch.unknown'),
     }[host.state.market_connection]
-    host.status.setText(ui_text('terminal.status_line').format(connection, market_summary(health), count, limit))
-    details = [ui_text('terminal.status_free').format(max(0, limit - 2 - temporary)), quota_text(status.usage if status else None)]
+    summary = ui_text('terminal.status_line').format(connection, market_summary(health), count, limit)
+    host.status.setText(summary)
+    details = [summary, ui_text('terminal.status_free').format(max(0, limit - 2 - temporary)), quota_text(status.usage if status else None)]
     if host.latest_alert:
         details.append(ui_text('alert.latest').format(host.latest_alert))
-    host.status.setToolTip('\n'.join((host.status.text(), *details, ui_text('terminal.status_click').format(ui_text('terminal.diagnostics')))))
-    host.status.setAccessibleDescription(host.status.toolTip())
+    details.append(ui_text('terminal.status_click').format(ui_text('terminal.diagnostics')))
+    host.status.setToolTip('\n'.join(details))
+    host.status.setAccessibleDescription('\n'.join(details))
     if status and status.warning_code == 'kline_store_checking':
         host.history_error.setText(ui_text('terminal.cache_checking'))
     elif status and status.warning_code == 'kline_store_temporarily_unavailable':
