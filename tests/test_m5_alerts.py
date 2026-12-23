@@ -700,10 +700,10 @@ class BoardAlertBarTests(unittest.TestCase):
         widget = self.widget()
         member = SimpleNamespaceMember()
         view = replace_view(self.view(()), selected_group_id='g1', members=(member,))
-        widget.render_board(view)
         for table in (widget.rank, widget.members):
             header, fill, modes = table.horizontalHeader(), table.setItem, set()
             before = [header.sectionResizeMode(n) for n in range(header.count())]
+            self.assertIn(QHeaderView.ResizeMode.ResizeToContents, before)
             table.setItem = lambda *args, header=header, fill=fill, modes=modes: (
                 modes.update(header.sectionResizeMode(n) for n in range(header.count())),
                 fill(*args),

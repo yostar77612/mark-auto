@@ -146,9 +146,7 @@ def build_terminal(host, layout_store, alerts_panel, panel_factory):
 
     show_list_name()
     host.screener.on_list_changed = show_list_name
-    # Every tab stays on screen: when the column is too narrow, a name is shortened instead of a tab scrolled away.
-    host.tabs.setUsesScrollButtons(False)
-    host.tabs.setElideMode(Qt.TextElideMode.ElideRight)
+    host.tabs.setElideMode(Qt.TextElideMode.ElideRight)  # names are shortened before a tab is scrolled away
     # Clicking the tab opens its drop-down (the lists and the settings); the tab itself switches as usual.
     host.tabs.tabBar().tabBarClicked.connect(lambda index: host.screener.show_menu(host.tabs.tabBar(), index) if index == screener_tab else None)
     host.research = ResearchStrategyPanel(host)

@@ -87,8 +87,9 @@ class TerminalThemeTests(unittest.TestCase):
     def test_a_switch_reaches_every_coloured_cell_without_new_market_data(self):
         """After hours nothing is quoted, so nothing else would draw the cells again."""
         falling = replace(quote(FUTURE), change=Decimal('-1'))
-        self.widget._directory = (*self.widget._directory, FUTURE)
-        self.widget.render(replace(self.facade.state, market_watch=(quote(), falling)))
+        flat = replace(FUTURE, instrument_id='TAIFEX:MXFR1', code='MXFR1')
+        self.widget._directory = (*self.widget._directory, FUTURE, flat)
+        self.widget.render(replace(self.facade.state, market_watch=(quote(), falling, replace(quote(flat), change=Decimal(0)))))
         deadline = time.monotonic() + 3
         while self.widget._requests and time.monotonic() < deadline:
             self.app.processEvents()
@@ -113,6 +114,7 @@ class TerminalThemeTests(unittest.TestCase):
                 rise, fall = theme.up_down_colors(convention, theme=name, context='market')
                 self.assertEqual({self.colour_of(item) for item in cells['rise']}, {rise})
                 self.assertEqual({self.colour_of(item) for item in cells['fall']}, {fall})
+                self.assertEqual(self.colour_of(self.widget.future_table.item(1, 3)), theme.THEMES[name]['text'], 'an unchanged price')
                 shown = book.ladder.item(0, 0).background().color()
                 self.assertEqual((shown.name(), shown.alpha()), (rise, 40), 'a tint stays a tint')
 
@@ -172,12 +174,16 @@ class TerminalThemeTests(unittest.TestCase):
             self.widget.screener.list_id = list_id
             self.widget.screener.on_list_changed()
             title = self.widget.screener.tab_title()
-            for column in (354, 328):  # at 1366 and at 1280 pixels
+            for column in (354, 328, 220):  # at 1366 and at 1280 pixels, and the least a user can give it
                 with self.subTest(list_id=list_id, column=column):
                     self.widget.tabs.setFixedWidth(column)
                     self.app.processEvents()
-                    self.assertLessEqual(bar.tabRect(4).right(), column)
-                    self.assertFalse([item for item in bar.findChildren(QToolButton) if item.isVisible()], 'no arrows: every tab is on screen')
+                    arrows = [item for item in bar.findChildren(QToolButton) if item.isVisible()]
+                    if column == 220:
+                        self.assertTrue(arrows, 'a tab that is not on screen can be reached')
+                    else:
+                        self.assertLessEqual(bar.tabRect(4).right(), column)
+                        self.assertFalse(arrows, 'every tab is on screen')
             self.assertEqual(bar.tabToolTip(3), title)
         self.widget.screener.list_id = 'SURGE'
         self.widget.screener.on_list_changed()
