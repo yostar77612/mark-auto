@@ -127,7 +127,7 @@ class CandlestickChart(_ChartAnnotationMixin, _order_lines.PaperOrderChartMixin,
         return 22 + 21 * row
 
     @property
-    def _price_top(self):
+    def _collect_price_top(self):
         return (86 if not self._compact_header else 22 + 21 * self._collect_header_rows()) if self.show_volume else 12
 
     def _collect_bottoms(self):
@@ -142,14 +142,14 @@ class CandlestickChart(_ChartAnnotationMixin, _order_lines.PaperOrderChartMixin,
         labels = height - 12 - self.fontMetrics().height()
         if self.show_volume:
             prices = min(height * 0.71, labels - 30 - 16)
-            if prices - self._price_top >= 50:
+            if prices - self._collect_price_top >= 50:
                 return prices, min(height * 0.91, labels)
             return labels, None
         return min(height * 0.88, labels), None
 
     @property
     def price_rect(self):
-        top = self._price_top
+        top = self._collect_price_top
         return QRectF(12, top, max(40, self.width() - 102), max(16, self._collect_bottoms()[0] - top))
 
     @property
