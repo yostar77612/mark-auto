@@ -119,6 +119,16 @@ _OPEN_TOKEN = 'open:'
 # Bound how long close() waits after interrupting an in-flight background quick_check.
 _CLOSE_INTERRUPT_WAIT_SECONDS = 1.0
 
+# The primary SQLite codes of a database that did not answer. Every other one is about the content that was read.
+_NO_ANSWER = (
+    sqlite3.SQLITE_BUSY,
+    sqlite3.SQLITE_LOCKED,
+    sqlite3.SQLITE_IOERR,
+    sqlite3.SQLITE_CANTOPEN,
+    sqlite3.SQLITE_PROTOCOL,
+    sqlite3.SQLITE_INTERRUPT,
+)
+
 
 @contextmanager
 def _disk_io() -> Iterator[None]:
@@ -130,8 +140,8 @@ def _disk_io() -> Iterator[None]:
     try:
         yield
     except sqlite3.Error as error:
-        # Python also raises OperationalError for a text it cannot decode. That is damaged content, and has no SQLite code.
-        if isinstance(error, sqlite3.OperationalError) and getattr(error, 'sqlite_errorcode', None) is not None:
+        # Python's own errors, such as for a text it cannot decode, have no SQLite code. They mean damaged content.
+        if getattr(error, 'sqlite_errorcode', 0) & 0xFF in _NO_ANSWER:
             raise StoreUnavailable('K-line store did not answer') from error
         raise OSError('K-line store I/O failed') from error
 

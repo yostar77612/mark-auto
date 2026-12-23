@@ -4,6 +4,7 @@ from desktop_app.bootstrap import create_operation_ports as _c_create_operation_
 
 from copy import deepcopy
 from dataclasses import replace
+from datetime import date
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-from quantlab.taifex_expiries import load_expiries, lookup_expiry, validate_data
+from quantlab.taifex_expiries import OFFICIAL_URL, load_expiries, lookup_expiry, validate_data
+from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
 from quantlab.core import content_hash
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,25 +39,65 @@ class ExpiryDataTests(unittest.TestCase):
             ('202609', '2026-09-16'),
             ('202610', '2026-10-21'),
             ('202611', '2026-11-18'),
+            ('202612', '2026-12-16'),
         ]
         self.assertEqual([(r['contract_month'], r['expiry_date']) for r in data['expiries']], expected)
-        self.assertEqual(data['verified_date'], '2026-12-11')
+        self.assertEqual(data['verified_date'], '2026-12-23')
         self.assertRegex(data['sources'][0]['sha256'], r'^[a-f0-9]{64}$')
         self.assertEqual(data['sources'][0]['sha256'], 'e9869a6cc927ec094201d04eee866ea0d3bc7f55fab7a7ea71c09900daa87656')
         self.assertEqual(data['sources'][0]['retrieval_date'], '2026-10-18')
         # 2026-12-11 refresh: the official page now lists 202512..202611; 202510/202511 keep the first retrieval.
         self.assertEqual(data['sources'][1]['sha256'], '8f4d4710ca894f563cd128ab4bccc912d98449b28b086c2922af1a26b59e55f8')
         self.assertEqual(data['sources'][1]['retrieval_date'], '2026-12-11')
-        self.assertEqual([r['source_index'] for r in data['expiries']], [0, 0] + [1] * 12)
+        # 2026-12-23 refresh: only 202612 is new; every older month keeps the retrieval it was verified with.
+        self.assertEqual(data['sources'][2]['sha256'], 'eaa96726f6731ecaa9847b08ff0202dd81dfdf623a72172e606c60a81a3a94b7')
+        self.assertEqual([r['source_index'] for r in data['expiries']], [0, 0] + [1] * 12 + [2])
         self.assertEqual(data['trading_calendar']['status'], 'not_bundled')
         for product in ('TX', 'MTX', 'TMF'):
             for month, expiry in expected:
                 self.assertEqual(lookup_expiry(product, month)['expiry_date'], expiry)
-            for month in ('202509', '202612', '202609W2'):
+            for month in ('202509', '202701', '202709', '202609W2'):
                 self.assertIsNone(lookup_expiry(product, month))
         match = lookup_expiry('TMF', '202609', data=data)
         match['source']['url'] = 'changed'
         self.assertTrue(lookup_expiry('TMF', '202609', data=data)['source']['url'].startswith('https://'))
+
+    def test_scheduled_dates_of_2027_are_official_and_never_look_settled(self):
+        data = load_expiries()
+        scheduled = [(row['contract_month'], row['expiry_date']) for row in data['scheduled_expiries']]
+        expected = '01-20 02-17 03-17 04-21 05-19 06-16 07-21 08-18 09-16 10-20 11-17 12-15'.split()
+        self.assertEqual(scheduled, [(f'2027{day[:2]}', f'2027-{day}') for day in expected])
+        self.assertEqual({row['status'] for row in data['scheduled_expiries']}, {'scheduled'})
+        source = data['sources'][data['scheduled_expiries'][0]['source_index']]
+        self.assertEqual(source['url'], 'https://www.taifex.com.tw/file/taifex/CHINESE/4/2027Calendar.pdf')
+        self.assertEqual(source['sha256'], '29226c818351b111a37d75cdfe6a8d8d2e00b48f5bf5a627cefdbf42fc239539')
+        self.assertTrue({date.fromisoformat(day) for _, day in scheduled} <= set(built_in_calendar().days))
+        self.assertFalse({month for month, _ in scheduled} & {row['contract_month'] for row in data['expiries']})
+        from quantlab.trading.runtime.research_strategies import _bundled_settlement_days
+
+        self.assertEqual(max(_bundled_settlement_days()), date(2026, 12, 16), 'research sees settled months only')
+        for month, _ in scheduled:
+            self.assertIsNone(lookup_expiry('TMF', month))
+
+    def test_a_refresh_keeps_history_and_replaces_only_the_settled_schedule(self):
+        from tools.update_taifex_expiries import merge_settled
+
+        current, source = load_expiries(), {'url': OFFICIAL_URL, 'retrieval_date': '2027-02-20', 'retrieval_method': 'x', 'sha256': 'b' * 64}
+        page = [
+            {'contract_month': m, 'expiry_date': d, 'status': 'verified', 'source_index': 0} for m, d in (('202612', '2026-12-16'), ('202701', '2027-01-21'))
+        ]
+        merged, notes = merge_settled(current, page, source, 'v-next')
+        self.assertEqual(validate_data(merged), merged)
+        self.assertEqual(merged['expiries'][:-1], current['expiries'])
+        self.assertEqual((merged['expiries'][-1]['expiry_date'], merged['sources'][merged['expiries'][-1]['source_index']]), ('2027-01-21', source))
+        self.assertEqual(merged['scheduled_expiries'], current['scheduled_expiries'][1:])
+        self.assertEqual(notes, ['202701: settled on 2027-01-21, scheduled for 2027-01-20'])
+        self.assertEqual((merged['data_version'], merged['verified_date']), ('v-next', '2027-02-20'))
+        self.assertEqual(merge_settled(merged, page, source, 'v-again'), (merged, []), 'nothing new: neither another source nor another version')
+        with self.assertRaisesRegex(ValueError, '202702'):  # a contract settles in its own month
+            merge_settled(current, [page[0] | {'contract_month': '202702', 'expiry_date': '2026-02-17'}], source, 'v-next')
+        with self.assertRaisesRegex(ValueError, '202612'):  # a settled date never changes; a different page is not believed
+            merge_settled(current, [page[0] | {'expiry_date': '2026-12-17'}], source, 'v-next')
 
     def test_invalid_data_fails_closed(self):
         original = load_expiries()
@@ -80,7 +122,13 @@ class ExpiryDataTests(unittest.TestCase):
             lambda d: d.update(products=['TMF']),
             lambda d: d.update(expiries=[]),
             lambda d: d['trading_calendar'].update(status='inferred'),
-            lambda d: d['expiries'][0].update(source_index=2),
+            lambda d: d['expiries'][0].update(source_index=9),
+            lambda d: d.pop('scheduled_expiries'),
+            lambda d: d['scheduled_expiries'][0].update(status='verified'),
+            lambda d: d['scheduled_expiries'][0].update(source_index=9),
+            lambda d: d['scheduled_expiries'][0].update(contract_month='202612', expiry_date='2026-12-16'),
+            lambda d: d['scheduled_expiries'][0].update(expiry_date='2027-02-20'),
+            lambda d: d['expiries'].append({**d['scheduled_expiries'][0], 'contract_month': '202801'}),
             lambda d: d['sources'][0].update(retrieval_date='2026-1-18'),
             lambda d: d['expiries'].append(deepcopy(d['expiries'][0])),
             lambda d: d['expiries'][0].update(expiry_date='2026-02-30'),
@@ -286,7 +334,7 @@ class ExpiryInputTests(unittest.TestCase):
 
         form = BacktestForm()
         self.addCleanup(form.close)
-        for month in ('202509', '202612'):
+        for month in ('202509', '202701'):
             form.expiry_picker.month.setEditText(month)
             self.assertEqual(form.build_payload()['config']['instrument_expiries'], {})
             self.assertIn('手動提供', form.expiry_picker.summary.text())
@@ -302,7 +350,7 @@ class ExpiryInputTests(unittest.TestCase):
         from desktop_app.features.market.history_dialog import MarketHistoryDialog
         from tests.test_market_history_ui import fill
 
-        for month in ('202509', '202612', '202609W2'):
+        for month in ('202509', '202701', '202709', '202609W2'):
             with self.subTest(month=month):
                 dialog = MarketHistoryDialog()
                 self.addCleanup(dialog.close)

@@ -63,7 +63,10 @@ V2_ERROR_TEXT = {
     'api_key_renewal_due': ErrorText('API 金鑰將在十四天內到期。', '請提前更新金鑰與到期日。'),
     'calendar_coverage_missing': ErrorText('交易日曆未涵蓋未來三十個交易日。', '更新已驗證且版本化的日曆；自動新倉保持停止。'),
     'expiry_coverage_missing': ErrorText('期貨到期資料未涵蓋未來三十個交易日。', '沿用既有期交所到期日更新工具，核對官方資料後匯入。'),
-    'calendar_annual_update_due': ErrorText('十二月起請更新下一年度交易日曆與期貨到期資料。', '核對官方版本與覆蓋範圍，未涵蓋時不自動開新倉。'),
+    'calendar_annual_update_due': ErrorText(
+        '交易日曆剩不到四十個交易日，請更新下一年度的交易日曆與期貨到期資料。', '核對官方版本與覆蓋範圍，不足三十個交易日時不自動開新倉。'
+    ),
+    'contract_expiry_mismatch': ErrorText('券商合約的最後交易日與期交所公告不同，已停止這個合約的自動新倉。', '核對期交所公告；既有部位的出場照常執行。'),
     'automatic_paused': ErrorText('自動交易已暫停，等待恢復。', '先核對暫停原因、完成對帳，再由使用者恢復。'),
     'automatic_daily_execution_pending': ErrorText(
         '日 K 自動送單尚待下一交易時段執行支援。', '目前可使用已完成驗證的分鐘策略；日 K 研究與本機交易日推進仍可使用。'

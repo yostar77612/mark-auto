@@ -75,6 +75,7 @@ class ConnectedOfficialFixture:
         expiry_fixture = {
             'data_version': 'SYNTHETIC_MAINTENANCE_TEST_ONLY',
             'expiries': [{'contract_month': month, 'expiry_date': day.isoformat()} for month, day in sorted(months.items())],
+            'scheduled_expiries': [],
         }
         maintenance = patch('quantlab.trading.runtime.stock_maintenance.load_expiries', return_value=expiry_fixture)
         maintenance.start()

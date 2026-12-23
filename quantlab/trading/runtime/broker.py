@@ -319,7 +319,7 @@ def connect_profile_engine(launch, resources, *, factory: BrokerClientFactory | 
             runtime.adapter.subscribe(subscriptions)
         journal = Ledger(launch.root / 'broker-trading-v2.sqlite', 'broker-platform-' + launch.environment.value, clock.now())
         runner = SpawnResearchRunner()
-        from .stock_maintenance import StockMaintenanceStore
+        from .stock_maintenance import StockMaintenanceStore, official_expiry_dates
 
         maintenance = StockMaintenanceStore(launch.root)
         engine = runtime.compose_engine(
@@ -339,6 +339,7 @@ def connect_profile_engine(launch, resources, *, factory: BrokerClientFactory | 
                 futures_required=bool(settings.futures_account_ref),
             ).require_automatic_entry(),
         )
+        engine.official_expiries = official_expiry_dates()
         engine._persist(
             'readonly_broker_context_configured',
             replace(

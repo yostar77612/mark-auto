@@ -3,7 +3,7 @@
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
 import logging
@@ -79,6 +79,7 @@ class TradingEngine:
         self.configuration = configuration or ExecutionConfiguration()
         self.live_market = live_market
         self.automatic_entry_check = automatic_entry_check
+        self.official_expiries: dict[str, date] = {}  # last trading day by contract month, as TAIFEX settled or scheduled it
         self.daily_signal_source = daily_signal_source
         self.daily_signal_cached_only = False
         self.research_model_source = None
@@ -643,6 +644,8 @@ class TradingEngine:
             if not plan.reduce_only and manual_request is None:
                 if self.configuration.environment is not Environment.LOCAL:
                     self.assert_automatic_maintenance()
+                if self.expiry_conflict(plan.instrument_id) is not None:
+                    raise DomainError('contract_expiry_mismatch')
             if not plan.reduce_only and manual_request is None and not automatic:
                 assert_daily_baseline(self)
             from .scope import refresh_scope
@@ -887,6 +890,12 @@ class TradingEngine:
         if self.automatic_entry_check is None:
             raise DomainError('calendar_coverage_missing', 'automatic entry maintenance has not been configured')
         self.automatic_entry_check()
+
+    def expiry_conflict(self, instrument_id: str) -> tuple[date, date] | None:
+        """The last trading day of the broker and of TAIFEX when they differ; automatic entries of that contract stop, exits do not."""
+        spec = next((row for row in self.catalog.instruments if row.instrument_id == instrument_id), None)
+        official = self.official_expiries.get(spec.delivery_month or '') if spec is not None else None
+        return None if official is None or spec.expiry is None or official == spec.expiry else (spec.expiry, official)
 
     def require_quote(self, instrument_id: str) -> Quote:
         """A feed that has not delivered yet refuses the decision; it is not a programming error."""

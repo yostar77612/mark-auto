@@ -1,6 +1,7 @@
 """Manual online maintenance only. Tests use saved HTML, never this command."""
 
 import argparse
+from copy import deepcopy
 from datetime import date
 import hashlib
 from html.parser import HTMLParser
@@ -11,7 +12,7 @@ import sys
 from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from quantlab.taifex_expiries import DATA_PATH, OFFICIAL_URL, RETRIEVAL_METHOD, validate_data
+from quantlab.taifex_expiries import DATA_PATH, OFFICIAL_URL, RETRIEVAL_METHOD, load_expiries, validate_data
 
 
 class SettlementTable(HTMLParser):
@@ -74,6 +75,38 @@ def parse_expiries(html):
     return [{'contract_month': month, 'expiry_date': found[month], 'status': 'verified', 'source_index': 0} for month in sorted(found)]
 
 
+def merge_settled(current, rows, source, data_version):
+    """Add the newly settled months of one retrieval; returns the new data and notes about a changed schedule.
+
+    Older months keep the retrieval they were verified with. A settled month leaves the schedule. A page without a new
+    month changes nothing.
+    """
+    value = deepcopy(current)
+    known = {row['contract_month']: row['expiry_date'] for row in value['expiries']}
+    scheduled = {row['contract_month']: row['expiry_date'] for row in value['scheduled_expiries']}
+    notes = []
+    for row in rows:
+        month, day = row['contract_month'], row['expiry_date']
+        if known.get(month, day) != day:
+            raise ValueError(f'{month}: settled date {known[month]} is now shown as {day}')
+        if day.replace('-', '')[:6] != month:
+            raise ValueError(f'{month}: settled in another month, on {day}')
+    rows = [row for row in rows if row['contract_month'] not in known]
+    if not rows:
+        return value, notes
+    value['sources'].append(source)
+    for row in rows:
+        month, day = row['contract_month'], row['expiry_date']
+        if scheduled.get(month, day) != day:
+            notes.append(f'{month}: settled on {day}, scheduled for {scheduled[month]}')
+        value['expiries'].append({**row, 'source_index': len(value['sources']) - 1})
+    value['expiries'].sort(key=lambda row: row['contract_month'])
+    settled = {row['contract_month'] for row in value['expiries']}
+    value['scheduled_expiries'] = [row for row in value['scheduled_expiries'] if row['contract_month'] not in settled]
+    value.update(data_version=data_version, verified_date=source['retrieval_date'])
+    return validate_data(value), notes
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=DATA_PATH)
@@ -86,20 +119,10 @@ def main():
     if len(raw) > 8 * 1024 * 1024:
         raise ValueError('source too large')
     today = date.today().isoformat()
-    value = validate_data(
-        {
-            'data_version': args.data_version,
-            'verified_date': today,
-            'status': 'verified',
-            'sources': [{'url': OFFICIAL_URL, 'retrieval_date': today, 'retrieval_method': RETRIEVAL_METHOD, 'sha256': hashlib.sha256(raw).hexdigest()}],
-            'products': ['TX', 'MTX', 'TMF'],
-            'expiries': parse_expiries(raw.decode('utf-8-sig')),
-            'trading_calendar': {
-                'status': 'not_bundled',
-                'reason': 'Official 2026 calendar is a colour-coded PDF that cannot be machine-verified; supply the existing manual calendar.',
-            },
-        }
-    )
+    source = {'url': OFFICIAL_URL, 'retrieval_date': today, 'retrieval_method': RETRIEVAL_METHOD, 'sha256': hashlib.sha256(raw).hexdigest()}
+    value, notes = merge_settled(load_expiries(), parse_expiries(raw.decode('utf-8-sig')), source, args.data_version)
+    for note in notes:
+        print(note)
     args.output.write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
 
 

@@ -321,7 +321,9 @@ class ManualRuntime:
             engine.automatic_capabilities = {row.account_ref: row for resource in resources for row in resource.capabilities}
             engine.automatic_entry_check = lambda: self._check_automatic_maintenance(engine)
             from .official_daily_source import OfficialDailyStockSource
+            from .stock_maintenance import official_expiry_dates
 
+            engine.official_expiries = official_expiry_dates()
             engine.daily_signal_source = OfficialDailyStockSource(self.bundle.kline_store, self.owner.clock)
             engine.daily_signal_cached_only = True
             engine.daily_signal_data_views = {}

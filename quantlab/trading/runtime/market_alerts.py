@@ -12,6 +12,7 @@ from quantlab.trading.adapters.storage.alert_store import JsonAlertStore
 from quantlab.trading.application.alert_contracts import AlertCommand, AlertSnapshot
 from quantlab.trading.application.alert_observer import AlertTickObserver
 from quantlab.trading.application.alert_service import AlertService
+from quantlab.trading.application.contracts import MarketWatchView
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.ticks import Tick
 from quantlab.trading.domain.validation import DomainError
@@ -38,22 +39,26 @@ class RuntimeAlerts:
         self._pending: dict[str, list[Callable[[], tuple]]] = {}  # by instrument, oldest first; '' is the scanner
         self._warning_before_failure: str | None = None
         self._history_retry_at: dict[str, float] = {}
+        self._views: dict[str, MarketWatchView] | None = None  # the quote table of the round, built when a rule first asks
 
     def _facts(self, instrument_id):
         """None for an instrument the screen no longer shows; an edit can remove it at any moment."""
-        return next((view for view in self.market.views() if view.instrument_id == instrument_id), None)
+        if self._views is None:
+            self._views = {view.instrument_id: view for view in self.market.views()}
+        return self._views.get(instrument_id)
 
     def _history(self, instrument_id):
         if monotonic() < self._history_retry_at.get(instrument_id, 0.0):
             raise DomainError('kline_store_unavailable', 'unreadable history, asked again later')
         now = self.market.now()
-        try:
-            with self.market.store_access():
+        with self.market.store_access():  # a refusal here costs nothing and is not remembered
+            try:
                 return self.market.store.read(instrument_id, now - timedelta(days=self.market.history.settings.daily_lookback_days), now)
-        except DomainError:
-            # A damaged year takes long to fail, and this thread also sends protective exits.
-            self._history_retry_at[instrument_id] = monotonic() + _HISTORY_RETRY_SECONDS
-            raise
+            except (DomainError, OSError) as error:
+                # A damaged year takes long to fail, and this thread also sends protective exits.
+                if not isinstance(error, DomainError) or error.code != 'kline_store_checking':
+                    self._history_retry_at[instrument_id] = monotonic() + _HISTORY_RETRY_SECONDS
+                raise
 
     def _backfilling(self, instrument_id):
         return self.market.history.is_backfilling(instrument_id)
@@ -134,6 +139,7 @@ class RuntimeAlerts:
         """
         with self.lock:
             self._pending.setdefault('', [self.service.poll_scanner])
+            self._views = None
             emitted = []
             while self._pending:
                 for evaluate in self._pending.pop(next(iter(self._pending))):
@@ -169,6 +175,7 @@ class RuntimeAlerts:
 
     def history_completed(self, instrument_id: str):
         with self.lock:
+            self._history_retry_at.pop(instrument_id, None)
             self.observer.reset(instrument_id)
 
     def _observe_bars(self, instrument_id: str, bars: tuple[LiveBar, ...], now: datetime, trade_date):
@@ -182,6 +189,7 @@ class RuntimeAlerts:
 
     def _forget_session(self):
         self._pending.clear()
+        self._history_retry_at.clear()
         self.observer = AlertTickObserver(self.service, self._facts, self._history, self._backfilling)
 
     def connected(self, session):

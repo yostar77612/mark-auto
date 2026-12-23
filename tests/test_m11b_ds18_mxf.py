@@ -22,7 +22,7 @@ from desktop_app.features.trading.research_model_view import (
 from desktop_app.features.trading.strategy_controls import strategy_block_reason
 from quantlab.trading.application import automatic
 from quantlab.trading.application.automatic_state import IntradayModelDecision
-from quantlab.trading.application.codec import dumps
+from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.contracts import MarketView, StrategyForm, StrategyProductView
 from quantlab.trading.application.engine import TradingEngine
@@ -348,8 +348,6 @@ class Ds18MxfEngineE2ETests(unittest.TestCase):
         self.assertAlmostEqual(float(policy.total_budget * policy.daily_fraction), 75000.0, places=6)  # 25% of 300k
 
         # Verify research evidence matches direct run_ds18(..., fixed_quantity=1, point_value=50, fee_per_side=40).
-        from quantlab.trading.application.codec import loads
-
         result = loads(rec.research_blob)
         self.assertIsInstance(result, ResearchResult)
         snap = fx.engine.research_model_source.load_sessions(now=fx.engine.clock.now())
@@ -593,6 +591,29 @@ class Ds18MxfEngineE2ETests(unittest.TestCase):
         self.assertEqual(sv.entry_block_code, '')
         self.assertEqual(strategy_block_reason(sv, {k: (v.explanation, v.action) for k, v in ERROR_TABLE.items()}), '')
 
+    def test_a_contract_with_another_official_expiry_is_not_opened_and_both_dates_are_shown(self):
+        fx = _MxfModelFixture(self.addCleanup)
+        rec = fx.deploy_ds18_mxf(allocation=D('1000000'))
+        today, near = fx.engine.state.trading_day, fx.mxf_near
+        official = near.expiry + timedelta(days=1)
+        bars = ds18_support._ds18_day_bars(near.instrument_id, today, up_to_min=45, morning_long=True)
+        fx.set_time(datetime(today.year, today.month, today.day, 9, 25, tzinfo=TAIPEI).astimezone(UTC), price=D('20120'))
+        automatic.resume_automatic(fx.engine)
+        fx.set_time(bars[-1].end + timedelta(seconds=5), price=D('20120'))
+        texts = {code: (row.explanation, row.action) for code, row in ERROR_TABLE.items()}
+        view = lambda: next(row for row in build_snapshot(fx.engine).strategies if row.strategy_id == rec.strategy_id)
+        self.assertNotIn('expiry_conflict', dumps(view()))
+        fx.engine.official_expiries = {near.delivery_month: official}
+        automatic.on_completed_bars(fx.engine, tuple(bars))
+        self.assertEqual(ds18_support._ds18_orders(fx.base, rec), [])
+        self.assertFalse(fx.engine.state.automatic.auto_paused or fx.engine.state.stopped)
+        shown = view()
+        self.assertEqual((shown.entry_block_code, shown.expiry_conflict), ('contract_expiry_mismatch', (near.expiry, official)))
+        self.assertEqual(loads(dumps(shown)), shown)
+        reason = strategy_block_reason(shown, texts)
+        for part in (near.instrument_id, f'券商為 {near.expiry.isoformat()}', f'期交所公告為 {official.isoformat()}'):
+            self.assertIn(part, reason)
+
     def test_roll_stability_and_mutual_exclusion(self):
         fx = _MxfModelFixture(self.addCleanup)
         rec = fx.deploy_ds18_mxf(allocation=D('300000'))
@@ -638,8 +659,6 @@ class MxfFeePlumbingTests(unittest.TestCase):
             run_research(fx.engine, tmf_ref, ())
             fx.engine.validate_strategy(mxf_ref)
             run_research(fx.engine, mxf_ref, ())
-
-        from quantlab.trading.application.codec import loads
 
         tmf_rec = fx.engine.strategy(tmf_ref)
         mxf_rec = fx.engine.strategy(mxf_ref)

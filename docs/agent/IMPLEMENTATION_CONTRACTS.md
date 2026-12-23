@@ -751,15 +751,24 @@ Final 1366x768 snapshot heights (HEAD archive / final): strategy center 956 / 79
 Evidence: `tests/test_compare_table.py` and part D in `docs/analysis/t8_snapshot_numbers.json`. The helper is automatically registered in both recursive AST guards. No existing control objectName is removed; aliases/additions are in `docs/analysis/t8_objectname_changes.json`. Existing assertions remain unchanged: only Compare PNG/metrics and the new widget-name fixture entry are refreshed. Python 3.11 compilation, class boundaries, catalog/style guards, focused T8 tests and static quality gate are required. Full-suite testing is controller-owned outside the sandbox. GitNexus refresh/diff checks fail with spawn EPERM; impact and direct source checks are recorded without a clean graph claim.
 # T9 part A — verified expiry inputs and demo overview
 
-`quantlab/data_files/taifex_expiries.json` records 14 monthly final
-settlement dates, 202510–202611 inclusive, shared by TX, MTX and TMF. It does not
+`quantlab/data_files/taifex_expiries.json` records 15 monthly final
+settlement dates, 202510–202612 inclusive, shared by TX, MTX and TMF. It does not
 extrapolate. February 2026 remains **2026-02-23**. The official source is
-https://www.taifex.com.tw/cht/5/futIndxFSP, retrieved twice: 2026-10-18
-(`sources[0]`, still cited by 202510 and 202511, which the page no longer lists)
-and 2026-12-11 (`sources[1]`, 202512–202611); the file is verified 2026-12-11.
-The update tool writes a single source, so keeping months the page has dropped
-is a manual merge (#296). Only monthly rows with a numeric TX/MTX/TMF settlement
-price qualify. The PyInstaller payload and source build manifest include this
+https://www.taifex.com.tw/cht/5/futIndxFSP, retrieved three times: 2026-10-18
+(`sources[0]`, still cited by 202510 and 202511, which the page no longer lists),
+2026-12-11 (`sources[1]`, 202512–202611) and 2026-12-23 (`sources[2]`, 202612).
+The update tool adds newly settled months to the file, keeps every older month
+with the retrieval it was verified with, and refuses a page that shows another
+date for a settled month. Only monthly rows with a numeric TX/MTX/TMF settlement
+price qualify.
+
+`scheduled_expiries` (M12-0) holds the last trading days of 202701–202712 that
+TAIFEX announced in its 2027 calendar PDF (the green dates, read from the rendered
+page). They are never offered as settled data: `lookup_expiry`, the expiry picker,
+research and backtests read `expiries` only. They answer two questions: is a month
+covered (30-day maintenance check), and does the broker's contract agree. When the
+dates differ, automatic entries of that contract stop and the strategy page shows
+both; exits are not affected. A settled month leaves the schedule. The PyInstaller payload and source build manifest include this
 file. `tools/update_taifex_expiries.py --data-version VERSION` is a manual online
 maintenance command; its parser is tested using saved synthetic HTML offline.
 
@@ -770,8 +779,9 @@ The repair run made no network request and did not retrieve or re-verify the
 original HTML; provenance is the supplied digest and the 12 previously verified
 rows. Invalid/missing provenance retains the existing manual input fallback.
 
-The **trading calendar is not bundled**: the official 2026 calendar is a
-colour-coded PDF that cannot be machine-verified. Existing explicit calendar
+The **trading calendar is not bundled** with this file: the official calendar is a
+colour-coded PDF that cannot be machine-verified. (Trading v2 has its own reviewed
+2026–2027 dates in `quantlab/trading/runtime/sinopac_calendar.py`.) Existing explicit calendar
 and session requirements remain unchanged. The picker fills the original
 expiry table or history contract fields; it never changes request builders,
 validation rules, stored values or hashes, and never overwrites a manual date.
@@ -7255,8 +7265,8 @@ Unaccepted UI date/reference drafts never display the old healthy countdown.
 
 Automatic non-LOCAL new entries require an injected maintenance check, 30 future
 explicit calendar dates and, for futures, verified expiry-month coverage using
-the existing TAIFEX data format. Missing checks fail closed. December produces an
-annual calendar reminder. Protective/reducing exits and manual paths retain
+the existing TAIFEX data format. Missing checks fail closed. Fewer than 40 remaining
+trading days produce a calendar reminder (M12-0; before that, December did). Protective/reducing exits and manual paths retain
 existing guards and are not blocked by this new automatic-entry check. No LIVE
 execution path is added. All tests use fakes; Windows remains CI/native evidence.
 
@@ -7343,7 +7353,7 @@ fictitious loss. Flat-before-event and same-day positions may still be studied.
 The existing Sinopac connection snapshot now carries PreOpenMaintenance, including
 remaining key days, future-session coverage, issues and reminders. Its existing
 readiness group presents a minimal pre-open checklist with 14-day renewal and
-December annual reminders. A dirty settings draft or unavailable snapshot shows
+calendar reminders (fewer than 40 remaining trading days since M12-0). A dirty settings draft or unavailable snapshot shows
 unknown instead of an old healthy checklist. The four original readiness facts,
 manual/protective exits and all production-order refusals remain unchanged.
 

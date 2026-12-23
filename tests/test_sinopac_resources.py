@@ -15,15 +15,30 @@ from quantlab.trading.runtime.sinopac_resources import generated_resources
 
 
 class GeneratedResourcesTests(unittest.TestCase):
-    def test_calendar_is_exact_242_dates_and_half_open_shared_window(self):
+    def test_calendar_is_exact_242_dates_a_year_and_half_open_shared_window(self):
         calendar = built_in_calendar()
-        self.assertEqual(len(calendar.days), 242)
-        self.assertEqual(sha256(('\n'.join(day.isoformat() for day in calendar.days) + '\n').encode()).hexdigest(), DATES_SHA256)
+        self.assertEqual(
+            DATES_SHA256,
+            {
+                2026: 'd3c732424aec69876919d1ead875db629ccc10348d146414014ba1727811c96c',
+                2027: '91eedd2531c1d5456417e466849beb3b6f40240504f189bfb4e37ba4d9f98b5e',
+            },
+        )
+        self.assertEqual({day.year for day in calendar.days}, set(DATES_SHA256))
+        for year, digest in DATES_SHA256.items():
+            days = [day.isoformat() for day in calendar.days if day.year == year]
+            self.assertEqual(len(days), 242)
+            self.assertEqual(sha256(('\n'.join(days) + '\n').encode()).hexdigest(), digest)
+        for closed in ((1, 1), (2, 2), (2, 3), (2, 10), (3, 1), (4, 30), (9, 15), (10, 25), (12, 24), (12, 31)):
+            self.assertNotIn(date(2027, *closed), calendar.days)
+        self.assertEqual([day for day in calendar.days if day.year == 2027][::241], [date(2027, 1, 4), date(2027, 12, 30)])
+        self.assertEqual(calendar.session_at(datetime(2027, 1, 4, 1, tzinfo=timezone.utc)).trade_date, date(2027, 1, 4))
+        self.assertEqual(calendar.calendar_id, 'm2-manual-common-day-2026', 'open books and orders name this identity')
         self.assertNotIn(date(2026, 7, 10), calendar.days)
         self.assertNotIn(date(2026, 2, 13), calendar.days)
         self.assertIn(date(2026, 2, 23), calendar.days)
         self.assertEqual(calendar.session_at(datetime(2026, 11, 2, 1, tzinfo=timezone.utc)).kind, 'DAY')
-        for stamp in (datetime(2026, 11, 2, 5, 30, tzinfo=timezone.utc), datetime(2027, 1, 4, 1, tzinfo=timezone.utc)):
+        for stamp in (datetime(2026, 11, 2, 5, 30, tzinfo=timezone.utc), datetime(2028, 1, 3, 1, tzinfo=timezone.utc)):
             with self.assertRaises(DomainError):
                 calendar.session_at(stamp)
 

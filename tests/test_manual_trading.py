@@ -284,6 +284,15 @@ class ManualCoreTests(unittest.TestCase):
         self.assertEqual(len(self.native.trades), before)
         self.assertEqual(self.service.execute(replace(command, manual_order=replace(form, quantity=2))).code, 'state_conflict')
 
+    def test_a_differing_official_expiry_does_not_stop_a_manual_order(self):
+        self.confirm_test()
+        self.engine.official_expiries = {self.spec.delivery_month: self.spec.expiry + timedelta(days=1)}
+        form, _ = self.normal()
+        before = [row[0] for row in self.native._seen].count('place_order')
+        receipt = self.service.execute(self.command(UiAction.SUBMIT_MANUAL, manual_order=form))
+        self.assertTrue(receipt.accepted, receipt)
+        self.assertEqual([row[0] for row in self.native._seen].count('place_order'), before + 1)
+
     def test_fill_is_real_owned_inventory_and_manual_stop_is_not_automatic(self):
         self.confirm_test()
         form, _ = self.normal()
