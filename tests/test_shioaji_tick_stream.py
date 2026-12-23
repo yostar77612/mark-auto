@@ -2,8 +2,11 @@
 
 from datetime import timedelta
 from threading import Thread
+from types import SimpleNamespace
 import unittest
 
+from quantlab.trading.adapters.shioaji.tick_stream import MAX_CLOCK_BEHIND
+from quantlab.trading.application.live_market import LiveMarketService
 from quantlab.trading.domain.freshness import LiveMarketSettings
 from quantlab.trading.domain.validation import DomainError
 from shioaji_tick_fakes import tick_gateway
@@ -116,6 +119,123 @@ class TickStreamTests(unittest.TestCase):
                 self.assertEqual(len(ticks), limit)
                 self.assertEqual(len(ticks) + sum(loss.count for loss in losses), 100)
                 self.assertEqual(gateway.drain_tick_losses(), ())
+
+
+class SlowClockTests(unittest.TestCase):
+    """A computer whose clock is behind the exchange sees trades that have not happened yet. On 2026-12-23 it was 0.171 s
+    behind, a trade arrives after 0.03 s, and the callback refused nearly every trade of the day."""
+
+    def setUp(self):
+        self.gateway, self.sdk, self.clock, self.resolver = tick_gateway()
+        self.gateway.subscribe(('WATCH:0', 'WATCH:1'))
+        self.log = 'quantlab.trading.adapters.shioaji.tick_stream'
+
+    def later(self, **delta):
+        self.clock.value = NOW + timedelta(**delta)
+
+    def test_a_trade_ahead_of_the_clock_waits_until_the_clock_has_reached_it(self):
+        traded = NOW + timedelta(milliseconds=141)
+        with self.assertLogs(self.log, level='WARNING'):
+            self.sdk.emit(datetime=traded)
+        for waited in (0, 140):
+            self.later(milliseconds=waited)
+            self.assertEqual(self.gateway.drain_ticks(9), ())
+        self.later(milliseconds=141)
+        (tick,) = self.gateway.drain_ticks(9)
+        self.assertEqual((tick.source_at, tick.received_at), (traded, traded))
+        self.assertEqual((self.gateway.drain_ticks(9), self.gateway.drain_tick_losses()), ((), ()))
+
+    def test_no_trade_is_lost_and_their_order_stays(self):
+        seen = []
+        with self.assertLogs(self.log, level='WARNING') as logs:
+            for n in range(300):
+                traded = NOW + timedelta(milliseconds=10 * n)
+                self.clock.value = traded + timedelta(milliseconds=30 - 171)
+                self.sdk.emit(datetime=traded, close=100 + n)
+                if n % 50 == 49:
+                    seen += self.gateway.drain_ticks(1000)
+                    self.assertTrue(all(tick.source_at <= tick.received_at <= self.clock.value for tick in seen))
+            self.later(seconds=5)
+            seen += self.gateway.drain_ticks(1000)
+        self.assertEqual([tick.price for tick in seen], [D(100 + n) for n in range(300)])
+        self.assertEqual(self.gateway.drain_tick_losses(), ())
+        self.assertEqual(len(logs.output), 1, 'said once, not with every trade')
+
+    def test_trades_of_one_moment_keep_the_order_of_their_arrival(self):
+        for price in (103, 101, 102):
+            self.sdk.emit(datetime=NOW + timedelta(milliseconds=100), close=price)
+        self.sdk.emit(datetime=NOW + timedelta(milliseconds=50), close=100)
+        self.later(seconds=1)
+        self.assertEqual([tick.price for tick in self.gateway.drain_ticks(9)], [D(100), D(103), D(101), D(102)])
+
+    def test_a_trade_that_waited_goes_before_a_later_one_that_did_not(self):
+        self.sdk.emit(datetime=NOW + timedelta(milliseconds=100), close=101)
+        self.later(milliseconds=300)
+        self.sdk.emit(datetime=NOW + timedelta(milliseconds=200), close=102)
+        self.assertEqual([tick.price for tick in self.gateway.drain_ticks(9)], [D(101), D(102)])
+
+    def test_beyond_the_bound_the_trade_counts_as_lost_and_the_minute_as_incomplete(self):
+        service = LiveMarketService(self.gateway, self.clock, self.resolver)
+        service.allocate(('WATCH:0',))
+        self.sdk.emit(datetime=NOW)
+        self.sdk.emit(datetime=NOW + MAX_CLOCK_BEHIND)
+        with self.assertLogs(self.log, level='WARNING') as logs:
+            for extra in (1, 5):
+                self.sdk.emit(datetime=NOW + MAX_CLOCK_BEHIND + timedelta(milliseconds=extra))
+        self.assertEqual(len(logs.output), 1)
+        self.assertEqual(len(self.gateway.tick_stream._waiting), 1, 'the bound itself still waits')
+        service.poll(in_session=True)
+        self.assertTrue(service.watch('WATCH:0').bars[0].incomplete)
+        (issue,) = service.issues
+        self.assertEqual((issue.instrument_id, issue.count, issue.code), ('WATCH:0', 2, 'tick_clock_behind'))
+        self.later(seconds=10)
+        self.assertEqual(len(self.gateway.drain_ticks(9)), 1, 'a refused trade never comes back')
+
+    def test_waiting_trades_count_towards_the_bound_of_the_queue(self):
+        gateway, sdk, clock, _ = tick_gateway(market_settings=LiveMarketSettings(queue_limit=2))
+        gateway.subscribe(('WATCH:0',))
+        for n in range(4):
+            sdk.emit(datetime=NOW + timedelta(milliseconds=100 * (n % 2)))
+        clock.value += timedelta(seconds=1)
+        self.assertEqual(len(gateway.drain_ticks(9)), 2)
+        (loss,) = gateway.drain_tick_losses()
+        self.assertEqual((loss.count, loss.code), (2, 'tick_queue_overflow'))
+
+    def test_an_instrument_that_is_no_longer_watched_leaves_nothing_waiting(self):
+        for code in ('0', '1'):
+            self.sdk.emit(code, datetime=NOW + timedelta(milliseconds=100))
+        self.gateway.tick_stream.set_active({'WATCH:1'})
+        self.later(seconds=1)
+        self.assertEqual([tick.instrument_id for tick in self.gateway.drain_ticks(9)], ['WATCH:1'])
+
+    def snapshot(self, **ahead):
+        stamp = (NOW + timedelta(**ahead)).timestamp() * 1_000_000_000
+        self.sdk.snapshots = lambda contracts, **_: [SimpleNamespace(ts=stamp, buy_price=99, sell_price=101, close=100)]
+        return self.gateway.latest('WATCH:0')
+
+    def test_a_snapshot_ahead_of_the_clock_serves_the_next_round(self):
+        """The exits are priced with these. Every one was refused, and the quote stayed the one of before."""
+        self.assertIsNone(self.snapshot(milliseconds=141))
+        self.later(milliseconds=500)
+        first = self.snapshot(milliseconds=641)
+        self.assertEqual((first.source_at, first.received_at), (NOW + timedelta(milliseconds=141), NOW + timedelta(milliseconds=500)))
+        self.later(milliseconds=1000)
+        self.assertEqual(self.snapshot(milliseconds=1141).source_at, NOW + timedelta(milliseconds=641))
+        self.assertEqual(self.snapshot(milliseconds=990).source_at, NOW + timedelta(milliseconds=990), 'one that is not ahead is used at once')
+        self.later(milliseconds=2000)
+        self.assertIsNone(self.snapshot(milliseconds=2100), 'and what waited before it is dropped')
+
+    def test_a_round_that_comes_too_soon_keeps_the_older_snapshot_waiting(self):
+        self.assertIsNone(self.snapshot(milliseconds=900))
+        self.later(milliseconds=500)
+        self.assertIsNone(self.snapshot(milliseconds=1400))
+        self.later(milliseconds=1000)
+        self.assertEqual(self.snapshot(milliseconds=1900).source_at, NOW + timedelta(milliseconds=900))
+
+    def test_a_snapshot_beyond_the_bound_is_refused_as_before(self):
+        with self.assertRaises(DomainError) as raised:
+            self.snapshot(milliseconds=2001)
+        self.assertEqual(raised.exception.code, 'validation_failed')
 
 
 if __name__ == '__main__':

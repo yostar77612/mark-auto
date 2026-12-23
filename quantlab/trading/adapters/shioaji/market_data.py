@@ -1,5 +1,6 @@
 """Bounded history, reference-counted subscriptions and explicit session mapping."""
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Protocol
 
@@ -10,7 +11,7 @@ from quantlab.trading.ports.contracts import DataBatch, SubscriptionReceipt
 from quantlab.trading.ports.interfaces import Clock
 from .mapping import history_from_sdk
 from .sdk import InstrumentBinding, SDKClient, TradeDateResolver, query_error, sdk_decimal, sdk_time, sdk_value
-from .tick_stream import ShioajiTickStream
+from .tick_stream import MAX_CLOCK_BEHIND, ShioajiTickStream
 
 
 class MarketDataContext(Protocol):
@@ -25,6 +26,7 @@ class MarketDataContext(Protocol):
     session_resolver: TradeDateResolver | None
     quote_version: object
     tick_stream: ShioajiTickStream | None
+    waiting_quotes: dict[str, Quote]
 
     def resolve(self, instrument_id: str) -> InstrumentSpec: ...
 
@@ -113,14 +115,23 @@ def latest(context: MarketDataContext, instrument_id: str) -> Quote | None:
     if context.session_resolver is None:
         raise DomainError('calendar_missing', 'explicit trade-date/session mapping required')
     trade_date, session = context.session_resolver.session_at(instrument_id, source_at)
-    return Quote(
+    now = context.clock.now()
+    waited = context.waiting_quotes.pop(instrument_id, None)
+    # A snapshot ahead of the clock says that the clock is behind, see MAX_CLOCK_BEHIND. It waits for a later round.
+    ahead = timedelta(0) < source_at - now <= MAX_CLOCK_BEHIND
+    quote = Quote(
         instrument_id,
         sdk_decimal(sdk_value(raw, 'buy_price'), 'bid'),
         sdk_decimal(sdk_value(raw, 'sell_price'), 'ask'),
         sdk_decimal(sdk_value(raw, 'close'), 'last'),
         source_at,
-        context.clock.now(),
+        source_at if ahead else now,
         trade_date,
         session,
         source='SHIOAJI',
     )
+    if not ahead:
+        return quote
+    due = waited is not None and waited.source_at <= now
+    context.waiting_quotes[instrument_id] = quote if due or waited is None else waited
+    return replace(waited, received_at=now) if due else None

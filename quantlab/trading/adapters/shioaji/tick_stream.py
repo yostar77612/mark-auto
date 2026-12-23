@@ -7,7 +7,10 @@ by the active subscription count rather than by the number of lost ticks.
 """
 
 from collections import deque
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from heapq import heapify, heappop, heappush
+from itertools import count
 import logging
 from threading import Lock
 from typing import Callable
@@ -22,6 +25,12 @@ from .sdk import InstrumentBinding, TradeDateResolver, sdk_decimal, sdk_text, sd
 from .sdk_facade import ShioajiSDKFacade
 
 logger = logging.getLogger(__name__)
+
+# A trade from the future means that the clock of this computer is behind. A trade arrives within some 30 ms, so a clock
+# that is 0.1 s behind is enough. Up to this bound the trade waits until the clock has reached it; beyond it, it is lost.
+MAX_CLOCK_BEHIND = timedelta(seconds=2)
+CLOCK_BEHIND = 'tick_clock_behind'
+_NOT_ORDERED_YET = datetime.max.replace(tzinfo=timezone.utc)
 
 
 def tick_side(raw: object) -> str:
@@ -71,6 +80,10 @@ class ShioajiTickStream:
         self.limit = settings.queue_limit
         self._lock = Lock()
         self._ticks: deque[Tick] = deque()
+        # Ahead of the clock, a heap by the time of the trade and then of the arrival; counts towards the limit.
+        self._waiting: list[tuple[datetime, int, Tick]] = []
+        self._arrival = count()
+        self._reported: set[str] = set()
         self._losses: dict[str, TickLoss] = {}
         self._active: frozenset[str] = frozenset()
         self._registered = False
@@ -87,6 +100,8 @@ class ShioajiTickStream:
         with self._lock:
             self._active = frozenset(instrument_ids)
             self._ticks = deque(tick for tick in self._ticks if tick.instrument_id in self._active)
+            self._waiting = [row for row in self._waiting if row[2].instrument_id in self._active]
+            heapify(self._waiting)
             self._losses = {key: loss for key, loss in self._losses.items() if key in self._active}
 
     def on_tick(self, *args: object) -> None:
@@ -103,26 +118,51 @@ class ShioajiTickStream:
             with self._lock:
                 if instrument_id not in self._active:
                     return
-            tick = self.tick_normalizer(raw, instrument_id, self.clock.now(), self.resolver)
+            tick = self.tick_normalizer(raw, instrument_id, _NOT_ORDERED_YET, self.resolver)
+            now = self.clock.now()
             with self._lock:
                 if instrument_id not in self._active:
                     return
-                if len(self._ticks) < self.limit:
-                    self._ticks.append(tick)
+                self._release(now)  # what waited goes before what came later
+                ahead = tick.source_at - now
+                if ahead > MAX_CLOCK_BEHIND:
+                    self._lose(tick, CLOCK_BEHIND)
+                elif len(self._ticks) + len(self._waiting) >= self.limit:
+                    self._lose(tick, 'tick_queue_overflow')
+                elif ahead > timedelta(0):
+                    heappush(self._waiting, (tick.source_at, next(self._arrival), tick))
                 else:
-                    previous = self._losses.get(instrument_id)
-                    self._losses[instrument_id] = TickLoss(
-                        instrument_id,
-                        min(previous.first_source_at, tick.source_at) if previous else tick.source_at,
-                        max(previous.last_source_at, tick.source_at) if previous else tick.source_at,
-                        previous.count + 1 if previous else 1,
-                    )
+                    self._ticks.append(replace(tick, received_at=now))
+            if ahead > timedelta(0):
+                self._report(ahead)
         except Exception:
             logger.error('Shioaji tick callback rejected; delivery continues')
+
+    def _lose(self, tick: Tick, code: str) -> None:
+        previous = self._losses.get(tick.instrument_id)
+        self._losses[tick.instrument_id] = TickLoss(
+            tick.instrument_id,
+            min(previous.first_source_at, tick.source_at) if previous else tick.source_at,
+            max(previous.last_source_at, tick.source_at) if previous else tick.source_at,
+            previous.count + 1 if previous else 1,
+            code,
+        )
+
+    def _release(self, now: datetime) -> None:
+        """Hand over what the clock has reached. The Tick itself still refuses a receipt before its trade."""
+        while self._waiting and self._waiting[0][0] <= now:
+            self._ticks.append(replace(heappop(self._waiting)[2], received_at=now))
+
+    def _report(self, ahead: timedelta) -> None:
+        kind = 'refused' if ahead > MAX_CLOCK_BEHIND else 'held back'
+        if kind not in self._reported:  # once a connection, not with every trade
+            self._reported.add(kind)
+            logger.warning('The clock of this computer is at least %.3f s behind the exchange; trades are %s', ahead.total_seconds(), kind)
 
     def drain_ticks(self, max_items: int) -> tuple[Tick, ...]:
         integer(max_items, 'tick drain budget')
         with self._lock:
+            self._release(self.clock.now())
             return tuple(self._ticks.popleft() for _ in range(min(max_items, len(self._ticks))))
 
     def drain_tick_losses(self) -> tuple[TickLoss, ...]:
