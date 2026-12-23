@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 import sqlite3
 import tempfile
+from types import SimpleNamespace
 from time import perf_counter
 import unittest
 from unittest.mock import patch
@@ -468,6 +469,9 @@ class LateAndNotedTests(RecorderTest):
         h.clock = rules.session_open(NORMAL_DAY).replace(hour=15)
         with self.assertLogs(shadow_record.logger, 'ERROR'):
             h.recorder.failed(ZeroDivisionError())
+        for _ in range(h.recorder.queue.maxsize + 1):  # the night's trades run the queue full
+            h.recorder.wake()
+        h.drain()
         self.assertEqual(h.day_notes(), [])
 
     def test_a_trade_received_before_the_decision_is_not_the_price_seen(self):
@@ -617,6 +621,23 @@ class VersionTests(RecorderTest):
         self.assertIn(NORMAL_DAY, h.store.days('ES10', old) or h.store.days('DS18', rules.strategy_version('DS18')))
 
 
+class WaitingTests(RecorderTest):
+    def test_an_export_carries_every_day_still_to_compare(self):
+        _, bars = ds18_day('normal')
+        h = self.harness()
+        h.feed(bars)
+        decision = h.decisions()[0]
+        events = [replace(decision.event, trade_date=day, entry_date=day) for day in (NORMAL_DAY + timedelta(days=n) for n in range(25))]
+        store = SimpleNamespace(
+            days=lambda strategy_id, version: {},
+            model_events=lambda strategy_id, version: (),
+            decisions=lambda strategy_id, version: tuple(replace(decision, event=event) for event in events),
+        )
+        shown = shadow_record.compose_view(store, ShadowQuery('DS18'), 'WAITING', '', None)
+        every = shadow_record.compose_view(store, ShadowQuery('DS18', all_rows=True), 'WAITING', '', None)
+        self.assertEqual((len(shown.today), len(every.today)), (shadow_record.ROWS, 25))
+
+
 class FaultTests(RecorderTest):
     def test_a_damaged_file_stops_the_record_and_is_left_as_it_is(self):
         _, bars = ds18_day('normal')
@@ -626,6 +647,7 @@ class FaultTests(RecorderTest):
         h.feed(bars[:60])  # nothing raises to the caller
         view = h.view()
         self.assertEqual((view.state, view.code, view.comparisons), ('STOPPED', 'shadow_store_damaged', ()))
+        self.assertEqual(view.version, '')  # nothing was read: the screen keeps what it had and shows no zeros
         h.finalize(bars)
         self.assertEqual(h.path.read_bytes(), b'not a database at all' * 100)
 

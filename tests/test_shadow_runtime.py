@@ -28,6 +28,7 @@ from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import FIXED_INDICES, WatchInstrument, WatchKind, watch_future
 from quantlab.trading.ports.history import HistoryUsage
+from quantlab.trading.ports.tick_stream import TickLoss
 from quantlab.trading.runtime.protocol import Response
 from quantlab.trading.runtime.shadow import attach_shadow
 
@@ -42,6 +43,7 @@ class Session:
         self.subscribed, self.unsubscribed, self.pending, self.refuse = {}, [], [], ''
         self.stale = False  # the reference read at subscribe time serves an earlier trade date
         self.details: dict[str, dict] = {}
+        self.losses: list[TickLoss] = []
 
     def subscribe(self, item):
         if self.refuse and item.instrument_id == FUTURE.instrument_id:
@@ -62,7 +64,8 @@ class Session:
         return ticks
 
     def drain_tick_losses(self):
-        return ()
+        losses, self.losses = tuple(self.losses), []
+        return losses
 
     def usage(self):
         return HistoryUsage(0, 100)
@@ -373,12 +376,13 @@ class SameAsWithoutTheShadowTests(Terminal):
             heard.service.set_watchlist((FUTURE.instrument_id,))  # so the watched future is not subscribed yet
             heard.service.select(FUTURE.instrument_id)  # and is now held as the passing one as well
             heard.trade(*minutes[:3])
-            heard.service.select(STOCKS[0].instrument_id)  # which lets go of it although it is watched
+            heard.service.select(FIXED_INDICES[0].instrument_id)  # which lets go of it although it is watched, and leaves room
             heard.trade(*minutes[3:])
 
         run = self.same(script, subscription_limit=len(FIXED_INDICES) + 2)
         self.assertNotIn(FUTURE.instrument_id, run.service.subscriptions)
         self.assertIn(FUTURE.instrument_id, run.service.watchlist)
+        self.assertGreater(len(run.shadow), 12)  # while the record goes on receiving it
 
     def test_a_trade_still_waiting_when_it_is_viewed_is_not_shown(self):
         minutes = _minutes(1, 6)
@@ -411,6 +415,65 @@ class SameAsWithoutTheShadowTests(Terminal):
         self.assertEqual(len(forming), 24)
         self.assertEqual({bar.incomplete for bar in forming[4:]}, {False})  # only the first minute after connecting is in doubt
         self.assertEqual([bar.start for bar in run.shadow[-1][:-1]], [minutes[3].start, minutes[4].start])
+
+
+class ObservedMinutesTests(Terminal):
+    """A minute the record's own feed cannot call complete is said to be so, and is not handed on as finished."""
+
+    def run_with(self, disturb):
+        heard = Heard(self, True)
+        minutes = _minutes(1, 6)
+        heard.trade(minutes[0])
+        disturb(heard, minutes[1])
+        heard.trade(*minutes[2:])
+        return heard, minutes
+
+    def doubtful(self, heard, minutes):
+        """Which of the minutes were ever handed to the record as forming and incomplete."""
+        return sorted({minutes.index(row) for handed in heard.shadow for row in minutes if handed[-1].start == row.start and handed[-1].incomplete})
+
+    def finished(self, heard):
+        return {bar.start for handed in heard.shadow for bar in handed[:-1]}
+
+    def test_the_minute_the_delivery_began_in(self):
+        heard = Heard(self, True)
+        minutes = _minutes(1, 4)
+        heard.service.disconnected()
+        heard.clock = minutes[0].start + timedelta(seconds=1)
+        heard.service.connected()
+        heard.trade(*minutes)
+        self.assertEqual(self.doubtful(heard, minutes), [0])
+        self.assertNotIn(minutes[0].start, self.finished(heard))
+
+    def test_a_minute_with_a_lost_trade(self):
+        def disturb(heard, row):
+            heard.part(row, True)
+            heard.session.losses.append(TickLoss(FUTURE.instrument_id, row.start, row.start + timedelta(seconds=5), 1))
+            heard.part(row, False)
+            heard.trade()
+
+        heard, minutes = self.run_with(disturb)
+        self.assertEqual(self.doubtful(heard, minutes), [1])
+        self.assertNotIn(minutes[1].start, self.finished(heard))
+        self.assertIn(minutes[2].start, self.finished(heard))
+
+    def test_the_minutes_around_a_round_that_failed(self):
+        def disturb(heard, row):
+            heard.part(row, True)
+            heard.service.poll_failed('market_poll_failed')
+            heard.part(row, False)
+
+        heard, minutes = self.run_with(disturb)
+        self.assertEqual(self.doubtful(heard, minutes), [1])
+        self.assertNotIn(minutes[1].start, self.finished(heard))
+
+    def test_the_first_minute_after_a_round_that_failed_between_two(self):
+        def disturb(heard, row):
+            heard.service.poll_failed('market_poll_failed')  # it may have drained trades of the next minute
+            heard.trade(row)
+
+        heard, minutes = self.run_with(disturb)
+        self.assertEqual(self.doubtful(heard, minutes), [1])
 
 
 class RuntimeTests(Terminal):

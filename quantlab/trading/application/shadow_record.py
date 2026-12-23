@@ -123,7 +123,7 @@ class ShadowRecorder:
         self.queue: Queue = Queue(QUEUE_LIMIT)
         self.fault = ''  # why nothing could be written the last time
         self.updated_at: datetime | None = None
-        self._overflow = False
+        self._overflow: datetime | None = None  # when the queue was first full
         self._day: _Day | None = None
         self._unwritten: list[tuple[date, str, str]] = []
         self._check_at: datetime | None = None
@@ -157,15 +157,16 @@ class ShadowRecorder:
         try:
             self.queue.put_nowait(item)
         except Full:
-            self._overflow = True
+            self._overflow = self._overflow or self.now()
 
     # ---- The shadow's own thread.
 
     def step(self, timeout: float = 0.0) -> bool:
         """Handle one thing handed over; False when there was none."""
-        if self._overflow:
-            self._overflow = False
-            self._break('shadow_queue_overflow')
+        if self._overflow is not None:
+            full, self._overflow = self._overflow.astimezone(TAIPEI), None
+            if self._in_session(full):  # the night's trades are not of the record's day
+                self._break('shadow_queue_overflow', at=full)
         try:
             item = self.queue.get(timeout=timeout) if timeout else self.queue.get_nowait()
         except Empty:
