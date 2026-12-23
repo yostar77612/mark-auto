@@ -76,6 +76,7 @@ class SinopacConnection:
         self._view = SinopacConnectionView(settings=self.configuration, revision=self.preferences.advance_revision(), accounts=historical)
         self.on_connected, self.on_disconnected = lambda session: None, lambda: None
         self.resource_factory, self._resources = resource_factory, {}
+        self.classifications = {}  # the last stock classification that was read, by code and exchange
 
     @property
     def settings(self):

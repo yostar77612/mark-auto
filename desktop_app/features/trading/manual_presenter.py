@@ -84,6 +84,7 @@ def reason_text(code):
         'settings_unavailable': ui_text('m2.connection.settings_unavailable'),
         'calendar_missing': ui_text('m2m.calendar_missing'),
         'instrument_unresolved': ui_text('m2m.instrument_unknown'),
+        'classification_unavailable': ui_text('m2m.instrument_unknown'),
         'reconciliation_required': ui_text('m2m.need_observation'),
         'outcome_unknown': ui_text('m2m.pending'),
         'state_conflict': ui_text('v2.state_conflict'),

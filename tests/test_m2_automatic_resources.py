@@ -36,6 +36,7 @@ class AutomaticResourcesTests(unittest.TestCase):
             shared=SimpleNamespace(facade=self.facade),
             clock=SimpleNamespace(now=lambda: NOW),
             query_ready=True,
+            classifications={},
         )
         self.reference = accounts[0].alias
 

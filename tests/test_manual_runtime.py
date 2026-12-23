@@ -4,8 +4,10 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import RLock
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from quantlab.trading.adapters.shioaji.sdk import InstrumentBinding
 from quantlab.trading.application.codec import dumps, loads
@@ -67,6 +69,26 @@ class ManualRuntimePureTests(unittest.TestCase):
         with self.assertRaises(DomainError) as raised:
             self.runtime.validate_scope(self.scope)
         self.assertEqual(raised.exception.code, 'manual_account_observation_required')
+
+    def test_a_refusal_is_logged_once_in_ten_minutes_and_names_no_account(self):
+        """The refresh runs twice a second; two reasons that alternate must not fill the log either."""
+        module, now = 'quantlab.trading.runtime.manual_trading', [1000.0]
+        self.bundle.lock = RLock()
+        private, public = DomainError('state_conflict', 'account 1234567'), DomainError('classification_unavailable', 'TimeoutError')
+        with patch(module + '.monotonic', lambda: now[0]), self.assertLogs(module, level='WARNING') as logs:
+            for _ in range(20):
+                for error in (private, public):
+                    now[0] += 0.5
+                    with patch.object(self.runtime, '_accepted', side_effect=error):
+                        self.runtime.refresh()
+                    self.assertEqual(self.runtime.error, error.code)
+            self.assertEqual(len(logs.output), 2)
+            now[0] += 600
+            with patch.object(self.runtime, '_accepted', side_effect=public):
+                self.runtime.refresh()
+        self.assertEqual(len(logs.output), 3)
+        self.assertIn('TimeoutError', logs.output[1])
+        self.assertNotIn('1234567', ''.join(logs.output))
 
     def test_provider_resource_failure_is_sanitized_at_resource_boundary(self):
         def fail_provider(_alias):
