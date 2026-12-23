@@ -10,6 +10,7 @@ import logging
 from zoneinfo import ZoneInfo
 
 from desktop_app.features.trading.labels import STATE_KEYS
+from desktop_app.features.trading.market_judgement import MarketJudgement, judge_market
 from desktop_app.features.trading.reconciliation_rows import reconciliation_cells
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.domain.models import Environment
@@ -25,6 +26,7 @@ _CONNECTION_KEYS = {
     'UNKNOWN': 'ux2.unknown_state',
 }
 _AUTOMATIC_KEYS = {'PAUSED_WAITING_RESUME': 'u4.paused', 'WAITING_SESSION': 'u4.waiting_session', 'RUNNING': 'u4.running'}
+_SHORT_AUTOMATIC_KEYS = {'PAUSED_WAITING_RESUME': 'ux2.short.paused', 'WAITING_SESSION': 'ux2.short.waiting', 'RUNNING': 'ux2.short.running'}
 _CHECK_KEYS = {
     'connection': 'u4.check_connection',
     'account': 'u4.check_account',
@@ -37,8 +39,6 @@ _CHECK_KEYS = {
 _URGENT_ISSUES = ('journal_failed', 'exit_unavailable')
 _UNKNOWN_RESULTS = ('outcome_unknown', 'order_result_unknown', 'entry_cancel_unknown')  # one fact, listed once
 _UNSENT_EXIT_PHASES = ('EXPIRED', 'INVALIDATED', 'KNOWN_NO_ORDER')
-_STOPPED_STRATEGIES = ('DELETED', 'RETIRED', 'DISABLED')  # the ones the engine's own pre-open check leaves out
-_IN_SESSION = ('LIVE', 'DELAYED', 'STOPPED')  # CLOSED is outside the session; UNKNOWN says neither
 _SESSION_CHECKS = ('market', 'service')  # they cannot pass while the market is closed
 _logged: set[tuple[str, str]] = set()  # the screen is redrawn every second; each unknown code is logged once
 
@@ -77,6 +77,11 @@ def engine_text(code: str) -> str:
 
 def automatic_text(code: str) -> str:
     return ui_text(_AUTOMATIC_KEYS[code]) if code in _AUTOMATIC_KEYS else _unknown(code, 'automatic')
+
+
+def short_automatic_text(code: str) -> str:
+    """For a bar without room for the whole status; a code this version does not know is still unknown."""
+    return ui_text(_SHORT_AUTOMATIC_KEYS[code]) if code in _SHORT_AUTOMATIC_KEYS else automatic_text(code)
 
 
 def connection_text(code: str) -> str:
@@ -122,22 +127,23 @@ def _moment_text(moment) -> str:
 
 def conclude(state, *, reachable: bool, preflight, texts, now: datetime, previewing: bool = False) -> Conclusion:
     """`preflight` is today's checklist from the engine (recorded, or a current preview when `previewing`), None when
-    there is none. `texts` maps an engine code to its (explanation, next step). `now` only tells a next session that
-    lies ahead from one that has passed.
+    there is none. `texts` maps an engine code to its (explanation, next step). `now` tells the session of each
+    instrument that trades, and a next session that lies ahead from one that has passed.
     """
     broker = state.environment is Environment.BROKER_SIMULATION  # the automatic state of another environment is stale
     paused = broker and state.automatic.state == 'PAUSED_WAITING_RESUME'
     waiting = broker and state.automatic.state == 'WAITING_SESSION'
     next_session = state.automatic.next_session_at if broker else None
     ahead = next_session if next_session is not None and next_session > now else None
-    closed = _closed(state, waiting and ahead is not None)
+    market = judge_market(state, now, waiting and ahead is not None)
+    closed = market.closed
 
     urgent = _urgent_items(state, texts)
     items = (
         _engine_items(state, reachable, texts)
         + _result_items(state, texts)
         + _blocking_items(state, texts, paused=paused, waiting=waiting and not closed)
-        + _market_items(state, texts, closed)
+        + _market_items(state, texts, market)
         + _checklist_items(state, preflight, texts, closed=closed, previewing=previewing)
     )
     pause = (PendingItem(_paused_text(state, texts), ui_text('ux2.item.paused_next')),) if paused else ()
@@ -225,27 +231,6 @@ def _engine_items(state, reachable: bool, texts) -> tuple[PendingItem, ...]:
     return tuple(items)
 
 
-def _relevant(state) -> set[str]:
-    """The instruments that trade: those of strategies still in use, and those held."""
-    strategies = {row.resolved_instrument_id or row.instrument_id for row in state.strategies if row.state not in _STOPPED_STRATEGIES}
-    return strategies | {row.instrument_id for row in state.positions if row.quantity}
-
-
-def _judged_health(state):
-    """(rows, only_trading): the health rows of the trading instruments, or all rows when none of them is listed."""
-    relevant = _relevant(state)
-    rows = tuple(row for row in state.market_health.instruments if row.instrument_id in relevant)
-    return (rows, True) if rows else (state.market_health.instruments, False)
-
-
-def _closed(state, session_ahead: bool) -> bool:
-    """Outside the trading session: the calendar says so for every judged row, or a waiting run names a later one."""
-    rows, _ = _judged_health(state)
-    if any(row.freshness in _IN_SESSION for row in rows):
-        return False
-    return session_ahead or (bool(rows) and all(row.freshness == 'CLOSED' for row in rows))
-
-
 def _blocking_items(state, texts, *, paused: bool, waiting: bool) -> tuple[PendingItem, ...]:
     """Why the engine or the account cannot be called ready."""
     items = []
@@ -285,14 +270,15 @@ def _automatic_items(state, texts) -> tuple[PendingItem, ...]:
     return tuple(items)
 
 
-def _market_items(state, texts, closed: bool) -> tuple[PendingItem, ...]:
+def _market_items(state, texts, market: MarketJudgement) -> tuple[PendingItem, ...]:
     """Connection, data source and freshness. A closed market explains old quotes, never a lost connection or an error."""
     items = []
 
     def add(impact, next_key):
         items.append(PendingItem(impact, ui_text(next_key)))
 
-    if state.environment is not Environment.LOCAL:  # the local engine needs no broker and keeps no feed
+    local = state.environment is Environment.LOCAL
+    if not local:  # the local engine needs no broker and keeps no feed
         if state.sinopac_connection.phase != 'CONNECTED':
             add(ui_text('ux2.item.broker'), 'ux2.item.market_next')
         if state.market_connection != 'CONNECTED':
@@ -301,29 +287,15 @@ def _market_items(state, texts, closed: bool) -> tuple[PendingItem, ...]:
             code = state.market_data_error
             explanation = texts[code][0] if code in texts else _unknown(code, 'market data')
             add(ui_text('ux2.item.market_error').format(explanation), 'ux2.item.market_next')
-        rows, only_trading = _judged_health(state)
-        if any(row.history_error for row in rows):
+        if market.history_error:
             add(ui_text('ux2.item.history_error'), 'ux2.item.history_next')
-        if any(row.freshness == 'STOPPED' for row in state.market_health.instruments):
+        if market.interrupted:
             add(ui_text('ux2.item.market'), 'ux2.item.market_next')
-        # A trading instrument that is not watched is judged by the engine's quote of it (below): the feed only has to run.
-        normal = all(row.freshness in ('LIVE', 'CLOSED') for row in rows)  # one of two markets may be closed
-        watched_only = bool(_relevant(state)) and not only_trading
-        proven = any(row.freshness == 'LIVE' for row in rows) and (watched_only or normal)
-        if not closed and not proven:
+        if market.unproven:
             add(ui_text('ux2.item.market_unproven'), 'ux2.item.market_unproven_next')
-    if not closed and not _quotes_fresh(state):
-        add(ui_text('ux2.item.quote_stale'), 'ux2.item.quote_local_next' if state.environment is Environment.LOCAL else 'ux2.item.quote_next')
+    if market.stale:
+        add(ui_text('ux2.item.quote_stale'), 'ux2.item.quote_local_next' if local else 'ux2.item.quote_next')
     return tuple(items)
-
-
-def _quotes_fresh(state) -> bool:
-    """The engine's own judgement: of each trading instrument where it lists them, else of everything it quotes."""
-    availability = {row.instrument_id: row.availability for row in state.markets}
-    relevant = _relevant(state)
-    if relevant and relevant <= availability.keys():
-        return all(availability[instrument] == 'FRESH' for instrument in relevant)
-    return state.quote_status == 'FRESH'
 
 
 def _checklist_items(state, preflight, texts, *, closed: bool, previewing: bool) -> tuple[PendingItem, ...]:

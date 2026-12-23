@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFormLayout, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from desktop_app.features.trading.auto_preflight import REFRESH_SECONDS
-from desktop_app.features.trading.conclusion import automatic_text, engine_text, next_action_text
+from desktop_app.features.trading.conclusion import automatic_text, engine_text, next_action_text, short_automatic_text
 from desktop_app.features.trading.flow_layout import FlowLayout
 from desktop_app.features.trading.labels import state_label
 from desktop_app.features.trading.shell_parts import WholeOrNothingLabel
@@ -41,7 +41,7 @@ class AutomaticControls:
         self.asked, self.answered_at = None, 0.0  # the scope a reconciliation waits for, while the window is busy
         self.preview = None  # (scope, view): the read-only checklist, shown only while the day has no recorded one
         self.preview_at = None  # when it arrived; one that nobody renewed stops counting
-        self.header = WholeOrNothingLabel()  # the narrowest bar gives up this line before it cuts a badge
+        self.header = WholeOrNothingLabel(keep_short=True)  # the narrowest bar shortens this line before it cuts a badge
         self.header.setObjectName('automatic_header_status')
         self.header.setTextFormat(Qt.TextFormat.PlainText)
         self.header.setMaximumWidth(300)
@@ -261,17 +261,19 @@ class AutomaticControls:
         paused = state.automatic.state == 'PAUSED_WAITING_RESUME'
         if state.environment is Environment.LOCAL:
             # The automatic pause state belongs to the broker-simulation engine; its restart pause is stale on the local engine.
-            status = ui_text('dashboard.status.engine').format(engine_text(state.engine_state))
+            short = engine_text(state.engine_state)
+            status = ui_text('dashboard.status.engine').format(short)
             reasons = '\n'.join(state.issues)
             explanation = state.issues[0] if state.issues else ''
         else:
-            status = automatic_text(state.automatic.state)
+            status, short = automatic_text(state.automatic.state), short_automatic_text(state.automatic.state)
             reasons = '\n'.join(error_next(code, self.window) for code in state.automatic.reasons)
             explanation = self.window.strategy_error_texts.get(state.automatic.reasons[0], (ui_text('watch.unknown'), ''))[0] if state.automatic.reasons else ''
         # One short status in the bar; the sentence that explains it is already in the cards below and in the tooltip.
         first_line = explanation.splitlines()[0] if explanation else ''
         self.header.setText(status)
-        self.header.setToolTip('\n'.join(part for part in (first_line, reasons) if part))
+        self.header.set_short(short)
+        self.header.setToolTip('\n'.join(part for part in (status, first_line, reasons) if part))
         self.header.setAccessibleName(status + ' ' + first_line + ' ' + reasons)
         self.stop.setText(ui_text('m2t.live_stop') if state.environment is Environment.LIVE else ui_text('u4.stop_all'))
         self.stop.setToolTip(ui_text('m2t.live_stop_hint') if state.environment is Environment.LIVE else ui_text('u4.stop_semantics'))

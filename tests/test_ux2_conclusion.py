@@ -30,7 +30,7 @@ from quantlab.trading.domain.models import Environment, HoldingKind, Market, Qua
 
 TEXTS = {code: (text.explanation, text.action) for code, text in ERROR_TABLE.items()}
 DAY = date(2026, 12, 23)
-AT = datetime(2026, 12, 23, 0, 40, tzinfo=timezone.utc)
+AT = datetime(2026, 12, 23, 2, 0, tzinfo=timezone.utc)  # 10:00 in Taipei: every product is in its session
 ACCOUNT = 'sinopac-****4321'
 PAUSED = AutomaticView('PAUSED_WAITING_RESUME', ('program_restarted',))
 
@@ -262,17 +262,18 @@ class ProvenNormalTests(unittest.TestCase):
         return result
 
     def test_market_data_that_is_not_proven_live_is_never_ready(self):
+        both = (strategy(), strategy('TAIFEX:TMF'))  # what does not trade is covered by test_ux2_market_judgement
         cases = {
             'no health at all': {'market_health': OverviewMarketSummary()},
             'unknown': {'market_health': health(('TWSE:2330', 'UNKNOWN'))},
             'delayed': {'market_health': health(('TWSE:2330', 'DELAYED'))},
-            'live and unknown': {'market_health': health(('TWSE:2330', 'LIVE'), ('TAIFEX:TMF', 'UNKNOWN'))},
-            'live and delayed': {'market_health': health(('TWSE:2330', 'LIVE'), ('TAIFEX:TMF', 'DELAYED'))},
+            'live and unknown': {'strategies': both, 'market_health': health(('TWSE:2330', 'LIVE'), ('TAIFEX:TMF', 'UNKNOWN'))},
+            'live and delayed': {'strategies': both, 'market_health': health(('TWSE:2330', 'LIVE'), ('TAIFEX:TMF', 'DELAYED'))},
             'closed and unknown': {'market_health': health(('TWSE:2330', 'CLOSED'), ('TAIFEX:TMF', 'UNKNOWN'))},
             'closed and delayed': {'market_health': health(('TWSE:2330', 'CLOSED'), ('TAIFEX:TMF', 'DELAYED'))},
-            'quotes stale': {'quote_status': 'STALE'},
-            'no quotes': {'quote_status': 'NO_DATA'},
-            'unknown quote status': {'quote_status': 'SOMETHING'},
+            'quotes stale': {'strategies': both[:1], 'quote_status': 'STALE'},
+            'no quotes': {'strategies': both[:1], 'quote_status': 'NO_DATA'},
+            'unknown quote status': {'strategies': both[:1], 'quote_status': 'SOMETHING'},
             'source error': {'market_data_error': 'market_data_login_failed'},
             'unknown source error': {'market_data_error': 'a_brand_new_source_error'},
             'history error': {'market_health': health(('TWSE:2330', 'LIVE'), history='history_query_failed')},
@@ -311,7 +312,8 @@ class ProvenNormalTests(unittest.TestCase):
         held = state(positions=(position(),), markets=(quoted('TWSE:2330', 'FRESH'),), market_health=health(('TWSE:2330', 'DELAYED'), ('TAIEX', 'LIVE')))
         self.assert_not_ready(held)
         retired = state(strategies=(strategy('TWSE:1111', 'RETIRED'),), market_health=health(('TWSE:2330', 'LIVE'), ('TWSE:1111', 'DELAYED')))
-        self.assert_not_ready(retired)  # nothing trades, so the watched rows cannot be told apart
+        self.assertEqual(answer(retired).kind, 'ready', 'a quiet stock that nothing trades does not count')
+        self.assert_not_ready(replace(retired, strategies=(strategy('TWSE:1111'),)))
 
     def test_open_items_count_the_failed_checks_and_the_stop_as_well(self):
         value = state(issues=(ERROR_TABLE['risk_rejected'].explanation,), engine_state='STOPPED')

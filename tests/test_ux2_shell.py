@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import threading
+from time import monotonic
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -148,6 +149,46 @@ class ShellTests(unittest.TestCase):
 
         self.assertTrue(painted(label.sizeHint().width()))
         self.assertFalse(painted(label.sizeHint().width() - 1), 'not a part of the sentence')
+
+    def test_the_automatic_status_stays_readable_at_the_narrowest_width(self):
+        apply_theme(self.window)
+        header, job, stop = self.window.automatic_controls.header, self.window.research_job, self.window.automatic_controls.stop
+        for width in (910, 911, 1280, 1366):
+            self.resize(width, 512)
+            places = set()
+            for code, short in (('PAUSED_WAITING_RESUME', 'paused'), ('WAITING_SESSION', 'waiting'), ('RUNNING', 'running')):
+                self.ready(daily_pnl=Decimal('0'), automatic=AutomaticView(code, ()))  # every offscreen digit is a full square
+                for working in (False, True):
+                    job.setText(ui_text('unified.research_job').format(ui_text('header.running')))
+                    self.window.show_research_activity(working)
+                    self.app.processEvents()
+                    with self.subTest(width=width, state=code, working=working):
+                        self.assertIn(header.shown_text(), (header.text(), ui_text('ux2.short.' + short)))
+                        self.assertIn(header.text(), header.toolTip())
+                        self.assertIn(header.text(), header.accessibleName())
+                        self.assertIn(job.text(), self.window.cancel_research_button.toolTip())
+                        self.assertEqual(self.window.width(), width)
+                        for name in BADGES:
+                            badge = self.widget(name, QToolButton)
+                            self.assertGreaterEqual(badge.width(), badge.sizeHint().width(), name)
+                        places.add(self.right_edge(stop))
+            self.assertEqual(len(places), 1, places)
+
+    def test_a_short_form_is_painted_whole_or_not_at_all(self):
+        for keep in (False, True):
+            label = WholeOrNothingLabel('a rather long line', keep_short=keep)
+            self.addCleanup(label.deleteLater)
+            label.set_short('brief')
+            label.ensurePolished()
+            room = label.sizeHint().width() - label.fontMetrics().horizontalAdvance('a rather long line') + label.fontMetrics().horizontalAdvance('brief')
+            self.assertEqual(label.minimumSizeHint().width(), room if keep else 0)
+            for width, shown in ((label.sizeHint().width(), 'a rather long line'), (label.sizeHint().width() - 1, 'brief'), (room, 'brief'), (room - 1, '')):
+                with self.subTest(keep=keep, width=width):
+                    label.resize(width, 30)
+                    self.assertEqual(label.shown_text(), shown)
+                    image = label.grab().toImage()
+                    colours = {image.pixel(x, y) for x in range(image.width()) for y in range(image.height())}
+                    self.assertEqual(len(colours) > 1, bool(shown))
 
     def test_the_live_environment_badge_stays_short(self):
         self.ready(environment=Environment.LIVE)
@@ -567,6 +608,35 @@ class ShellTests(unittest.TestCase):
             gate.set()
             self.drain()
         self.assertEqual(self.feedback(), (True, self.window.notice.text()))
+
+    def test_an_answer_after_the_stop_does_not_repeat_what_the_stop_refused(self):
+        reconcile_gate, stop_gate, send = threading.Event(), threading.Event(), self.facade.execute
+
+        def execute(command):
+            (stop_gate if command.action is UiAction.STOP_NEW else reconcile_gate).wait(5)
+            if command.action is UiAction.STOP_NEW and lost:
+                raise RuntimeError('no answer')
+            return send(command)
+
+        for lost in (False, True):
+            reconcile_gate.clear()
+            stop_gate.clear()
+            sent = len(self.facade.commands)
+            with self.subTest(lost=lost), patch.object(self.facade, 'execute', side_effect=execute), patch.object(self.window, '_confirm', return_value=True):
+                self.window.reconcile_button.click()
+                self.window.automatic_controls.stop.click()
+                self.window.resume_button.click()
+                self.assertEqual(self.feedback(), (True, ui_text('ux2.not_sent_stop')))
+                stop_gate.set()
+                deadline = monotonic() + 5
+                while self.window._priority_operation is not None and monotonic() < deadline:
+                    self.app.processEvents()
+                self.assertIsNotNone(self.window._operation, 'the reconciliation still runs')
+                reconcile_gate.set()
+                self.drain()
+                self.assertEqual(self.feedback(), (True, self.window.notice.text()))
+                expected = [UiAction.RECONCILE] if lost else [UiAction.STOP_NEW, UiAction.RECONCILE]
+                self.assertEqual([command.action for command in self.facade.commands[sent:]], expected, 'nothing else was sent')
 
     def test_a_refusal_is_forgotten_once_the_next_command_runs(self):
         gate, send = threading.Event(), self.facade.execute

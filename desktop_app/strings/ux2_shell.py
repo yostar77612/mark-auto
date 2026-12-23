@@ -75,4 +75,8 @@ ENTRIES = (
     (78, 3971, 'ux2.stop_already_sent', '停止指令已經送出，正在等引擎回覆；不需要再按。'),
     (78, 3972, 'ux2.item.paused', '自動交易已暫停'),
     (78, 3973, 'ux2.item.broker', '券商連線尚未完成'),
+    (78, 3974, 'ux2.short.paused', '暫停'),
+    (78, 3975, 'ux2.short.waiting', '等待'),
+    (78, 3976, 'ux2.short.running', '執行中'),
+    (78, 3977, 'ux2.short.research', '研究中'),
 )

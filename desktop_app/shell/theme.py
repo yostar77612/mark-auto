@@ -371,7 +371,7 @@ QWidget[feedback="true"] { border:2px solid @success@; }
 # Trading window only (UX-2): appended for that window, so the shared application stylesheet stays as it was.
 _SHELL_QSS = """
 QWidget#trading_top_bar QPushButton { padding: 5px 8px; }
-QToolButton[shellBadge="true"] { background:@input_background@; color:@text@; border:1px solid @button_border@; border-radius:6px; padding:4px 6px; }
+QToolButton[shellBadge="true"] { background:@input_background@; color:@text@; border:1px solid @button_border@; border-radius:6px; padding:4px 5px; }
 QToolButton[shellBadge="true"][tone="success"] { color:@success@; border-color:@success@; }
 QToolButton[shellBadge="true"][tone="warning"] { color:@warning@; border-color:@warning@; }
 QToolButton[shellBadge="true"][tone="danger"] { color:@danger@; border-color:@danger@; }

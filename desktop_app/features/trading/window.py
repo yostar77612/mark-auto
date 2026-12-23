@@ -195,6 +195,9 @@ class TradingWindow(QMainWindow):
 
     def show_research_activity(self, active: bool) -> None:
         self.research_job.setVisible(active)
+        self.research_job.setToolTip(self.research_job.text())
+        # The narrowest bar has no room for the line, but always for the button beside it.
+        self.cancel_research_button.setToolTip(self.research_job.text() + '\n' + ui_text('unified.cancel_research_hint'))
         self.cancel_research_button.setVisible(active)
 
     def refresh(self) -> None:
@@ -327,6 +330,7 @@ class TradingWindow(QMainWindow):
     def _priority_finished(self) -> None:
         operation = self._priority_operation
         self._priority_operation = None
+        self._not_sent = ''  # what was refused because of this stop; it is over, answered or not
         if operation is not None:
             operation.deleteLater()
         self.automatic_controls.operation_finished()

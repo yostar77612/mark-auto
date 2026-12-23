@@ -4,6 +4,7 @@ Widgets only; they are told what to show and are styled by theme.py through obje
 """
 
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 from desktop_app.features.trading.flow_layout import FlowLayout
@@ -27,14 +28,42 @@ def _sentence(name: str) -> QLabel:
 
 
 class WholeOrNothingLabel(QLabel):
-    """A line that gives up its room when a bar is too narrow, and is then left out instead of being cut off."""
+    """A line that gives up its room when a bar is too narrow: it then shows its short form, or nothing, never a part.
+
+    With `keep_short` the room of the short form is never given up. `text()` stays the whole line.
+    """
+
+    def __init__(self, text: str = '', *, keep_short: bool = False):
+        super().__init__(text)
+        self._short, self._keep_short = '', keep_short
+
+    def set_short(self, text: str) -> None:
+        if text != self._short:
+            self._short = text
+            self.updateGeometry()
+            self.update()
+
+    def _short_width(self) -> int:
+        metrics = self.fontMetrics()
+        return self.sizeHint().width() - metrics.horizontalAdvance(self.text()) + metrics.horizontalAdvance(self._short)
+
+    def shown_text(self) -> str:
+        if self.width() >= self.sizeHint().width():
+            return self.text()
+        return self._short if self._short and self.width() >= self._short_width() else ''
 
     def minimumSizeHint(self):
-        return QSize(0, super().minimumSizeHint().height())
+        kept = min(self._short_width(), self.sizeHint().width()) if self._keep_short and self._short else 0
+        return QSize(kept, super().minimumSizeHint().height())
 
     def paintEvent(self, event):
-        if self.width() >= self.sizeHint().width():
+        shown = self.shown_text()
+        if shown == self.text():
             super().paintEvent(event)
+        elif shown:
+            painter = QPainter(self)
+            self.drawFrame(painter)
+            self.style().drawItemText(painter, self.contentsRect(), int(self.alignment()), self.palette(), self.isEnabled(), shown, self.foregroundRole())
 
 
 class StatusBadge(QToolButton):
