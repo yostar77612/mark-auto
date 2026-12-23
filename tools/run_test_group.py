@@ -93,8 +93,13 @@ BALANCE_MODULES = frozenset(
         'test_wf_wizard',
     }
 )
+# core-modules-v7: 'remaining' (Windows) grew to 524-905 s in five runs of 2026-12-23 and was cancelled at the cap on main
+# (e951ffd7, 3.12) although all its tests had passed, while 'desktop' needed 288-489 s and 'trading' 347-506 s. Its five
+# costliest whole modules (234 s of tests on 3.12, 197 s on 3.11 in that run) go to those two: three to 'desktop' (146 s),
+# two to 'trading' (88 s). At the same runner speeds no shard then needs more than about 675 s. All five were in the
+# Linux slice 'overflow-2' and stay there. No test limit or timeout changes.
 CORE_SHARDS = ('desktop', 'paper', 'remaining', 'trading')
-CORE_SHARD_PLAN = 'core-modules-v6'
+CORE_SHARD_PLAN = 'core-modules-v7'
 # c054 Windows remaining log: these two additional UI modules account for
 # approximately 118 seconds. Keep them whole and retain the fifteen-minute cap.
 LEGACY_DESKTOP_MODULES = frozenset(
@@ -103,8 +108,13 @@ LEGACY_DESKTOP_MODULES = frozenset(
         'test_market_history_ui',
         'test_ui_operations_registry',
         'test_ui_redesign_data_results',
+        # core-modules-v7
+        'test_ds18_engine',
+        'test_m11b_ds18_mxf',
+        'test_m2_daily_native',
     }
 )
+OTHER_TRADING_MODULES = frozenset({'test_quality_gate_v2_boundaries', 'test_research_model_strategies', 'test_research_strategy_board'})
 LINUX_CORE_SLICES = ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2')
 LINUX_CORE_PLAN = 'linux-core-whole-modules-v3'
 # With two Linux slices each job needed 8-10 minutes on a fast runner and more than 15 on a slow one (the same job
@@ -169,7 +179,7 @@ def core_shard_for_module(module):
         raise ValueError('Research modules cannot enter a core shard')
     # Keep every module intact; the new platform has its own unchanged-budget
     # runner rather than consuming the legacy remaining runner's fifteen minutes.
-    if module.startswith(('test_trading_', 'test_broker_', 'test_runtime_context_')) or module == 'test_quality_gate_v2_boundaries':
+    if module.startswith(('test_trading_', 'test_broker_', 'test_runtime_context_')) or module in OTHER_TRADING_MODULES:
         return 'trading'
     if module in PAPER_MODULES or module in BALANCE_MODULES:
         return 'paper'

@@ -110,13 +110,18 @@ EXPECTED_DESKTOP_MODULES = frozenset(
         'test_market_history_ui',
         'test_ui_operations_registry',
         'test_ui_redesign_data_results',
+        # core-modules-v7
+        'test_ds18_engine',
+        'test_m11b_ds18_mxf',
+        'test_m2_daily_native',
     }
 )
+EXPECTED_TRADING_MODULES = frozenset({'test_quality_gate_v2_boundaries', 'test_research_model_strategies', 'test_research_strategy_board'})
 
 
 def _expected_shard(module):
     # Independent assertion of the versioned rule, not the production classifier.
-    if module.startswith(('test_trading_', 'test_broker_', 'test_runtime_context_')) or module == 'test_quality_gate_v2_boundaries':
+    if module.startswith(('test_trading_', 'test_broker_', 'test_runtime_context_')) or module in EXPECTED_TRADING_MODULES:
         return 'trading'
     if module.startswith('test_desktop_') or module in EXPECTED_DESKTOP_MODULES:
         return 'desktop'
@@ -139,11 +144,16 @@ class CoreShardAssignmentTests(unittest.TestCase):
 
     def test_versioned_rule_and_future_modules(self):
         self.assertEqual(group.CORE_SHARDS, ('desktop', 'paper', 'remaining', 'trading'))
-        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v6')
+        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v7')
         self.assertEqual(group.PAPER_MODULES, EXPECTED_PAPER_MODULES)
         self.assertEqual(group.BALANCE_MODULES, EXPECTED_BALANCE_MODULES)
         self.assertFalse(group.PAPER_MODULES & group.BALANCE_MODULES)
         self.assertEqual(group.LEGACY_DESKTOP_MODULES, EXPECTED_DESKTOP_MODULES)
+        self.assertEqual(group.OTHER_TRADING_MODULES, EXPECTED_TRADING_MODULES)
+        real = {path.stem for path in (group.ROOT / 'tests').glob('test_*.py')}
+        self.assertLessEqual(
+            EXPECTED_PAPER_SHARD_MODULES | EXPECTED_DESKTOP_MODULES | EXPECTED_TRADING_MODULES, real, 'a renamed module would fall back silently'
+        )
         for module in (
             'test_desktop_future',
             'test_analysis_recovery_ui',
@@ -193,7 +203,7 @@ class CoreShardAssignmentTests(unittest.TestCase):
         trading = {
             path.stem
             for path in (group.ROOT / 'tests').glob('test_*.py')
-            if path.stem.startswith(('test_trading_', 'test_broker_', 'test_runtime_context_')) or path.stem == 'test_quality_gate_v2_boundaries'
+            if path.stem.startswith(('test_trading_', 'test_broker_', 'test_runtime_context_')) or path.stem in EXPECTED_TRADING_MODULES
         }
         self.assertIn('test_trading_application', trading)
         self.assertIn('test_trading_runtime', trading)
@@ -674,7 +684,7 @@ class CoreShardReportTests(unittest.TestCase):
                     'platform': 'win32',
                     'group': 'core',
                     'core_shard': label,
-                    'core_shard_plan': 'core-modules-v6',
+                    'core_shard_plan': 'core-modules-v7',
                     'core_shard_assignments': copy.deepcopy(assignments),
                     'shard_context': dict(self.CONTEXT),
                     'source_sha256_after': self.CONTEXT['source_sha256'],
@@ -710,7 +720,7 @@ class CoreShardReportTests(unittest.TestCase):
         self.assertEqual(result['coverage_scope'], 'original core only; research remains a separate mandatory gate')
         self.assertEqual(result['head_sha'], self.CONTEXT['head_sha'])
         self.assertEqual(result['python_profile'], self.CONTEXT['python_profile'])
-        self.assertEqual(result['core_shard_plan'], 'core-modules-v6')
+        self.assertEqual(result['core_shard_plan'], 'core-modules-v7')
         self.assertEqual(result['shards'], 4)
         self.assertEqual(result['tests_run'], len(reports[0]['partitions']['core']))
         self.assertIs(result['successful'], True)
