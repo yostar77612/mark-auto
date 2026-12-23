@@ -673,23 +673,82 @@ class BoardAlertBarTests(unittest.TestCase):
         self.assertEqual(widget.picked, ['g1'])
 
     def test_alerted_row_flashes_then_keeps_a_light_tint_until_the_next_round(self):
+        from PySide6.QtGui import QColor
+
         widget = self.widget()
         widget.render_board(self.view(()))
         later = self.view((self.alert('g1'),))
         widget.render_board(later)
         row = next(index for index in range(widget.rank.rowCount()) if widget.rank.item(index, 0).data(Qt.ItemDataRole.UserRole) == 'g1')
         other = 1 - row
-        strong = widget.rank.item(row, 0).background().color().name()
-        self.assertNotEqual(strong, widget.rank.item(other, 0).background().color().name())
+        strong = widget.rank.item(row, 0).background().color().name(QColor.NameFormat.HexArgb)
+        self.assertNotEqual(strong, widget.rank.item(other, 0).background().color().name(QColor.NameFormat.HexArgb))
         flashed = widget._flash['g1']
         widget._flash['g1'] = (flashed[0], flashed[1] - 5, flashed[2])
         widget.render_board(later)
-        light = widget.rank.item(row, 0).background().color().name()
+        light = widget.rank.item(row, 0).background().color().name(QColor.NameFormat.HexArgb)
         self.assertNotEqual(light, strong)
         newer = self.view((self.alert('g1'),))
         newer = SectorBoardView_with_data_at(newer, DAY.replace(hour=9, minute=42))
         widget.render_board(newer)
         self.assertNotIn('g1', widget._flash)
+
+    def test_no_column_is_measured_while_the_board_is_filled(self):
+        """120 groups took three seconds, every two seconds, in the thread that also serves the stop button."""
+        from PySide6.QtWidgets import QHeaderView
+
+        widget = self.widget()
+        member = SimpleNamespaceMember()
+        view = replace_view(self.view(()), selected_group_id='g1', members=(member,))
+        widget.render_board(view)
+        for table in (widget.rank, widget.members):
+            header, fill, modes = table.horizontalHeader(), table.setItem, set()
+            before = [header.sectionResizeMode(n) for n in range(header.count())]
+            table.setItem = lambda *args, header=header, fill=fill, modes=modes: (
+                modes.update(header.sectionResizeMode(n) for n in range(header.count())),
+                fill(*args),
+            )
+            widget.render_board(view)
+            self.assertTrue(modes)
+            self.assertNotIn(QHeaderView.ResizeMode.ResizeToContents, modes)
+            self.assertEqual([header.sectionResizeMode(n) for n in range(header.count())], before)
+
+    def test_marked_rows_stay_readable_in_both_themes_and_conventions(self):
+        from PySide6.QtGui import QColor
+
+        from desktop_app.shell import theme
+        from tests.test_b4_appearance import contrast_ratio
+
+        def seen(item, background, text):
+            """The cell as painted: its own tint over the table."""
+            tint, base = item.background().color(), QColor(background)
+            shown = QColor(*(round(a * tint.alphaF() + b * (1 - tint.alphaF())) for a, b in zip(tint.getRgb()[:3], base.getRgb()[:3])))
+            brush = item.foreground()
+            return contrast_ratio(brush.color() if item.data(Qt.ItemDataRole.ForegroundRole) is not None else QColor(text), shown), contrast_ratio(shown, base)
+
+        for name, palette in theme.THEMES.items():
+            for convention in theme.CONVENTIONS:
+                for direction, first in (('UP', '2.0'), ('DOWN', '-2.0'), ('NEUTRAL', '2.0')):
+                    with self.subTest(theme=name, convention=convention, direction=direction):
+                        widget = self.widget()
+                        widget.colours = lambda _, name=name, convention=convention: theme.up_down_colors(convention, theme=name)
+                        limit = SimpleNamespaceMember(limit='UP')
+                        view = replace_view(self.view(()), selected_group_id='g1', members=(limit,))
+                        view = replace_view(view, groups=(replace_view(view.groups[0], equal_pct=Decimal(first)), view.groups[1]))
+                        widget.render_board(view)
+                        widget.render_board(replace_view(view, alerts=(replace_view(self.alert('g1'), direction=direction),)))
+                        row = next(n for n in range(2) if widget.rank.item(n, 0).data(Qt.ItemDataRole.UserRole) == 'g1')
+                        for age in (0, 5):
+                            flashed = widget._flash['g1']
+                            widget._flash['g1'] = (flashed[0], flashed[1] - age, flashed[2])
+                            widget.render_board(replace_view(view, alerts=(replace_view(self.alert('g1'), direction=direction),)))
+                            for column in range(widget.rank.columnCount()):
+                                text, mark = seen(widget.rank.item(row, column), palette['input_background'], palette['text'])
+                                self.assertGreaterEqual(text, 4.5, (age, column))
+                                self.assertGreaterEqual(mark, 1.1, (age, column))
+                        text, mark = seen(widget.members.item(0, 2), palette['input_background'], palette['text'])
+                        self.assertGreaterEqual(text, 4.5)
+                        self.assertGreaterEqual(mark, 1.1)
 
     def test_alerts_that_predate_the_window_do_not_flash_and_the_newest_tint_wins(self):
         widget = self.widget()
@@ -718,6 +777,20 @@ class BoardAlertBarTests(unittest.TestCase):
         widget._submit = lambda operation, completed: calls.append(operation)
         widget.open_settings()
         self.assertEqual(len(calls), 1)
+
+
+def replace_view(view, **changes):
+    from dataclasses import replace
+
+    return replace(view, **changes)
+
+
+def SimpleNamespaceMember(**changes):
+    from types import SimpleNamespace
+
+    values = dict(instrument_id='TWSE:3017', code='3017', name='奇鋐', price=Decimal('990'), change_pct=Decimal('10'), volume_ratio=Decimal('2'))
+    values.update(amount=10**8, side_ratio=Decimal('0.6'), is_leader=True, leader_at=DAY.replace(hour=9, minute=40), limit='')
+    return SimpleNamespace(**{**values, **changes})
 
 
 def SectorBoardView_with_data_at(view, data_at):

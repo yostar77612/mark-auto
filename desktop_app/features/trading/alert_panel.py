@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from desktop_app.features.trading.widgets import measured_once
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.alert_contracts import AlertActions
 from quantlab.trading.domain.alerts import DEFAULT_PARAMS, LOG_ONLY_KINDS, SCANNER_KINDS, SCREEN_KINDS, SECTOR_KINDS, AlertKind, AlertRule
@@ -269,14 +270,15 @@ class AlertPanel(QWidget):
         self.table.setObjectName('alert_events')
         self.table.setAccessibleName(ui_text('alert.alert'))
         self.table.setHorizontalHeaderLabels([ui_text('alert.time'), ui_text('alert.name'), ui_text('alert.content')])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        for column, mode in enumerate((QHeaderView.ResizeMode.ResizeToContents, QHeaderView.ResizeMode.Fixed, QHeaderView.ResizeMode.Stretch)):
+            self.table.horizontalHeader().setSectionResizeMode(column, mode)
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.itemClicked.connect(self.select_event)
         self.table.itemActivated.connect(self.select_event)
         layout.addWidget(self.table)
+        self._shown, self._name_width = None, 0
         self._latest = self.service.events[-1].event_id if self.service.events else None
         self.refresh()
 
@@ -341,22 +343,15 @@ class AlertPanel(QWidget):
             self.warning.setText(WARNING_LABELS[self.service.warning])
             self.warning.show()
         events = tuple(reversed(self.service.events))
-        self.table.setRowCount(len(events))
-        rise, fall = self.rise_fall_colors()
-        for row, event in enumerate(events):
-            sector = event.kind in SECTOR_KINDS
-            name = event.message_args[1] if sector else self.instrument_name(event.instrument_id)
-            code = ui_text('alert.sector_label') if sector else event.instrument_id.split(':')[-1]
-            values = (event.occurred_at.astimezone(ZoneInfo('Asia/Taipei')).strftime('%H:%M:%S'), name, event_text(event))
-            details = '\n'.join((f'{code} {name}', KIND_LABELS[event.kind], values[2], values[0]))
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setToolTip(details)
-                item.setData(Qt.ItemDataRole.UserRole, event)
-                direction = event_direction(event)
-                if direction in ('UP', 'DOWN'):
-                    item.setForeground(QColor(rise if direction == 'UP' else fall))
-                self.table.setItem(row, col, item)
+        colours = tuple(self.rise_fall_colors())
+        names = {key: self.instrument_name(key) for key in {event.instrument_id for event in events if event.kind not in SECTOR_KINDS}}
+        shown = (tuple(event.event_id for event in events), names, colours)
+        if shown != self._shown:  # this runs every second, and an alert is rare
+            self._shown = shown
+            with measured_once(self.table):
+                self._fill(events, names, *colours)
+            self._name_width = max(self.table.sizeHintForColumn(1), self.table.horizontalHeader().sectionSizeHint(1))
+            self._fit_name()
         if events and events[0].event_id != self._latest:
             event = events[0]
             text = event_text(event)
@@ -364,6 +359,36 @@ class AlertPanel(QWidget):
             self.latest_changed.emit(text)
             if self.notify is not None:
                 self.notify(text)
+
+    def _fill(self, events, names, rise, fall):
+        selected = self.table.item(self.table.currentRow(), 0)
+        selected_id = selected.data(Qt.ItemDataRole.UserRole).event_id if selected is not None else None
+        self.table.setRowCount(len(events))
+        for row, event in enumerate(events):
+            sector = event.kind in SECTOR_KINDS
+            name = event.message_args[1] if sector else names[event.instrument_id]
+            code = ui_text('alert.sector_label') if sector else event.instrument_id.split(':')[-1]
+            values = (event.occurred_at.astimezone(ZoneInfo('Asia/Taipei')).strftime('%H:%M:%S'), name, event_text(event))
+            details = '\n'.join((f'{code} {name}', KIND_LABELS[event.kind], values[2], values[0]))
+            direction = event_direction(event)
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(details)
+                item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, details)
+                item.setData(Qt.ItemDataRole.UserRole, event)
+                if direction in ('UP', 'DOWN'):
+                    item.setForeground(QColor(rise if direction == 'UP' else fall))
+                self.table.setItem(row, col, item)
+            if event.event_id == selected_id:
+                self.table.setCurrentCell(row, self.table.currentColumn())
+
+    def _fit_name(self):
+        """A group name may have 20 characters. It is shortened, and complete in the tooltip, before the content is."""
+        self.table.setColumnWidth(1, min(self._name_width, self.width() * 3 // 10))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_name()
 
     def select_event(self, item):
         event = item.data(Qt.ItemDataRole.UserRole)

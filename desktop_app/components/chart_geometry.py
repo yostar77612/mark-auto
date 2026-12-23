@@ -4,10 +4,14 @@ from desktop_app.strings.catalog import ui_text
 from PySide6.QtCore import Qt
 
 
-def _prepare_bar_line(fm, detail, bar, room):
-    """The bar's figures matter more than the zone and the year of its time, which the tooltip keeps."""
+def _prepare_bar_line(fm, detail, bar, room, *, daily):
+    """The bar's figures matter more than the zone and the year of its time, which the tooltip keeps.
+
+    A daily or weekly bar is known by its date; its clock only says when the market opened.
+    """
     without_zone = bar['time'].replace(ui_text('charts.display_time.taipei_time').format(''), '')
-    for time in (bar['time'], without_zone, without_zone[5:] if len(without_zone) > 10 else without_zone):
+    short = without_zone if len(without_zone) <= 10 else without_zone[:10] if daily else without_zone[5:]
+    for time in (bar['time'], without_zone, short):
         line = detail.replace(bar['time'], time, 1)
         if fm.horizontalAdvance(line) <= room:
             break
@@ -31,7 +35,8 @@ def _prepare_chart_geometry(self, fm, text, start, end, visible, r):
     elif self.show_volume:
         left = 12 + self._title_width + 18  # the bar's figures continue the source line
         room = max(0, self.width() - left - 12)
-        text(left, 22, fm.elidedText(_prepare_bar_line(fm, detail, d, room), Qt.TextElideMode.ElideRight, room))
+        daily = getattr(self.bars[idx], 'interval', '') in ('session', '1d', '1w')
+        text(left, 22, fm.elidedText(_prepare_bar_line(fm, detail, d, room, daily=daily), Qt.TextElideMode.ElideRight, room))
     low = min(float(b.low) for b in visible)
     high = max(float(b.high) for b in visible)
     extras = [float(v) for seq in self.overlays.values() for v in seq[start:end] if v is not None]

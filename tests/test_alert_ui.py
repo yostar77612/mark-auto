@@ -1,7 +1,11 @@
 """Offscreen alert forms, validation, record navigation and local notification."""
 
+from dataclasses import replace
+from datetime import timedelta
 import unittest
-from PySide6.QtWidgets import QApplication, QPushButton
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QHeaderView, QPushButton
 
 from desktop_app.features.trading import alert_panel
 from desktop_app.features.trading.alert_panel import AlertPanel, AlertRuleDialog
@@ -137,6 +141,73 @@ class AlertUiTests(unittest.TestCase):
         self.addCleanup(panel.deleteLater)
         self.assertEqual(1, panel.table.rowCount())
         self.assertEqual([], notify)
+
+    def log(self, count, *, name='台積電'):
+        """A panel whose log holds `count` events, the newest last."""
+        service = AlertService(MemoryStore(), now=NOW)
+        rule, observation = next(fixtures())
+        service.add_rule(rule)
+        service.observe(observation)
+        first = service.events[0]
+        service.events = tuple(replace(first, event_id=str(n), occurred_at=first.occurred_at + timedelta(seconds=n)) for n in range(count))
+        panel = AlertPanel(service, lambda: ID, lambda *args: None, instrument_name=lambda key: name)
+        self.addCleanup(panel.deleteLater)
+        panel.resize(330, 200)
+        panel.show()
+        QApplication.processEvents()
+        return service, panel
+
+    def test_no_column_is_measured_while_the_log_is_filled(self):
+        """The log holds up to 500 events and is refreshed every second in the thread that also serves the stop button."""
+        service, panel = self.log(3)
+        header, fill, modes = panel.table.horizontalHeader(), panel.table.setItem, set()
+        panel.table.setItem = lambda *args: (modes.update(header.sectionResizeMode(n) for n in range(3)), fill(*args))
+        service.events = (*service.events, replace(service.events[-1], event_id='new'))
+        panel.refresh()
+        self.assertTrue(modes)
+        self.assertNotIn(QHeaderView.ResizeMode.ResizeToContents, modes)
+        self.assertGreaterEqual(panel.table.columnWidth(0), panel.table.sizeHintForColumn(0), 'and afterwards the time is shown in full')
+
+    def test_a_refresh_without_news_leaves_the_table_alone(self):
+        service, panel = self.log(3)
+        kept = [panel.table.item(row, 0) for row in range(3)]
+        panel.refresh()
+        self.assertTrue(all(panel.table.item(row, 0) is item for row, item in enumerate(kept)))
+        for change in (
+            lambda: setattr(panel, 'instrument_name', lambda key: '別名'),
+            lambda: setattr(panel, 'rise_fall_colors', lambda: ('#010203', '#040506')),
+        ):
+            kept = panel.table.item(0, 0)
+            change()
+            panel.refresh()
+            self.assertIsNot(panel.table.item(0, 0), kept)
+        self.assertEqual((panel.table.item(0, 1).text(), panel.table.item(0, 1).foreground().color().name()), ('別名', '#010203'))
+
+    def test_a_new_alert_keeps_the_selected_event_selected(self):
+        service, panel = self.log(5)
+        panel.table.selectRow(2)
+        chosen = panel.table.item(2, 0).data(Qt.ItemDataRole.UserRole).event_id
+        service.events = (*service.events, replace(service.events[-1], event_id='new'))
+        panel.refresh()
+        self.assertEqual(
+            [panel.table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole).event_id for index in panel.table.selectionModel().selectedRows()], [chosen]
+        )
+
+    def test_a_long_name_leaves_the_content_its_room(self):
+        _, panel = self.log(2, name='二十個字的族群名稱二十個字的族群名稱長度')
+        header = panel.table.horizontalHeader()
+        for width in (330, 600):
+            panel.resize(width, 200)
+            QApplication.processEvents()
+            self.assertGreater(header.sectionSize(2), header.sectionSize(1), width)
+            self.assertFalse(panel.table.horizontalScrollBar().isVisible(), width)
+        self.assertIn('二十個字的族群名稱二十個字的族群名稱長度', panel.table.item(0, 1).toolTip())
+
+    def test_a_screen_reader_gets_what_the_three_columns_leave_out(self):
+        _, panel = self.log(1)
+        for column in range(3):
+            item = panel.table.item(0, column)
+            self.assertEqual(item.data(Qt.ItemDataRole.AccessibleDescriptionRole), item.toolTip())
 
 
 if __name__ == '__main__':

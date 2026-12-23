@@ -26,8 +26,35 @@ def button(name, text):
     return identify(QPushButton(text), name, text)
 
 
+class QuoteTable(QTableWidget):
+    """Shows the figures in full; the name takes what is left and is complete in its tooltip."""
+
+    NAME, NAME_MINIMUM = 1, 36
+    _wanted: tuple[int, ...] = ()
+
+    def fit_columns(self):
+        header = self.horizontalHeader()
+        self._wanted = tuple(max(self.sizeHintForColumn(column), header.sectionSizeHint(column)) for column in range(self.columnCount()))
+        self._share_width()
+
+    def _share_width(self):
+        width = self.viewport().width()
+        figures = sum(self._wanted) - self._wanted[self.NAME]
+        scale = min(1, (width - self.NAME_MINIMUM) / figures)  # too narrow even for the figures: all give up the same share
+        for column, wanted in enumerate(self._wanted):
+            if column != self.NAME:
+                self.setColumnWidth(column, int(wanted * scale))
+                width -= self.columnWidth(column)
+        self.setColumnWidth(self.NAME, width)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._wanted:
+            self._share_width()
+
+
 def quote_table(host, name):
-    table = identify(QTableWidget(0, 6), name, ui_text('terminal.quotes'))
+    table = identify(QuoteTable(0, 6), name, ui_text('terminal.quotes'))
     table.setHorizontalHeaderLabels(
         (
             ui_text('terminal.col_code'),
@@ -42,8 +69,8 @@ def quote_table(host, name):
     table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
     table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
     table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-    table.horizontalHeader().setMinimumSectionSize(36)
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+    table.horizontalHeader().setMinimumSectionSize(20)
     table.horizontalHeader().setSortIndicatorShown(False)
     table.verticalHeader().hide()
     table.setMinimumWidth(220)
@@ -112,7 +139,16 @@ def build_terminal(host, layout_store, alerts_panel, panel_factory):
     host.tabs.addTab(host.future_table, ui_text('terminal.tab_future'))
     host.screener = ScreenerPanel(host)
     screener_tab = host.tabs.addTab(host.screener, host.screener.tab_title())
-    host.screener.on_list_changed = lambda: host.tabs.setTabText(screener_tab, host.screener.tab_title())
+
+    def show_list_name():
+        host.tabs.setTabText(screener_tab, host.screener.tab_title())
+        host.tabs.setTabToolTip(screener_tab, host.screener.tab_title())
+
+    show_list_name()
+    host.screener.on_list_changed = show_list_name
+    # Every tab stays on screen: when the column is too narrow, a name is shortened instead of a tab scrolled away.
+    host.tabs.setUsesScrollButtons(False)
+    host.tabs.setElideMode(Qt.TextElideMode.ElideRight)
     # Clicking the tab opens its drop-down (the lists and the settings); the tab itself switches as usual.
     host.tabs.tabBar().tabBarClicked.connect(lambda index: host.screener.show_menu(host.tabs.tabBar(), index) if index == screener_tab else None)
     host.research = ResearchStrategyPanel(host)
@@ -202,6 +238,7 @@ def render_quote_table(host, table, instruments):
     for row in range(table.rowCount()):
         if table.item(row, 0).data(Qt.ItemDataRole.UserRole) == selected_id:
             table.selectRow(row)
+    table.fit_columns()
 
 
 def render_status(host):

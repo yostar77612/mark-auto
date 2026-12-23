@@ -308,6 +308,20 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(self.widget.status.accessibleDescription(), self.widget.status.toolTip())
         self.assertEqual(self.widget.history_error.text(), ui_text('terminal.quota_paused'))
 
+    def test_the_status_line_tells_a_lost_connection_and_old_quotes(self):
+        views = (quote(), quote(OTHER, 'DELAYED'))
+        for connection, health, expected in (
+            ('CONNECTED', (views[0].health,), ['已連線', '行情即時']),
+            ('CONNECTED', tuple(view.health for view in views), ['已連線', '2317 延遲']),
+            ('DISCONNECTED', (quote(freshness='STOPPED').health,), ['未連線', '2330 停止']),
+            ('CONNECTING', (), ['連線中', '未知']),
+            ('UNKNOWN', (), ['未知', '未知']),
+        ):
+            with self.subTest(connection=connection, expected=expected):
+                self.widget.state = replace(self.widget.state, market_connection=connection, market_health=OverviewMarketSummary(health, 3))
+                self.widget._render_status()
+                self.assertEqual(self.widget.status.text().split(' · ')[:2], expected)
+
     def test_search_debounce_enter_before_delay_and_escape(self):
         self.widget.search.input.setFocus()
         QTest.keyClicks(self.widget.search.input, '2330')

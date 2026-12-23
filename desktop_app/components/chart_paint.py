@@ -20,7 +20,8 @@ def _paint_chart_bars(self, p, text, start, end, visible, r, low, high, x, y, st
         text(r.right() + 6, yy + 4, self.price_text(f'{value:,.2f}'))
         p.setPen(QColor(_theme.chart_color(self, 'grid')))
     volume_top = r.bottom() + 30
-    volume_bottom = self.height() * (0.76 if self.panes else 0.91)
+    # Without panes the volume is the lowest thing above the time labels, which it must not cross in a low chart.
+    volume_bottom = self.height() * 0.76 if self.panes else min(self.height() * 0.91, self.height() - 12 - p.fontMetrics().height())
     volume_max = max((b.volume or 0 for b in visible), default=0) or 1
     for i, b in enumerate(visible, start):
         color = self.UP if b.close > b.open else self.DOWN if b.close < b.open else QColor(_theme.chart_color(self, 'flat'))

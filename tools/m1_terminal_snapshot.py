@@ -105,7 +105,7 @@ def capture_window(out, *, with_alerts=False):
             lambda key, at: terminal.select_instrument(key, at),
             lambda key: STOCK.name,
             None,
-            lambda: rise_fall_colors(None),
+            lambda: rise_fall_colors(terminal),
         )
     terminal = MarketTerminalWidget(
         facade,
