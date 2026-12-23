@@ -152,6 +152,7 @@ def check_ds18(rng, rounds):
         fixed, point, fee, capital = rng.choice(((1, 50, 40, 300000), (3, 10, 30, 1000000), (None, 10, 30, 1000000), (None, 50, 40, 5000000)))
         result = ds.run_ds18((session,), D(capital), fixed_quantity=fixed, point_value=D(point), fee_per_side=D(fee))
         got = [(t.side, t.quantity, t.entry_minute, t.entry_fill, t.stop, t.exit_minute, t.exit_fill, t.reason, t.net_pnl) for t in result.trades]
+        assert all(t.leg == ('ds18_aft_S' if t.entry_minute > 46 else 'ds18_morn_L' if t.side > 0 else 'ds18_morn_S') for t in result.trades)
         want = ds18_by_trade(rows, length, fixed, point, fee, capital)
         assert got == want, (got, want)
         assert result.net_pnl == sum(row[-1] for row in want)
@@ -665,6 +666,10 @@ def check_backtest(rng, rounds):
             told = trade_statistics.describe(result.ledger)
             near(told['expectancy'], sum(closed) / len(closed), 'expectancy', 1e-7)
             near(told['largest_win_share'], max(closed) / gain if gain else None, 'largest win', 1e-7)
+            won, lost = sum(x > 0 for x in closed), sum(x < 0 for x in closed)
+            near(told['payoff_ratio'], (gain / won) / (loss / lost) if won and lost else None, 'payoff', 1e-7)
+            marks_of = ''.join('L' if x < 0 else '.' for x in closed)
+            assert told['max_losing_streak'] == max(map(len, marks_of.split('.')))
         runs, lots = runs + 1, lots + len(closed)
         refused += sum(row['reason'] in ('max position exceeded', 'insufficient cash or initial margin') for row in result.rejects)
     return f'{runs} runs, {lots} closed lots, {refused} entries refused for margin or size'

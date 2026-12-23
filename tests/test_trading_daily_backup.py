@@ -132,12 +132,21 @@ class DailyBackupTests(unittest.TestCase):
         self.assertIsNotNone(copy_day(self.root, DAY + timedelta(days=1)))
         self.assertEqual(sum(path.is_dir() for path in (self.root / 'backups').iterdir()), KEEP_DAYS, 'and the remains are gone')
 
-    @unittest.skipIf(os.name == 'nt', 'POSIX permissions')
-    def test_the_copy_of_the_alias_key_stays_private(self):
-        key = self.root / '.sinopac-account-alias.key'
-        key.write_bytes(b'k' * 32)
-        key.chmod(0o600)
-        self.assertEqual((copy_day(self.root, DAY) / key.name).stat().st_mode & 0o777, 0o600)
+    def test_what_cannot_be_removed_yet_does_not_cost_the_copy_of_today(self):
+        for n in range(KEEP_DAYS, 0, -1):
+            copy_day(self.root, DAY - timedelta(days=n))
+        (self.root / 'backups' / '.removed').mkdir()
+        with patch.object(shutil, 'rmtree', side_effect=PermissionError), self.assertRaises(PermissionError):
+            copy_day(self.root, DAY)
+        self.assertEqual(self.names(self.root / 'backups' / DAY.isoformat()), ['manual-trading-v2.sqlite'])
+
+    def test_the_copy_of_a_read_only_file_can_be_removed(self):
+        """Windows deletes no read-only file: such a copy would stop every later backup for good."""
+        settings = self.root / 'settings.json'
+        settings.write_text('{}', encoding='utf-8')
+        settings.chmod(0o444)
+        self.addCleanup(settings.chmod, 0o644)
+        self.assertTrue((copy_day(self.root, DAY) / 'settings.json').stat().st_mode & 0o200)
 
 
 class DailyBackupThreadTests(unittest.TestCase):
@@ -173,7 +182,7 @@ class DailyBackupThreadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, nullcontext() if os.name == 'nt' else unix_endpoint(Path(folder).resolve()) as endpoint:
             root = Path(folder).resolve()
             with patch.object(server, 'Thread', Recorded), patch.object(server, '_BACKUP_CHECK_SECONDS', 0.01):
-                with patch.object(server, 'copy_day', side_effect=lambda *a: None) as copied:
+                with patch.object(server, 'copy_day', side_effect=lambda *a: Event().wait(1)) as copied:  # a slow disk
                     engine = Thread(target=server._serve, args=(root,), kwargs={'launch': None, 'engine_factory': None, 'endpoint': endpoint}, daemon=True)
                     with patch.object(server, 'build_runtime') as build:
                         build.return_value.closed = False

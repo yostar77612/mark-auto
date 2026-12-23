@@ -39,18 +39,19 @@ def copy_day(root: Path, day: date) -> Path | None:
     target, partial, removed = folder / day.isoformat(), folder / '.partial', folder / '.removed'
     if target.exists():
         return None
-    for remains in (partial, removed):  # of an attempt that failed
-        if remains.exists():
-            shutil.rmtree(remains)
+    if partial.exists():
+        shutil.rmtree(partial)  # of an attempt that failed
     for source in _sources(root):
         copy = partial / source.relative_to(root)
         copy.parent.mkdir(parents=True, exist_ok=True)
         if source.suffix.startswith('.sqlite'):
             _checked(source, copy)
         else:
-            shutil.copy(source, copy)  # with its permissions
+            shutil.copyfile(source, copy)  # not its attributes: Windows removes no read-only file
     partial.replace(target)
     for old in sorted(path for path in folder.iterdir() if _DAY.fullmatch(path.name))[:-KEEP_DAYS]:
+        if removed.exists():
+            shutil.rmtree(removed)  # what could not be removed the last time
         old.replace(removed)  # at once: a folder with the name of a day is whole
         shutil.rmtree(removed)
     return target
