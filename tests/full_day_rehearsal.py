@@ -129,6 +129,8 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
         self.clock = clock
         self.price = 20000
         self.quotes_down = self.offline = False
+        self.hold = False  # accepted orders rest at the broker without a fill
+        self.fill_quantity: int | None = None  # no order fills further than this
         self.elsewhere = 0  # contracts the position was changed by outside this application, without an order to show for it
         self.arrived: list[tuple[datetime, str, int, Decimal, SimpleNamespace]] = []  # every order the application got to it
         self.requests = 0  # every order the application sent, held or not
@@ -208,8 +210,9 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
 
     def fill_working(self):
         for trade in self.trades:
-            if trade.status.status == 'Submitted':
-                self.fill(trade, trade.order.quantity, D(str(trade.order.price)))
+            if trade.status.status == 'Submitted' and not self.hold:
+                quantity = min(trade.order.quantity, self.fill_quantity or trade.order.quantity)
+                self.fill(trade, quantity, D(str(trade.order.price)))
 
 
 class DisplayFeed:
