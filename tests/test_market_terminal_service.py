@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo
 
 from desktop_app.features.trading import series_reader
 from desktop_app.features.trading.series_reader import SERIES_TAIL_BARS, read_latest, read_series
+from quantlab.trading.adapters.shioaji.market_session import WatchSessionResolver, watch_tick
+from quantlab.trading.adapters.shioaji.tick_stream import ShioajiTickStream
 from quantlab.trading.adapters.storage import kline_store
 from quantlab.trading.adapters.storage.kline_store import KlineStore
 from quantlab.trading.application import market_terminal_service
@@ -28,6 +30,7 @@ from quantlab.trading.domain.ticks import Tick
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import FIXED_INDICES, WatchInstrument, WatchKind, watch_future
 from quantlab.trading.ports.history import HistoryUsage, StoreUnavailable
+from quantlab.trading.ports.tick_stream import TickLoss
 from tests import series_read_simulator as simulator
 
 NOW = datetime(2026, 10, 30, 2, tzinfo=timezone.utc)
@@ -78,6 +81,125 @@ class Session:
     def history(self, item, start, end):
         self.queries.append((item.instrument_id, start, end))
         return ()
+
+
+class StreamSession(Session):
+    """The real tick stream behind the port, fed by the test."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self.stream = ShioajiTickStream(
+            None, clock, (), WatchSessionResolver(), lambda: True, LiveMarketSettings(), None, watch_instruments=(STOCK,), tick_normalizer=watch_tick
+        )
+
+    def subscribe(self, item):
+        super().subscribe(item)
+        self.stream.set_active(set(self.subscribed))
+
+    def drain_ticks(self, limit):
+        return self.stream.drain_ticks(limit)
+
+    def drain_tick_losses(self):
+        return self.stream.drain_tick_losses()
+
+
+class SlowClockMinuteTests(unittest.TestCase):
+    """What a minute lacks because the clock refused it must never be called complete: strategies enter on complete minutes."""
+
+    START = datetime(2026, 10, 30, 1, 0, tzinfo=timezone.utc)
+
+    def minutes(self, behind, *, every=2.0, seconds=240, connect_at=-10.0):
+        """The market runs in true time; the clock of the computer is `behind(second)` seconds late. A trade needs 30 ms."""
+        with tempfile.TemporaryDirectory() as folder, closing(KlineStore(Path(folder) / 'klines.sqlite3')) as store:
+            true, truth, bars = [connect_at], Counter(), {}
+            now = lambda: self.START + timedelta(seconds=true[0] - behind(true[0]))
+            session = StreamSession(SimpleNamespace(now=now))
+            history = HistorySync(store, session, now=now, autostart=False)
+            service = MarketTerminalService(
+                store, history, session, lambda: (*FIXED_INDICES, STOCK), now=now, watchlist=(STOCK.instrument_id,), clock_behind=lambda: session.stream.behind
+            )
+            service.on_bars = lambda key, live, now, day: bars.update((row.start, row) for row in live)
+            service.on_tick = lambda tick, live: bars.update((row.start, row) for row in live)
+            session.connected = True
+            service.connected()
+            trades = [(number * every + 0.03, number * every) for number in range(int(seconds / every))]
+            rounds = [(connect_at + number / 2, None) for number in range(int((seconds + 10 - connect_at) * 2))]
+            moments = sorted(trades + rounds, key=lambda row: row[0])
+            for moment, traded in moments:
+                at = self.START + timedelta(seconds=traded or 0)
+                if traded is not None:
+                    truth[at.replace(second=0, microsecond=0)] += 1
+                    if moment < connect_at:
+                        continue
+                true[0] = moment
+                if traded is None:
+                    service.poll()
+                    continue
+                session.stream.on_tick(
+                    SimpleNamespace(code='2330', datetime=at.astimezone(TAIPEI).replace(tzinfo=None), close=Decimal('100'), volume=1, tick_type=1)
+                )
+            history.close()
+        final = {start: row for start, row in bars.items() if row.final}
+        self.assertEqual([start for start, row in final.items() if not row.incomplete and row.volume != truth[start]], [], 'called complete, and is not')
+        return [start in final and not final[start].incomplete for start in sorted(truth)]
+
+    def test_within_the_bound_every_minute_is_complete_and_right(self):
+        for behind in (0.0, 0.171, 1.0, 1.99):
+            with self.subTest(behind=behind):
+                self.assertEqual(self.minutes(lambda second: behind), [True] * 4)
+
+    def test_beyond_the_bound_no_minute_is_called_complete(self):
+        self.assertEqual(self.minutes(lambda second: 3.0), [False] * 4)
+        for every in (2.0, 5.0, 7.0):
+            with self.subTest(every=every):  # around the bound some trades of a minute come through and some do not
+                self.assertEqual(self.minutes(lambda second: 2.03 + 0.02 * (-1) ** int(second / 3), every=every), [False] * 4)
+
+    def test_a_clock_that_is_set_during_a_minute_leaves_only_that_minute_incomplete(self):
+        self.assertEqual(self.minutes(lambda second: 3.0 if second < 100 else 0.0), [False, False, True, True])
+
+    def test_a_clock_that_falls_behind_during_a_minute_spoils_it_and_what_follows(self):
+        self.assertEqual(self.minutes(lambda second: 0.0 if second < 80 else 3.0), [True, False, False, False])
+
+    def test_a_subscription_just_after_the_start_of_a_minute_misses_its_first_trades(self):
+        """By a clock 1.5 s behind it was made before the minute began."""
+        self.assertEqual(self.minutes(lambda second: 1.5, every=0.25, connect_at=61.0), [False, False, True, True])
+
+    def test_a_loss_concerns_the_minutes_between_its_first_and_its_last_trade(self):
+        """Also of several losses, before any trade is accepted; the minutes before and after them stay whole."""
+        at = lambda minute, second: self.START + timedelta(minutes=minute, seconds=second)
+        with tempfile.TemporaryDirectory() as folder, closing(KlineStore(Path(folder) / 'klines.sqlite3')) as store:
+            session, now = Session(), [at(0, 0)]
+            losses, session.drain_tick_losses = [], lambda: tuple(losses.pop() for _ in range(len(losses)))
+            history = HistorySync(store, session, now=lambda: now[0], autostart=False)
+            service = MarketTerminalService(store, history, session, lambda: (*FIXED_INDICES, STOCK), now=lambda: now[0], watchlist=(STOCK.instrument_id,))
+            session.connected = True
+            service.connected()
+            whole = []
+            for minute, lost in ((0, ()), (1, ((2, 40), (4, 10))), (2, ()), (3, ()), (4, ()), (5, ()), (6, ())):
+                now[0] = at(minute, 30)
+                losses.extend(TickLoss(STOCK.instrument_id, at(*moment), at(*moment), 1) for moment in lost)
+                session.pending = [Tick(STOCK.instrument_id, Decimal('100'), 1, at(minute, 20), now[0], NOW.date())]
+                service.poll()
+                whole.append(not service._minutes[STOCK.instrument_id].bar.incomplete)
+            history.close()
+        self.assertEqual(whole, [True, True, False, False, False, True, True])
+
+    def test_a_new_warning_repaints_an_idle_screen(self):
+        """Nothing is traded or stored when every trade is refused, and the page draws only a new revision."""
+        with tempfile.TemporaryDirectory() as folder, closing(KlineStore(Path(folder) / 'klines.sqlite3')) as store:
+            session, code = Session(), ['']
+            history = HistorySync(store, session, now=lambda: NOW, autostart=False)
+            service = MarketTerminalService(store, history, session, lambda: (*FIXED_INDICES, STOCK), now=lambda: NOW, warning_code=lambda: code[0])
+            session.connected = True
+            service.connected()
+            service.poll()
+            seen = [service.market_revision]
+            for new in ('', 'market_clock_behind', 'market_clock_behind', ''):
+                code[0] = new
+                service.poll()
+                seen.append(service.market_revision)
+            history.close()
+        self.assertEqual([b - a for a, b in zip(seen, seen[1:])], [0, 1, 0, 1])
 
 
 class TerminalServiceTests(unittest.TestCase):

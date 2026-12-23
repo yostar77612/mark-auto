@@ -17,6 +17,7 @@ from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.futures_hours import DAY_CLOSE
 from quantlab.trading.domain.watch import FIXED_INDICES, FUTURE_NAMES, WatchInstrument, WatchKind
 from quantlab.trading.ports.history import HistoryUsage, KlineStorePort, MarketSessionPort, StoreUnavailable
+from quantlab.trading.ports.tick_stream import TickLoss
 from .contracts import MarketSeriesPage, MarketSeriesQuery, MarketWatchView, OverviewMarketSummary
 from .history_sync import AFTER_CLOSE, HistorySync, HistorySyncState
 from .market_terminal_views import watch_view
@@ -77,13 +78,14 @@ class MarketTerminalService:
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         settings: LiveMarketSettings = LiveMarketSettings(),
         warning_code: Callable[[], str] = lambda: '',
+        clock_behind: Callable[[], timedelta] = lambda: timedelta(0),
     ):
         self.store, self.history, self.session = store, history, session
         self.directory = directory
         self.watchlist, self.selected = watchlist, selected
         self.save_watchlist, self.save_selected = save_watchlist, save_selected
         self.now, self.settings = now, settings
-        self.warning_code = warning_code
+        self.warning_code, self.clock_behind = warning_code, clock_behind
         self.lock = RLock()
         self.subscriptions: dict[str, WatchInstrument] = {}
         self.background: tuple[WatchInstrument, ...] = ()
@@ -94,6 +96,8 @@ class MarketTerminalService:
         self._last_connected = False
         self._await_tick: set[str] = set()
         self._gap: set[str] = set()
+        self._lost: dict[str, tuple[datetime, datetime]] = {}  # the first and the last trade that got lost, until a later minute begins
+        self._shown_warning = ''
         self._store_retry_at = 0.0
         self._store_faults: dict[str, str] = {}
         self._stored_ids: tuple[str, ...] = ()
@@ -348,6 +352,10 @@ class MarketTerminalService:
         if self.failure_code:
             self.failure_code = ''
             self._revision += 1
+        warning = self.warning_code()
+        if warning != self._shown_warning:  # an idle screen repaints only after a new revision
+            self._shown_warning = warning
+            self._revision += 1
 
     def poll_failed(self, code: str) -> None:
         """The aborted poll may have drained ticks it never applied, so neither the minutes it
@@ -369,13 +377,15 @@ class MarketTerminalService:
             return
         with self.lock:
             self.history.resume_if_new_day()
-            lost = {item.instrument_id for item in self.session.drain_tick_losses()} | self._gap
+            for loss in self.session.drain_tick_losses():
+                self._remember_loss(loss)
             for tick in self.session.drain_ticks(self.settings.queue_limit):
-                self._accept(tick, tick.instrument_id in lost)
+                self._accept(tick, tick.instrument_id in self._gap)
                 self._gap.discard(tick.instrument_id)
             now = self.now()
             # Ticks stop at the unsubscribe, so such a minute can never be a complete bar.
             self._minutes = {key: state for key, state in self._minutes.items() if key in self.subscriptions}
+            self._lost = {key: lost for key, lost in self._lost.items() if key in self.subscriptions}
             for key, state in tuple(self._minutes.items()):
                 final = finalize_minute(state, now=now)
                 if final.bar.final and not state.bar.final:
@@ -412,11 +422,26 @@ class MarketTerminalService:
         for item in self.background:
             self.history.request(item, start, end, _BACKGROUND_PRIORITY, force=True)
 
+    def _remember_loss(self, loss: TickLoss) -> None:
+        """No trade that was lost comes in the round, or even in the minute, of one that was not."""
+        key = loss.instrument_id
+        first, last = self._lost.get(key, (loss.first_source_at, loss.last_source_at))
+        first, last = self._lost[key] = min(first, loss.first_source_at), max(last, loss.last_source_at)
+        state = self._minutes.get(key)
+        if state is not None and first < state.bar.end and last >= state.bar.start:
+            self._minutes[key] = replace(state, bar=replace(state.bar, incomplete=True))
+
     def _accept(self, tick: Tick, incomplete: bool) -> None:
         if tick.instrument_id not in self.subscriptions:
             return
-        # The trades of this minute from before the subscription are missing.
-        incomplete = incomplete or tick.source_at.replace(second=0, microsecond=0) < self._subscribed_at[tick.instrument_id]
+        start = tick.source_at.replace(second=0, microsecond=0)
+        lost = self._lost.get(tick.instrument_id)
+        if lost is not None and start > lost[1]:
+            del self._lost[tick.instrument_id]
+        elif lost is not None and lost[0] < start + timedelta(minutes=1):
+            incomplete = True
+        # The trades of this minute from before the subscription are missing, whose time is that of a clock that may be behind.
+        incomplete = incomplete or start < self._subscribed_at[tick.instrument_id] + self.clock_behind()
         update = compose_minute(self._minutes.get(tick.instrument_id), tick, incomplete=incomplete)
         self._minutes[tick.instrument_id] = update.state
         if not update.accepted:

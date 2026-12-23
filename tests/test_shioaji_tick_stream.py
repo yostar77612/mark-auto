@@ -201,6 +201,47 @@ class SlowClockTests(unittest.TestCase):
         (loss,) = gateway.drain_tick_losses()
         self.assertEqual((loss.count, loss.code), (2, 'tick_queue_overflow'))
 
+    def test_a_clock_that_is_set_back_does_not_keep_trades_waiting_for_minutes(self):
+        self.sdk.emit(datetime=NOW + timedelta(milliseconds=100))
+        self.later(minutes=-5)
+        self.assertEqual(self.gateway.drain_ticks(9), ())
+        (loss,) = self.gateway.drain_tick_losses()
+        self.assertEqual((loss.count, loss.code), (1, 'tick_clock_behind'))
+        self.later(seconds=1)
+        self.assertEqual(self.gateway.drain_ticks(9), ())
+
+    def test_the_receipt_is_the_time_of_the_computer_not_of_the_trade(self):
+        self.later(milliseconds=250)
+        self.sdk.emit()
+        (tick,) = self.gateway.drain_ticks(9)
+        self.assertEqual((tick.source_at, tick.received_at), (NOW, NOW + timedelta(milliseconds=250)))
+
+    def test_the_stream_knows_how_far_the_clock_is_behind(self):
+        self.assertEqual(self.gateway.tick_stream.behind, timedelta(0))
+        for ahead in (100, 3000, 40):
+            self.sdk.emit(datetime=NOW + timedelta(milliseconds=ahead))
+        self.assertEqual(self.gateway.tick_stream.behind, timedelta(seconds=3))
+
+    def test_only_a_trade_that_is_delivered_reaches_the_quote(self):
+        seen = []
+        self.gateway.tick_stream.on_accepted = lambda raw, tick: seen.append(tick.source_at - NOW)
+        for ahead in (0, 100, 2001):
+            self.sdk.emit(datetime=NOW + timedelta(milliseconds=ahead))
+        self.assertEqual(seen, [timedelta(0), timedelta(milliseconds=100)])
+
+    def test_the_order_survives_a_change_of_the_watched_instruments(self):
+        for code, ahead in [('0', 300), ('0', 200), ('1', 500), ('0', 150), ('1', 450), ('1', 700), ('0', 750), ('1', 650), ('1', 400)]:
+            self.sdk.emit(code, datetime=NOW + timedelta(milliseconds=ahead))
+        self.gateway.tick_stream.set_active({'WATCH:1'})
+        self.later(seconds=1)
+        self.assertEqual([(tick.source_at - NOW) / timedelta(milliseconds=1) for tick in self.gateway.drain_ticks(9)], [400, 450, 500, 650, 700])
+
+    def test_an_instrument_that_is_dropped_while_its_trade_is_read_gets_none(self):
+        stream, original = self.gateway.tick_stream, self.gateway.tick_stream.tick_normalizer
+        stream.tick_normalizer = lambda *args: (stream.set_active({'WATCH:1'}), original(*args))[1]
+        self.sdk.emit()
+        self.assertEqual((self.gateway.drain_ticks(9), self.gateway.drain_tick_losses()), ((), ()))
+
     def test_an_instrument_that_is_no_longer_watched_leaves_nothing_waiting(self):
         for code in ('0', '1'):
             self.sdk.emit(code, datetime=NOW + timedelta(milliseconds=100))
@@ -231,6 +272,13 @@ class SlowClockTests(unittest.TestCase):
         self.assertIsNone(self.snapshot(milliseconds=1400))
         self.later(milliseconds=1000)
         self.assertEqual(self.snapshot(milliseconds=1900).source_at, NOW + timedelta(milliseconds=900))
+
+    def test_a_snapshot_that_waited_through_an_interruption_is_dropped(self):
+        self.assertIsNone(self.snapshot(milliseconds=100))
+        self.later(minutes=75)
+        self.assertIsNone(self.snapshot(minutes=75, milliseconds=100))
+        self.later(minutes=75, milliseconds=500)
+        self.assertEqual(self.snapshot(minutes=75, milliseconds=600).source_at, NOW + timedelta(minutes=75, milliseconds=100))
 
     def test_a_snapshot_beyond_the_bound_is_refused_as_before(self):
         with self.assertRaises(DomainError) as raised:

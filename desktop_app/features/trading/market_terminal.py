@@ -225,7 +225,8 @@ class MarketTerminalWidget(QWidget):
         key, period, generation = self.current_instrument, self.period, self._generation
         for name, item in self.period_buttons.items():
             item.setChecked(name == period)
-        self.history_error.setText(ui_text('terminal.history_loading'))
+        if self._last_warning != 'market_clock_behind':  # it stays, instead of changing the height of the chart twice a reading
+            self.history_error.setText(ui_text('terminal.history_loading'))
 
         # Reuse the previous read only for this very selection, within the resync bound, and never for the retry button.
         previous = self._series_read

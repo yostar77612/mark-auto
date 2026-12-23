@@ -13,6 +13,8 @@ from .mapping import history_from_sdk
 from .sdk import InstrumentBinding, SDKClient, TradeDateResolver, query_error, sdk_decimal, sdk_time, sdk_value
 from .tick_stream import MAX_CLOCK_BEHIND, ShioajiTickStream
 
+_WAITED_QUOTE = timedelta(seconds=10)  # rounds follow each other within a second or two
+
 
 class MarketDataContext(Protocol):
     connected: bool
@@ -132,6 +134,8 @@ def latest(context: MarketDataContext, instrument_id: str) -> Quote | None:
     )
     if not ahead:
         return quote
+    if waited is not None and now - waited.source_at > _WAITED_QUOTE:  # the rounds were interrupted
+        waited = None
     due = waited is not None and waited.source_at <= now
     context.waiting_quotes[instrument_id] = quote if due or waited is None else waited
     return replace(waited, received_at=now) if due else None

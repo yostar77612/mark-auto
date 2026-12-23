@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from quantlab.trading.adapters.shioaji.market_session import MarketSession, TAIPEI
 from quantlab.trading.adapters.shioaji.sdk import BrokerCredentials, SDK_VERSION
@@ -245,6 +246,19 @@ class MarketSessionTests(unittest.TestCase):
         self.api.callbacks['stock'](real)
         self.assertEqual(1, len(self.session.drain_ticks(10)))
         self.assertEqual(3, self.session.quote_details(STOCK.instrument_id)['total_volume'])
+
+    def test_a_trade_the_clock_refuses_changes_nothing_of_the_quote(self):
+        self.session.connect()
+        self.session.subscribe(STOCK)
+        traded = lambda seconds, total: SimpleNamespace(
+            code='2330', datetime=datetime(2026, 10, 30, 9, 0, 0) + timedelta(seconds=seconds), close=101, volume=1, high=102, total_volume=total
+        )
+        clock = SimpleNamespace(now=lambda: datetime(2026, 10, 30, 1, 0, 0, tzinfo=timezone.utc))
+        with patch.object(self.session.tick_stream, 'clock', clock):
+            self.api.callbacks['stock'](traded(1.5, 10))
+            self.assertEqual(10, self.session.quote_details(STOCK.instrument_id)['total_volume'])
+            self.api.callbacks['stock'](traded(2.5, 11))
+            self.assertEqual(10, self.session.quote_details(STOCK.instrument_id)['total_volume'])
 
     def test_reconnect_logs_out_before_new_client_and_subscriptions_deduplicate(self):
         self.session.connect()

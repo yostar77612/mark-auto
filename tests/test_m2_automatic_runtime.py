@@ -362,6 +362,28 @@ class AutomaticRuntimeTests(unittest.TestCase):
         self.runtime.pump_futures(adapter)
         self.assertFalse(self.runtime.future_minutes[self.future.instrument_id].bar.incomplete)
 
+    def test_a_subscription_or_session_that_only_a_slow_clock_puts_before_the_minute_does_not_make_it_whole(self):
+        start = self.clock.now()
+        for behind, resumed in ((0.0, False), (1.5, False), (0.0, True), (1.5, True)):
+            with self.subTest(behind=behind, resumed=resumed):
+                self.clock.value = start
+                self.runtime.future_stamp = self.runtime.future_since = None
+                if resumed:
+                    adapter = self.futures()
+                    self.runtime.pump_futures(adapter)
+                self.clock.value = start + timedelta(seconds=59)  # with the clock 1.5 s behind, half a second into the minute
+                if resumed:
+                    self.manual.stamp = (f'generation-{behind}', 4, ('account',), self.shared)
+                    self.runtime.pump_futures(adapter)
+                else:
+                    adapter = self.futures()
+                self.tick_queue.behind = timedelta(seconds=behind)
+                self.clock.value = start + timedelta(seconds=61)
+                self.tick_queue.ticks.append(self.tick(start + timedelta(seconds=60)))
+                self.runtime.pump_futures(adapter)
+                self.assertEqual(self.runtime.future_minutes[self.future.instrument_id].bar.incomplete, behind > 0)
+                self.tick_queue.behind = timedelta(0)
+
     def test_futures_without_selected_subscription_connection_or_typed_strategy_never_drains(self):
         adapter = self.futures()
         for target, key, value in (
@@ -1145,6 +1167,7 @@ class FakeTickQueue:
     def __init__(self):
         self.limit = 100
         self.ticks, self.losses = deque(), deque()
+        self.behind = timedelta(0)
         self.drains = 0
 
     def drain_ticks(self, limit):

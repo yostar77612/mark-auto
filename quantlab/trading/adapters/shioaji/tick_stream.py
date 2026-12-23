@@ -72,11 +72,12 @@ class ShioajiTickStream:
         *,
         watch_instruments: tuple[WatchInstrument, ...] = (),
         tick_normalizer: Callable = normalise_tick,
+        on_accepted: Callable[[object, Tick], None] = lambda raw, tick: None,
     ) -> None:
         self.facade, self.clock, self.resolver, self.connected = facade, clock, resolver, connected
         self.by_code = {binding.sdk_code: binding.spec.instrument_id for binding in bindings}
         self.by_code.update((item.code, item.instrument_id) for item in watch_instruments)
-        self.tick_normalizer = tick_normalizer
+        self.tick_normalizer, self.on_accepted = tick_normalizer, on_accepted
         self.limit = settings.queue_limit
         self._lock = Lock()
         self._ticks: deque[Tick] = deque()
@@ -84,6 +85,7 @@ class ShioajiTickStream:
         self._waiting: list[tuple[datetime, int, Tick]] = []
         self._arrival = count()
         self._reported: set[str] = set()
+        self.behind = timedelta(0)  # the most this clock was seen to be behind the exchange
         self._losses: dict[str, TickLoss] = {}
         self._active: frozenset[str] = frozenset()
         self._registered = False
@@ -120,11 +122,14 @@ class ShioajiTickStream:
                     return
             tick = self.tick_normalizer(raw, instrument_id, _NOT_ORDERED_YET, self.resolver)
             now = self.clock.now()
+            if tick.source_at - now <= MAX_CLOCK_BEHIND:
+                self.on_accepted(raw, tick)
             with self._lock:
                 if instrument_id not in self._active:
                     return
                 self._release(now)  # what waited goes before what came later
                 ahead = tick.source_at - now
+                self.behind = max(self.behind, ahead)
                 if ahead > MAX_CLOCK_BEHIND:
                     self._lose(tick, CLOCK_BEHIND)
                 elif len(self._ticks) + len(self._waiting) >= self.limit:
@@ -152,6 +157,8 @@ class ShioajiTickStream:
         """Hand over what the clock has reached. The Tick itself still refuses a receipt before its trade."""
         while self._waiting and self._waiting[0][0] <= now:
             self._ticks.append(replace(heappop(self._waiting)[2], received_at=now))
+        while self._waiting and self._waiting[0][0] - now > MAX_CLOCK_BEHIND:  # the clock was set back meanwhile
+            self._lose(heappop(self._waiting)[2], CLOCK_BEHIND)
 
     def _report(self, ahead: timedelta) -> None:
         kind = 'refused' if ahead > MAX_CLOCK_BEHIND else 'held back'

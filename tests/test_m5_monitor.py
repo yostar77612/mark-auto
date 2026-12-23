@@ -440,6 +440,15 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(bridge.drain_ticks(10), ticks)
         self.assertEqual(value.side_ratio('1101'), Decimal(1))
 
+    def test_the_bridge_passes_on_how_far_the_clock_is_behind(self):
+        bridge, _, _ = self.make(capacity=4)
+        session = bridge.connection.session
+        for stream, expected in ((None, timedelta(0)), (SimpleNamespace(behind=timedelta(seconds=1.5)), timedelta(seconds=1.5))):
+            session.tick_stream = stream
+            self.assertEqual(bridge.clock_behind(), expected)
+        session.connected = False
+        self.assertEqual(bridge.clock_behind(), timedelta(0))
+
     def test_trades_refused_because_of_the_clock_are_a_warning_until_they_stop(self):
         from unittest.mock import patch
 

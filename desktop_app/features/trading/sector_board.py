@@ -325,7 +325,7 @@ class SectorBoardWidget(QWidget):
         source, state = self.chart_labels(self.stock_id)
         if self.view is None or self._detail_failed:
             state = state_label('UNKNOWN')
-        elif self._history_only:
+        elif self._history_only and state == state_label('UNKNOWN'):  # it may have been given a slot since
             state = ui_text('connection.failure.history_only')
         self.chart.source_label, self.chart.status_label = source, state
         self.chart.update()

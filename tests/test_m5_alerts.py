@@ -760,10 +760,16 @@ class BoardAlertBarTests(unittest.TestCase):
         answer['error'] = None
         widget._refresh_detail()
         self.assertEqual(labels(), ('永豐模擬', '即時'))
-        answer['accepted'] = False
+        answer['accepted'], answer['state'] = False, '未知'
         widget.stock_id = ''
         widget.select_stock(stock)
         self.assertEqual(labels(), ('永豐模擬', '僅歷史資料'), 'no slot was left for its trades')
+        answer['state'] = '即時'
+        widget.render_board(self.view(()))
+        self.assertEqual(labels(), ('永豐模擬', '即時'), 'it was given one meanwhile')
+        answer['accepted'], answer['state'], widget.stock_id = True, '未知', ''
+        widget.select_stock(stock)
+        self.assertEqual(labels(), ('永豐模擬', '未知'), 'a refusal is forgotten with the next answer')
         self.assertEqual(set(asked), {stock})
 
     def test_a_switch_of_theme_reaches_the_board(self):

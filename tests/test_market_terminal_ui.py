@@ -325,6 +325,12 @@ class TerminalTests(unittest.TestCase):
             self.assertIn(part, self.widget.history_error.text())
         self.assertTrue(self.widget.history_error.wordWrap())
         self.assertLessEqual(self.widget.workspace.splitter.widget(1).minimumSizeHint().width(), width + 40, 'the text widens no column')
+        shown = self.widget.history_error.text()
+        with patch.object(self.widget, '_submit'):
+            self.widget._series_loading = False
+            self.widget.load_series()
+            self.assertEqual(self.widget.history_error.text(), shown, 'a reading of the chart does not blink over it')
+        self.widget._series_loading = False
         self.widget._terminal_status = status('')
         self.widget._render_status()
         self.assertEqual(self.widget.history_error.text(), '')

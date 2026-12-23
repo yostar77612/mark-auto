@@ -1,5 +1,6 @@
 """Compose independent watch history and subscriptions without an execution capability."""
 
+from datetime import timedelta
 from time import monotonic
 
 from quantlab.trading.adapters.shioaji.tick_stream import CLOCK_BEHIND
@@ -66,6 +67,10 @@ class SessionBridge:
             self.monitor.on_ticks(ticks)
         return ticks
 
+    def clock_behind(self):
+        stream = self._session().tick_stream if self.connected else None
+        return stream.behind if stream is not None else timedelta(0)
+
     def drain_tick_losses(self):
         losses = self._session().drain_tick_losses()
         if any(loss.code == CLOCK_BEHIND for loss in losses):
@@ -105,6 +110,7 @@ def attach_terminal(bundle):
         save_watchlist=preferences.save_watchlist,
         save_selected=preferences.save_selected,
         warning_code=lambda: connection.error or bridge.warning_code or store.warning_code,
+        clock_behind=bridge.clock_behind,
     )
     service.active = connection.settings.enabled
     connection.on_connected = lambda session: service.connected()
