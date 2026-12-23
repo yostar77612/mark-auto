@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from desktop_app.features.trading.market_terminal_rows import price_number
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
+from desktop_app.features.trading.shadow_panel import ShadowPanel
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyQuery
 
@@ -210,6 +211,9 @@ class ResearchStrategyPanel(QWidget):
         self.table.setMinimumHeight(self._table_min_height(self.table))
         content.addWidget(self.table, 1)
 
+        self.shadow = ShadowPanel(host)
+        content.addWidget(self.shadow)
+
         self.note = self._label('research_note', 'research_strat.note_name')
         self.note.setText(ui_text('research_strat.note'))
         content.addWidget(self.note)
@@ -248,6 +252,7 @@ class ResearchStrategyPanel(QWidget):
         self.strategy_id = strategy_id
         self._sync_buttons()
         self._sync_strategy_chrome()
+        self.shadow.set_strategy(strategy_id)
         if self._last_view is not None:
             self.render_view(self._last_view)
 
@@ -280,6 +285,7 @@ class ResearchStrategyPanel(QWidget):
         self.timer.stop()
 
     def refresh(self) -> None:
+        self.shadow.refresh()
         if self._inflight:
             self._again = True
             return
