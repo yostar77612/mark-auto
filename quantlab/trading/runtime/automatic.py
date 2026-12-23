@@ -503,6 +503,10 @@ class AutomaticRuntime:
                     automatic.on_completed_bars(engine, bars)  # paused: remembers the bars, evaluates nothing
                 automatic.pump_automatic(engine)
                 return
+            # The first minutes of the day arrive while the owner still prepares it. They are complete and come only once, so
+            # they are kept whatever the health check says; only a resumed run decides on them, and only from then on.
+            for _, _, _, bars in batches:
+                automatic.remember_bars(engine, bars)
             from quantlab.trading.application.daily_execution import records
 
             if records(engine):

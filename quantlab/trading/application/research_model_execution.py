@@ -821,7 +821,9 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
                     window = force_exit_window(HoldingKind.INTRADAY, spec.market, session)
                     if window is not None and engine.clock.now() >= window.due_at:
                         raise DomainError('intraday_force_exit')
-                    if pairs[0][1].minute_idx != 0:
+                    # A hole changes the range and the warm-up of the model. Whether nobody traded or the minute was lost
+                    # cannot be told here, so the day goes on without entries.
+                    if ib.minute_idx != t:
                         code = 'research_model_session_incomplete'
                         _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'research_model_session_incomplete')
                     else:

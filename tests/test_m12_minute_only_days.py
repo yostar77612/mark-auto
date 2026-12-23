@@ -268,13 +268,16 @@ class MinuteOnlyDaysTests(unittest.TestCase):
         host.engine.gateways = {**host.engine.gateways, 'no-book': host.engine.gateways['future-alias']}
         self.assertFalse(daily_execution.baseline_due(host.engine))
 
-    def test_a_minute_of_an_unhealthy_session_is_still_not_used(self):
+    def test_a_complete_minute_of_an_unhealthy_session_is_kept_and_decides_nothing(self):
         host = StockHost(self.addCleanup, entry_below=D('19'))
         host.trade(5, D('20'))
         host.clock.value += timedelta(minutes=5)
         self.assertTrue(host._stale())
-        host.pump(host.bars(host.clock.now().replace(second=0)))
-        self.assertEqual(len(host.engine.automatic_minute_bars[host.fixture.spec.instrument_id]), 5)
+        placed, evaluations = host.fixture.placed(), host.engine.state.automatic.evaluations
+        host.pump(host.bars(host.clock.now().replace(second=0), price=D('18')))
+        self.assertEqual(len(host.engine.automatic_minute_bars[host.fixture.spec.instrument_id]), 10)
+        self.assertTrue(host.engine.state.automatic.auto_paused)
+        self.assertEqual((host.fixture.placed(), host.engine.state.automatic.evaluations), (placed, evaluations))
 
     def test_the_ordinary_resume_also_applies_the_sealed_close(self):
         host = StockHost(self.addCleanup, entry_below=D('19'))
