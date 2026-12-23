@@ -105,9 +105,10 @@ def _table(name, headers, stretch=0, name_width=112):
 
 
 class SectorBoardWidget(QWidget):
-    def __init__(self, facade, chart, parent=None, *, colours=None, style=None, open_in_watch=None, add_to_watch=None, source_label=None):
+    def __init__(self, facade, chart, parent=None, *, colours=None, style=None, open_in_watch=None, add_to_watch=None, chart_labels=None):
         super().__init__(parent)
-        self.source_label = source_label or (lambda: '')
+        self.chart_labels = chart_labels or (lambda key: ('', ''))  # source and state of the trades of one instrument
+        self._history_only = self._detail_failed = False
         self.facade, self.chart, self.style = facade, chart, style
         self.open_in_watch, self.add_to_watch = open_in_watch, add_to_watch
         self.colours = colours or (lambda widget: ('#c62828', '#16803c'))
@@ -304,20 +305,31 @@ class SectorBoardWidget(QWidget):
             if error is not None and key == self.stock_id:
                 self._detail_cache = None
                 self.order_book.clear(ui_text('sector.error'))
+                self._detail_failed = True
+                self._label_chart()
             if error is None and key == self.stock_id and period == self.period:
                 page, bars, whole, book = value
                 self._detail_cache = (key, period, (page, bars), monotonic() if whole else cache[3])
-                state = {'LIVE': 'LIVE', 'STALE': 'DELAYED', 'CLOSED': 'CLOSED'}.get(self.view.state if self.view is not None else '', 'UNKNOWN')
-                self.chart.set_series(
-                    series_bars(replace(page, bars=bars, offset=0)),
-                    source_label=self.source_label(),
-                    status_label=state_label(state),
-                )
+                self._detail_failed = False
+                self.chart.set_series(series_bars(replace(page, bars=bars, offset=0)))
+                self._label_chart()
                 self.order_book.render_view(book, *self.colours(self))
 
         self._submit(fetch, completed)
 
     # --- rendering ---------------------------------------------------------
+    def _label_chart(self):
+        """The state is that of the trades of this stock, never of the board; what could not be read is not called live."""
+        if not self.stock_id:
+            return
+        source, state = self.chart_labels(self.stock_id)
+        if self.view is None or self._detail_failed:
+            state = state_label('UNKNOWN')
+        elif self._history_only:
+            state = ui_text('connection.failure.history_only')
+        self.chart.source_label, self.chart.status_label = source, state
+        self.chart.update()
+
     def _warn(self, on):
         """Amber status text without an inline stylesheet (theme-owned styling stays centralized)."""
         palette = self.status.palette()
@@ -327,6 +339,7 @@ class SectorBoardWidget(QWidget):
     def render_failure(self):
         """The engine could not be read: show that, and never keep old numbers on screen as if they were current."""
         self.view = None
+        self._label_chart()
         self.status.setText(ui_text('sector.error'))
         self._warn(True)
         self.rank.setRowCount(0)
@@ -336,6 +349,7 @@ class SectorBoardWidget(QWidget):
 
     def render_board(self, view):
         self.view = view
+        self._label_chart()
         if view.state == 'OFFLINE':
             text, stale = ui_text('sector.offline'), False
         elif view.state == 'EMPTY':
@@ -648,6 +662,7 @@ class SectorBoardWidget(QWidget):
 
         def completed(value, error):
             self._selecting = False
+            self._history_only, self._detail_failed = value is False, False
             wanted, self._wanted = self._wanted, ''
             if error is not None:
                 self.stock_id = ''

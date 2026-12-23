@@ -293,6 +293,8 @@ class ChartTests(unittest.TestCase):
         without_zone = metrics.horizontalAdvance(full['time'].replace(' 台北時間', '') + figures)
         self.assertEqual(drawn(chart._title_width + 42 + without_zone - 4), full['time'].replace(' 台北時間', '')[5:] + figures)
         without_year = metrics.horizontalAdvance(full['time'].replace(' 台北時間', '')[5:] + figures)
+        self.assertTrue(drawn(chart._title_width + 42 + without_year - 4).startswith('12/22 '), 'several days are shown')
+        chart.set_series([replace(bar, trade_date='2026-12-22') for bar in bars], source_label='永豐模擬', status_label='即時')
         self.assertEqual(
             drawn(chart._title_width + 42 + without_year - 4), full['time'].replace(' 台北時間', '')[11:] + figures, 'the date is below the plot too'
         )
@@ -309,7 +311,9 @@ class ChartTests(unittest.TestCase):
             bar = {'time': narrow}
             shown = _prepare_bar_line(metrics, narrow + ' 開 1', bar, 0, daily=True)
             self.assertEqual(shown, ('2026/12/22' if timestamp else narrow) + ' 開 1')
-        self.assertEqual(_prepare_bar_line(metrics, '2026/12/22 09:00 台北時間 開 1', {'time': '2026/12/22 09:00 台北時間'}, 0, daily=False), '09:00 開 1')
+        minute = '2026/12/22 09:00 台北時間'
+        for one_day, narrow in ((True, '09:00 開 1'), (False, '12/22 09:00 開 1')):  # among several days the date says which one
+            self.assertEqual(_prepare_bar_line(metrics, minute + ' 開 1', {'time': minute}, 0, daily=False, one_day=one_day), narrow)
 
     def test_the_period_of_the_bars_decides_what_a_narrow_header_keeps(self):
         from unittest.mock import patch

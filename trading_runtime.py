@@ -589,7 +589,7 @@ def _run_window(
     )
     from desktop_app.components.async_status import AsyncStatus
 
-    from desktop_app.features.trading.market_terminal_rows import source_text
+    from desktop_app.features.trading.market_terminal_rows import source_text, state_label
     from desktop_app.features.trading.sector_board import SectorBoardWidget
 
     sector_board = SectorBoardWidget(
@@ -598,7 +598,7 @@ def _run_window(
         colours=rise_fall_colors,
         open_in_watch=lambda key: (window.market_tabs.setCurrentWidget(terminal), terminal.select_instrument(key)),
         add_to_watch=lambda key: terminal.add_watch(key),
-        source_label=lambda: source_text(terminal._market_environment()),
+        chart_labels=lambda key: (source_text(terminal._market_environment()), state_label(terminal._view(key).health.freshness)),
     )
     alerts.panel.select_sector = lambda group_id: (window.market_tabs.setCurrentWidget(sector_board), sector_board.select_group(group_id))
     window = TradingWindow(

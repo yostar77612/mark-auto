@@ -246,7 +246,9 @@ class ColourCompositionTests(unittest.TestCase):
         ):
             trading_runtime._run_window(Path('unused'))
         terminal.return_value._market_environment.return_value = Environment.BROKER_SIMULATION
-        self.assertEqual(board.call_args.kwargs['source_label'](), ui_text('terminal.source_sim'))
+        terminal.return_value._view.side_effect = lambda key: quote(replace(STOCK, instrument_id=key), 'DELAYED')
+        self.assertEqual(board.call_args.kwargs['chart_labels']('TWSE:2330'), (ui_text('terminal.source_sim'), '延遲'))
+        terminal.return_value._view.assert_called_once_with('TWSE:2330')
         self.assertEqual([call.args[1]._compact_header for call in (terminal.call_args, board.call_args)], [True, True])
         host = QWidget()
         self.addCleanup(host.deleteLater)
