@@ -120,6 +120,8 @@ def _preflight_items(engine: 'TradingEngine', owner: OwnerFacts, reconcile_code:
         failed = [row for view in views for row in view.checks if row.key == key and row.state != 'PASS']
         worst = next((row for row in failed if row.state == 'FAIL'), failed[0] if failed else None)
         code = extra.get(key, '')
+        if key == 'permission' and worst is not None and any(lot.quantity for lot in engine.state.positions):
+            worst = replace(worst, code='preflight_permission_position')
         if worst is not None and not (key == 'reconciliation' and code):
             result.append(PreparationItem(key, worst.state, worst.code))
         elif views or key in extra:

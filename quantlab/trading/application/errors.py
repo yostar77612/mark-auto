@@ -112,6 +112,10 @@ V2_ERROR_TEXT = {
     'preflight_connection': ErrorText('開盤檢查：連線未就緒。', '確認永豐連線；今日自動新倉保持停止。'),
     'preflight_account': ErrorText('開盤檢查：帳戶未就緒。', '確認已選帳戶及簽署狀態。'),
     'preflight_permission': ErrorText('開盤檢查：交易權限尚未證實。', '完成目前連線的模擬下單測試；登入不代表有交易權限。'),
+    'preflight_permission_position': ErrorText(
+        '這次登入還沒完成測試委託。目前有未平倉部位，會占用風險額度，額度不夠時測試委託會被拒絕。',
+        '停損與當沖強制平倉仍會照常送出；依策略訊號的出場，要恢復後才會執行。部位平倉後再做測試委託，然後重新檢查。',
+    ),
     'preflight_ca': ErrorText('開盤檢查：憑證狀態未就緒。', '模擬環境不需要 CA；正式環境仍不能送單。'),
     'preflight_market': ErrorText('開盤檢查：行情不是即時資料。', '確認目前連線的行情時間與資料完整性。'),
     'preflight_service': ErrorText('開盤檢查：目前不在可驗證的模擬服務時段。', '核對交易日曆與券商回應。'),

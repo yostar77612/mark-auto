@@ -1,13 +1,16 @@
 """The minutes that arrive before the owner has resumed the day (M12-D). Real pump and engine, an offline double of the SDK."""
 
+from dataclasses import replace
 from datetime import timedelta
+from decimal import Decimal
 import unittest
 
 import test_ds18_engine as ds18
 import test_m2_daily_runtime as daily
-from test_m12_minute_only_days import Ds18Host
+from test_m12_minute_only_days import Ds18Host, StockHost
 from quantlab.trading.application import automatic
 from quantlab.trading.application.contracts import UiAction
+from quantlab.trading.application.errors import ERROR_TABLE
 
 
 class MorningStartTests(unittest.TestCase):
@@ -76,6 +79,47 @@ class MorningStartTests(unittest.TestCase):
         bundle.poll_market()
         bundle.pump()
         self.assertEqual(fixture.engine.automatic_minute_bars[bar.instrument_id], (bar,))
+
+
+class PositionAfterALoginTests(unittest.TestCase):
+    """The test order of a new login shares the risk limits of every order; an open position may use them up."""
+
+    def setUp(self):
+        self.host = StockHost(self.addCleanup)
+        self.assertEqual(self.host.trade(5, Decimal('20')), 1)
+        automatic.pause_automatic(self.host.engine, 'program_restarted')
+        state = self.host.engine.state
+        requests = tuple(replace(row, scope=replace(row.scope, connection_generation='former-login')) for row in state.manual_requests)
+        self.host.engine._persist('fixture_new_login', replace(state, manual_requests=requests))
+
+    def permission(self):
+        view = self.host.prepare()
+        return next(row for row in view.items if row.key == 'permission')
+
+    def test_the_preparation_says_what_still_happens_to_the_position_and_what_to_do(self):
+        row = self.permission()
+        self.assertEqual((row.state, row.code), ('UNKNOWN', 'preflight_permission_position'))
+        text = ERROR_TABLE[row.code]
+        for word in ('停損', '強制平倉', '訊號', '測試委託'):
+            self.assertIn(word, text.explanation + text.action)
+        state = self.host.engine.state
+        self.host.engine._persist('fixture_closed', replace(state, positions=tuple(replace(lot, quantity=0) for lot in state.positions)))
+        self.host.engine.manual_observations = {key: replace(row, positions=()) for key, row in self.host.engine.manual_observations.items()}
+        self.assertEqual(self.permission().code, 'preflight_permission')
+
+    def test_the_stop_of_the_position_does_not_need_the_test_order(self):
+        host = Ds18Host(self.addCleanup)
+        (entry,) = host.morning()
+        host.fill(entry, Decimal('20121'))
+        state = host.engine.state
+        requests = tuple(replace(row, scope=replace(row.scope, connection_generation='former-login')) for row in state.manual_requests)
+        automatic.pause_automatic(host.engine, 'program_restarted')
+        host.engine._persist('fixture_new_login', replace(host.engine.state, manual_requests=requests))
+        host.at(host.clock.now() + timedelta(seconds=30), price=entry.plan.stop_price - 20)
+        host.pump()
+        (closing,) = ds18._ds18_orders(host.fx, host.record, reduce_only=True)
+        self.assertEqual(closing.plan.exit_lot_id, entry.order_id)
+        self.assertIn('preflight_permission', host.engine.state.automatic.reasons)
 
 
 if __name__ == '__main__':
