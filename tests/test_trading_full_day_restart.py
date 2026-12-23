@@ -106,6 +106,21 @@ class RestartWithAPositionOpenTests(unittest.TestCase):
     def test_it_is_still_closed_once_and_the_next_morning_can_be_resumed(self):
         self.assert_exit_once_and_the_next_morning_resumes()
 
+    def test_left_stopped_after_the_restart_the_95_bar_exit_does_not_run_and_it_is_held_to_1335(self):
+        app, path = self.app, self.path
+        app.run(DAYS[0], path, 52, rehearsal.MINUTES)  # every minute arrives; running, it would have left at minute 141
+        self.assertTrue(app.automatic().auto_paused)
+        self.assertEqual(app.orders(), IN_AND_OUT)
+        self.assertEqual(app.broker.requests, 3)
+
+    def test_left_stopped_after_the_restart_the_protective_stop_still_runs(self):
+        app = self.app
+        for index in range(52, 56):
+            app.minute(DAYS[0], index, (19900, 19910, 19890, 19900))  # below the stop of the morning long
+        self.assertTrue(app.automatic().auto_paused)
+        self.assertEqual(app.orders(), [(46, 'Buy', 4, 20121), (52, 'Sell', 4, 19899)])
+        self.assertEqual(app.broker.requests, 3)
+
     def test_while_it_is_open_the_new_logins_test_order_is_refused_and_the_day_stays_stopped(self):
         """A safety rule, not a fault: the open position uses up the risk the one-lot test order would need."""
         app = self.app
