@@ -581,6 +581,13 @@ class Rehearsal:
 
     def diagnostic(self):
         """The order that proves the key may trade; every new login needs it again."""
+        receipt = self.test_order()
+        self.case.assertTrue(receipt.accepted, receipt)
+        self.query()
+        self.case.assertEqual(self.state().manual.test_status, 'PASSED')
+
+    def test_order(self):
+        """Preview and confirm the one-lot test order; the answer to the confirmation."""
         self.query()
         response = self.request(Operation.COMMAND, self.command(UiAction.TEST_SIM_ORDER))
         self.case.assertTrue(response.receipt.accepted, response.receipt)
@@ -597,9 +604,7 @@ class Rehearsal:
             True,
             preview.preview_id,
         )
-        self.accepted(UiAction.TEST_SIM_ORDER, manual_order=form)
-        self.query()
-        self.case.assertEqual(self.state().manual.test_status, 'PASSED')
+        return self.do(UiAction.TEST_SIM_ORDER, manual_order=form)
 
     def deploy_ds18(self):
         engine = self.engine

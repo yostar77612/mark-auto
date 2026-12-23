@@ -5,10 +5,20 @@ from datetime import date
 
 import full_day_rehearsal as rehearsal
 from quantlab.trading.application.contracts import UiAction
+from quantlab.trading.application.manual_contracts import ManualBookForm
 from quantlab.trading.domain.models import OrderStatus
 
 DAYS = (rehearsal.TODAY, date(2026, 10, 27), date(2026, 10, 28))  # 10/26 is a holiday
 OPEN_OUTCOME = (OrderStatus.UNKNOWN, OrderStatus.SUBMITTING, OrderStatus.CANCEL_PENDING)
+IN_AND_OUT = [(46, 'Buy', 4, 20121), (290, 'Sell', 4, 20149)]  # the morning long, left for the forced exit at 13:35
+
+
+def rest_of_day_with_one_trade(app, day, path, first):
+    """Nothing arrives from 09:45 to 13:30, so the day has one entry and it is still open at the 13:35 forced exit."""
+    app.run(day, path, first, 60)
+    app.silence(day, 60, 285)
+    app.broker.quotes_down = False
+    app.run(day, path, 285, rehearsal.MINUTES)
 
 
 def assert_nothing_is_left(case, app):
@@ -23,23 +33,51 @@ class RestartEveryMorningTests(unittest.TestCase):
     def setUp(self):
         self.app, self.path = rehearsal.installed(self), rehearsal.day_path()
 
-    def three_days(self, *, baseline):
+    def test_three_days_leave_nothing_stuck(self):
         app, path = self.app, self.path
         for day in DAYS:
             with self.subTest(day=day):
+                sent = len(app.orders())
                 app.restart(rehearsal.taipei(day, 8, 30))
                 first = app.open_after_restart(day, path)  # every step must be accepted
-                app.run(day, path, first, 60)  # the morning signal, whether or not it can be taken
-                app.silence(day, 60, 285)
-                app.broker.quotes_down = False
-                app.run(day, path, 285, rehearsal.MINUTES)  # the forced exit of whatever is held
+                rest_of_day_with_one_trade(app, day, path, first)
+                self.assertIn('intraday_force_exit', app.automatic().reasons)
+                app.close_of_day(day)
+                self.assertEqual(app.orders()[sent:], IN_AND_OUT)
                 assert_nothing_is_left(self, app)
+        self.assertEqual(app.broker.requests, 1 + 3 * len(DAYS))  # yesterday's test order; per day a test order, in and out
 
-    def test_three_days_leave_nothing_stuck(self):
-        self.three_days(baseline=False)
+    def test_closing_the_application_before_1345_costs_the_next_day(self):
+        app, path = self.app, self.path
+        first_day, lost_day, next_day = DAYS
+        app.open_running(first_day, path)
+        rest_of_day_with_one_trade(app, first_day, path, 1)  # the last round is at 13:44 and the application is closed
 
-    def test_three_days_leave_nothing_else_stuck_when_the_previous_close_is_supplied(self):
-        self.three_days(baseline=True)
+        app.restart(rehearsal.taipei(lost_day, 8, 30))
+        app.before_open(lost_day)
+        app.run(lost_day, path, 0, 16)
+        app.query()
+        self.assertEqual(app.do(UiAction.AUTO_RECONCILE).code, 'daily_close_unverified')
+        app.query()
+        book = ManualBookForm(app.state().manual.scope, app.engine.state.manual_books[0].capital, True)
+        self.assertEqual(app.do(UiAction.RESUME, manual_book=book).code, 'account_daily_baseline_required')
+        app.query()
+        app.do(UiAction.CHECK_PREFLIGHT)
+        refused = app.do(UiAction.AUTO_RESUME)
+        self.assertEqual((refused.accepted, refused.code), (False, 'preflight_permission'))
+        sent = app.broker.requests
+        rest_of_day_with_one_trade(app, lost_day, path, 16)
+        app.close_of_day(lost_day)  # open over the close this time
+        self.assertEqual(app.broker.requests, sent)
+        assert_nothing_is_left(self, app)
+
+        sent = len(app.orders())
+        app.restart(rehearsal.taipei(next_day, 8, 30))
+        first = app.open_after_restart(next_day, path)
+        rest_of_day_with_one_trade(app, next_day, path, first)
+        app.close_of_day(next_day)
+        self.assertEqual(app.orders()[sent:], IN_AND_OUT)
+        assert_nothing_is_left(self, app)
 
 
 class RestartWithAPositionOpenTests(unittest.TestCase):
@@ -52,34 +90,38 @@ class RestartWithAPositionOpenTests(unittest.TestCase):
         self.assertEqual(app.broker.net(), 4)
         app.restart(rehearsal.minute_start(DAYS[0], 51))
         app.minute(DAYS[0], 51, self.path[51])
-        app.query()
-        app.do(UiAction.AUTO_RECONCILE)
-        app.resume_manual()
+        app.morning()
 
-    def test_it_is_still_closed_once_and_the_next_morning_can_be_resumed(self):
-        app, path, day = self.app, self.path, DAYS[0]
-        app.run(day, path, 52, 60)
-        app.silence(day, 60, 285)
-        app.broker.quotes_down = False
-        app.run(day, path, 285, rehearsal.MINUTES)
-        self.assertEqual([order[:3] for order in app.orders()], [(46, 'Buy', 4), (290, 'Sell', 4)])
+    def assert_exit_once_and_the_next_morning_resumes(self):
+        app, path = self.app, self.path
+        rest_of_day_with_one_trade(app, DAYS[0], path, 52)
+        app.close_of_day(DAYS[0])
+        self.assertEqual(app.orders(), IN_AND_OUT)
         assert_nothing_is_left(self, app)
 
-        day = DAYS[1]
-        app.restart(rehearsal.taipei(day, 8, 30))
-        app.before_open(day)
-        app.run(day, path, 0, 16)
-        app.resume_manual()
-        app.diagnostic()
-        app.query()
-        app.accepted(UiAction.AUTO_RECONCILE)  # nobody resumed after yesterday's restart, so the owner reconciles first
-        app.resume()
+        app.restart(rehearsal.taipei(DAYS[1], 8, 30))
+        app.open_after_restart(DAYS[1], path)  # reconcile, test order and resume are all accepted
         self.assertFalse(app.automatic().auto_paused, app.automatic().reasons)
 
-    def test_automatic_execution_can_be_resumed_while_it_is_still_open(self):
-        self.app.diagnostic()  # the new login's test order; without it automatic execution cannot be resumed
-        self.app.resume()
-        self.assertFalse(self.app.automatic().auto_paused, self.app.automatic().reasons)
+    def test_it_is_still_closed_once_and_the_next_morning_can_be_resumed(self):
+        self.assert_exit_once_and_the_next_morning_resumes()
+
+    def test_while_it_is_open_the_new_logins_test_order_is_refused_and_the_day_stays_stopped(self):
+        """A safety rule, not a fault: the open position uses up the risk the one-lot test order would need."""
+        app = self.app
+        sent = app.broker.requests
+        refused = app.test_order()
+        self.assertEqual((refused.accepted, refused.code), (False, 'risk_rejected'))
+        self.assertEqual(app.broker.requests, sent)
+        app.query()
+        view = app.accepted(UiAction.PREPARE_AUTOMATIC).preparation
+        self.assertIn('preflight_permission_position', [item.code for item in view.items])
+        self.assertFalse(view.ready)
+        app.query()
+        app.do(UiAction.CHECK_PREFLIGHT)
+        resume = app.do(UiAction.AUTO_RESUME)
+        self.assertEqual((resume.accepted, resume.code), (False, 'preflight_permission'))
+        self.assert_exit_once_and_the_next_morning_resumes()
 
 
 if __name__ == '__main__':
