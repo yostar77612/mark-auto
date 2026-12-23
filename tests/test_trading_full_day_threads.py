@@ -7,6 +7,7 @@ from unittest.mock import patch
 import unittest
 
 import full_day_rehearsal as rehearsal
+from quantlab.trading.application.contracts import UiAction
 
 DAY = rehearsal.TODAY
 LOGGER = 'quantlab.trading.runtime.server'
@@ -23,6 +24,21 @@ class UnexpectedExceptionTests(unittest.TestCase):
     def screen(self):
         state = self.app.state()
         return state.engine_state, state.automatic.state
+
+    def assert_shown_as_stopped_and_nothing_more_is_sent(self):
+        """The engine is latched from here on: no later round sends even a protective exit, and the screen has to say that."""
+        app = self.app
+        for index in range(51, 54):
+            app.minute(DAY, index, (19900, 19910, 19890, 19900))  # below the long's stop
+        state = app.state()
+        self.assertEqual(state.engine_state, 'STOPPED')
+        self.assertNotEqual(state.automatic.state, 'RUNNING')
+        self.assertIn('engine_fault', state.automatic.reasons)
+        self.assertIn('engine_fault', state.manual.reasons)
+        self.assertEqual([position.protection for position in state.positions], ['UNPROTECTED'])
+        self.assertEqual(app.do(UiAction.AUTO_RESUME).code, 'engine_fault')
+        self.assertEqual(app.broker.requests, 2)  # the test order and the entry
+        self.assertEqual(app.broker.net(), 4)
 
     def assert_every_loop_still_runs(self):
         self.app.beat()
@@ -71,8 +87,7 @@ class UnexpectedExceptionTests(unittest.TestCase):
         self.assertIn('trading cycle failed with KeyError', logged.output[0])
         self.assert_every_loop_still_runs()
         app.run(DAY, path, 51, 53)
-        # The engine is latched from here on: no later round sends even a protective exit.
-        self.assertNotEqual(self.screen(), ('RUNNING', 'RUNNING'), 'the screen still reports a stopped engine as running')
+        self.assert_shown_as_stopped_and_nothing_more_is_sent()
 
     def test_heartbeat_fault_leaves_the_thread_running_and_the_screen_says_so(self):
         app = self.app
@@ -81,7 +96,7 @@ class UnexpectedExceptionTests(unittest.TestCase):
             app.beat()
         self.assertIn('journal heartbeat failed with KeyError', logged.output[0])
         self.assert_every_loop_still_runs()
-        self.assertNotEqual(self.screen(), ('RUNNING', 'RUNNING'), 'the screen still reports a stopped engine as running')
+        self.assert_shown_as_stopped_and_nothing_more_is_sent()
 
 
 if __name__ == '__main__':
