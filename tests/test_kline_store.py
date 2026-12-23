@@ -904,6 +904,12 @@ class HotfixStartupIntegrityTests(unittest.TestCase):
             def text(self):
                 return texts[self._key]
 
+            def setToolTip(self, val):
+                pass
+
+            def setAccessibleDescription(self, val):
+                pass
+
         host = SimpleNamespace(
             state=SimpleNamespace(
                 market_health=SimpleNamespace(subscription_count=2, subscription_limit=50, instruments=(), stale_or_missing=False),
@@ -943,6 +949,12 @@ class HotfixStartupIntegrityTests(unittest.TestCase):
             def text(self):
                 return texts[self._key]
 
+            def setToolTip(self, val):
+                pass
+
+            def setAccessibleDescription(self, val):
+                pass
+
         host = SimpleNamespace(
             state=SimpleNamespace(
                 market_health=SimpleNamespace(subscription_count=2, subscription_limit=50, instruments=(), stale_or_missing=False),
@@ -979,6 +991,12 @@ class HotfixStartupIntegrityTests(unittest.TestCase):
 
             def text(self):
                 return texts[self._key]
+
+            def setToolTip(self, val):
+                pass
+
+            def setAccessibleDescription(self, val):
+                pass
 
         host = SimpleNamespace(
             state=SimpleNamespace(

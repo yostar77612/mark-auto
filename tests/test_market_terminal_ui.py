@@ -299,9 +299,13 @@ class TerminalTests(unittest.TestCase):
             history_state=SimpleNamespace(paused=True),
         )
         self.widget._render_status()
-        self.assertIn('4/20', self.widget.status.text())
-        self.assertIn('17', self.widget.status.text())
-        self.assertIn('50.0%', self.widget.status.text())
+        self.widget.set_latest_alert('穿越價位 100')
+        self.assertEqual(self.widget.status.text().count(' · '), 2, 'connection, market state and subscriptions only')
+        self.assertTrue(self.widget.status.text().endswith('訂閱 4/20'))
+        for part in ('17', '50.0%', '穿越價位 100', ui_text('terminal.diagnostics')):
+            self.assertNotIn(part, self.widget.status.text())
+            self.assertIn(part, self.widget.status.toolTip())
+        self.assertEqual(self.widget.status.accessibleDescription(), self.widget.status.toolTip())
         self.assertEqual(self.widget.history_error.text(), ui_text('terminal.quota_paused'))
 
     def test_a_clock_that_is_behind_is_named_with_its_repair_and_forgotten_when_it_is_right(self):
@@ -324,6 +328,20 @@ class TerminalTests(unittest.TestCase):
         self.widget._terminal_status = status('')
         self.widget._render_status()
         self.assertEqual(self.widget.history_error.text(), '')
+
+    def test_the_status_line_tells_a_lost_connection_and_old_quotes(self):
+        views = (quote(), quote(OTHER, 'DELAYED'))
+        for connection, health, expected in (
+            ('CONNECTED', (views[0].health,), ['已連線', '行情即時']),
+            ('CONNECTED', tuple(view.health for view in views), ['已連線', '2317 延遲']),
+            ('DISCONNECTED', (quote(freshness='STOPPED').health,), ['未連線', '2330 停止']),
+            ('CONNECTING', (), ['連線中', '未知']),
+            ('UNKNOWN', (), ['未知', '未知']),
+        ):
+            with self.subTest(connection=connection, expected=expected):
+                self.widget.state = replace(self.widget.state, market_connection=connection, market_health=OverviewMarketSummary(health, 3))
+                self.widget._render_status()
+                self.assertEqual(self.widget.status.text().split(' · ')[:2], expected)
 
     def test_search_debounce_enter_before_delay_and_escape(self):
         self.widget.search.input.setFocus()

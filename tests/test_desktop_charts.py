@@ -11,6 +11,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import unittest
 import importlib.util
 from types import SimpleNamespace
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -18,10 +19,11 @@ HAS_QT = importlib.util.find_spec('PySide6') is not None
 if HAS_QT:
     from PySide6.QtWidgets import QApplication
     from PySide6.QtCore import QPoint, QPointF, Qt
-    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtGui import QFontMetrics, QWheelEvent
     from PySide6.QtTest import QTest
     from quantlab.market import InstrumentRef, MarketBar
     from desktop_app.components.charts import CandlestickChart
+    from desktop_app.strings.catalog import ui_text
     from desktop_app.components.chart_annotations import ChartTrace, ChartMarker, ReferenceLine
 
 
@@ -181,6 +183,157 @@ class ChartTests(unittest.TestCase):
         compact.repaint()
         self.app.processEvents()
         self.assertGreater(compact.last_rendered_bar_count, 0)
+
+    def test_the_small_chart_without_volume_keeps_its_plot_clear_of_the_time_labels(self):
+        chart = CandlestickChart(show_volume=False)
+        self.addCleanup(chart.close)
+        chart.setMinimumSize(100, 90)
+        for height in (90, 110, 160, 400):
+            chart.resize(500, height)
+            self.assertLessEqual(chart.price_rect.bottom(), height - 12 - QFontMetrics(chart.font()).ascent(), height)
+
+    def test_the_volume_of_a_low_chart_stays_above_the_time_labels(self):
+        from unittest.mock import patch
+        import desktop_app.components.charts as charts_module
+
+        chart = CandlestickChart(compact_header=True)
+        self.addCleanup(chart.close)
+        chart.setMinimumSize(100, 90)
+        chart.set_series(fixture())
+        original, drawn = charts_module._paint_chart_bars, []
+
+        def recording(self, p, text, *args):
+            labels = []
+            bottom = original(self, p, lambda x, y, value: (labels.append((y, value)), text(x, y, value)), *args)
+            drawn.append((bottom, labels))
+            return bottom
+
+        line, room = QFontMetrics(chart.font()).height(), {}
+        with patch('desktop_app.components.charts._paint_chart_bars', recording):
+            for height in (90, 120, 150, 200, 226, 270, 340, 600):
+                with self.subTest(height=height):
+                    chart.resize(480, height)
+                    chart.grab()
+                    bottom, labels = drawn[-1]
+                    price, times = chart.price_rect, height - 12 - QFontMetrics(chart.font()).ascent()
+                    volume = [y for y, value in labels if value == ui_text('charts.paint_event.volume')]
+                    self.assertGreaterEqual(price.height(), 16)
+                    self.assertLessEqual(price.bottom(), times, 'the price is what a low chart keeps')
+                    if volume:
+                        room[height] = bottom - price.bottom() - 30  # below the line that names it
+                        self.assertGreaterEqual(room[height], 16)
+                        self.assertLessEqual(bottom, times)
+                    rows = sorted(y for y, value in labels if value != ui_text('charts.paint_event.volume'))
+                    self.assertGreaterEqual(min((b - a for a, b in zip(rows, rows[1:])), default=line), line - 1)
+        self.assertIn(270, room)
+        self.assertNotIn(90, room)
+        self.assertAlmostEqual(drawn[-1][0], 600 * 0.91)
+        self.assertAlmostEqual(chart.price_rect.bottom(), 600 * 0.71)
+
+    def test_price_labels_of_a_low_chart_leave_room_for_each_other(self):
+        from unittest.mock import patch
+        import desktop_app.components.charts as charts_module
+
+        chart = CandlestickChart(show_volume=False)
+        self.addCleanup(chart.close)
+        chart.setMinimumSize(100, 90)
+        font = chart.font()
+        font.setPixelSize(16)
+        chart.setFont(font)
+        chart.set_series(fixture())
+        line = QFontMetrics(chart.font()).height()
+        for height, count in ((90, 3), (130, None), (400, 5)):
+            chart.resize(500, height)
+            painted = []
+            original = charts_module._paint_chart_bars
+
+            def recording(self, p, text, *args):
+                return original(self, p, lambda x, y, value: (painted.append((x, y)), text(x, y, value)), *args)
+
+            with patch('desktop_app.components.charts._paint_chart_bars', recording):
+                chart.grab()
+            rows = sorted(y for x, y in painted if x > chart.price_rect.right())
+            self.assertIn(len(rows), (count,) if count else (3, 5), height)
+            self.assertGreaterEqual(min(b - a for a, b in zip(rows, rows[1:])), line - 1, height)
+
+    def test_a_narrow_compact_header_gives_up_the_zone_and_the_year_before_any_figure(self):
+        from desktop_app.components.chart_geometry import _prepare_chart_geometry
+
+        chart = CandlestickChart(compact_header=True)
+        self.addCleanup(chart.close)
+        start = datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc)
+        bars = tuple(
+            replace(
+                bar,
+                timestamp=start + timedelta(minutes=index),
+                end=start + timedelta(minutes=index + 1),
+                session_open=start,
+                session_end=start + timedelta(hours=5),
+                interval='1m',
+            )
+            for index, bar in enumerate(fixture())
+        )
+        chart.set_series(bars, source_label='永豐模擬', status_label='即時')
+        metrics = QFontMetrics(chart.font())
+        full = chart.bar_details(99)
+
+        def drawn(width):
+            chart.resize(width, 420)
+            chart._title_width = metrics.horizontalAdvance('永豐模擬   |   即時')
+            texts = []
+            _prepare_chart_geometry(chart, metrics, lambda x, y, value: texts.append(value), 0, 100, chart.bars, chart.price_rect)
+            return texts[-1]
+
+        wide = drawn(2000)
+        self.assertTrue(wide.startswith(full['time']))
+        self.assertIn('台北時間', wide)
+        figures = wide[len(full['time']) :]
+        room = chart._title_width + 42 + metrics.horizontalAdvance(wide)
+        self.assertEqual(drawn(room - 4), full['time'].replace(' 台北時間', '') + figures)
+        without_zone = metrics.horizontalAdvance(full['time'].replace(' 台北時間', '') + figures)
+        self.assertEqual(drawn(chart._title_width + 42 + without_zone - 4), full['time'].replace(' 台北時間', '')[5:] + figures)
+        self.assertTrue(drawn(200).endswith('…'))
+
+    def test_a_narrow_header_of_daily_bars_keeps_the_date_and_gives_up_the_clock(self):
+        from desktop_app.components.chart_geometry import _prepare_bar_line
+
+        chart = CandlestickChart(compact_header=True)
+        self.addCleanup(chart.close)
+        chart.set_series(fixture())
+        metrics = QFontMetrics(chart.font())
+        for timestamp, narrow in ((True, '2026/12/22 09:00 台北時間'), (False, '2026-12-22')):
+            bar = {'time': narrow}
+            shown = _prepare_bar_line(metrics, narrow + ' 開 1', bar, 0, daily=True)
+            self.assertEqual(shown, ('2026/12/22' if timestamp else narrow) + ' 開 1')
+        self.assertEqual(
+            _prepare_bar_line(metrics, '2026/12/22 09:00 台北時間 開 1', {'time': '2026/12/22 09:00 台北時間'}, 0, daily=False), '12/22 09:00 開 1'
+        )
+
+    def test_the_period_of_the_bars_decides_what_a_narrow_header_keeps(self):
+        from unittest.mock import patch
+
+        chart = CandlestickChart(compact_header=True)
+        self.addCleanup(chart.close)
+        chart.setMinimumSize(100, 90)
+        start = datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc)
+        for interval, daily in (('1m', False), ('15m', False), ('1d', True), ('1w', True), ('session', True)):
+            with self.subTest(interval=interval), patch('desktop_app.components.chart_geometry._prepare_bar_line', return_value='') as line:
+                chart.set_series(
+                    [
+                        SimpleNamespace(
+                            **{
+                                **{name: getattr(bar, name) for name in ('open', 'high', 'low', 'close', 'volume', 'trade_date', 'contract_id')},
+                                'interval': interval,
+                            },
+                            timestamp=start + timedelta(minutes=index),
+                            partial=False,
+                        )
+                        for index, bar in enumerate(fixture(3))
+                    ]
+                )
+                chart.resize(480, 300)
+                chart.grab()
+                self.assertEqual(line.call_args.kwargs['daily'], daily)
 
     def test_unavailable_legend_does_not_hide_zero(self):
         self.widget.set_overlays({'MA60': (None,) * 100, '零值': (Decimal(0),) * 100}, panes={'RSI14': (None,) * 100})

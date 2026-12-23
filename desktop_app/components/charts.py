@@ -66,11 +66,11 @@ class CandlestickChart(_ChartAnnotationMixin, _order_lines.PaperOrderChartMixin,
 
     @property
     def UP(self):
-        return QColor(_theme.up_down_colors(_theme.appearance(self)[1])[0])
+        return QColor(_theme.rise_fall_colors(self)[0])
 
     @property
     def DOWN(self):
-        return QColor(_theme.up_down_colors(_theme.appearance(self)[1])[1])
+        return QColor(_theme.rise_fall_colors(self)[1])
 
     @property
     def TEXT(self):
@@ -127,10 +127,30 @@ class CandlestickChart(_ChartAnnotationMixin, _order_lines.PaperOrderChartMixin,
         return 22 + 21 * row
 
     @property
+    def _price_top(self):
+        return (86 if not self._compact_header else 22 + 21 * self._collect_header_rows()) if self.show_volume else 12
+
+    def _collect_bottoms(self):
+        """Where the prices and the volume end; the volume is None in a chart without one.
+
+        The time labels stay clear of both. In a low chart first the prices give way to the volume, which lies 30 pixels
+        below them, and where that leaves them less than 50 pixels there is no volume.
+        """
+        height = self.height()
+        if self.panes:
+            return height * 0.55, height * 0.76
+        labels = height - 12 - self.fontMetrics().height()
+        if self.show_volume:
+            prices = min(height * 0.71, labels - 30 - 16)
+            if prices - self._price_top >= 50:
+                return prices, min(height * 0.91, labels)
+            return labels, None
+        return min(height * 0.88, labels), None
+
+    @property
     def price_rect(self):
-        lower = 0.55 if self.panes else 0.71 if self.show_volume else 0.88
-        top = (86 if not self._compact_header else 22 + 21 * self._collect_header_rows()) if self.show_volume else 12
-        return QRectF(12, top, max(40, self.width() - 102), max(50, self.height() * lower - top))
+        top = self._price_top
+        return QRectF(12, top, max(40, self.width() - 102), max(16, self._collect_bottoms()[0] - top))
 
     @property
     def visible_range(self):

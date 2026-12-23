@@ -13,12 +13,14 @@ from desktop_app.features.trading.market_terminal_widgets import QuoteItem
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
 from desktop_app.features.trading.market_watch_rows import series_bars
 from desktop_app.features.trading.order_book_panel import OrderBookPanel
+from desktop_app.features.trading.widgets import measured_once
 from desktop_app.features.trading.series_reader import SERIES_RESYNC_SECONDS, SERIES_TAIL_BARS as SERIES_TAIL_BARS, read_series as _detail_series
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.sector_contracts import SectorGroupsCommand, SectorQuery
 
 _TAIPEI = ZoneInfo('Asia/Taipei')
 REFRESH_MS = 2000
+FLASH_TINT, LIGHT_TINT = 96, 32  # opacity of 255: the table shows through, so the text stays readable on a light and on a dark one
 FILTERS = (('all', 'sector.filter_all'), ('INDUSTRY', 'sector.filter_industry'), ('CONCEPT', 'sector.filter_concept'))
 PERIODS = (
     ('1m', 'terminal.period_1m'),
@@ -70,6 +72,12 @@ def share_versus(share, baseline):
     if baseline.days >= 5:
         return ui_text('sector.share_vs_value').format(ratio), ratio, None, None
     return ui_text('sector.share_vs_partial').format(ratio, baseline.days), ratio, None, None
+
+
+def _tint(colour, opacity):
+    tint = QColor(colour)
+    tint.setAlpha(opacity)
+    return tint
 
 
 def clock_text(moment):
@@ -344,8 +352,10 @@ class SectorBoardWidget(QWidget):
             self.members_hint.show()
             return
         self._track_alerts(view)
-        self._render_rank(view)
-        self._render_members(view)
+        with measured_once(self.rank):
+            self._render_rank(view)
+        with measured_once(self.members):
+            self._render_members(view)
         self._render_alerts(view)
         if self.style is not None:
             self.style(self)
@@ -430,7 +440,7 @@ class SectorBoardWidget(QWidget):
             colour = self._direction(member.change_pct)
             leader = ('★' if member.is_leader else '') + member.code
             tip = ui_text('sector.leader_tip').format(clock_text(member.leader_at)) if member.is_leader and member.leader_at else None
-            limit_background = (QColor(self.colours(self)[0]).lighter(190),) if member.limit == 'UP' else ()
+            limit_background = (_tint(self.colours(self)[0], LIGHT_TINT),) if member.limit == 'UP' else ()
             limit_tip = ui_text('sector.limit_up_tip').format(clock_text(member.leader_at)) if member.limit == 'UP' and member.leader_at else None
             rows.append(
                 (
@@ -467,7 +477,8 @@ class SectorBoardWidget(QWidget):
         order = Qt.SortOrder.AscendingOrder if previous == (column, Qt.SortOrder.DescendingOrder) else Qt.SortOrder.DescendingOrder
         setattr(self, attribute, (column, order))
         if self.view is not None:
-            self._render_rank(self.view) if table is self.rank else self._render_members(self.view)
+            with measured_once(table):
+                self._render_rank(self.view) if table is self.rank else self._render_members(self.view)
 
     def _track_alerts(self, view):
         """Newly seen alerts flash their group row for 3 s, then keep a light tint until the next round."""
@@ -493,10 +504,13 @@ class SectorBoardWidget(QWidget):
             if entry is None:
                 continue
             direction, seen, _ = entry
-            base = QColor(up) if direction == 'UP' else QColor(down) if direction == 'DOWN' else QColor('#9e9e9e')
-            tint = base.lighter(170 if now - seen < 3 else 215)
+            flashing = now - seen < 3
+            tint = _tint(up if direction == 'UP' else down if direction == 'DOWN' else '#9e9e9e', FLASH_TINT if flashing else LIGHT_TINT)
             for column in range(self.rank.columnCount()):
-                self.rank.item(row, column).setBackground(tint)
+                item = self.rank.item(row, column)
+                item.setBackground(tint)
+                if flashing:  # a rising figure in the rise colour would be lost on the strong tint of the same colour
+                    item.setData(Qt.ItemDataRole.ForegroundRole, None)
 
     def _render_alerts(self, view):
         self.alert_bar.setText(alert_text(view.alerts[0]) if view.alerts else ui_text('sector.alerts_none'))

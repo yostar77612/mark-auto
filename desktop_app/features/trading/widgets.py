@@ -1,5 +1,7 @@
 """Small accessible desktop presentation building blocks."""
 
+from contextlib import contextmanager
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QComboBox, QDialog, QHeaderView, QLabel, QPushButton, QTableWidget, QTableWidgetItem, QWidget
 
@@ -103,6 +105,24 @@ def table(headers: tuple[str, ...], name: str) -> QTableWidget:
     widget.setMinimumHeight(165)
     widget.setHorizontalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
     return widget
+
+
+@contextmanager
+def measured_once(widget: QTableWidget):
+    """Fill a table inside this block when its columns fit their contents.
+
+    Qt measures every such column again after each cell that is set. The cost grows with the square of the rows: a log of
+    500 alerts held the window for six seconds. Inside the block no column follows its contents; afterwards each is measured once.
+    """
+    header = widget.horizontalHeader()
+    fitted = [column for column in range(header.count()) if header.sectionResizeMode(column) is QHeaderView.ResizeMode.ResizeToContents]
+    for column in fitted:
+        header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+    try:
+        yield
+    finally:
+        for column in fitted:
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
 
 
 def rows(widget: QTableWidget, values: tuple[tuple[str, tuple[str, ...]], ...]) -> None:

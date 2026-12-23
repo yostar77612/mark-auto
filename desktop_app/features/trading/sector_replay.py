@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSlider, QTableWidget, QTableWidgetItem, QVBoxLayout
 
 from desktop_app.features.trading.sector_board import amount_text
+from desktop_app.features.trading.widgets import measured_once
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.sector_contracts import SectorHistoryQuery
 
@@ -194,7 +195,8 @@ class SectorReplayDialog(QDialog):
         self.message.setVisible(not view.rows)
         if not view.rows:
             self.message.setText(ui_text('sector.replay_empty'))
-        self._fill(view.rows)
+        with measured_once(self.table):
+            self._fill(view.rows)
 
     def _fill(self, rows):
         sort_column = self.table.horizontalHeader().sortIndicatorSection() if self.table.isSortingEnabled() else 1
