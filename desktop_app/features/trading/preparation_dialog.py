@@ -1,5 +1,242 @@
-"""Opens the preparation of today's automatic trading (M12-D). The overview only calls this one function."""
+"""Opens the preparation of today's automatic trading (M12-D). The overview only calls this one function.
+
+The dialog shows what the engine found and sends what the owner pressed. The engine proves everything again by itself.
+It is not modal: the button that stops all new entries stays within reach.
+"""
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
+
+from desktop_app.features.trading.trading_page import position_time
+from desktop_app.features.trading.widgets import button, fit_available_screen
+from desktop_app.strings.catalog import ui_text
+from quantlab.trading.application.contracts import PreparationConfirm, UiAction, UiCommand
+from quantlab.trading.domain.models import Environment
+
+ITEMS = {
+    'automatic': 'prepare.item.automatic',
+    'connection': 'prepare.item.connection',
+    'account': 'prepare.item.account',
+    'permission': 'prepare.item.permission',
+    'market': 'prepare.item.market',
+    'service': 'prepare.item.service',
+    'reconciliation': 'prepare.item.reconciliation',
+    'settings': 'prepare.item.settings',
+    'today': 'prepare.item.today',
+    'orders': 'prepare.item.orders',
+    'loss': 'prepare.item.loss',
+    'baseline': 'prepare.item.baseline',
+    'strategy': 'prepare.item.strategy',
+    'state': 'prepare.item.state',
+}
+LOCKS = {
+    'account_daily_loss_limit': 'prepare.lock.account_daily_loss_limit',
+    'research_model_daily_loss_limit': 'prepare.lock.research_model_daily_loss_limit',
+}
+WORKING = {
+    UiAction.PREPARE_AUTOMATIC: 'prepare.checking',
+    UiAction.CONFIRM_AUTOMATIC: 'prepare.confirming',
+    UiAction.CLEAR_STATE_CONFLICT: 'prepare.clearing',
+}
 
 
 def open_preparation(window) -> None:
-    raise NotImplementedError('M12-D')
+    dialog = window.findChild(PreparationDialog)
+    if dialog is None:
+        dialog = PreparationDialog(window)
+    dialog.show()
+    fit_available_screen(dialog)
+    dialog.raise_()
+    dialog.activateWindow()
+    dialog.prepare()
+
+
+def _plain(name: str, text: str = '') -> QLabel:
+    widget = QLabel(text)
+    widget.setObjectName(name)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setWordWrap(True)
+    widget.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    return widget
+
+
+class PreparationDialog(QDialog):
+    def __init__(self, window):
+        super().__init__(window)
+        self.window_, self.view, self.operation, self.scope = window, None, None, None
+        self.note = ''  # the result of a clearing, kept above the check that follows it
+        self.setObjectName('preparation_dialog')
+        self.setWindowTitle(ui_text('prepare.title'))
+        self.resize(640, 560)
+        root = QVBoxLayout(self)
+        root.addWidget(_plain('preparation_intro', ui_text('prepare.intro')))
+        self.status = _plain('preparation_status')
+        root.addWidget(self.status)
+        content = QWidget()
+        body = QVBoxLayout(content)
+        self.items, self.items_layout = self._group('preparation_items', 'prepare.items', body, QFormLayout)
+        self.locks, self.locks_layout = self._group('preparation_locks', 'prepare.locks', body)
+        self.stuck, self.stuck_layout = self._group('preparation_stuck', 'prepare.stuck', body)
+        self.conflict, conflict_layout = self._group('preparation_conflict', 'prepare.conflict', body)
+        self.conflict_text = _plain('preparation_conflict_text')
+        conflict_layout.addWidget(self.conflict_text)
+        self.clear_button = button('prepare.conflict_clear', 'preparation_clear_conflict', role='danger')
+        self.clear_button.clicked.connect(self.clear_conflict)
+        conflict_layout.addWidget(self.clear_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        body.addStretch()
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setWidget(content)
+        root.addWidget(area, 1)
+        footer = QHBoxLayout()
+        self.again = button('prepare.again', 'preparation_again')
+        self.again.clicked.connect(self.prepare)
+        close = button('prepare.close', 'preparation_close')
+        close.clicked.connect(self.close)
+        self.confirm_button = button('prepare.confirm', 'preparation_confirm', role='primary')
+        self.confirm_button.setAutoDefault(False)
+        self.confirm_button.clicked.connect(self.confirm)
+        footer.addWidget(self.again)
+        footer.addStretch()
+        footer.addWidget(close)
+        footer.addWidget(self.confirm_button)
+        root.addLayout(footer)
+        close.setDefault(True)
+        window.close_ui_requested.connect(self._window_closing)
+        self._render()
+
+    @staticmethod
+    def _group(name, title, body, layout=QVBoxLayout):
+        group = QGroupBox(ui_text(title))
+        group.setObjectName(name)
+        body.addWidget(group)
+        return group, layout(group)
+
+    def _current_scope(self):
+        state = self.window_.state
+        return state.context_id, state.context_epoch, state.environment, state.account_ref
+
+    def _text(self, code: str) -> str:
+        texts = self.window_.strategy_error_texts
+        return ' '.join(texts.get(code) or texts.get('operation_failed') or (ui_text('watch.unknown'),))
+
+    def prepare(self) -> None:
+        self._send(UiAction.PREPARE_AUTOMATIC)
+
+    def confirm(self) -> None:
+        if self.view is not None and self.view.ready:
+            self._send(UiAction.CONFIRM_AUTOMATIC, PreparationConfirm(self.view.token, True))
+
+    def clear_conflict(self) -> None:
+        """A question of its own, with cancel as its default. It never resumes anything."""
+        view = self.view
+        if view is None or view.conflict != 'CLEARABLE' or not self.window_._confirm(ui_text('prepare.conflict_confirm')):
+            return
+        if view is self.view:
+            self._send(UiAction.CLEAR_STATE_CONFLICT, PreparationConfirm(view.token, True))
+
+    def _send(self, action: UiAction, form: PreparationConfirm | None = None) -> None:
+        from desktop_app.features.trading.window import _Operation
+
+        if self.operation is not None:
+            return
+        scope = self._current_scope()
+        if scope[2] is not Environment.BROKER_SIMULATION:
+            self.view = None
+            self._render(ui_text('m2t.orders_disabled' if scope[2] is Environment.LIVE else 'prepare.simulation_only'))
+            return
+        if form is not None and scope != self.scope:
+            self.view = None
+            self._render(self._text('preparation_changed'))
+            return
+        self.scope = scope
+        if action is not UiAction.PREPARE_AUTOMATIC:
+            self.note = ''
+        state = self.window_.state
+        command = UiCommand(action, state.version, context_id=state.context_id, context_epoch=state.context_epoch if state.contexts else None, preparation=form)
+        # The token names what the owner saw, so the version may be the newest one: the engine writes several events a minute.
+        operation = self.operation = _Operation(self.window_.facade, command, self, refresh_before=True)
+        operation.completed.connect(self._answered)
+        operation.failed.connect(self._unanswered)
+        operation.finished.connect(self._finished)
+        self._render(ui_text(WORKING[action]))
+        operation.start()
+
+    def _answered(self, _state, receipt) -> None:
+        action = self.operation.command.action
+        self.view, message = None, ''
+        if self.scope != self._current_scope():
+            message = self._text('preparation_changed')
+        elif not receipt.accepted:
+            message = self._text(receipt.code)
+        elif action is UiAction.PREPARE_AUTOMATIC:
+            self.view = receipt.preparation
+        elif action is UiAction.CONFIRM_AUTOMATIC:
+            message = ui_text('prepare.resumed')
+        else:
+            self.note = message = ui_text('prepare.conflict_cleared').format(receipt.reference)
+        self._message = message
+
+    def _unanswered(self, _reason) -> None:
+        self.view, self._message = None, ui_text('prepare.unanswered')
+
+    def _finished(self) -> None:
+        operation, self.operation = self.operation, None
+        cleared = operation.command.action is UiAction.CLEAR_STATE_CONFLICT and bool(self.note)
+        operation.deleteLater()
+        self._render(self._message)
+        if cleared:
+            self.prepare()
+
+    def _window_closing(self) -> None:
+        """A thread that still runs must not be destroyed with the window. Every request has a deadline of its own."""
+        if self.operation is not None:
+            self.operation.wait()
+
+    def _status(self, message: str) -> str:
+        view = self.view
+        if message or view is None:
+            return message
+        failed = sum(row.state != 'PASS' for row in view.items)
+        result = ui_text('prepare.ready') if view.ready else ui_text('prepare.not_ready').format(failed)
+        return result + ' ' + ui_text('prepare.checked_at').format(position_time(view.checked_at.isoformat()))
+
+    def _render(self, message: str = '') -> None:
+        view, idle = self.view, self.operation is None
+        status = self._status(message)
+        self.status.setText(status if not self.note or self.note == status else self.note + '\n' + status)
+        for layout in (self.items_layout, self.locks_layout, self.stuck_layout):
+            while layout.count():
+                layout.takeAt(0).widget().deleteLater()
+        for index, row in enumerate(view.items if view is not None else ()):
+            text = ui_text('prepare.passed') if row.state == 'PASS' else self._text(row.code)
+            label = _plain(f'preparation_item_{row.key}', text)
+            label.setAccessibleName(ui_text(ITEMS[row.key]) + ' ' + text)
+            self.items_layout.addRow(_plain(f'preparation_caption_{index}', ui_text(ITEMS[row.key])), label)
+        locks = view.old_loss_locks if view is not None else ()
+        for code in locks:
+            self.locks_layout.addWidget(_plain('preparation_lock_' + code, ui_text(LOCKS[code])))
+        if locks:
+            self.locks_layout.addWidget(_plain('preparation_locks_note', ui_text('prepare.locks_note')))
+        stuck = view.stuck_exits if view is not None else ()
+        for index, row in enumerate(stuck):
+            lines = (
+                ui_text('prepare.stuck_row').format(f'{row.trade_date:%Y/%m/%d}', row.instrument_id),
+                self._text(row.ledger_code),
+                self._text(row.broker_code),
+                ui_text('prepare.stuck_settled') if row.settled_by_reconciliation else ui_text('prepare.stuck_open'),
+            )
+            self.stuck_layout.addWidget(_plain(f'preparation_stuck_{index}', '\n'.join(lines)))
+        conflict = view.conflict if view is not None else 'NONE'
+        clearable = conflict == 'CLEARABLE'
+        self.conflict_text.setText(ui_text('prepare.conflict_clearable') if clearable else self._text(view.conflict_code) if conflict == 'BLOCKED' else '')
+        self.items.setVisible(view is not None)
+        self.locks.setVisible(bool(locks))
+        self.stuck.setVisible(bool(stuck))
+        self.conflict.setVisible(conflict != 'NONE')
+        self.clear_button.setVisible(clearable)
+        self.clear_button.setEnabled(idle and clearable)
+        self.again.setEnabled(idle)
+        ready = idle and view is not None and view.ready
+        self.confirm_button.setEnabled(ready)
+        self.confirm_button.setToolTip('' if ready else ui_text('prepare.confirm_hint'))
