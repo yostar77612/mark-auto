@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem, QMenu, QPushButton, QSplitter, QTableWidget, QVBoxLayout, QWidget
 
+from desktop_app.features.trading.market_terminal_rows import state_label
 from desktop_app.features.trading.market_terminal_widgets import QuoteItem
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
 from desktop_app.features.trading.market_watch_rows import series_bars
@@ -104,8 +105,9 @@ def _table(name, headers, stretch=0, name_width=112):
 
 
 class SectorBoardWidget(QWidget):
-    def __init__(self, facade, chart, parent=None, *, colours=None, style=None, open_in_watch=None, add_to_watch=None):
+    def __init__(self, facade, chart, parent=None, *, colours=None, style=None, open_in_watch=None, add_to_watch=None, source_label=None):
         super().__init__(parent)
+        self.source_label = source_label or (lambda: '')
         self.facade, self.chart, self.style = facade, chart, style
         self.open_in_watch, self.add_to_watch = open_in_watch, add_to_watch
         self.colours = colours or (lambda widget: ('#c62828', '#16803c'))
@@ -305,7 +307,12 @@ class SectorBoardWidget(QWidget):
             if error is None and key == self.stock_id and period == self.period:
                 page, bars, whole, book = value
                 self._detail_cache = (key, period, (page, bars), monotonic() if whole else cache[3])
-                self.chart.set_series(series_bars(replace(page, bars=bars, offset=0)))
+                state = {'LIVE': 'LIVE', 'STALE': 'DELAYED', 'CLOSED': 'CLOSED'}.get(self.view.state if self.view is not None else '', 'UNKNOWN')
+                self.chart.set_series(
+                    series_bars(replace(page, bars=bars, offset=0)),
+                    source_label=self.source_label(),
+                    status_label=state_label(state),
+                )
                 self.order_book.render_view(book, *self.colours(self))
 
         self._submit(fetch, completed)

@@ -10,8 +10,9 @@ def _prepare_bar_line(fm, detail, bar, room, *, daily):
     A daily or weekly bar is known by its date; its clock only says when the market opened.
     """
     without_zone = bar['time'].replace(ui_text('charts.display_time.taipei_time').format(''), '')
-    short = without_zone if len(without_zone) <= 10 else without_zone[:10] if daily else without_zone[5:]
-    for time in (bar['time'], without_zone, short):
+    dated = len(without_zone) > 10
+    shorter = () if not dated else (without_zone[:10],) if daily else (without_zone[5:], without_zone[11:])
+    for time in (bar['time'], without_zone, *shorter):
         line = detail.replace(bar['time'], time, 1)
         if fm.horizontalAdvance(line) <= room:
             break

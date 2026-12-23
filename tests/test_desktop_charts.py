@@ -292,6 +292,10 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(drawn(room - 4), full['time'].replace(' 台北時間', '') + figures)
         without_zone = metrics.horizontalAdvance(full['time'].replace(' 台北時間', '') + figures)
         self.assertEqual(drawn(chart._title_width + 42 + without_zone - 4), full['time'].replace(' 台北時間', '')[5:] + figures)
+        without_year = metrics.horizontalAdvance(full['time'].replace(' 台北時間', '')[5:] + figures)
+        self.assertEqual(
+            drawn(chart._title_width + 42 + without_year - 4), full['time'].replace(' 台北時間', '')[11:] + figures, 'the date is below the plot too'
+        )
         self.assertTrue(drawn(200).endswith('…'))
 
     def test_a_narrow_header_of_daily_bars_keeps_the_date_and_gives_up_the_clock(self):
@@ -305,9 +309,7 @@ class ChartTests(unittest.TestCase):
             bar = {'time': narrow}
             shown = _prepare_bar_line(metrics, narrow + ' 開 1', bar, 0, daily=True)
             self.assertEqual(shown, ('2026/12/22' if timestamp else narrow) + ' 開 1')
-        self.assertEqual(
-            _prepare_bar_line(metrics, '2026/12/22 09:00 台北時間 開 1', {'time': '2026/12/22 09:00 台北時間'}, 0, daily=False), '12/22 09:00 開 1'
-        )
+        self.assertEqual(_prepare_bar_line(metrics, '2026/12/22 09:00 台北時間 開 1', {'time': '2026/12/22 09:00 台北時間'}, 0, daily=False), '09:00 開 1')
 
     def test_the_period_of_the_bars_decides_what_a_narrow_header_keeps(self):
         from unittest.mock import patch
@@ -334,6 +336,29 @@ class ChartTests(unittest.TestCase):
                 chart.resize(480, 300)
                 chart.grab()
                 self.assertEqual(line.call_args.kwargs['daily'], daily)
+
+    def test_a_narrow_chart_gives_up_the_zone_before_it_cuts_the_times(self):
+        from unittest.mock import patch
+
+        import desktop_app.components.chart_paint_footer as footer
+
+        chart = CandlestickChart(compact_header=True)
+        self.addCleanup(chart.close)
+        chart.setMinimumSize(100, 90)
+        start = datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc)
+        minutes = {'session_open': start, 'session_end': start + timedelta(hours=5), 'interval': '1m'}
+        chart.set_series(
+            [replace(bar, timestamp=start + timedelta(minutes=n), end=start + timedelta(minutes=n + 1), **minutes) for n, bar in enumerate(fixture(9))]
+        )
+        advance = QFontMetrics(chart.font()).horizontalAdvance
+        full = [chart.bar_details(n)['time'] for n in (0, 8)]
+        short = [time.replace(' 台北時間', '') for time in full]
+        for expected in (full, short):
+            with self.subTest(expected=expected), patch.object(footer, '_footer_items', return_value=()) as items:
+                chart.resize(102 + 8 + sum(map(advance, expected)), 300)
+                chart.grab()
+                self.assertEqual(list(items.call_args.args[2:4]), expected)
+                self.assertIn('台北時間', chart.toolTip())
 
     def test_unavailable_legend_does_not_hide_zero(self):
         self.widget.set_overlays({'MA60': (None,) * 100, '零值': (Decimal(0),) * 100}, panes={'RSI14': (None,) * 100})
