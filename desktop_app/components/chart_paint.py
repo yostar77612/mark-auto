@@ -14,6 +14,8 @@ def _paint_chart_bars(self, p, text, start, end, visible, r, low, high, x, y, st
         value = low + (high - low) * tick / 4
         yy = y(value)
         p.drawLine(QPointF(r.left(), yy), QPointF(r.right(), yy))
+        if tick % 2 and r.height() / 4 < p.fontMetrics().height():
+            continue  # a low chart names every other line, or the prices would run into each other
         p.setPen(self.TEXT)
         text(r.right() + 6, yy + 4, self.price_text(f'{value:,.2f}'))
         p.setPen(QColor(_theme.chart_color(self, 'grid')))

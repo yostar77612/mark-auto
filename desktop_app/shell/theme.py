@@ -140,9 +140,17 @@ def up_down_colors(convention=DEFAULT_CONVENTION, *, theme=DEFAULT_THEME, contex
     if convention not in CONVENTIONS:
         raise ValueError('Unknown rise/fall convention')
     palette = THEMES[theme]
-    pairs = {'chart': ('#ff6575', '#35cf9b'), 'market': (palette['market_rise'], palette['market_fall']), 'status': (palette['danger'], palette['success'])}
+    # The bright pair needs a dark background: on the light one its green reaches a contrast of 1.9 only.
+    chart = ('#ff6575', '#35cf9b') if theme == 'dark' else (palette['market_rise'], palette['market_fall'])
+    pairs = {'chart': chart, 'market': (palette['market_rise'], palette['market_fall']), 'status': (palette['danger'], palette['success'])}
     pair = pairs[context]
     return pair if convention == 'red_up' else pair[::-1]
+
+
+def rise_fall_colors(widget):
+    """The candle colours of the theme and convention the widget lives in, for everything drawn beside the candles."""
+    theme, convention = appearance(widget)
+    return up_down_colors(convention, theme=theme)
 
 
 def chart_color(widget, key):
@@ -460,6 +468,8 @@ def status_for_color(color):
 
 _TERMINAL_QSS = """
 QWidget#market_terminal QPushButton[terminalPeriod="true"]:checked { background:@tab_selection@; border-color:@focus_border@; }
+QWidget#market_terminal QTabWidget#terminal_quote_tabs QTabBar::tab { padding:7px 8px; }
+QWidget#market_terminal QPushButton#terminal_status { text-align:left; padding-left:12px; }
 QWidget#market_terminal QLabel#terminal_freshness { color:@disabled_text@; }
 QWidget#market_terminal QLabel#terminal_freshness[terminalFreshness="LIVE"] { color:@success@; }
 QWidget#market_terminal QLabel#terminal_freshness[terminalFreshness="DELAYED"] { color:@warning@; }

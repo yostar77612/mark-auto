@@ -488,7 +488,8 @@ class LogIntegrationTests(unittest.TestCase):
             chosen, groups = [], []
             panel = release(self, AlertPanel(runtime.service, lambda: 'TWSE:2330', lambda key, at: chosen.append(key)))
             panel.select_sector = groups.append
-            self.assertEqual([panel.table.item(0, column).text() for column in (1, 2, 3)], ['散熱', '族群', '族群爆量'])
+            self.assertEqual(panel.table.item(0, 1).text(), '散熱')
+            self.assertIn('族群爆量', panel.table.item(0, 1).toolTip())
             panel.select_event(panel.table.item(0, 0))
             self.assertEqual((chosen, groups), ([], ['builtin.cooling']))
 
@@ -525,7 +526,8 @@ class LogIntegrationTests(unittest.TestCase):
             chosen, groups = [], []
             panel = release(self, AlertPanel(runtime.service, lambda: 'TWSE:2330', lambda key, at: chosen.append(key)))
             panel.select_sector = groups.append
-            self.assertEqual([panel.table.item(0, column).text() for column in (1, 3)], ['1234', '選股下載'])
+            for part in ('1234', '選股下載'):
+                self.assertIn(part, panel.table.item(0, 1).toolTip())
             panel.select_event(panel.table.item(0, 0))
             self.assertEqual((chosen, groups), (['TWSE:1234'], []))
 

@@ -3,6 +3,7 @@
 import unittest
 from PySide6.QtWidgets import QApplication, QPushButton
 
+from desktop_app.features.trading import alert_panel
 from desktop_app.features.trading.alert_panel import AlertPanel, AlertRuleDialog
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.alert_service import AlertService
@@ -104,9 +105,18 @@ class AlertUiTests(unittest.TestCase):
         service.observe(observation)
         panel.refresh()
         self.assertEqual('08:00:00', panel.table.item(0, 0).text())
-        self.assertEqual('2330', panel.table.item(0, 1).text())
-        self.assertEqual('台積電', panel.table.item(0, 2).text())
-        self.assertEqual('#ff0000', panel.table.item(0, 4).foreground().color().name())
+        self.assertEqual('台積電', panel.table.item(0, 1).text())
+        self.assertEqual('#ff0000', panel.table.item(0, 2).foreground().color().name())
+        self.assertEqual([panel.table.horizontalHeaderItem(column).text() for column in range(panel.table.columnCount())], ['時間', '名稱', '內容'])
+        for column in range(3):  # what the table no longer shows is one hover away, whatever cell is hovered
+            for part in ('08:00:00', '2330', '台積電', alert_panel.KIND_LABELS[rule.kind], panel.table.item(0, 2).text()):
+                self.assertIn(part, panel.table.item(0, column).toolTip())
+        panel.resize(330, 200)
+        panel.show()
+        QApplication.processEvents()
+        header = panel.table.horizontalHeader()
+        self.assertGreater(header.sectionSize(2), header.sectionSize(0) + header.sectionSize(1))
+        self.assertFalse(panel.table.horizontalScrollBar().isVisible())
         panel.select_event(panel.table.item(0, 0))
         self.assertEqual([(ID, NOW)], select)
         self.assertEqual(1, len(notify))

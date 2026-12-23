@@ -6,7 +6,7 @@ import time
 import unittest
 
 from PySide6.QtCore import QThreadPool
-from PySide6.QtGui import QPalette
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 import shiboken6
@@ -92,6 +92,24 @@ class TerminalThemeTests(unittest.TestCase):
                     self.assertEqual(self.widget.title.property('terminalDirection'), 'FLAT')
                     self.assertEqual(self.colour(self.widget.title), self.widget.palette().text().color().name())
 
+    def test_every_quote_tab_fits_the_left_column_of_the_smallest_window(self):
+        theme.apply_theme(self.host)
+        self.app.processEvents()
+        bar = self.widget.tabs.tabBar()
+        self.assertEqual(bar.count(), 5)
+        self.assertLessEqual(sum(bar.tabRect(index).width() for index in range(bar.count())), 350)  # the column at 1366 pixels
+
+    def test_the_search_icon_is_drawn_in_the_text_colour_of_the_theme(self):
+        icon = self.widget.search.icon
+        for name in ('dark', 'light', 'dark'):
+            self.host.setProperty('appearanceTheme', name)
+            theme.apply_theme(self.host)
+            self.app.processEvents()
+            image, wanted = icon.grab().toImage(), QColor(theme.THEMES[name]['text'])
+            pixels = [image.pixelColor(x, y) for x in range(image.width()) for y in range(image.height())]
+            closest = min(sum(abs(a - b) for a, b in zip(pixel.getRgb()[:3], wanted.getRgb()[:3])) for pixel in pixels)
+            self.assertLess(closest, 60, name)
+
     def test_period_style_is_scoped_and_existing_control_names_remain(self):
         for name, button in self.widget.period_buttons.items():
             self.assertTrue(button.property('terminalPeriod'))
@@ -99,6 +117,7 @@ class TerminalThemeTests(unittest.TestCase):
             self.assertTrue(button.accessibleName())
             self.assertEqual(button.styleSheet(), '')
         stylesheet = self.widget.styleSheet()
+        self.assertIn('QPushButton#terminal_status { text-align:left;', stylesheet)
         self.assertIn('QWidget#market_terminal QPushButton[terminalPeriod="true"]:checked', stylesheet)
         self.assertNotIn('@', stylesheet)
         self.assertEqual(self.widget.freshness.styleSheet(), '')

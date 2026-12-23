@@ -502,8 +502,7 @@ def _run_window(
     from quantlab.trading.adapters.storage.startup_preferences import StartupPreferences
     from desktop_app.features.market.workspace import WorkspacePanel
     from desktop_app.shell.theme import (
-        up_down_colors,
-        appearance,
+        rise_fall_colors,
         _apply_terminal_theme,
         _apply_trading_page_theme,
         style_strategy_table,
@@ -575,7 +574,7 @@ def _run_window(
         lambda key, occurred_at: terminal.select_instrument(key, occurred_at),
         lambda key: next((item.name for item in (terminal._directory if terminal else ()) if item.instrument_id == key), key.split(':')[-1]),
         notify_alert,
-        lambda: up_down_colors(appearance(terminal)[1]),
+        lambda: rise_fall_colors(terminal),
     )
     terminal = MarketTerminalWidget(
         facade,
@@ -584,7 +583,7 @@ def _run_window(
         layout_store=layout_store,
         index_chart=CandlestickChart(show_volume=False),
         panel_factory=WorkspacePanel,
-        colours=lambda widget: up_down_colors(appearance(widget)[1]),
+        colours=rise_fall_colors,
         alerts_panel=alerts.panel,
         style_terminal=_apply_terminal_theme,
     )
@@ -595,7 +594,7 @@ def _run_window(
     sector_board = SectorBoardWidget(
         facade,
         CandlestickChart(),
-        colours=lambda widget: up_down_colors(appearance(widget)[1]),
+        colours=rise_fall_colors,
         open_in_watch=lambda key: (window.market_tabs.setCurrentWidget(terminal), terminal.select_instrument(key)),
         add_to_watch=lambda key: terminal.add_watch(key),
     )

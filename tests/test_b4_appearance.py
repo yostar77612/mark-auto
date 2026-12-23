@@ -125,8 +125,11 @@ class AppearanceTests(unittest.TestCase):
                 host.setProperty('appearanceConvention', convention)
                 theme.apply_theme(host)
                 pair = theme.up_down_colors(convention, theme=name, context='market')
-                self.assertEqual(chart.UP.name(), theme.up_down_colors(convention)[0])
-                self.assertEqual(chart.DOWN.name(), theme.up_down_colors(convention)[1])
+                self.assertEqual((chart.UP.name(), chart.DOWN.name()), theme.up_down_colors(convention, theme=name))
+                self.assertEqual(theme.rise_fall_colors(chart), theme.up_down_colors(convention, theme=name))
+                for colour in theme.rise_fall_colors(chart):
+                    for background in (theme.CHART_COLORS[name]['background'], theme.THEMES[name]['input_background']):
+                        self.assertGreaterEqual(contrast_ratio(QColor(colour), QColor(background)), 4.5, (name, colour, background))
                 self.assertEqual(table.item(0, 0).foreground().color().name(), pair[0])
                 self.assertEqual(table.item(0, 1).foreground().color().name(), pair[1])
                 label.ensurePolished()

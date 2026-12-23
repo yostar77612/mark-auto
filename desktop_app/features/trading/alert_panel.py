@@ -265,13 +265,12 @@ class AlertPanel(QWidget):
         self.warning.setWordWrap(True)
         self.warning.setVisible(bool(service.warning))
         layout.addWidget(self.warning)
-        self.table = QTableWidget(0, 5)
+        self.table = QTableWidget(0, 3)
         self.table.setObjectName('alert_events')
         self.table.setAccessibleName(ui_text('alert.alert'))
-        self.table.setHorizontalHeaderLabels(
-            [ui_text('alert.time'), ui_text('alert.code'), ui_text('alert.name'), ui_text('alert.alert'), ui_text('alert.content')]
-        )
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.setHorizontalHeaderLabels([ui_text('alert.time'), ui_text('alert.name'), ui_text('alert.content')])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -345,18 +344,14 @@ class AlertPanel(QWidget):
         self.table.setRowCount(len(events))
         rise, fall = self.rise_fall_colors()
         for row, event in enumerate(events):
-            detail = event_text(event)
             sector = event.kind in SECTOR_KINDS
-            values = (
-                event.occurred_at.astimezone(ZoneInfo('Asia/Taipei')).strftime('%H:%M:%S'),
-                event.message_args[1] if sector else event.instrument_id.split(':')[-1],
-                ui_text('alert.sector_label') if sector else self.instrument_name(event.instrument_id),
-                KIND_LABELS[event.kind],
-                detail,
-            )
+            name = event.message_args[1] if sector else self.instrument_name(event.instrument_id)
+            code = ui_text('alert.sector_label') if sector else event.instrument_id.split(':')[-1]
+            values = (event.occurred_at.astimezone(ZoneInfo('Asia/Taipei')).strftime('%H:%M:%S'), name, event_text(event))
+            details = '\n'.join((f'{code} {name}', KIND_LABELS[event.kind], values[2], values[0]))
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
-                item.setToolTip(value)
+                item.setToolTip(details)
                 item.setData(Qt.ItemDataRole.UserRole, event)
                 direction = event_direction(event)
                 if direction in ('UP', 'DOWN'):

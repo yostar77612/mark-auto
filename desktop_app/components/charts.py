@@ -66,11 +66,11 @@ class CandlestickChart(_ChartAnnotationMixin, _order_lines.PaperOrderChartMixin,
 
     @property
     def UP(self):
-        return QColor(_theme.up_down_colors(_theme.appearance(self)[1])[0])
+        return QColor(_theme.rise_fall_colors(self)[0])
 
     @property
     def DOWN(self):
-        return QColor(_theme.up_down_colors(_theme.appearance(self)[1])[1])
+        return QColor(_theme.rise_fall_colors(self)[1])
 
     @property
     def TEXT(self):
@@ -130,7 +130,10 @@ class CandlestickChart(_ChartAnnotationMixin, _order_lines.PaperOrderChartMixin,
     def price_rect(self):
         lower = 0.55 if self.panes else 0.71 if self.show_volume else 0.88
         top = (86 if not self._compact_header else 22 + 21 * self._collect_header_rows()) if self.show_volume else 12
-        return QRectF(12, top, max(40, self.width() - 102), max(50, self.height() * lower - top))
+        bottom = self.height() * lower
+        if not self.show_volume:  # nothing lies between the plot and the time labels, which a low chart would otherwise cross out
+            bottom = min(bottom, self.height() - 12 - self.fontMetrics().height())
+        return QRectF(12, top, max(40, self.width() - 102), max(50, bottom - top))
 
     @property
     def visible_range(self):

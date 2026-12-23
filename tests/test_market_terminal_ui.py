@@ -299,9 +299,13 @@ class TerminalTests(unittest.TestCase):
             history_state=SimpleNamespace(paused=True),
         )
         self.widget._render_status()
-        self.assertIn('4/20', self.widget.status.text())
-        self.assertIn('17', self.widget.status.text())
-        self.assertIn('50.0%', self.widget.status.text())
+        self.widget.set_latest_alert('穿越價位 100')
+        self.assertEqual(self.widget.status.text().count(' · '), 2, 'connection, market state and subscriptions only')
+        self.assertTrue(self.widget.status.text().endswith('訂閱 4/20'))
+        for part in ('17', '50.0%', '穿越價位 100', ui_text('terminal.diagnostics')):
+            self.assertNotIn(part, self.widget.status.text())
+            self.assertIn(part, self.widget.status.toolTip())
+        self.assertEqual(self.widget.status.accessibleDescription(), self.widget.status.toolTip())
         self.assertEqual(self.widget.history_error.text(), ui_text('terminal.quota_paused'))
 
     def test_search_debounce_enter_before_delay_and_escape(self):

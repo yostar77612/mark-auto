@@ -23,7 +23,7 @@ from desktop_app.features.market.workspace import WorkspacePanel
 from desktop_app.features.trading.market_terminal import MarketTerminalWidget
 from desktop_app.features.trading.market_terminal_layout import PANEL_IDS, terminal_preset
 from desktop_app.features.trading.window import TradingWindow
-from desktop_app.shell.theme import _apply_terminal_theme
+from desktop_app.shell.theme import _apply_terminal_theme, rise_fall_colors
 from quantlab.research_core.adapters.market_layout import LayoutStore
 from tests.test_market_terminal_ui import FakeFacade, STOCK, OTHER
 from tools.ui_snapshot import _save_png, page_metrics
@@ -40,12 +40,13 @@ def capture_terminal(out):
     store = LayoutStore(panel_ids=PANEL_IDS, default_layout=terminal_preset())
     widget = MarketTerminalWidget(
         facade,
-        CandlestickChart(),
+        CandlestickChart(compact_header=True),  # as trading_runtime.py builds it
         facade.state,
         layout_store=store,
         index_chart=CandlestickChart(show_volume=False),
         panel_factory=WorkspacePanel,
         style_terminal=_apply_terminal_theme,
+        colours=rise_fall_colors,
     )
     widget.select_instrument(STOCK.instrument_id)
     frame = QWidget()
@@ -104,17 +105,18 @@ def capture_window(out, *, with_alerts=False):
             lambda key, at: terminal.select_instrument(key, at),
             lambda key: STOCK.name,
             None,
-            lambda: ('#c62828', '#16803c'),
+            lambda: rise_fall_colors(None),
         )
     terminal = MarketTerminalWidget(
         facade,
-        CandlestickChart(),
+        CandlestickChart(compact_header=True),  # as trading_runtime.py builds it
         facade.state,
         layout_store=LayoutStore(panel_ids=PANEL_IDS, default_layout=terminal_preset()),
         index_chart=CandlestickChart(show_volume=False),
         panel_factory=WorkspacePanel,
         alerts_panel=alerts.panel if alerts is not None else None,
         style_terminal=_apply_terminal_theme,
+        colours=rise_fall_colors,
     )
     window = TradingWindow(facade, facade.state, market_watch=terminal)
     window.poll.stop()

@@ -150,7 +150,6 @@ def build_terminal(host, layout_store, alerts_panel, panel_factory):
     root.addWidget(host.workspace.splitter, 1)
     host.status = button('terminal_status', ui_text('terminal.status'))
     host.status.setMinimumWidth(0)
-    host.status.setToolTip(ui_text('terminal.diagnostics'))
     host.status.clicked.connect(host.show_diagnostics)
     host.message = identify(QLabel(), 'watch_message', ui_text('watch.message'))
     host.message.setTextFormat(Qt.TextFormat.PlainText)
@@ -216,13 +215,12 @@ def render_status(host):
         'CONNECTING': ui_text('watch.connecting'),
         'UNKNOWN': ui_text('watch.unknown'),
     }[host.state.market_connection]
-    host.status.setText(
-        ui_text('terminal.status_line').format(
-            connection, count, limit, max(0, limit - 2 - temporary), quota_text(status.usage if status else None), market_summary(health)
-        )
-    )
+    host.status.setText(ui_text('terminal.status_line').format(connection, market_summary(health), count, limit))
+    details = [ui_text('terminal.status_free').format(max(0, limit - 2 - temporary)), quota_text(status.usage if status else None)]
     if host.latest_alert:
-        host.status.setText(host.status.text() + ' · ' + ui_text('alert.latest').format(host.latest_alert))
+        details.append(ui_text('alert.latest').format(host.latest_alert))
+    host.status.setToolTip('\n'.join((host.status.text(), *details, ui_text('terminal.status_click').format(ui_text('terminal.diagnostics')))))
+    host.status.setAccessibleDescription(host.status.toolTip())
     if status and status.warning_code == 'kline_store_checking':
         host.history_error.setText(ui_text('terminal.cache_checking'))
     elif status and status.warning_code == 'kline_store_temporarily_unavailable':
