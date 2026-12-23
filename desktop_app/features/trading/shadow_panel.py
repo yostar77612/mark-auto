@@ -12,6 +12,8 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QHeaderView, QLabel, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
+from desktop_app.features.trading.page_help import HelpText
+from desktop_app.features.trading.trading_page_widgets import EmptyTableState
 from desktop_app.features.trading.widgets import button, measured_once
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.shadow_contracts import ShadowQuery
@@ -23,10 +25,11 @@ OBSERVED_DAYS_NEEDED = 20
 CLOSED_TRADES_NEEDED = 60
 _VISIBLE_ROWS = 4  # of two lines each: the header stays in sight in the smallest window
 _OPEN_MINUTE = 8 * 60 + 45
-# Five columns of two lines fit the narrow column of the market page; everything else of a trade is in its details.
-_COLUMNS = ('col_day', 'col_result', 'col_seen', 'col_gap', 'col_reason')
+# Four columns of two lines fit the narrow column of the market page; everything else of a trade is in its details.
+_COLUMNS = ('col_day', 'col_seen', 'col_gap', 'col_outcome')
 _GAP_COLUMN = _COLUMNS.index('col_gap')
 _NUMBER_COLUMNS = (_COLUMNS.index('col_seen'), _GAP_COLUMN)
+_OUTCOME_COLUMN = _COLUMNS.index('col_outcome')
 _MINUTE_COLUMNS = ('col_minute', 'col_live', 'col_stored', 'col_note')
 _REASONS = (
     'market_data_not_connected',
@@ -45,7 +48,9 @@ _REASONS = (
     'kline_store_unavailable',
     'kline_store_checking',
     'shadow_failed',
+    'settlement_days_unavailable',
 )
+_NOT_CONNECTED = 'market_data_not_connected'
 # The exit reasons and legs of the models, with the words the research tab already uses.
 _EXIT_KEYS = {
     'rule_exit': 'research_strat.reason_rule_exit',
@@ -56,6 +61,12 @@ _EXIT_KEYS = {
     'skipped_session_exit': 'research_strat.reason_skipped_session_exit',
     'time_exit': 'research_strat.ds18_reason_time_exit',
     'forced_close': 'research_strat.ds18_reason_forced_close',
+}
+# The words of the table where the usual ones do not fit on one line; the details and the export keep the usual ones.
+_SHORT_EXIT_KEYS = _EXIT_KEYS | {
+    'rule_exit': 'shadow.short_rule_exit',
+    'settlement_forced_close': 'shadow.short_settlement',
+    'skipped_session_exit': 'shadow.short_skipped',
 }
 _LEG_KEYS = {
     'leg1': 'research_strat.leg1',
@@ -82,6 +93,10 @@ def _known(keys: dict, value: str) -> str:
 
 def reason_text(code: str) -> str:
     return ui_text('shadow.reason_' + code) if code in _REASONS else _unknown(code)
+
+
+def _date(day) -> str:
+    return day.strftime('%Y/%m/%d')
 
 
 def _side_text(side: int) -> str:
@@ -143,24 +158,27 @@ def _day_of(row):
     return row.exit_date
 
 
+def _outcome(row, words: dict) -> str:
+    return _result_text(row.result) + '\n' + (_known(words, row.reason) or ui_text('shadow.none'))
+
+
 def _cells(row) -> tuple[str, ...]:
     gap = ui_text('shadow.none')
     if row.price_gap_points is not None:
         gap = _gap_text(row.price_gap_points, 'shadow.points_value') + '\n' + _gap_text(row.price_gap_twd, 'shadow.money_value')
     return (
-        row.trade_date.strftime('%m-%d') + '\n' + _side_text(row.side),
-        _result_text(row.result),
+        row.trade_date.strftime('%m/%d') + '\n' + _side_text(row.side),
         _fill(row.shadow_entry_minute, row.shadow_entry_price) + '\n' + _fill(row.shadow_exit_minute, row.shadow_exit_price),
         gap,
-        _known(_EXIT_KEYS, row.reason) or ui_text('shadow.none'),
+        _outcome(row, _SHORT_EXIT_KEYS),
     )
 
 
 def _detail_text(row) -> str:
     """Everything of one trade that the table has no room for."""
-    day = row.trade_date.isoformat()
+    day = _date(row.trade_date)
     if row.exit_date is not None and row.exit_date != row.trade_date:
-        day += ' → ' + row.exit_date.isoformat()
+        day += ' → ' + _date(row.exit_date)
     return ui_text('shadow.detail').format(
         day,
         _side_text(row.side),
@@ -173,6 +191,7 @@ def _detail_text(row) -> str:
         _number(row.exit_delay_seconds, '.1f'),
         _gap_text(row.price_gap_points, 'shadow.points_value'),
         _gap_text(row.price_gap_twd, 'shadow.money_value'),
+        _known(_EXIT_KEYS, row.reason) or ui_text('shadow.none'),
     )
 
 
@@ -199,6 +218,11 @@ _CSV_COLUMNS = (
     ('shadow.csv_entry_delay', lambda row: row.entry_delay_seconds),
     ('shadow.csv_exit_delay', lambda row: row.exit_delay_seconds),
 )
+
+
+def _offline(view) -> bool:
+    """The answer of a program that keeps no record because no quotes are connected; not a record that cannot be read."""
+    return not view.version and view.state == 'OFFLINE'
 
 
 def _cell_text(value):
@@ -258,7 +282,12 @@ class ShadowPanel(QWidget):
             label = self._label(name)
             setattr(self, attribute, label)
             layout.addWidget(label)
+        self.note = HelpText(ui_text('shadow.note_short'), ui_text('shadow.note'), 'shadow_note')  # next to the prices it speaks of
+        layout.addWidget(self.note)
         self.table = self._table('shadow_trades', 'shadow.table_name', _COLUMNS)
+        self.empty = EmptyTableState(self.table, '', self._open_settings)
+        self.empty.next.setText(ui_text('shadow.open_settings'))
+        self.empty.next.setAccessibleName(ui_text('shadow.open_settings'))
         self.table.itemSelectionChanged.connect(self._selected_row)
         layout.addWidget(self.table)
         self.detail = self._label('shadow_detail')
@@ -274,9 +303,6 @@ class ShadowPanel(QWidget):
         self.export_status = self._label('shadow_export_status')
         buttons.addWidget(self.export_status, 1)
         layout.addLayout(buttons)
-        self.note = self._label('shadow_note')
-        self.note.setText(ui_text('shadow.note'))
-        layout.addWidget(self.note)
         self.choose_path = lambda default: QFileDialog.getSaveFileName(self, ui_text('shadow.export_title'), default, ui_text('shadow.export_filter'))[0]
         self._clear()
 
@@ -299,6 +325,7 @@ class ShadowPanel(QWidget):
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setTabKeyNavigation(False)  # Tab leaves the table; the arrows move in it
         header = table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(len(columns) - 1, QHeaderView.ResizeMode.Stretch)  # the words wrap in what is left
@@ -359,7 +386,7 @@ class ShadowPanel(QWidget):
             row = self._rows()[items[0].row()]
             chosen = _identity(row), _day_of(row)
         if chosen != self.selected:
-            self.selected = chosen
+            self.selected, self._failed = chosen, False  # the read that follows answers for this row
             self._render_detail()
             self._render_minutes()
             self.refresh()
@@ -381,7 +408,7 @@ class ShadowPanel(QWidget):
     def _exported(path: str, value, error) -> str:
         """Nothing is written over an earlier file unless there is something to write."""
         if error is not None or not value.version:
-            return ui_text('shadow.export_unread')
+            return ui_text('shadow.export_offline' if error is None and _offline(value) else 'shadow.export_unread')
         if not (value.today or value.comparisons):
             return ui_text('shadow.export_empty')
         if not write_file(path, csv_text(value)):
@@ -389,6 +416,9 @@ class ShadowPanel(QWidget):
         return ui_text('shadow.export_done').format(len(value.today) + len(value.comparisons))
 
     # ---- Display.
+
+    def _open_settings(self) -> None:
+        self.window().navigation.setCurrentRow(5)
 
     def _rows(self) -> tuple:
         return (*self.view.today, *self.view.comparisons) if self.view is not None else ()
@@ -400,21 +430,38 @@ class ShadowPanel(QWidget):
         self.detail.setVisible(False)
         self.table.setRowCount(0)
         self.export.setEnabled(False)
+        self._render_empty()
         self._render_minutes()
 
-    def _unread(self, code: str = '') -> None:
+    def _unread(self, code: str = '', offline: bool = False) -> None:
         """The record gave nothing. What was read before stays as it was; without that there are no figures, not zeros."""
         self._failed = True
-        text = ui_text('shadow.load_failed')
+        text = ui_text('shadow.state_line').format(ui_text('shadow.state_offline')) if offline else ui_text('shadow.load_failed')
         self.state_line.setText(text + ' · ' + reason_text(code) if code else text)
         if self.view is None:
             self.summary.setText(ui_text('shadow.none'))
-            self._render_minutes()
+            self._render_empty(offline or code == _NOT_CONNECTED)
+        self._render_minutes()
+
+    def _render_empty(self, offline: bool = False) -> None:
+        """Where the rows would be: why there are none and what to do about it."""
+        if self.view is None and not self._failed:
+            text = 'shadow.loading'
+        else:
+            text = 'shadow.empty_offline' if offline else 'shadow.empty_failed' if self.view is None else 'shadow.empty'
+        self.empty.reason.setText(ui_text(text))
+        self.empty.reason.setAccessibleName(ui_text(text))
+        self.empty.next.setVisible(offline)
+        self.empty.setVisible(not self.table.rowCount())
+        for label in (self.threshold, self.simulated):
+            label.setVisible(bool(label.text()))  # nothing read: no gap where the lines would be
 
     def _simulated_text(self, simulated: str) -> str:
         if simulated != 'UNSUPPORTED':
             return ui_text('shadow.simulated_' + simulated.lower())
         state = self.host.state
+        if state.environment is Environment.BROKER_SIMULATION and not state.accounts:
+            return ui_text('shadow.simulated_accounts_unread')  # an empty list says nothing about the accounts there are
         has_futures = any(account.market is Market.INDEX_FUTURE and account.environment is Environment.BROKER_SIMULATION for account in state.accounts)
         # Only where the accounts of the broker's simulation are the ones listed can it be said that there is none.
         if state.environment is Environment.BROKER_SIMULATION and not has_futures:
@@ -425,7 +472,7 @@ class ShadowPanel(QWidget):
         if view.strategy_id != self.strategy_id:
             return
         if not view.version:  # the answer of a record that could not be read
-            self._unread(view.code)
+            self._unread(view.code, _offline(view))
             return
         self.view, self._failed = view, False
         state = ui_text('shadow.state_' + view.state.lower())
@@ -462,6 +509,7 @@ class ShadowPanel(QWidget):
         self.export.setEnabled(bool(rows))
         asked = self.selected
         self._render_rows(rows)
+        self._render_empty(view.state == 'OFFLINE' or view.code == _NOT_CONNECTED)
         self._render_detail()
         self._render_minutes()
         if asked is not None and self.selected is not None and self.selected != asked:
@@ -483,7 +531,7 @@ class ShadowPanel(QWidget):
                         item = QTableWidgetItem()
                         table.setItem(index, column, item)
                     item.setText(text)
-                    item.setToolTip(text)
+                    item.setToolTip(_outcome(row, _EXIT_KEYS) if column == _OUTCOME_COLUMN else text)
                     colour = (up if gap < 0 else down) if column == _GAP_COLUMN and gap else ''  # a better price as a profit
                     item.setData(Qt.ItemDataRole.ForegroundRole, QColor(colour) if colour else None)
                     if column in _NUMBER_COLUMNS:
@@ -508,18 +556,17 @@ class ShadowPanel(QWidget):
         self.detail.setVisible(row is not None)
 
     def _minutes_heading(self, day, differences: tuple) -> str:
-        if self.view is None:
-            return ui_text('shadow.load_failed' if self._failed else 'shadow.loading')
         if day is None:
-            return ui_text('shadow.hint' if self.table.rowCount() else 'shadow.empty')
+            return ui_text('shadow.hint') if self.table.rowCount() else ''  # without rows the table itself says why
         if self.view.differences_date != day:
-            return ui_text('shadow.minutes_loading').format(day.isoformat())
-        return ui_text('shadow.minutes_title' if differences else 'shadow.minutes_same').format(day.isoformat())
+            return ui_text('shadow.minutes_unread' if self._failed else 'shadow.minutes_loading').format(_date(day))
+        return ui_text('shadow.minutes_title' if differences else 'shadow.minutes_same').format(_date(day))
 
     def _render_minutes(self) -> None:
         day = self.selected[1] if self.selected else None
         differences = self.view.differences if self.view is not None and self.view.differences_date == day else ()
         self.minutes_title.setText(self._minutes_heading(day, differences))
+        self.minutes_title.setVisible(bool(self.minutes_title.text()))
         # Shown for as long as a row is chosen, so that choosing another does not move the page.
         self.minutes.setVisible(day is not None)
         scrolled = self.minutes.verticalScrollBar().value()
