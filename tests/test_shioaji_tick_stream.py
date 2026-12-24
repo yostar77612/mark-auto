@@ -255,6 +255,21 @@ class SlowClockTests(unittest.TestCase):
                     self.sdk.emit(datetime=now + timedelta(seconds=ahead))
                 self.assertEqual(stream.lag('WATCH:0'), timedelta(seconds=expected))
 
+    def test_handing_a_subscription_over_measures_its_lag_anew_and_names_what_had_arrived(self):
+        stream, milliseconds = self.gateway.tick_stream, lambda number: timedelta(milliseconds=number)
+        for code, ahead in (('0', 300), ('0', -10), ('0', 200), ('1', 100), ('0', 9000), ('1', 9000)):
+            self.sdk.emit(code, datetime=NOW + milliseconds(ahead))
+        before, loss = stream.hand_over('WATCH:0')
+        self.assertEqual([tick.source_at - NOW for tick in before], [milliseconds(-10), milliseconds(200), milliseconds(300)])
+        self.assertEqual((loss.instrument_id, loss.count, loss.first_source_at), ('WATCH:0', 1, NOW + milliseconds(9000)))
+        self.assertEqual([other.instrument_id for other in stream.drain_tick_losses()], ['WATCH:1'])
+        self.assertEqual(stream.lag('WATCH:0'), timedelta(0))
+        self.sdk.emit(datetime=NOW + milliseconds(700))
+        self.assertEqual((stream.lag('WATCH:0'), stream.lag('WATCH:1')), (milliseconds(700), milliseconds(100)))
+        self.later(seconds=1)
+        self.assertEqual(len(self.gateway.drain_ticks(9)), 5)  # nothing is taken from the delivery
+        self.assertEqual(stream.hand_over('WATCH:0'), ((), None))
+
     def test_only_a_trade_that_is_delivered_reaches_the_quote(self):
         seen = []
         self.gateway.tick_stream.on_accepted = lambda raw, tick: seen.append(tick.source_at - NOW)

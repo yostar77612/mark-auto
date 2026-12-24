@@ -179,13 +179,15 @@ def build_intraday_sessions(
     *,
     start_date: date | None = None,
     end_date: date | None = None,
+    min_coverage: Decimal = MIN_COVERAGE,
 ) -> tuple[IntradaySession, ...]:
     """Convert stored 1m day-session bars into ordered ``IntradaySession`` objects.
 
     Shared by ``ResearchStrategyBoard`` and ``tools/compare_ds18_research.py``:
     - Keeps Taipei weekday DAY bars within ``[08:45, 13:45)`` (or ``< 285`` minutes on settlement days).
     - Sorts chronologically per day, deduplicates by ``minute_idx`` (keeping the first bar at each minute),
-      and drops days with fewer than ``MIN_COVERAGE`` (60%) of expected minutes.
+      and drops days with fewer than ``min_coverage`` (default 60%) of expected minutes; a day still in progress is
+      replayed with ``min_coverage`` 0.
     """
     open_mins = SESSION_OPEN.hour * 60 + SESSION_OPEN.minute
     grouped: dict[date, list[tuple[object, int, Decimal, Decimal, Decimal, Decimal]]] = defaultdict(list)
@@ -222,7 +224,7 @@ def build_intraday_sessions(
                 continue
             seen_minutes.add(min_idx)
             deduped.append(IntradayBar(min_idx, o, h, lo, c))
-        if not deduped or Decimal(len(deduped)) < MIN_COVERAGE * expected:
+        if not deduped or Decimal(len(deduped)) < min_coverage * expected:
             continue
         sessions.append(IntradaySession(trade_date=day, settlement=is_settle, session_minutes=expected, bars=tuple(deduped)))
     return tuple(sessions)
@@ -363,6 +365,15 @@ def ds18_signal(session: IntradaySession, t: int) -> IntradaySignal | None:
     return signals.get(t)
 
 
+def net_pnl(side: int, entry_fill: Decimal, exit_fill: Decimal, quantity: int, *, point_value: Decimal, fee_per_side: Decimal) -> Decimal:
+    """Net TWD of a round trip at these fills: points less the fee and tax of both legs."""
+    filled_pnl = (exit_fill - entry_fill) * point_value * quantity * side
+    costs = _leg_fee_tax(entry_fill, quantity, point_value=point_value, fee_per_side=fee_per_side) + _leg_fee_tax(
+        exit_fill, quantity, point_value=point_value, fee_per_side=fee_per_side
+    )
+    return filled_pnl - costs
+
+
 def _close_trade(
     *,
     session_date: date,
@@ -378,10 +389,6 @@ def _close_trade(
     point_value: Decimal = POINT_VALUE,
     fee_per_side: Decimal = FEE_PER_SIDE,
 ) -> IntradayTrade:
-    filled_pnl = (exit_fill - entry_fill) * point_value * quantity * side
-    costs = _leg_fee_tax(entry_fill, quantity, point_value=point_value, fee_per_side=fee_per_side) + _leg_fee_tax(
-        exit_fill, quantity, point_value=point_value, fee_per_side=fee_per_side
-    )
     return IntradayTrade(
         leg=leg,
         side=side,
@@ -394,7 +401,7 @@ def _close_trade(
         exit_minute=exit_minute,
         exit_fill=exit_fill,
         reason=reason,
-        net_pnl=filled_pnl - costs,
+        net_pnl=net_pnl(side, entry_fill, exit_fill, quantity, point_value=point_value, fee_per_side=fee_per_side),
     )
 
 
