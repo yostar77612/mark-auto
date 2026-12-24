@@ -152,7 +152,7 @@ class StrategyOptions:
             return 10**9  # No stop typed yet; the funded size is shown.
         if not stop.is_finite() or stop <= 0:
             return 10**9
-        return int(allocation * self.wizard.risk.currentData() // (lot_cost * stop))
+        return int(allocation * self.wizard.risk_fraction() // (lot_cost * stop))
 
     def refresh_size(self):
         wizard = self.wizard

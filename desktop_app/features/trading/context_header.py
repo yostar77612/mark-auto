@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QDialog, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from desktop_app.features.trading import preparation_dialog
 from desktop_app.features.trading.conclusion import Conclusion, conclude, connection_badge
+from desktop_app.features.trading.settings_tabs import open_settings
 from desktop_app.features.trading.shell_parts import StatusBadge
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.domain.models import Environment
@@ -33,7 +34,7 @@ def install_context_header(window):
     for widget in (window.context, window.summary, window.context_pending, window.notice):
         details.addWidget(widget)
     window.environment_badge = StatusBadge('header_environment_badge', window.context_details.show)
-    window.connection_badge = StatusBadge('header_connection_badge', lambda: window.navigation.setCurrentRow(5))
+    window.connection_badge = StatusBadge('header_connection_badge', lambda: open_settings(window, 'connection'))
     window.pnl_badge = StatusBadge('header_pnl_badge', lambda: window.navigation.setCurrentRow(4))
     window.compact_context = StatusBadge('trading_compact_context', window.context_details.show)
     badges = (window.environment_badge, window.connection_badge, window.pnl_badge, window.compact_context)

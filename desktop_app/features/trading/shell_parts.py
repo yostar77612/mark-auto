@@ -166,11 +166,15 @@ class FeedbackBar(QFrame):
 
     It lies over `slot`, a strip one line high that the layout always keeps, instead of sitting in the layout itself:
     showing it moves nothing, and a longer message grows downwards over the page until it is closed.
+
+    `owner` names what the line speaks of; every new line sets it. Whoever wants to update a line later, unasked, may
+    do so only while the line is still its own, so a late outcome never replaces the answer of another command.
     """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('trading_feedback_bar')
+        self.owner = None
         self.setAutoFillBackground(True)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 2, 6, 2)
@@ -197,7 +201,8 @@ class FeedbackBar(QFrame):
         self.setGeometry(area.x(), area.y(), area.width(), max(area.height(), self.heightForWidth(area.width())))
         self.raise_()
 
-    def show_message(self, text: str) -> None:
+    def show_message(self, text: str, owner=None) -> None:
+        self.owner = owner
         self.message.setText(text)
         self.message.setAccessibleName(text)
         self.setVisible(bool(text))

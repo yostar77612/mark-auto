@@ -1,6 +1,6 @@
 """Strategy management and research navigation over the existing command port."""
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QLabel
 
 from desktop_app.features.trading.labels import policy_label
@@ -11,7 +11,9 @@ from desktop_app.features.trading.research_model_view import (
     research_model_research_summary_lines,
     research_model_simulation_tooltip,
 )
+from desktop_app.features.trading.strategy_actions import DISABLE_UNDER_MORE, KNOWN_STATES
 from desktop_app.features.trading.widgets import selected_id
+from desktop_app.features.trading.wizard import value_index
 from desktop_app.features.trading.strategy_explain import explain_prompt
 from desktop_app.features.trading.strategy_research_feedback import StrategyResearchFeedback
 from desktop_app.strings.catalog import ui_text
@@ -71,6 +73,16 @@ class StrategyControls:
         window.new_strategy_button.setProperty('role', 'primary')
         window.deploy_button.setText(ui_text('u3.activate'))
         window.deploy_button.setAccessibleName(ui_text('u3.activate'))
+        # A failed reading of the engine repaints no page, so the actions watch for it.
+        self.reachable = True
+        self.watch = QTimer(window)
+        self.watch.setInterval(500)
+        self.watch.timeout.connect(self.follow_engine)
+        self.watch.start()
+
+    def follow_engine(self):
+        if self.window._engine_reachable != self.reachable:
+            self.render(self.window.state)
 
     def selected(self, state=None):
         state = state or self.window.state
@@ -110,8 +122,14 @@ class StrategyControls:
             )
             model_summary = research_model_research_summary_lines(strategy) if is_model else ''
             self.research_details.setText(self.details.text() + ('\n' + model_summary if model_summary else '') + '\n' + ui_text('u3.research_scope'))
-        for control in (self.window.version_button, self.window.clone_strategy_button, self.window.disable_strategy_button, self.window.delete_strategy_button):
-            control.setEnabled(strategy is not None)
+        # Nothing that relies on what the list shows may start while the engine cannot be read; disabling stays possible.
+        self.reachable = self.window._engine_reachable
+        known = strategy is None or strategy.state in KNOWN_STATES
+        current = strategy is not None and self.reachable
+        for control in (self.window.version_button, self.window.clone_strategy_button):
+            control.setEnabled(current)
+        self.window.disable_strategy_button.setEnabled(strategy is not None)
+        self.window.more_disable_strategy_button.setEnabled(strategy is not None)
         self.window.version_button.setToolTip(research_model_simulation_tooltip(self.window.strategy_error_texts) if is_model and not sim_only else '')
         if is_model and not sim_only:
             self.window.version_button.setEnabled(False)
@@ -119,7 +137,7 @@ class StrategyControls:
             (state.context_id, selected_id(self.window.strategies)) in self.filled_versions
             or any((item.strategy_id, item.strategy_version) == (strategy.strategy_id, strategy.version) for item in state.positions)
         )
-        self.window.delete_strategy_button.setEnabled(strategy is not None and not has_fills)
+        self.window.delete_strategy_button.setEnabled(current and not has_fills)
         self.window.delete_strategy_button.setToolTip(ui_text('u3.delete_warning'))
         deploy_reason = (
             ui_text('m2t.orders_disabled')
@@ -131,13 +149,47 @@ class StrategyControls:
             else ui_text('v2.select_strategy')
         )
         self.window.deploy_button.setEnabled(
-            strategy is not None
+            current
+            and known
             and state.environment is not Environment.LIVE
             and (not is_model or sim_only)
             and not strategy_block_reason(strategy, self.window.strategy_error_texts)
         )
         self.window.deploy_button.setToolTip(deploy_reason)
         self.window.go_strategy_research.setEnabled(strategy is not None)
+        self.window.strategy_step.setEnabled(state.environment is Environment.LOCAL and self.reachable)
+        self.show_actions(strategy, deploy_reason, has_fills)
+        self.window.strategy_fit.fit()
+
+    def show_actions(self, strategy, deploy_reason, has_fills):
+        """Which of activate and disable is shown, and in words why anything shown cannot run."""
+        bar = self.window.strategy_actions
+        if strategy is None:
+            bar.show_strategy('', '', disable=False, under_more=False, reasons=(), more_reasons=())
+            return
+        known = strategy.state in KNOWN_STATES
+        disable = strategy.state == 'ACTIVE' or not known
+        reasons, more_reasons = [], []
+        if not self.reachable:
+            reasons.append(ui_text('ux2.strategy.unreachable'))
+        if not known:
+            reasons.append(ui_text('ux2.strategy.unknown_state'))
+        elif not disable and self.reachable and not self.window.deploy_button.isEnabled():
+            reasons.append(ui_text('ux2.strategy.cannot_activate').format(deploy_reason))
+        if self.window.version_button.toolTip():
+            more_reasons.append(ui_text('ux2.strategy.cannot_revise').format(self.window.version_button.toolTip()))
+        if has_fills:
+            # Disabled and retired versions have nothing left to disable.
+            more_reasons.append(ui_text('ux2.strategy.kept' if strategy.state in ('DISABLED', 'RETIRED') else 'ux2.strategy.cannot_delete'))
+        caption = ui_text('ux2.selection.strategy').format(strategy.name, strategy.version)
+        bar.show_strategy(
+            f'{strategy.strategy_id}:{strategy.version}',
+            caption,
+            disable=disable,
+            under_more=strategy.state in DISABLE_UNDER_MORE,
+            reasons=tuple(reasons),
+            more_reasons=tuple(more_reasons),
+        )
 
     def research(self):
         self.window.strategy_tabs.setCurrentIndex(1)
@@ -234,7 +286,8 @@ class StrategyControls:
         wizard.maximum.setValue(int(maximum))
         wizard.name.setText(strategy.name)
         wizard.allocation.setText(str(strategy.allocation))
-        wizard.risk.setCurrentIndex(wizard.risk.findData(strategy.risk_fraction))
+        wizard.saved_risk = strategy.risk_fraction
+        wizard.risk.setCurrentIndex(value_index(wizard.risk, strategy.risk_fraction))
         wizard.expiry_action.setCurrentIndex(wizard.expiry_action.findData(strategy.expiry_action))
         if strategy.expiry_action == 'ROLL':
             wizard.roll_contract.setCurrentIndex(wizard.roll_contract.findData(strategy.roll_contract_id))

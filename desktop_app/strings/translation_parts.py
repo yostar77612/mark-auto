@@ -7,6 +7,7 @@ from .ux2_shell import ENTRIES as _part_ux2_shell
 from .ux2_pages import ENTRIES as _part_ux2_pages
 from .market_quota import ENTRIES as _part_market_quota
 from .ux2_trading import ENTRIES as _part_ux2_trading
+from .ux2_settings import ENTRIES as _part_ux2_settings
 from .alerts import ENTRIES as _part_alerts
 from .m2_trading import ENTRIES as _part_m2_trading
 from .sinopac_connection import ENTRIES as _part_sinopac_connection
@@ -225,4 +226,5 @@ PARTS = (
     _part_ux2_pages,
     _part_market_quota,
     _part_ux2_trading,
+    _part_ux2_settings,
 )
