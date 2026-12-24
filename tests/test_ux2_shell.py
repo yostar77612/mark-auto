@@ -12,6 +12,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QScrollArea, QToolButton, QWidget
 
+from desktop_app.features.trading import conclusion
 from desktop_app.features.trading.auto_preflight import REFRESH_SECONDS
 from desktop_app.features.trading.shell_parts import ConclusionBar, SelectionActionBar, StatusBadge, WholeOrNothingLabel
 from desktop_app.research_session import UnifiedResearch
@@ -222,7 +223,8 @@ class ShellTests(unittest.TestCase):
         self.apply(environment=Environment.LOCAL, engine_state='CONNECTED')
         self.assertIn(ui_text('dashboard.status.connected'), self.window.automatic_controls.header.text())
         self.assertNotIn('CONNECTED', self.window.automatic_controls.header.text() + self.window.context.text())
-        with self.assertLogs('desktop_app.features.trading.conclusion', 'WARNING'):
+        # Each unknown code is logged once a process: another module may have shown this one before.
+        with patch.object(conclusion, '_logged', set()), self.assertLogs('desktop_app.features.trading.conclusion', 'WARNING'):
             self.apply(engine_state='BRAND_NEW')
         for text in (self.window.automatic_controls.header.text(), self.window.context.text(), self.window.dashboard.lights['engine'].text()):
             self.assertIn(ui_text('ux2.unknown_state'), text)

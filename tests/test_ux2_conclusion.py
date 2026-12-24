@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from desktop_app.features.trading import conclusion
 from desktop_app.strings.catalog import ui_text
@@ -412,6 +413,9 @@ class ProvenNormalTests(unittest.TestCase):
 
 
 class StatusTextTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(conclusion, '_logged', set()))  # logged once a process, whichever test came first
+
     def test_codes_are_translated_and_unknown_ones_logged(self):
         self.assertEqual(conclusion.engine_text('CONNECTED'), ui_text('dashboard.status.connected'))
         self.assertEqual(conclusion.engine_text('RUNNING'), ui_text('v2.engine_running'))
