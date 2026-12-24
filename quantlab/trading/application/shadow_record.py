@@ -63,6 +63,8 @@ class ShadowStorePort(Protocol):
     def days(self, strategy_id: str, version: str) -> dict: ...
     def model_events(self, strategy_id: str, version: str) -> tuple: ...
     def history_minutes(self, day: date) -> dict: ...
+    def add_history(self, day: date, digest: str) -> None: ...
+    def history_used(self, day: date) -> str | None: ...
     def recorded_dates(self) -> tuple: ...
     def close(self) -> None: ...
 
@@ -80,6 +82,15 @@ class _Pending:
     decision_minute: int
     decided_at: datetime
     trigger_at: datetime  # what called for it: the close of the minute, or the trade at the stop
+
+
+@dataclass(frozen=True)
+class _History:
+    """The closed sessions before a day, as the bar store had them at this revision."""
+
+    day: date
+    revision: int
+    sessions: SessionSet
 
 
 @dataclass
@@ -104,7 +115,7 @@ class ShadowRecorder:
     def __init__(
         self,
         store: ShadowStorePort,
-        bars,  # read, missing_ranges and history_downloaded, as the K-line store has them
+        bars,  # read, missing_ranges, history_downloaded and revision, as the K-line store has them
         *,
         settlement_days: Callable[[], frozenset[date]],
         history_sessions: Callable[[date], SessionSet],  # the closed day sessions before that date
@@ -117,7 +128,7 @@ class ShadowRecorder:
         self.store, self.bars = store, bars
         self.settlement_days, self.history_sessions, self.history_pending = settlement_days, history_sessions, history_pending
         self.previous_trading_day = previous_trading_day
-        self._preloaded: tuple[date, SessionSet] | None = None
+        self._preloaded: _History | None = None
         self._preload_at: datetime | None = None
         self.subscription, self.now, self.commit = subscription, now, commit
         self.queue: Queue = Queue(QUEUE_LIMIT)
@@ -267,33 +278,56 @@ class ShadowRecorder:
         self._day = state
         return state
 
-    def _history(self, day: date) -> tuple[SessionSet | None, str]:
+    def _history(self, day: date) -> tuple[_History | None, str]:
         """The closed sessions before ``day`` for the daily models, or why they cannot be asked."""
         if self.history_pending():
             return None, 'shadow_history_pending'
         try:
-            history = self.history_sessions(day)
-            return history, rules.history_gap(history, self.previous_trading_day(day))
-        except DomainError as error:
-            return None, error.code
+            revision = self.bars.revision  # before the read: a write in between makes it old
+            sessions = self.history_sessions(day)
+            code = self._history_gap(day, sessions)
+        except (DomainError, OSError) as error:
+            known = isinstance(error, DomainError) and error.code != 'official_stock_invalid'  # how the revision reports a database error
+            return None, error.code if known else 'kline_store_unavailable'
+        return (None, code) if code else (_History(day, revision, sessions), '')
+
+    def _history_gap(self, day: date, sessions: SessionSet) -> str:
+        """The models decide by the close of the day before. Most of that day is enough for the model to take it as a
+        session, but not for its close to be the close: it has to be downloaded to its end."""
+        previous, settlement_days = self.previous_trading_day(day), self.settlement_days()
+        code = rules.history_gap(sessions, previous)
+        if not code and not self._whole(previous, self._official(previous, settlement_days), settlement_days):
+            code = 'shadow_previous_day_incomplete'
+        return code
+
+    def _still_valid(self, history: _History | None, day: date) -> bool:
+        """Any write to the bar store counts: reading a year again takes a second, before the open or at its first trade."""
+        try:
+            return history is not None and history.day == day and history.revision == self.bars.revision
+        except (DomainError, OSError):
+            return False
 
     def _preload(self, day: date, now: datetime) -> None:
-        if (self._preloaded is not None and self._preloaded[0] == day) or (self._preload_at is not None and now < self._preload_at):
+        if self._preload_at is not None and now < self._preload_at:
             return
         self._preload_at = now + _PRELOAD_EVERY
-        history, code = self._history(day)
-        if not code:
-            self._preloaded = day, history
+        if not self._still_valid(self._preloaded, day):
+            self._preloaded, _ = self._history(day)
 
     def _load_history(self, state: _Day) -> None:
-        if self._preloaded is not None and self._preloaded[0] == state.date:
-            state.history = self._preloaded[1]
-            return
-        state.history, code = self._history(state.date)
-        if code:
-            for strategy_id in SHADOW_STRATEGIES:
-                if strategy_id != 'DS18':
-                    self._break(code, strategy_id)
+        history, code = self._preloaded, ''
+        if not self._still_valid(history, state.date):
+            history, code = self._history(state.date)
+        if history is not None:
+            digest = rules.history_digest(history.sessions)
+            self._write(self.store.add_history, state.date, digest)
+            if self.store.history_used(state.date) == digest:
+                state.history = history.sessions
+                return
+            code = 'shadow_history_changed'  # an earlier run of the program decided this open with another one
+        for strategy_id in SHADOW_STRATEGIES:
+            if strategy_id != 'DS18':
+                self._break(code, strategy_id)
 
     def _late(self, tick: Tick) -> None:
         if tick.session == 'DAY' and self._in_session(tick.source_at.astimezone(TAIPEI)):
@@ -524,7 +558,9 @@ class ShadowRecorder:
             code = noted[0] if noted else gap
             if strategy_id != 'DS18':
                 sessions = self.history_sessions(day) if sessions is None else sessions
-                code = code or rules.history_gap(sessions, self.previous_trading_day(day))
+                code = code or self._history_gap(day, sessions)
+                if not code and self.store.history_used(day) not in (None, rules.history_digest(sessions)):
+                    code = 'shadow_history_changed'  # the model now answers another question than the one decided at the open
             events = rules.replay(strategy_id, sessions, history, settlement_days, day).events
             status = 'UNOBSERVED' if code else 'OBSERVED'
             self._write(self.store.finalize, day, strategy_id, rules.strategy_version(strategy_id), status, code, events, prices)

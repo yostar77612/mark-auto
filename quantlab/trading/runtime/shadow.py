@@ -135,21 +135,24 @@ def attach_shadow(bundle, *, autostart: bool = True) -> ShadowRuntime:
     market, connection = bundle.market_terminal, bundle.market_connection
     facts = Facts()
     hand_over = _HandOver(facts, bundle)
-    # A board of its own: the one the screen reads keeps its caches to the threads of its readers.
-    board = ResearchStrategyBoard(bundle.kline_store, facts.settlement_days, market.now)
+
+    store, now = bundle.kline_store, market.now  # nothing below may hold the bundle
 
     def history_sessions(day: date) -> SessionSet:
+        # A new board each time: one that is kept answers from its cache until the last stored minute changes, and a day
+        # before that can be completed without that.
+        board = ResearchStrategyBoard(store, facts.settlement_days, now)
         return board.load_sessions(INSTRUMENT_ID, now=datetime.combine(day, time(), TAIPEI)).sessions
 
     recorder = ShadowRecorder(
         ShadowStore(bundle.launch.root / 'market' / 'shadow_record.sqlite3'),
-        bundle.kline_store,
+        store,
         settlement_days=facts.settlement_days,
         history_sessions=history_sessions,
         previous_trading_day=facts.previous_trading_day,
         history_pending=facts.history_pending,
         subscription=facts.subscription,
-        now=market.now,
+        now=now,
         commit=build_commit(),
     )
     shadow = ShadowRuntime(recorder, autostart=autostart)

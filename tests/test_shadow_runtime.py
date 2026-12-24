@@ -557,6 +557,29 @@ class RuntimeTests(Terminal):
         self.assertEqual((recorder.subscription(), recorder.settlement_days()), ('', frozenset({NORMAL_DAY})))
         self.assertFalse(recorder.history_pending())
 
+    def test_the_history_still_loading_is_handed_over(self):
+        service = self.service()
+        shadow = attach_shadow(self.bundle(service), autostart=False)
+        self.closers.append(shadow.close)
+        self.connect(service)
+        for wanted, other in ((STOCKS[0], False), (FUTURE, True)):
+            self.history.request(wanted, self.clock - timedelta(days=2), self.clock - timedelta(days=1))
+            service.poll()
+            self.assertEqual(shadow.recorder.history_pending(), other)
+        self.history.watch_removed(FUTURE.instrument_id)
+        service.poll()
+        self.assertFalse(shadow.recorder.history_pending())
+
+    def test_an_earlier_day_completed_without_a_later_minute_is_seen(self):
+        shadow = attach_shadow(self.bundle(self.service()), autostart=False)
+        self.closers.append(shadow.close)
+        bars = tuple(replace(bar, final=True) for bar in ds18_day('normal')[1])
+        self.store.upsert((*bars[:200], bars[-1]))
+        day = NORMAL_DAY + timedelta(days=1)
+        self.assertEqual(len(shadow.recorder.history_sessions(day).sessions[0].minutes), 201)
+        self.store.upsert(bars[200:-1])
+        self.assertEqual(len(shadow.recorder.history_sessions(day).sessions[0].minutes), 300)
+
     def test_a_fault_while_handing_over_stays_out_of_the_market_round(self):
         service = self.service()
         bundle = self.bundle(service)

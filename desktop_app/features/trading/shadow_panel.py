@@ -44,6 +44,8 @@ _REASONS = (
     'research_model_data_insufficient',
     'shadow_previous_day_missing',
     'shadow_history_incomplete',
+    'shadow_previous_day_incomplete',
+    'shadow_history_changed',
     'shadow_store_damaged',
     'journal_failed',
     'kline_store_unavailable',

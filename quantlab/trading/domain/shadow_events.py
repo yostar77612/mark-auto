@@ -190,6 +190,15 @@ def history_gap(history: es.SessionSet, previous_day: date) -> str:
     return '' if history.sessions[-1].trade_date == previous_day else 'shadow_previous_day_missing'
 
 
+def history_digest(history: es.SessionSet) -> str:
+    """A mark of the closed sessions a day was decided with. Equal numbers give an equal mark, however they are written."""
+    result = sha256()
+    for session in history.sessions:
+        minutes = (f'{m.index},{m.open.normalize()},{m.high.normalize()},{m.low.normalize()},{m.close.normalize()},{m.volume}' for m in session.minutes)
+        result.update(f'{session.trade_date},{session.settlement}:{";".join(minutes)}|'.encode())
+    return result.hexdigest()
+
+
 def touched(position: OpenPosition, bar: LiveBar) -> bool:
     """Whether the minute has reached the stop: the trigger to replay, which alone says whether it is an exit."""
     return bar.low <= position.stop if position.side > 0 else bar.high >= position.stop

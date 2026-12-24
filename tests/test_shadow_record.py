@@ -37,11 +37,13 @@ class Kline:
         self.bars, self.synced, self.error = (), True, None
         self.downloaded = True  # every stored minute came with the history download
         self.unsynced: set[date] = set()  # days the download has not reached
+        self.before: tuple[LiveBar, ...] = ()  # the trading day before, which the daily models decide by
+        self.revision = 0  # moves with every write
 
     def read(self, instrument_id, start, end):
         if self.error:
             raise DomainError(self.error)
-        return tuple(row for row in self.bars if start <= row.start < end)
+        return tuple(row for row in (*self.before, *self.bars) if start <= row.start < end)
 
     def missing_ranges(self, instrument_id, start, end):
         return () if self.synced and start.astimezone(es.TAIPEI).date() not in self.unsynced else ((start, end),)
@@ -66,6 +68,9 @@ class Harness:
         self.day, self.settlements, self.history = day, settlements, history
         self.clock = rules.session_open(day) - timedelta(minutes=5)
         self.kline, self.code, self.history_pending = Kline(), '', False
+        if history.sessions:
+            last = history.sessions[-1]
+            self.kline.before = path_bars(last.trade_date, ((0, 20000), (last.expected - 1, 20000)), last.expected)
         self.previous = None  # the trading day before; None takes the last day of the history to be it
         self.loads: list[date] = []
         self.live: list[LiveBar] = []
@@ -429,6 +434,136 @@ class JudgeInputTests(RecorderTest):
         self.assertEqual(h.loads, [day])
 
 
+class HistoryBeforeTheOpenTests(RecorderTest):
+    """N3: the daily models decide by the day before, so that day has to be there, whole, and stay as it was."""
+
+    def day_of(self, kind='entry'):
+        seed, day, settlements, bars = es_day(kind)
+        h = self.harness(day=day, settlements=settlements, history=history_before(seed, day))
+        h.clock = rules.session_open(day) - timedelta(minutes=30)
+        return h, bars
+
+    def assert_refused(self, h, code):
+        for strategy_id in es.STRATEGY_IDS:
+            self.assertEqual(h.made(strategy_id), [])
+            self.assertEqual((h.view(strategy_id).state, h.view(strategy_id).code), ('UNOBSERVED', code))
+        self.assertEqual(h.view('DS18').state, 'RECORDING')
+
+    def test_a_day_before_that_is_not_all_downloaded_is_not_decided_by(self):
+        def not_covered(h):
+            h.kline.unsynced = {h.history.sessions[-1].trade_date}
+
+        def from_live(h):
+            h.kline.downloaded = False
+
+        def less_than_seen(h):  # the download was marked as done, and the shadow of that day saw trades until the close
+            last = h.kline.before[-1]
+            h.store.add_minute(last.trade_date, 299, last, False)
+            h.kline.before = h.kline.before[:226]  # to 12:30
+
+        def nothing(h):
+            h.kline.before = ()
+
+        for spoil in (not_covered, from_live, less_than_seen, nothing):
+            with self.subTest(spoil.__name__):
+                h, bars = self.day_of()
+                spoil(h)
+                h.recorder.periodic()
+                h.feed(bars[:3])
+                self.assert_refused(h, 'shadow_previous_day_incomplete')
+
+    def test_the_day_before_completed_before_the_open_is_loaded_again(self):
+        h, bars = self.day_of()
+        whole, day = h.history, h.day
+        h.history = replace(whole, sessions=(*whole.sessions[:-1], replace(whole.sessions[-1], minutes=whole.sessions[-1].minutes[:5])))
+        h.recorder.periodic()
+        h.clock += timedelta(minutes=2)
+        h.recorder.periodic()
+        self.assertEqual(h.loads, [day])  # nothing was written meanwhile
+        h.history, h.kline.revision = whole, 1
+        h.clock += timedelta(minutes=2)
+        h.recorder.periodic()
+        self.assertEqual(h.loads, [day] * 2)
+        h.feed(bars[:3])
+        self.assertEqual(h.loads, [day] * 2)
+        self.assertEqual([tuple(row) for row in h.made('ES10')], [short(event) for event in rules.es_replay(whole, bars[:3], 'ES10', day).events])
+
+    def test_a_change_after_the_last_look_is_loaded_at_the_first_trade(self):
+        h, bars = self.day_of()
+        whole = h.history
+        h.history = replace(whole, sessions=whole.sessions[:-1])
+        h.previous = whole.sessions[-1].trade_date - timedelta(days=1)
+        while h.previous != h.history.sessions[-1].trade_date:
+            h.previous -= timedelta(days=1)
+        h.kline.before = (*path_bars(h.previous, ((0, 20000), (299, 20000)), 300), *h.kline.before)
+        h.recorder.periodic()
+        h.history, h.previous, h.kline.revision = whole, None, 1
+        h.feed(bars[:3])
+        self.assertEqual(h.loads, [h.day] * 2)
+        self.assertTrue(h.made('ES10'))
+
+    def test_a_change_that_leaves_the_day_before_unusable_is_unobserved(self):
+        h, bars = self.day_of()
+        h.recorder.periodic()
+        h.kline.unsynced, h.kline.revision = {h.history.sessions[-1].trade_date}, 1
+        h.feed(bars[:3])
+        self.assert_refused(h, 'shadow_previous_day_incomplete')
+
+    def test_a_store_that_cannot_say_whether_it_changed_is_unobserved(self):
+        h, bars = self.day_of()
+        h.recorder.periodic()
+        with patch.object(Kline, 'revision', property(lambda kline: (_ for _ in ()).throw(DomainError('official_stock_invalid'))), create=True):
+            del h.kline.__dict__['revision']
+            h.recorder.periodic()
+            self.assertEqual(h.recorder.fault, '')
+            h.feed(bars[:3])
+        self.assert_refused(h, 'kline_store_unavailable')
+
+    def test_what_was_loaded_for_another_day_is_not_used(self):
+        h, bars = self.day_of()
+        h.recorder.periodic()
+        h.recorder._preloaded = replace(h.recorder._preloaded, day=h.day - timedelta(days=1))
+        h.feed(bars[:2])
+        self.assertEqual(h.loads, [h.day] * 2)
+
+    def test_history_that_changed_after_the_open_is_unobserved_when_judged(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                h, bars = self.day_of()
+                h.feed(bars)
+                if changed:
+                    first, *rest = h.history.sessions
+                    h.history = replace(h.history, sessions=(replace(first, minutes=first.minutes[:-1]), *rest))
+                h.finalize(bars)
+                expected = ('UNOBSERVED', 'shadow_history_changed') if changed else ('OBSERVED', '')
+                self.assertEqual(h.store.days('ES10', rules.strategy_version('ES10'))[h.day], expected)
+                self.assertEqual(h.store.days('DS18', rules.strategy_version('DS18'))[h.day], ('OBSERVED', ''))
+
+    def test_a_restart_in_the_first_minute_does_not_go_on_with_another_history(self):
+        h, bars = self.day_of()
+        tick, forming = next(ticks_of(bars[0]))
+        h.tick(tick, forming)
+        made = h.made('ES10')
+        h.close()
+        h.history = replace(h.history, sessions=h.history.sessions[1:])
+        h.start()
+        h.feed(bars[:3])
+        self.assertEqual(h.view('ES10').code, 'shadow_history_changed')
+        self.assertEqual(h.made('ES10'), made)
+
+    def test_the_mark_of_a_history_follows_its_values(self):
+        history = history_before(*ES_DAYS['entry'])
+        first, *rest = history.sessions
+        minute = first.minutes[0]
+        same = replace(history, sessions=(replace(first, minutes=(replace(minute, open=D(str(minute.open) + '.0')), *first.minutes[1:])), *rest))
+        self.assertEqual(rules.history_digest(same), rules.history_digest(history))
+        for name in ('index', 'open', 'high', 'low', 'close', 'volume'):
+            other = replace(minute, **{name: getattr(minute, name) + 1})
+            with self.subTest(name):
+                changed = replace(history, sessions=(replace(first, minutes=(other, *first.minutes[1:])), *rest))
+                self.assertNotEqual(rules.history_digest(changed), rules.history_digest(history))
+
+
 class IncompleteHistoryTests(RecorderTest):
     """N2: what the download brought is less than what the shadow saw, and the verdict is for good."""
 
@@ -635,6 +770,36 @@ class StoreEdgeTests(RecorderTest):
         again.close()
         self.assertEqual(caught.exception.code, 'shadow_store_damaged')
         self.assertEqual(path.read_bytes(), bytes(raw))
+
+
+class OlderFileTests(RecorderTest):
+    def test_a_file_of_the_first_format_opens_as_it_is_and_goes_on(self):
+        _, bars = ds18_day('normal')
+        h = self.harness()
+        h.feed(bars)
+        before = h.decisions(), h.store.minutes(NORMAL_DAY), h.store.notes(NORMAL_DAY)
+        h.close()
+        with closing(sqlite3.connect(h.path, isolation_level=None)) as db:
+            db.execute('DROP TABLE history_used')  # all that the first format lacks
+            db.execute('PRAGMA user_version=1')
+        h.start()
+        self.assertEqual((h.decisions(), h.store.minutes(NORMAL_DAY), h.store.notes(NORMAL_DAY)), before)
+        self.assertIsNone(h.store.history_used(NORMAL_DAY))
+        h.finalize(bars)
+        self.assertEqual(h.store.days('DS18', rules.strategy_version('DS18'))[NORMAL_DAY], ('OBSERVED', ''))
+        h.store.add_history(NORMAL_DAY, 'one')
+        h.store.add_history(NORMAL_DAY, 'two')
+        self.assertEqual(h.store.history_used(NORMAL_DAY), 'one')  # the first stays
+
+    def test_a_file_of_a_later_format_is_left_alone(self):
+        path = Path(self.folder.name) / 'later.sqlite3'
+        with closing(sqlite3.connect(path)) as db:
+            db.execute('PRAGMA user_version=99')
+        store = ShadowStore(path)
+        with self.assertRaises(DomainError) as caught:
+            store.notes(NORMAL_DAY)
+        store.close()
+        self.assertEqual(caught.exception.code, 'shadow_store_damaged')
 
 
 class RestartTests(RecorderTest):

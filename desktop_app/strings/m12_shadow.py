@@ -133,4 +133,6 @@ ENTRIES = (
     (78, 3814, 'shadow.simulated_accounts_unread', '模擬單：還沒讀到帳戶清單'),
     (78, 3815, 'shadow.export_offline', '匯出失敗：行情未連線，沒有寫入檔案'),
     (78, 3816, 'shadow.reason_shadow_history_incomplete', '官方資料不完整'),
+    (78, 3817, 'shadow.reason_shadow_previous_day_incomplete', '前一交易日的官方資料不完整'),
+    (78, 3818, 'shadow.reason_shadow_history_changed', '開盤後歷史資料有變動'),
 )

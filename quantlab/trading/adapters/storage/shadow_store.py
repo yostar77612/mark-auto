@@ -16,7 +16,7 @@ from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.shadow_events import ShadowDecision, ShadowEvent
 from quantlab.trading.domain.validation import DomainError
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2 added history_used; a file of version 1 gets the table when it is opened and keeps its rows
 _DAMAGED = 'shadow_store_damaged'
 _UNWRITTEN = 'journal_failed'
 _SCHEMA = (
@@ -38,6 +38,8 @@ _SCHEMA = (
     ' PRIMARY KEY(strategy_id, version, trade_date, action, leg))',
     'CREATE TABLE IF NOT EXISTS history_minutes(trade_date TEXT NOT NULL, minute INTEGER NOT NULL, open TEXT NOT NULL,'
     ' high TEXT NOT NULL, low TEXT NOT NULL, close TEXT NOT NULL, PRIMARY KEY(trade_date, minute))',
+    # The mark of the closed sessions the daily models of a day decided with.
+    'CREATE TABLE IF NOT EXISTS history_used(trade_date TEXT PRIMARY KEY, digest TEXT NOT NULL)',
 )
 
 
@@ -242,6 +244,14 @@ class ShadowStore:
     def history_minutes(self, day: date) -> dict[int, tuple[Decimal, ...]]:
         rows = self._rows('SELECT minute,open,high,low,close FROM history_minutes WHERE trade_date=?', (day.isoformat(),))
         return {row[0]: tuple(Decimal(value) for value in row[1:]) for row in rows}
+
+    def add_history(self, day: date, digest: str) -> None:
+        with self._transaction() as db:
+            db.execute('INSERT OR IGNORE INTO history_used VALUES(?,?)', (day.isoformat(), digest))
+
+    def history_used(self, day: date) -> str | None:
+        rows = self._rows('SELECT digest FROM history_used WHERE trade_date=?', (day.isoformat(),))
+        return rows[0][0] if rows else None
 
     def recorded_dates(self) -> tuple[date, ...]:
         """Every trade date the record knows anything about, oldest first."""
