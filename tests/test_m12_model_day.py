@@ -116,6 +116,25 @@ class SettlementDayTests(unittest.TestCase):
                 snapshot = SimpleNamespace(sessions=SimpleNamespace(sessions=(*former, session)), cache_key=(KEY,))
                 self.assertIs(_today_session_complete(None, snapshot, day), whole)
 
+    def test_the_official_history_of_a_settlement_day_ends_at_1330(self):
+        """A minute without trades is no hole when the day was downloaded up to its own close, and is one when it was not."""
+        day = date(2026, 11, 18)
+        bars = models._make_day_bars(day, 25000, 25010, 24990, 25000, count=SETTLEMENT_MINUTES)
+        bars = [*bars[:100], *bars[101:]]
+        former = tuple(replace(build_sessions(bars, frozenset()).sessions[0], trade_date=date(2026, 1, 1)) for _ in range(90))
+        (session,) = build_sessions(bars, frozenset((day,))).sessions
+        snapshot = SimpleNamespace(sessions=SimpleNamespace(sessions=(*former, session)), cache_key=(KEY,))
+        for hour, minute, whole in ((13, 30, True), (13, 29, False)):
+            with self.subTest(downloaded_to=(hour, minute)), tempfile.TemporaryDirectory() as folder:
+                store = KlineStore(Path(folder) / 'klines.sqlite3')
+                try:
+                    store.upsert(tuple(bars), source='SHIOAJI_KBARS')
+                    opens, end = (datetime(2026, 11, 18, *at, tzinfo=TAIPEI).astimezone(timezone.utc) for at in ((8, 45), (hour, minute)))
+                    store.mark_coverage(KEY, opens, end)
+                    self.assertIs(_today_session_complete(SimpleNamespace(store=store, forget_sessions=lambda: None), snapshot, day), whole)
+                finally:
+                    store.close()
+
 
 if __name__ == '__main__':
     unittest.main()

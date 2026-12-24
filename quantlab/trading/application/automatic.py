@@ -281,10 +281,11 @@ def _revalue_positions(engine) -> None:
         observe_research_model_limits(engine)
 
 
-def reconcile_automatic(engine: 'TradingEngine', *, reported: frozenset[str] = frozenset()) -> None:
+def reconcile_automatic(engine: 'TradingEngine', *, reported: frozenset[str] = frozenset(), history=None) -> None:
     """Use the runtime worker's accepted cache; reconciliation never resumes trading.
 
     reported names issues the caller shows and judges by itself; they stay in the ledger and the resume still refuses them.
+    history returns the verified events of the ledger, for a caller that needs the same reading.
     """
     with engine.lock:
         _assert_simulation(engine)
@@ -298,7 +299,7 @@ def reconcile_automatic(engine: 'TradingEngine', *, reported: frozenset[str] = f
         from .daily_resolution import release_unsent_exits, unsent_exit_claims
 
         _revalue_positions(engine)
-        unsent = unsent_exit_claims(engine)
+        unsent = unsent_exit_claims(engine, history)
         missing = None
         if records(engine):
             prepare_daily_baseline(engine)
@@ -415,7 +416,8 @@ def on_completed_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> Non
                                 _exit_decision(
                                     engine, lot, history, intraday_timer=False, evaluate_signal=True, as_of=bar.end, decision_key=key + ':exit:' + lot.lot_id
                                 )
-                        if not exits_only and not engine.journal_nearly_full and record.state == 'ACTIVE' and instrument_id == entry_id:
+                        enters = not exits_only and not claims.entry_expired(automatic, cursor)
+                        if enters and not engine.journal_nearly_full and record.state == 'ACTIVE' and instrument_id == entry_id:
                             _entry_decision(engine, record, history, decision_key=key, as_of=bar.end)
                     except DomainError as error:
                         if engine.storage_failed:

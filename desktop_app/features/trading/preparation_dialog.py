@@ -14,7 +14,7 @@ from desktop_app.features.trading.trading_page import position_time
 from desktop_app.features.trading.widgets import button, fit_available_screen
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import PreparationConfirm, UiAction, UiCommand
-from quantlab.trading.domain.models import Environment
+from quantlab.trading.domain.models import Environment, Market
 
 ITEMS = {
     'automatic': 'prepare.item.automatic',
@@ -149,6 +149,13 @@ class PreparationDialog(QDialog):
         texts = self.window_.strategy_error_texts
         return ' '.join(texts.get(code) or texts.get('operation_failed') or (ui_text('watch.unknown'),))
 
+    def _account(self, reference: str) -> str:
+        """As the settings page calls it. The reference is all there is while the connection has not listed the accounts."""
+        account = next((row for row in self.window_.state.sinopac_connection.accounts if row.alias == reference), None)
+        if account is None:
+            return reference
+        return ui_text('m2.connection.stock' if account.market is Market.STOCK else 'm2.connection.futures') + ' ' + account.label
+
     def prepare(self) -> None:
         self._send(UiAction.PREPARE_AUTOMATIC)
 
@@ -228,7 +235,7 @@ class PreparationDialog(QDialog):
         for index, row in enumerate(items):
             text = ui_text('prepare.passed')
             if row.state != 'PASS':
-                account = ui_text('prepare.account').format(row.account_ref) if row.account_ref else ''
+                account = ui_text('prepare.account').format(self._account(row.account_ref)) if row.account_ref else ''
                 text = ui_text('prepare.failed' if row.state == 'FAIL' else 'prepare.unknown') + account + '\n' + self._text(row.code)
             label = _plain(f'preparation_item_{row.key}', text)
             label.setAccessibleName(ui_text(ITEMS[row.key]) + ' ' + text)

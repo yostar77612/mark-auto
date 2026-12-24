@@ -134,27 +134,29 @@ class AutomaticRuntime:
         """The minutes of this call that were not queued before. The display repeats all it retains, weeks of it, with each trade.
 
         It repeats the same objects; a minute with other content is another object and passes, so that it conflicts as ever.
-        A new connection and lost batches start over. Only the last two trade dates can still belong to the day of the ledger.
+        A new connection and lost batches start over. Only what the engine can take now counts as handed over: without a strategy,
+        without the contract in its catalogue or before the ledger has reached that day the minutes come again with a later trade.
         """
-        if not bars:
-            return ()
         bundle, manual = self.bundle, self.bundle.manual_runtime
-        receiver = bundle.engine, bundle.sinopac_connection, manual.stamp if manual is not None else None
+        engine = bundle.engine
+        if not bars or engine is None or not any(row.parameters is not None for row in engine.state.strategies):
+            return ()
+        receiver = engine, bundle.sinopac_connection, manual.stamp if manual is not None else None
         with self.queue_lock:
             former = self.delivered_for
             if former is None or former[0] is not receiver[0] or former[1] is not receiver[1] or former[2] != receiver[2]:
                 self.delivered, self.delivered_for = {}, receiver
             instrument_id = bars[0].instrument_id  # one instrument in each call
             seen = self.delivered.get(instrument_id, {})
-            fresh = [bar for bar in bars if id(bar) not in seen and isinstance(bar, LiveBar) and bar.final and not bar.incomplete]
-            if not fresh:
+            day = engine.state.trading_day
+            fresh = [bar for bar in bars if id(bar) not in seen and isinstance(bar, LiveBar) and bar.final and not bar.incomplete and bar.trade_date == day]
+            if not fresh or not any(spec.instrument_id == instrument_id for spec in engine.catalog.instruments):
                 return ()
             # Keeping the objects keeps their identities from being used again.
             kept = {id(bar): bar for bar in bars if id(bar) in seen}
             kept.update((id(bar), bar) for bar in fresh)
             self.delivered[instrument_id] = kept
-            days = sorted({bar.trade_date for bar in kept.values()})[-2:]
-        return tuple(bar for bar in fresh if bar.trade_date in days)
+        return tuple(fresh)
 
     def _deliver_again(self):
         with self.queue_lock:
