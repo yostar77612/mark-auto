@@ -1,0 +1,267 @@
+"""The rules of the notices on the desktop (M12-B), without Qt: their words, their order, when Windows is to be told
+and when the engine counts as silent.
+
+Nothing here can reach a broker: it only reads ``NoticeView`` values.
+"""
+
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+import logging
+from zoneinfo import ZoneInfo
+
+from desktop_app.features.trading.shadow_panel import reason_text
+from desktop_app.strings.catalog import ui_text
+from quantlab.trading.application.notice_contracts import NoticeView
+
+logger = logging.getLogger(__name__)
+TAIPEI = ZoneInfo('Asia/Taipei')
+URGENT, WARNING, INFO = 'URGENT', 'WARNING', 'INFO'
+_RANK = {URGENT: 0, WARNING: 1, INFO: 2}
+SILENT_SECONDS = 15.0
+REPEAT_EVERY = timedelta(minutes=10)
+# Notices told this long before the desktop started still count as new: the engine starts a moment before the window.
+START_GRACE = timedelta(seconds=15)
+ENGINE_SILENT = 'ENGINE_SILENT'
+# Events that have an end from their first moment on: they are told once and never "recover".
+_EVENT_WARNINGS = ('STRATEGY_DISABLED',)
+
+# The page that shows what an action is about (the row of the navigation); NOTHING has none. Opening it is all that happens.
+ACTION_PAGES = {
+    'CLOSE_AT_BROKER': 3,
+    'CHECK_BROKER_ORDER': 3,
+    'CHECK_BROKER_POSITION': 3,
+    'RESTART_AND_RECONCILE': 3,
+    'RESTART_WHEN_FLAT': 3,
+    'RECONNECT_BROKER': 5,
+    'CHECK_CONNECTION': 5,
+    'CHECK_DISK': 5,
+    'PREPARE_AND_RESUME': 0,
+    'CHECK_STRATEGY': 1,
+    'RERUN_RESEARCH': 1,
+    'READ_SUMMARY': 0,
+}
+_EXCHANGES = ('TWSE', 'TPEX', 'TAIFEX')
+
+
+def words(prefix: str, code: str, unknown: str = 'noticeui.unknown_code') -> str:
+    """The text of ``prefix.code``; a code this version does not know reads as unknown, never as normal."""
+    try:
+        return ui_text(prefix + code)
+    except KeyError:
+        logger.warning('notice code without words: %s%s', prefix, code)
+        return ui_text(unknown)
+
+
+def what_text(notice: NoticeView) -> str:
+    return words('notice.what.', notice.code)
+
+
+def position_text(notice: NoticeView) -> str:
+    return words('notice.position.', notice.position, 'notice.position.UNKNOWN')
+
+
+def action_text(code: str) -> str:
+    return words('notice.action.', code)
+
+
+def level_text(level: str) -> str:
+    return words('notice.level.', level, 'watch.unknown')
+
+
+def moment(value: datetime) -> str:
+    return value.astimezone(TAIPEI).strftime('%m/%d %H:%M')
+
+
+def spans_text(spans: tuple[tuple[datetime, datetime], ...], shown: int = 4) -> str:
+    """'12/24 08:45–09:10'; a long list says how much more there is."""
+    texts = [f'{moment(start)}–{end.astimezone(TAIPEI):%H:%M}' for start, end in spans[-shown:]]
+    if len(spans) > shown:
+        texts.insert(0, ui_text('noticeui.more').format(len(spans) - shown))
+    return ', '.join(texts)
+
+
+def _instrument(token: str) -> str:
+    exchange, separator, rest = token.partition(':')
+    return rest.replace(':', ' ') if separator and exchange in _EXCHANGES else token
+
+
+def subject_text(code: str, subject: str) -> str:
+    if not subject:
+        return ''
+    if code == 'BACKGROUND_FAULT':
+        return words('notice.task.', subject)
+    if code.startswith('SUMMARY_'):
+        return subject.replace('-', '/')
+    return ' '.join(_instrument(token) for token in subject.split(' '))
+
+
+def reason_of(notice: NoticeView) -> str:
+    """The sentence of the engine, the words of the shadow record for its codes, or unknown; '' when there is no reason."""
+    if not notice.detail_code:
+        return ''
+    if notice.detail:
+        return notice.detail
+    return reason_text(notice.detail_code) if notice.code == 'SHADOW_STOPPED' else ui_text('shadow.unknown_reason')
+
+
+def state_of(notice: NoticeView) -> str:
+    if notice.superseded:
+        return ui_text('noticeui.replaced')
+    if notice.ended_at is None:
+        return ui_text('noticeui.active')
+    return ui_text('noticeui.once' if _is_event(notice) else 'noticeui.ended')
+
+
+def _is_event(notice: NoticeView) -> bool:
+    return notice.level == INFO or notice.code in _EVENT_WARNINGS
+
+
+def entry_text(notice: NoticeView) -> str:
+    """One entry of the list: what happened, the position, what to do, when."""
+    over = notice.ended_at is not None and not _is_event(notice)
+    lines = [
+        ui_text('noticeui.head').format(level_text(notice.level), state_of(notice)),
+        ui_text('noticeui.line_what').format(what_text(notice)),
+        ui_text('noticeui.line_position').format(position_text(notice)),
+        ui_text('noticeui.line_action_then' if over else 'noticeui.line_action').format(action_text(notice.action_code)),
+    ]
+    if _is_event(notice):
+        lines.append(ui_text('noticeui.line_at').format(moment(notice.started_at)))
+    else:
+        end = ui_text('noticeui.not_ended') if notice.ended_at is None else moment(notice.ended_at)
+        lines.append(ui_text('noticeui.line_time').format(moment(notice.started_at), end))
+    subject = subject_text(notice.code, notice.subject)
+    if subject:
+        lines.append(ui_text('noticeui.line_subject').format(subject))
+    reason = reason_of(notice)
+    if reason:
+        lines.append(ui_text('noticeui.line_reason').format(reason))
+    return '\n'.join(lines)
+
+
+def ordered(*groups: tuple[NoticeView, ...]) -> tuple[NoticeView, ...]:
+    """What lasts first, the urgent ones before the others, then what is over; the newest first. A later group wins."""
+    rows = {row.notice_id: row for group in groups for row in group}.values()
+    newest = sorted(rows, key=lambda row: row.started_at, reverse=True)
+    return tuple(sorted(newest, key=lambda row: (0, _RANK.get(row.level, 1)) if row.ended_at is None else (1, 0)))
+
+
+def active_counts(notices: tuple[NoticeView, ...]) -> tuple[int, int]:
+    """(urgent, warning) among those that last."""
+    levels = [row.level for row in notices if row.ended_at is None]
+    return levels.count(URGENT), levels.count(WARNING)
+
+
+@dataclass(frozen=True)
+class Toast:
+    title: str
+    body: str
+    urgent: bool
+
+
+def _toast(notice: NoticeView, recovered: bool) -> Toast:
+    """Three short sentences from fixed texts only: no subject and no detail ever leaves the program."""
+    if recovered:
+        lines = [ui_text('notice.recovered').format(what_text(notice))]
+        if notice.code == ENGINE_SILENT:
+            lines.append(ui_text('noticeui.silent_over'))
+        return Toast(ui_text('noticeui.toast_title').format(ui_text('noticeui.ended')), '\n'.join(lines), False)
+    lines = (what_text(notice), position_text(notice), action_text(notice.action_code))
+    return Toast(ui_text('noticeui.toast_title').format(level_text(notice.level)), '\n'.join(lines), notice.level == URGENT)
+
+
+class ToastRules:
+    """What Windows is to be told: urgent and warning ones, each telling once, and once that it is over.
+
+    Whatever was told before the desktop started is remembered without telling it again.
+    """
+
+    def __init__(self, started: datetime):
+        self._since = started - START_GRACE
+        self._told: set[tuple[str, datetime]] = set()
+        self._over: set[str] = set()
+
+    def take(self, notices: tuple[NoticeView, ...]) -> tuple[Toast, ...]:
+        due = []
+        for notice in notices:
+            if notice.level == INFO or notice.superseded:
+                continue
+            recovered = notice.ended_at is not None and notice.code not in _EVENT_WARNINGS
+            if recovered:
+                if notice.notice_id in self._over:
+                    continue
+                self._over.add(notice.notice_id)
+                at = notice.ended_at
+            else:
+                key = (notice.notice_id, notice.notified_at)
+                if key in self._told:
+                    continue
+                self._told.add(key)
+                at = notice.notified_at
+            if at >= self._since:
+                due.append((recovered, _RANK.get(notice.level, 1), notice.started_at, _toast(notice, recovered)))
+        return tuple(row[-1] for row in sorted(due, key=lambda row: row[:3]))
+
+
+class EngineWatch:
+    """The notice the desktop makes itself when the engine does not answer for ``SILENT_SECONDS``.
+
+    Times of waiting are monotonic seconds; the notice carries the clock of the computer.
+    """
+
+    def __init__(self) -> None:
+        self.notice: NoticeView | None = None  # while the engine is silent
+        self.over: list[NoticeView] = []
+        self._since: float | None = None  # when the first request left of those not answered yet
+        self._on_the_way = False  # a request has left and is not answered
+        self._failures = 0
+
+    def asked(self, now: float) -> None:
+        self._on_the_way = True
+        if self._since is None:
+            self._since = now
+
+    def failed(self) -> None:
+        self._on_the_way = False
+        self._failures += 1
+
+    def pause(self) -> None:
+        """A change the owner asked for is under way (another account, closing the engine): waiting means nothing."""
+        self._since, self._on_the_way = None, False
+        self._failures = 0
+
+    def answered(self, wall: datetime) -> None:
+        self.pause()
+        self._end(wall, superseded=False)
+
+    def closed(self, wall: datetime) -> None:
+        """The owner closed the engine: what was said about its silence is over, and nothing recovered."""
+        self.pause()
+        self._end(wall, superseded=True)
+
+    def _end(self, wall: datetime, *, superseded: bool) -> None:
+        if self.notice is not None:
+            self.over.append(replace(self.notice, ended_at=wall, superseded=superseded))
+            self.notice = None
+
+    def check(self, now: float, wall: datetime) -> None:
+        if self.notice is not None:
+            if wall - self.notice.notified_at >= REPEAT_EVERY:
+                self.notice = replace(self.notice, notified_at=wall)
+            return
+        waited = 0.0 if self._since is None else now - self._since
+        # A single failure long ago is not enough: the computer may just have slept before the next request left.
+        if waited >= SILENT_SECONDS and (self._on_the_way or self._failures >= 2):
+            started = wall - timedelta(seconds=waited)
+            self.notice = NoticeView(
+                f'desktop:{ENGINE_SILENT}:{started.isoformat()}',
+                URGENT,
+                ENGINE_SILENT,
+                started,
+                wall,
+                position='UNKNOWN',
+                action_code='RESTART_AND_RECONCILE',
+            )
+
+    def notices(self) -> tuple[NoticeView, ...]:
+        return (*self.over, *((self.notice,) if self.notice is not None else ()))

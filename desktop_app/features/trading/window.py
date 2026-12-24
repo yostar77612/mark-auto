@@ -31,6 +31,7 @@ from desktop_app.features.trading.wizard import StrategyWizard
 from desktop_app.features.trading.research_model_dialog import ResearchModelDialog
 from desktop_app.features.trading.research_model_view import is_research_model_view, research_model_simulation_tooltip
 from desktop_app.features.trading.context_header import install_context_header, refresh_context_header
+from desktop_app.features.trading.notice_ui import NoticeDesk
 from desktop_app.features.trading.trading_page import LIVE_ORDER_ACTIONS, refresh_trading_environment
 from desktop_app.features.trading.manual_intents import MANUAL_ACTIONS
 from desktop_app.features.trading.minute_research_feedback import minute_capable
@@ -124,6 +125,8 @@ class TradingWindow(QMainWindow):
         research_status_factory=None,
         startup_preferences=None,
         auto_preflight=False,
+        windows_notices=None,
+        save_windows_notices=None,
     ):
         super().__init__(parent)
         self.facade = facade
@@ -159,6 +162,7 @@ class TradingWindow(QMainWindow):
         self.setMinimumSize(600, 300)
         build(self)
         install_context_header(self)
+        self.notice_desk = NoticeDesk(self, windows_notices=windows_notices, save_windows_notices=save_windows_notices)
         self.apply_state(initial_state)
         self.auto_connect = AutoConnect(startup_preferences)
         self.auto_connect.attach(self)
@@ -337,6 +341,7 @@ class TradingWindow(QMainWindow):
 
     def _result(self, state: UiState, receipt: UiReceipt | None, action: UiAction | None) -> None:
         state = render_connection(self, state)
+        self.notice_desk.command_answered(action, receipt)
         if complete_connection(self, state, receipt, action):
             return
         operation = self._operation if action is not UiAction.STOP_NEW else self._priority_operation
@@ -782,5 +787,6 @@ class TradingWindow(QMainWindow):
             event.ignore()
             return
         self.poll.stop()
+        self.notice_desk.stop()
         self.close_ui_requested.emit()
         super().closeEvent(event)

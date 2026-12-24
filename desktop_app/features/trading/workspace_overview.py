@@ -1,11 +1,11 @@
 """Overview page composition."""
 
-from PySide6.QtWidgets import QWidget
-
 from desktop_app.features.trading.dashboard import DashboardWidget
+from desktop_app.features.trading.notice_summary import DailySummaryPanel
 from desktop_app.features.trading.page_help import HelpText
 from desktop_app.features.trading.shell_parts import ConclusionBar
 from desktop_app.features.trading.trading_page import confirm_trading_action
+from desktop_app.features.trading.widgets import button
 from desktop_app.features.trading.workspace_parts import button_grid, new_page
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import UiAction
@@ -13,14 +13,14 @@ from quantlab.trading.application.contracts import UiAction
 
 def overview_page(self) -> None:
     layout = new_page(self, 'overview')
+    self.notice_entry = button('notice.title', 'overview_notices')  # the list of notices; notice_ui answers it
+    self.page_headers['overview'].addWidget(self.notice_entry)
     self.overview_conclusion = ConclusionBar('overview_conclusion')  # built first: it is read and tabbed to first
     layout.addWidget(self.overview_conclusion)
     self.dashboard = DashboardWidget(lambda action: confirm_trading_action(self, action))
     self.dashboard.strategy_setup.clicked.connect(lambda: (self.navigation.setCurrentRow(1), self.new_strategy()))
     layout.addWidget(self.dashboard.pending_section)
-    self.daily_summary = QWidget()  # M12-B fills it; hidden until there is a summary to show
-    self.daily_summary.setObjectName('overview_daily_summary')
-    self.daily_summary.hide()
+    self.daily_summary = DailySummaryPanel()  # notice_ui fills it; hidden until the engine was asked for it
     layout.addWidget(self.daily_summary)
     layout.addWidget(self.dashboard)
     self.overview_status = self.dashboard.status
