@@ -14,7 +14,7 @@ from quantlab.trading.domain.freshness import LiveMarketSettings
 from quantlab.trading.domain.live_bars import LiveBar, MinuteState, TickUpdate, aggregate_bars, compose_minute, finalize_minute
 from quantlab.trading.domain.ticks import Tick
 from quantlab.trading.domain.validation import DomainError
-from quantlab.trading.domain.futures_hours import DAY_CLOSE, next_trade_day
+from quantlab.trading.domain.futures_hours import DAY_CLOSE, NIGHT_OPEN, next_trade_day
 from quantlab.trading.domain.watch import FIXED_INDICES, FUTURE_NAMES, WatchInstrument, WatchKind
 from quantlab.trading.ports.history import HistoryUsage, KlineStorePort, MarketSessionPort, StoreUnavailable
 from quantlab.trading.ports.tick_stream import TickLoss
@@ -87,12 +87,14 @@ def _merged_loss(stretches: tuple[tuple[datetime, datetime], ...], first: dateti
     return (*apart, (first, last))
 
 
-def _next_futures_day(moment: datetime) -> date:
-    """The trade date of the next futures trade at that moment: from the close of the day session on that of the night to come.
+def _reference_period(moment: datetime) -> tuple[date, bool]:
+    """Which reference price of a future the broker gives at that moment: that of the trade date of the next trade, and
+    whether it was asked between the day session and the night session, when the broker may still have to set it.
 
     Only compared with itself, so a holiday that is not known does no harm."""
     local = moment.astimezone(_TAIPEI)
-    return next_trade_day(local.date() if local.time() >= DAY_CLOSE else local.date() - timedelta(days=1), ())
+    day = next_trade_day(local.date() if local.time() >= DAY_CLOSE else local.date() - timedelta(days=1), ())
+    return day, DAY_CLOSE <= local.time() < NIGHT_OPEN
 
 
 def _trade(tick: Tick) -> tuple:
@@ -385,12 +387,12 @@ class MarketTerminalService:
         """Whether the reference price read with the delivery of the record is what the user would get by subscribing now.
 
         One of an earlier trade date, or of the one whose last trade is over, is taken away by the next trade; and the broker
-        sets the next one some time after the close. So it is kept in the day session, where a new subscription would break
-        the record of the day, and read again at any other time.
+        sets the next one some time after the close. So it is read again, except in the day session: there a new subscription
+        breaks the record of the day, which is worth it only when the price is not the one of that day for certain.
         """
         in_the_day = _RENEW_FROM <= now.astimezone(_TAIPEI).time() < DAY_CLOSE
         known = 'reference_price' in self.session.quote_details(self.observed.instrument_id)
-        return in_the_day and known and _next_futures_day(self._observed_at) == _next_futures_day(now)
+        return in_the_day and known and _reference_period(self._observed_at) == _reference_period(now)
 
     def _renew_observed(self, now: datetime) -> None:
         """Before the open, subscribe the delivery of the record afresh, once a day.
@@ -636,7 +638,6 @@ class MarketTerminalService:
                 self._remember_loss(loss)
             for tick in self.session.drain_ticks(self.settings.queue_limit):
                 self._accept(tick, tick.instrument_id in self._gap)
-                self._gap.discard(tick.instrument_id)
             now = self.now()
             # Ticks stop at the unsubscribe, so such a minute can never be a complete bar.
             self._minutes = {key: state for key, state in self._minutes.items() if key in self.subscriptions}
@@ -721,6 +722,7 @@ class MarketTerminalService:
                 return
         if tick.instrument_id not in self.subscriptions:
             return
+        self._gap.discard(tick.instrument_id)  # not before: a trade only the record gets says nothing of what the user missed
         start = tick.source_at.replace(second=0, microsecond=0)
         if tick.instrument_id in self._lost:
             lost = self._lost[tick.instrument_id] = tuple(stretch for stretch in self._lost[tick.instrument_id] if stretch[1] >= start)

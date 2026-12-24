@@ -992,6 +992,51 @@ class TakenOverTests(unittest.TestCase):
         self.assertEqual(len(self.unsubscribed(run)), 1)
         self.assertFalse(run.service._observed_feed.complete[-1].incomplete)
 
+    def test_a_reference_the_user_held_since_before_the_broker_set_it_is_read_again(self):
+        def script(run):
+            run.service.select(FUTURE.instrument_id)
+            run.reference = Decimal('20010')
+            open_ = rules.session_open(self.NEXT)
+            self.trades(run, open_, 3)
+            run.service.select(STOCKS[0].instrument_id)
+            run.poll(open_ + timedelta(seconds=30))
+            run.service.select(FUTURE.instrument_id)
+            self.trades(run, open_ + timedelta(minutes=1), 3)
+
+        run = self.both(script, at=datetime.combine(NORMAL_DAY, time(13, 50), TAIPEI))
+        self.assertEqual(run.quote().reference_price, Decimal('20010'))
+
+    def test_the_doubt_after_a_failed_round_waits_for_a_trade_of_the_user(self):
+        """A trade only the record gets does not end it: the next minute of the user may still lack trades."""
+        open_ = rules.session_open(NORMAL_DAY)
+
+        def still_queued(run):
+            run.send(Decimal(20000), open_ + timedelta(seconds=1))
+            run.poll(open_ + timedelta(seconds=2)) if run.shadow is None else None
+            run.at = open_ + timedelta(seconds=2)
+            run.service.select(FUTURE.instrument_id)
+            run.service.poll_failed('market_poll_failed')
+
+        def left_and_opened_again(run):
+            run.service.select(FUTURE.instrument_id)
+            self.trades(run, open_, 2)
+            run.service.poll_failed('market_poll_failed')
+            run.service.select(STOCKS[0].instrument_id)
+            self.trades(run, open_ + timedelta(seconds=10), 2)
+            run.service.select(FUTURE.instrument_id)
+
+        for begin in (still_queued, left_and_opened_again):
+            with self.subTest(begin.__name__):
+
+                def script(run, begin=begin):
+                    begin(run)
+                    for minute in (1, 2, 3):
+                        self.trades(run, open_ + timedelta(minutes=minute), 3)
+
+                run = self.both(script)
+                stored = run.store.read(FUTURE.instrument_id, open_, open_ + timedelta(hours=1))
+                self.assertEqual([bar.start for bar in stored], [open_ + timedelta(minutes=2)])
+
     def test_what_the_user_holds_is_never_renewed(self):
         def script(run):
             run.service.select(FUTURE.instrument_id)
