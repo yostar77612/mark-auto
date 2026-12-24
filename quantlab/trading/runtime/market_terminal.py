@@ -71,6 +71,14 @@ class SessionBridge:
         stream = self._session().tick_stream if self.connected else None
         return stream.lag(instrument_id) if stream is not None else timedelta(0)
 
+    def held_back(self, instrument_id):
+        """The trades that have arrived and wait until the clock of this computer has reached them."""
+        stream = self._session().tick_stream if self.connected else None
+        if stream is None:
+            return ()
+        with stream._lock:
+            return tuple(tick for _, _, tick in stream._waiting if tick.instrument_id == instrument_id)
+
     def drain_tick_losses(self):
         losses = self._session().drain_tick_losses()
         if any(loss.code == CLOCK_BEHIND for loss in losses):
@@ -111,6 +119,7 @@ def attach_terminal(bundle):
         save_selected=preferences.save_selected,
         warning_code=lambda: connection.error or bridge.warning_code or store.warning_code,
         clock_behind=bridge.clock_behind,
+        held_back=bridge.held_back,
     )
     service.active = connection.settings.enabled
     connection.on_connected = lambda session: service.connected()

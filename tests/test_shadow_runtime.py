@@ -38,6 +38,7 @@ from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import FIXED_INDICES, WatchInstrument, WatchKind, watch_future
 from quantlab.trading.ports.history import HistoryUsage
 from quantlab.trading.ports.tick_stream import TickLoss
+from quantlab.trading.runtime.market_terminal import SessionBridge
 from quantlab.trading.runtime.protocol import Response
 from quantlab.trading.runtime.shadow import attach_shadow
 
@@ -724,6 +725,11 @@ class Exchange:
         self.service = service(
             self.store, self.history, self.session, lambda: (*FIXED_INDICES, FUTURE, *STOCKS), now=self.now, clock_behind=self.session.tick_stream.lag
         )
+        if observing:
+            self.service.held_back = SessionBridge(SimpleNamespace(session=self.session)).held_back
+        self.heard = []  # what the alerts and the automatic trading hear, each trade with the row of the quote table then
+        self.service.on_tick = lambda tick, bars: self.heard.append((tick, bars, self.quote()))
+        self.service.on_bars = lambda key, bars, now, day: self.heard.append((key, bars, now, day))
         self.shadow = None
         if observing:
             bundle = SimpleNamespace(
@@ -741,6 +747,9 @@ class Exchange:
 
     def now(self):
         return self.at + self.skew
+
+    def quote(self):
+        return next((view for view in self.service.views() if view.instrument_id == FUTURE.instrument_id), None)
 
     def poll(self, at=None):
         self.at = max(self.at, at or self.at)
@@ -845,6 +854,149 @@ class DelayTests(unittest.TestCase):
                 heard.append(rows)
         self.assertEqual(*heard)
         self.assertTrue(heard[0])
+
+
+class TakenOverTests(unittest.TestCase):
+    """N4 and N6: the user opens the instrument the record already receives, and gets what he would get without the record."""
+
+    NEXT = NORMAL_DAY + timedelta(days=1)
+
+    def both(self, script, **named):
+        """The script with and without the record: the same heard; the one with it is returned."""
+        runs = Exchange(self, **named), Exchange(self, observing=False, **named)
+        for run in runs:
+            script(run)
+        self.assertEqual(runs[0].heard, runs[1].heard)
+        self.assertEqual(runs[0].quote(), runs[1].quote())
+        return runs[0]
+
+    @staticmethod
+    def trades(run, first, count, price=20000, latency=0.02):
+        for index in range(count):
+            run.send(Decimal(price + index), first + timedelta(seconds=index * 0.3 + 0.01), latency)
+            run.poll()
+
+    def unsubscribed(self, run):
+        return [call for call in run.api.calls if call[:2] == ('unsubscribe', 'TMFR1')]
+
+    def test_opened_between_the_sessions_it_has_the_reference_of_the_next_trading_day(self):
+        open_ = rules.session_open(NORMAL_DAY)
+        for skew in (0.0, 0.5, -0.5):
+            for clicked in (time(13, 45, 1), time(13, 45, 30), time(14, 20), time(14, 59, 58)):
+                with self.subTest(clicked=clicked, skew=skew):
+
+                    def script(run, clicked=clicked):
+                        self.trades(run, open_, 3)
+                        self.trades(run, open_ + timedelta(minutes=299), 3)
+                        run.poll(open_ + timedelta(minutes=299, seconds=59))
+                        run.reference = Decimal('20010')
+                        run.poll(datetime.combine(NORMAL_DAY, clicked, TAIPEI))
+                        run.service.select(FUTURE.instrument_id)
+                        self.trades(run, datetime.combine(NORMAL_DAY, time(15), TAIPEI), 3)
+
+                    run = self.both(script, skew=skew)
+                    self.assertEqual(run.quote().reference_price, Decimal('20010'))
+                    self.assertEqual({row[2].reference_price for row in run.heard}, {Decimal('20010')})
+
+    def test_opened_before_the_first_trade_of_a_later_day(self):
+        def script(run):
+            self.trades(run, rules.session_open(NORMAL_DAY), 3)
+            run.reference = Decimal('20010')
+            run.poll(datetime.combine(self.NEXT, time(8, 30), TAIPEI))  # without a night session in between
+            run.service.select(FUTURE.instrument_id)
+            self.trades(run, rules.session_open(self.NEXT), 3)
+
+        self.assertEqual(self.both(script).quote().reference_price, Decimal('20010'))
+
+    def test_left_and_opened_again_between_the_sessions(self):
+        def script(run):
+            run.service.select(FUTURE.instrument_id)
+            self.trades(run, rules.session_open(NORMAL_DAY), 3)
+            run.service.select(STOCKS[0].instrument_id)
+            run.reference = Decimal('20010')
+            run.poll(datetime.combine(NORMAL_DAY, time(14, 0), TAIPEI))
+            run.service.select(FUTURE.instrument_id)
+            self.trades(run, datetime.combine(NORMAL_DAY, time(15), TAIPEI), 3)
+
+        self.assertEqual(self.both(script).quote().reference_price, Decimal('20010'))
+
+    def test_opened_within_the_trading_day_the_record_goes_on_without_a_break(self):
+        night, day = datetime.combine(NORMAL_DAY - timedelta(days=1), time(15), TAIPEI), rules.session_open(NORMAL_DAY)
+        for began, clicked in ((day - timedelta(minutes=15), day + timedelta(hours=1)), (day - timedelta(minutes=15), day), (night, day + timedelta(hours=1))):
+            with self.subTest(began=began, clicked=clicked):
+
+                def script(run, clicked=clicked):
+                    run.poll(clicked)
+                    run.service.select(FUTURE.instrument_id)
+                    self.trades(run, clicked + timedelta(minutes=1), 3)
+
+                run = self.both(script, at=began)
+                self.assertEqual(self.unsubscribed(run), [])
+                self.assertFalse(run.service._observed_feed.minute.bar.incomplete)
+
+    def test_a_reference_set_some_time_after_the_close_is_read_again(self):
+        def script(run):
+            run.reference = Decimal('20010')  # the broker sets it after the program was started and before the night session
+            run.poll(datetime.combine(NORMAL_DAY, time(20), TAIPEI))
+            run.service.select(FUTURE.instrument_id)
+            self.trades(run, datetime.combine(NORMAL_DAY, time(20, 1), TAIPEI), 3)
+
+        run = self.both(script, at=datetime.combine(NORMAL_DAY, time(13, 50), TAIPEI))
+        self.assertEqual(run.quote().reference_price, Decimal('20010'))
+
+    def test_after_a_night_the_delivery_is_renewed_before_the_open_and_a_look_in_the_day_breaks_nothing(self):
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+
+                def script(run, refused=refused):
+                    self.trades(run, rules.session_open(NORMAL_DAY), 3)
+                    self.trades(run, datetime.combine(NORMAL_DAY, time(15), TAIPEI), 3)
+                    run.reference = Decimal('20010')
+                    eight = datetime.combine(self.NEXT, time(8), TAIPEI)
+                    contract = run.api.contracts.values.pop('TMFR1') if refused else None
+                    run.poll(eight)
+                    if refused:  # by the broker, the first time
+                        run.api.contracts.values['TMFR1'] = contract
+                        run.poll(eight + timedelta(seconds=59))
+                        run.poll(eight + timedelta(seconds=61))
+                    for minutes in (5, 30, 44):
+                        run.poll(eight + timedelta(minutes=minutes))
+                    if run.shadow is not None:
+                        self.assertEqual((len(self.unsubscribed(run)), run.service.observed_code), (1, ''))
+                    self.trades(run, rules.session_open(self.NEXT), 3)
+                    run.poll(rules.session_open(self.NEXT) + timedelta(seconds=30))
+                    run.service.select(FUTURE.instrument_id)
+                    self.trades(run, rules.session_open(self.NEXT) + timedelta(minutes=1), 3)
+
+                run = self.both(script)
+                self.assertEqual(len(self.unsubscribed(run)), 1)
+                self.assertEqual(run.quote().reference_price, Decimal('20010'))
+                self.assertNotIn('*', dict(run.shadow.recorder.store.notes(self.NEXT)))
+
+    def test_what_the_user_holds_is_never_renewed(self):
+        def script(run):
+            run.service.select(FUTURE.instrument_id)
+            self.trades(run, rules.session_open(NORMAL_DAY), 3)
+            run.poll(datetime.combine(self.NEXT, time(8, 10), TAIPEI))
+
+        self.assertEqual(self.unsubscribed(self.both(script)), [])
+
+    def test_a_trade_the_clock_still_holds_back_is_not_shown(self):
+        open_ = rules.session_open(NORMAL_DAY)
+
+        def script(run):
+            self.trades(run, open_, 3)
+            for index in range(4):  # arrived, but by the clock of this computer they are still to come
+                run.send(Decimal(20100 + index), open_ + timedelta(seconds=30 + index * 0.05))
+            run.service.select(FUTURE.instrument_id)
+            for index in range(4):
+                run.send(Decimal(20200 + index), open_ + timedelta(seconds=30.2 + index * 0.05))
+            run.poll(open_ + timedelta(seconds=32))
+            self.trades(run, open_ + timedelta(minutes=1), 3)
+
+        run = self.both(script, skew=-0.5)
+        self.assertEqual([row[0].price for row in run.heard if len(row) == 3][:4], [Decimal(20200 + index) for index in range(4)])
+        self.assertEqual(run.service._observed_feed.complete[-1].volume, 11)  # while the record has every one
 
 
 class DownloadedTests(Terminal):

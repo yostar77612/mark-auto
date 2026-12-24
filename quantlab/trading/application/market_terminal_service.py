@@ -14,7 +14,7 @@ from quantlab.trading.domain.freshness import LiveMarketSettings
 from quantlab.trading.domain.live_bars import LiveBar, MinuteState, TickUpdate, aggregate_bars, compose_minute, finalize_minute
 from quantlab.trading.domain.ticks import Tick
 from quantlab.trading.domain.validation import DomainError
-from quantlab.trading.domain.futures_hours import DAY_CLOSE
+from quantlab.trading.domain.futures_hours import DAY_CLOSE, next_trade_day
 from quantlab.trading.domain.watch import FIXED_INDICES, FUTURE_NAMES, WatchInstrument, WatchKind
 from quantlab.trading.ports.history import HistoryUsage, KlineStorePort, MarketSessionPort, StoreUnavailable
 from quantlab.trading.ports.tick_stream import TickLoss
@@ -37,6 +37,7 @@ CHART_BAR_LIMIT = 70_000
 # The round closes a minute of the shadow record only this long after its end. A trade of the next minute closes it at once,
 # so a decision never waits for the margin while there are trades to see. The minutes of the user are closed as ever.
 _OBSERVED_MARGIN = timedelta(seconds=2)
+_RENEW_FROM, _RENEW_UNTIL = time(8), time(8, 40)  # between the night session and the day session
 # Daily and weekly charts show every stored trade date this far back; minute charts keep the history lookback.
 DAY_CHART_LOOKBACK_DAYS = 3660
 # The summed days kept for the most recently charted instruments (about a thousand small bars each).
@@ -84,6 +85,19 @@ def _merged_loss(stretches: tuple[tuple[datetime, datetime], ...], first: dateti
         else:
             apart.append(stretch)
     return (*apart, (first, last))
+
+
+def _next_futures_day(moment: datetime) -> date:
+    """The trade date of the next futures trade at that moment: from the close of the day session on that of the night to come.
+
+    Only compared with itself, so a holiday that is not known does no harm."""
+    local = moment.astimezone(_TAIPEI)
+    return next_trade_day(local.date() if local.time() >= DAY_CLOSE else local.date() - timedelta(days=1), ())
+
+
+def _trade(tick: Tick) -> tuple:
+    """A trade whatever time it was received at, which is set only when the clock lets it through."""
+    return tick.source_at, tick.price, tick.volume, tick.side
 
 
 class _ObservedFeed:
@@ -169,6 +183,7 @@ class MarketTerminalService:
         settings: LiveMarketSettings = LiveMarketSettings(),
         warning_code: Callable[[], str] = lambda: '',
         clock_behind: Callable[[str], timedelta] = lambda instrument_id: timedelta(0),
+        held_back: Callable[[str], tuple[Tick, ...]] = lambda instrument_id: (),
     ):
         self.store, self.history, self.session = store, history, session
         self.directory = directory
@@ -176,6 +191,7 @@ class MarketTerminalService:
         self.save_watchlist, self.save_selected = save_watchlist, save_selected
         self.now, self.settings = now, settings
         self.warning_code, self.clock_behind = warning_code, clock_behind
+        self.held_back = held_back  # the trades that arrived but wait for a clock that is behind
         self.lock = RLock()
         self.subscriptions: dict[str, WatchInstrument] = {}
         self.background: tuple[WatchInstrument, ...] = ()
@@ -185,7 +201,10 @@ class MarketTerminalService:
         self._observed_live = False  # the session delivers it for the record alone
         self._observed_refusal = ''
         self._observed_feed = _ObservedFeed()
+        self._observed_at = datetime(1970, 1, 2, tzinfo=timezone.utc)  # when that delivery was subscribed
+        self._renew_again_at = self._observed_at
         self._handed_over: datetime | None = None  # when the user took that delivery over; earlier trades are not theirs
+        self._not_theirs: list[tuple] = []  # nor are these, which had arrived then and are received later
         self._observed_details: dict[str, object] | None = None  # its quote details as the user last had them
         self._background_after_close_day: date | None = None
         self.temporary_id = ''
@@ -329,8 +348,8 @@ class MarketTerminalService:
             self._observed_refusal = error.code
             logger.warning('shadow subscription refused (%s)', error.code)
             return
-        self._observed_live, self._observed_refusal = True, ''
-        self._observed_feed.restart(self.now())
+        self._observed_live, self._observed_refusal, self._observed_at = True, '', self.now()
+        self._observed_feed.restart(self._observed_at)
 
     def _end_delivery(self, instrument_id: str) -> None:
         """A refused unsubscribe changes nothing for the user, so it must not fail what the user asked for."""
@@ -346,22 +365,54 @@ class MarketTerminalService:
         self._observed_feed.interrupt()
 
     def _take_over_observed(self, instrument_id: str) -> None:
-        """The user now subscribes the observed instrument; the record goes on with whatever delivers it."""
+        """The user now subscribes the observed instrument; the record goes on with whatever delivers it.
+
+        Until its next trade the quote row then shows the volume, the open, the high and the low of the day as of now. They are
+        newer than what the user last had of it; no alert and no strategy reads the row before that trade.
+        """
         now = self.now()
         if not self._observed_live:
             self._observed_feed.restart(now)
             return
         self._observed_live, self._handed_over = False, now
-        if 'reference_price' not in self.session.quote_details(instrument_id):
-            # It was read for an earlier trade date: subscribe afresh, as for one who views it first.
+        self._not_theirs = [_trade(tick) for tick in self.held_back(instrument_id)]
+        if not self._reference_serves(now):
+            # Subscribe afresh, as for one who views it first. After the close that costs the record at most its last minute.
             self._end_delivery(instrument_id)
             self._observed_feed.restart(now)
+
+    def _reference_serves(self, now: datetime) -> bool:
+        """Whether the reference price read with the delivery of the record is what the user would get by subscribing now.
+
+        One of an earlier trade date, or of the one whose last trade is over, is taken away by the next trade; and the broker
+        sets the next one some time after the close. So it is kept in the day session, where a new subscription would break
+        the record of the day, and read again at any other time.
+        """
+        in_the_day = _RENEW_FROM <= now.astimezone(_TAIPEI).time() < DAY_CLOSE
+        known = 'reference_price' in self.session.quote_details(self.observed.instrument_id)
+        return in_the_day and known and _next_futures_day(self._observed_at) == _next_futures_day(now)
+
+    def _renew_observed(self, now: datetime) -> None:
+        """Before the open, subscribe the delivery of the record afresh, once a day.
+
+        A program that runs through the night holds a reference price of the day before; without this the first look of the
+        user would have to break the record in the middle of the day."""
+        local = now.astimezone(_TAIPEI)
+        if self.observed is None or self.observed.instrument_id in self.subscriptions or not _RENEW_FROM <= local.time() < _RENEW_UNTIL:
+            return
+        if self._observed_at.astimezone(_TAIPEI) >= local.replace(hour=_RENEW_FROM.hour, minute=0, second=0, microsecond=0) or now < self._renew_again_at:
+            return
+        self._renew_again_at = now + timedelta(minutes=1)  # when the subscription is refused
+        if self._observed_live:
+            self._end_delivery(self.observed.instrument_id)
+            self._observed_live = False
+        self._sync_observed()
 
     def _drop(self, instrument_id: str) -> None:
         """The user no longer watches it. The observed instrument goes on being delivered, to the record alone."""
         if self._is_observed(instrument_id):
             self._observed_details = self.session.quote_details(instrument_id)
-            self._observed_live = True
+            self._observed_live, self._observed_at = True, self._subscribed_at[instrument_id]
         else:
             self.session.unsubscribe(instrument_id)
         self.subscriptions.pop(instrument_id, None)
@@ -410,7 +461,7 @@ class MarketTerminalService:
             self._await_tick.update(self._ticks)
             self._interrupt_minutes()
             self.subscriptions.clear()
-            self._observed_live, self._handed_over, self._observed_details = False, None, None
+            self._observed_live, self._handed_over, self._observed_details, self._not_theirs = False, None, None, []
             self._observed_feed.interrupt()
             self.temporary_id = ''
             self._bidask_id = ''
@@ -578,6 +629,7 @@ class MarketTerminalService:
             return
         with self.lock:
             self.history.resume_if_new_day()
+            self._renew_observed(self.now())
             for loss in self.session.drain_tick_losses():
                 if self._is_observed(loss.instrument_id):
                     self._observed_feed.lose(loss.first_source_at, loss.last_source_at)
@@ -652,11 +704,21 @@ class MarketTerminalService:
         if accepted:
             self.on_observed_tick(tick, (*feed.complete, feed.minute.bar))
 
+    def _sent_before_the_user_asked(self, tick: Tick) -> bool:
+        if self._handed_over is None:
+            return False
+        if tick.received_at < self._handed_over:
+            return True
+        if (trade := _trade(tick)) not in self._not_theirs:
+            return False
+        self._not_theirs.remove(trade)
+        return True
+
     def _accept(self, tick: Tick, incomplete: bool) -> None:
         if self._is_observed(tick.instrument_id):
             self._observe(tick)
-            if self._handed_over is not None and tick.received_at < self._handed_over:
-                return  # the broker sent it before the user asked
+            if self._sent_before_the_user_asked(tick):
+                return
         if tick.instrument_id not in self.subscriptions:
             return
         start = tick.source_at.replace(second=0, microsecond=0)
