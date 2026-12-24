@@ -934,6 +934,7 @@ class ResearchModelProjectionAndStringsTests(unittest.TestCase):
             root / 'desktop_app/features/trading/research_model_dialog.py',
             root / 'desktop_app/features/trading/labels.py',
             root / 'desktop_app/features/trading/workspaces.py',
+            root / 'desktop_app/features/trading/workspace_strategy.py',
             root / 'desktop_app/features/trading/strategy_research_feedback.py',
         )
         used: set[str] = set()
