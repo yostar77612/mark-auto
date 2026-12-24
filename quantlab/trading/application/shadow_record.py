@@ -10,7 +10,8 @@ A decision is what the model reports for the minutes known live:
 * the open of ES10/ES18: decided by the close of the day before.
 
 The price recorded is the first trade received once the decision was made. A day is observed only when every minute the
-stored bars have was seen complete; otherwise the whole day is unobserved, with the reason, and nothing is filled in later.
+stored bars have was seen complete and they have every minute that was seen; otherwise the whole day is unobserved, with the
+reason, and nothing is filled in later.
 """
 
 from __future__ import annotations
@@ -103,20 +104,19 @@ class ShadowRecorder:
     def __init__(
         self,
         store: ShadowStorePort,
-        bars,  # read and missing_ranges, as the K-line store has them
+        bars,  # read, missing_ranges and history_downloaded, as the K-line store has them
         *,
         settlement_days: Callable[[], frozenset[date]],
         history_sessions: Callable[[date], SessionSet],  # the closed day sessions before that date
         previous_trading_day: Callable[[date], date],
         history_pending: Callable[[], bool],
-        downloaded: Callable[[str, datetime, datetime], bool],  # every stored minute of the range is from the history download
         subscription: Callable[[], str],  # why the futures contract is not being received, or ''
         now: Callable[[], datetime],
         commit: str = '',
     ):
         self.store, self.bars = store, bars
         self.settlement_days, self.history_sessions, self.history_pending = settlement_days, history_sessions, history_pending
-        self.previous_trading_day, self.downloaded = previous_trading_day, downloaded
+        self.previous_trading_day = previous_trading_day
         self._preloaded: tuple[date, SessionSet] | None = None
         self._preload_at: datetime | None = None
         self.subscription, self.now, self.commit = subscription, now, commit
@@ -456,32 +456,66 @@ class ShadowRecorder:
             due = tuple(key for key in SHADOW_STRATEGIES if since[key] is not None and since[key] <= current and current not in done[key])
             if current.weekday() >= 5 or current in self._no_session or not due:
                 continue
-            start, end = rules.session_open(current), rules.session_end(current, current in settlement_days)
-            if now < end + FINALIZE_AFTER:
+            if now < rules.session_end(current, current in settlement_days) + FINALIZE_AFTER:
                 continue
             try:
-                if self.bars.missing_ranges(rules.INSTRUMENT_ID, start, end) or not self.downloaded(rules.INSTRUMENT_ID, start, end):
-                    continue  # the history sync has not brought the whole day yet: live trades would be compared with themselves
-                history = tuple(
-                    bar
-                    for bar in self.bars.read(rules.INSTRUMENT_ID, start, end)
-                    if bar.trade_date == current and rules.minute_index(bar, settlement_days) is not None
-                )
-                if not history:
-                    if current < today:
-                        self._no_session.add(current)  # a holiday
+                found = self._history_of(current, now, settlement_days)
+                if found is None:
                     continue
-                self._judge(current, settlement_days, history, due)
-            except DomainError as error:
-                if not error.code.startswith('kline_'):
+                self._judge(current, settlement_days, *found, due)
+            except (DomainError, OSError) as error:  # an OSError is how the bar store reports a file that does not answer
+                if isinstance(error, DomainError) and not error.code.startswith('kline_'):
                     raise
                 return False  # the bar store is busy or being checked; asked again later
             return True
         return False
 
-    def _judge(self, day: date, settlement_days: frozenset[date], history: tuple[LiveBar, ...], due: tuple[str, ...]) -> None:
+    def _official(self, day: date, settlement_days: frozenset[date]) -> tuple[LiveBar, ...] | None:
+        """The stored minutes of the day session, or None while they are not all from the download of the whole session.
+
+        What live trades left in the store would be compared with itself."""
+        start, end = rules.session_open(day), rules.session_end(day, day in settlement_days)
+        if self.bars.missing_ranges(rules.INSTRUMENT_ID, start, end) or not self.bars.history_downloaded(rules.INSTRUMENT_ID, start, end):
+            return None
+        return tuple(
+            bar for bar in self.bars.read(rules.INSTRUMENT_ID, start, end) if bar.trade_date == day and rules.minute_index(bar, settlement_days) is not None
+        )
+
+    def _whole(self, day: date, history: tuple[LiveBar, ...] | None, settlement_days: frozenset[date]) -> bool:
+        """The download can be marked as done and still lack minutes: the end of the day, or some in between."""
+        seen = {index: incomplete for index, (_prices, incomplete) in self.store.minutes(day).items()}
+        return bool(history) and rules.history_covers(history, seen, settlement_days)
+
+    def _history_of(self, day: date, now: datetime, settlement_days: frozenset[date]) -> tuple[tuple[LiveBar, ...], bool] | None:
+        """What a day is judged with and whether it is all of it; None when it is still to come, or when there was no session.
+
+        The verdict is for good, so a day that lacks minutes waits until the next trading day has been downloaded."""
+        history = self._official(day, settlement_days)
+        if self._whole(day, history, settlement_days):
+            return history, True
+        if not self._recorded(day):
+            if history is not None and day < now.astimezone(TAIPEI).date():
+                self._no_session.add(day)  # a holiday
+            return None
+        return (history or (), False) if self._overtaken(day, now, settlement_days) else None
+
+    def _recorded(self, day: date) -> bool:
+        """The shadow knows of a session that day: it saw trades, or it gave up on a trading day of the calendar."""
+        return bool(self.store.minutes(day)) or bool(self.store.notes(day)) and self.previous_trading_day(day + timedelta(days=1)) == day
+
+    def _overtaken(self, day: date, now: datetime, settlement_days: frozenset[date]) -> bool:
+        later = day + timedelta(days=1)
+        while now >= rules.session_end(later, later in settlement_days) + FINALIZE_AFTER:
+            if later.weekday() < 5 and self._official(later, settlement_days):
+                return True
+            later += timedelta(days=1)
+        return False
+
+    def _judge(self, day: date, settlement_days: frozenset[date], history: tuple[LiveBar, ...], whole: bool, due: tuple[str, ...]) -> None:
         live = self.store.minutes(day)
-        gap = rules.observation_gap(history, {index: incomplete for index, (_prices, incomplete) in live.items()}, settlement_days)
+        # What is missing of the day may hold an entry or an exit: the model is shown as far as it goes and nothing is compared.
+        gap = '' if whole else 'shadow_history_incomplete'
+        gap = gap or rules.observation_gap(history, {index: incomplete for index, (_prices, incomplete) in live.items()}, settlement_days)
         notes = self.store.notes(day)
         prices = {rules.minute_index(bar, settlement_days): (bar.open, bar.high, bar.low, bar.close) for bar in history}
         sessions = None

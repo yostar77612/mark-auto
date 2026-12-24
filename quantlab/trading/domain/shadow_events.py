@@ -284,6 +284,12 @@ def observation_gap(history: Iterable[LiveBar], seen: Mapping[int, bool], settle
     return ''
 
 
+def history_covers(history: Iterable[LiveBar], seen: Mapping[int, bool], settlement_days: frozenset[date]) -> bool:
+    """Whether the downloaded minutes hold every minute the shadow saw complete: a trade was there, so the minute exists."""
+    stored = {minute_index(bar, settlement_days) for bar in history}
+    return all(incomplete or index in stored for index, incomplete in seen.items())
+
+
 @dataclass(frozen=True)
 class TradeSides:
     """The entry and exit of one trade on each side; None where that side has none."""

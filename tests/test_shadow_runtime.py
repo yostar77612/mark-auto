@@ -2,6 +2,7 @@
 
 import ast
 from collections import deque
+from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -9,6 +10,7 @@ from functools import partial
 import logging
 from pathlib import Path
 from random import Random
+import sqlite3
 import tempfile
 from time import perf_counter
 from types import FunctionType, MethodType, ModuleType, SimpleNamespace
@@ -22,7 +24,6 @@ from quantlab.trading.adapters.shioaji.market_session import MarketSession
 from quantlab.trading.adapters.shioaji.sdk import SDK_VERSION
 from quantlab.trading.adapters.shioaji.symbol_directory import SymbolDirectory
 from quantlab.trading.adapters.storage.kline_store import KlineStore
-from quantlab.trading.adapters.storage.shadow_store import history_downloaded
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application import market_terminal_service
 from quantlab.trading.application.history_sync import HistorySync
@@ -828,7 +829,8 @@ class DownloadedTests(Terminal):
         bars = tuple(replace(bar, final=True) for bar in ds18_day('normal')[1][:4])
         start, end = rules.session_open(NORMAL_DAY), rules.session_end(NORMAL_DAY, False)
         self.store.upsert(bars[:3])  # from the download
-        asked = partial(history_downloaded, self.store.path)
+        asked = self.store.history_downloaded
+        revision = self.store.revision
         self.assertTrue(asked(FUTURE.instrument_id, start, end))
         self.store.upsert((bars[3],), source='LIVE_TICKS')
         self.assertFalse(asked(FUTURE.instrument_id, start, end))
@@ -836,10 +838,17 @@ class DownloadedTests(Terminal):
         self.assertTrue(asked('TWSE:2330', start, end))
         self.store.upsert((bars[3],))  # the download replaces it
         self.assertTrue(asked(FUTURE.instrument_id, start, end))
-        with self.assertRaises(DomainError) as caught:
-            history_downloaded(self.root / 'none.sqlite3', FUTURE.instrument_id, start, end)
-        self.assertEqual(caught.exception.code, 'kline_store_unavailable')
-        self.assertFalse((self.root / 'none.sqlite3').exists())
+        self.assertGreater(self.store.revision, revision)
+        revision = self.store.revision
+        asked(FUTURE.instrument_id, start, end)
+        self.assertEqual(self.store.revision, revision)  # asking writes nothing
+        with patch.object(self.store, '_checking', True), self.assertRaises(DomainError) as caught:
+            asked(FUTURE.instrument_id, start, end)
+        self.assertEqual(caught.exception.code, 'kline_store_checking')
+        with closing(sqlite3.connect(self.store.path, isolation_level=None)) as other:
+            other.execute('DROP TABLE bars_1m')
+        with self.assertRaises(OSError):  # as the other reads of the store report a file they cannot read
+            asked(FUTURE.instrument_id, start, end)
 
 
 class NoWayBackTests(Terminal):

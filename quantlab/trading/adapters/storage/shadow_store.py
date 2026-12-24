@@ -5,8 +5,8 @@ nothing. A file that cannot be read is left exactly as it is, and nothing is wri
 """
 
 from collections.abc import Iterator, Sequence
-from contextlib import closing, contextmanager
-from datetime import date, datetime, timezone
+from contextlib import contextmanager
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 import sqlite3
@@ -39,23 +39,6 @@ _SCHEMA = (
     'CREATE TABLE IF NOT EXISTS history_minutes(trade_date TEXT NOT NULL, minute INTEGER NOT NULL, open TEXT NOT NULL,'
     ' high TEXT NOT NULL, low TEXT NOT NULL, close TEXT NOT NULL, PRIMARY KEY(trade_date, minute))',
 )
-
-
-def history_downloaded(path: Path, instrument_id: str, start: datetime, end: datetime) -> bool:
-    """Whether every minute the bar store holds in the range came with the history download, none from live trades.
-
-    Asked of the store's file, read-only: its own reads do not say where a minute came from.
-    """
-    first, last = (value.astimezone(timezone.utc).isoformat(timespec='microseconds') for value in (start, end))
-    try:
-        with closing(sqlite3.connect(f'{Path(path).resolve().as_uri()}?mode=ro', uri=True, timeout=2)) as db:
-            row = db.execute(
-                "SELECT 1 FROM bars_1m WHERE instrument_id=? AND start_utc>=? AND start_utc<? AND source!='SHIOAJI_KBARS' LIMIT 1",
-                (instrument_id, first, last),
-            ).fetchone()
-    except sqlite3.Error as error:
-        raise DomainError('kline_store_unavailable', 'bar store read') from error
-    return row is None
 
 
 def _day(value: str) -> date:

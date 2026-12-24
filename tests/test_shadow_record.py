@@ -31,11 +31,12 @@ Row = namedtuple('Row', 'action leg side minute price reason')
 
 
 class Kline:
-    """The two reads the recorder makes of the K-line store."""
+    """The reads the recorder makes of the K-line store."""
 
     def __init__(self):
         self.bars, self.synced, self.error = (), True, None
         self.downloaded = True  # every stored minute came with the history download
+        self.unsynced: set[date] = set()  # days the download has not reached
 
     def read(self, instrument_id, start, end):
         if self.error:
@@ -43,7 +44,10 @@ class Kline:
         return tuple(row for row in self.bars if start <= row.start < end)
 
     def missing_ranges(self, instrument_id, start, end):
-        return () if self.synced else ((start, end),)
+        return () if self.synced and start.astimezone(es.TAIPEI).date() not in self.unsynced else ((start, end),)
+
+    def history_downloaded(self, instrument_id, start, end):
+        return self.downloaded
 
 
 def ticks_of(bar: LiveBar, lag: timedelta = LAG):
@@ -77,7 +81,6 @@ class Harness:
             history_sessions=self.sessions,
             previous_trading_day=self.previous_day,
             history_pending=lambda: self.history_pending,
-            downloaded=lambda instrument_id, start, end: self.kline.downloaded,
             subscription=lambda: self.code,
             now=lambda: self.clock,
             commit='abc1234',
@@ -424,6 +427,96 @@ class JudgeInputTests(RecorderTest):
         h.clock += timedelta(minutes=2)
         h.recorder.periodic()
         self.assertEqual(h.loads, [day])
+
+
+class IncompleteHistoryTests(RecorderTest):
+    """N2: what the download brought is less than what the shadow saw, and the verdict is for good."""
+
+    NEXT = NORMAL_DAY + timedelta(days=1)
+
+    def seen(self, history, *, feed=True):
+        """The day of the shadow with this much of it downloaded, asked at 14:00."""
+        _, bars = ds18_day('normal')
+        h = self.harness()
+        if feed:
+            h.feed(bars)
+        h.finalize(history(bars))
+        return h, bars
+
+    def verdict(self, h, day=NORMAL_DAY):
+        return h.store.days('DS18', rules.strategy_version('DS18')).get(day)
+
+    def next_day(self, h, minute=0):
+        """The next trading day is over and downloaded as well."""
+        h.kline.bars = (*h.kline.bars, *path_bars(self.NEXT, ((0, 20000), (299, 20000)), 300))
+        h.finalize(at=rules.session_open(self.NEXT).replace(hour=14, minute=minute))
+
+    HOLES = {
+        'to eleven': lambda bars: bars[:135],
+        'one minute': lambda bars: bars[:200] + bars[201:],
+        'the last minute': lambda bars: bars[:-1],
+        '2026-01-08': lambda bars: bars[:189] + bars[198:],  # the holes the real K-line store has on these days
+        '2026-01-09': lambda bars: bars[:222] + bars[232:],
+        '2026-11-24': lambda bars: tuple(bar for index, bar in enumerate(bars) if index < 108 or index % 4),
+        'nothing': lambda bars: (),
+    }
+
+    def test_a_part_of_the_day_is_waited_for_and_then_judged_whole(self):
+        for name, cut in self.HOLES.items():
+            with self.subTest(name):
+                h, bars = self.seen(cut)
+                self.assertIsNone(self.verdict(h))
+                self.assertEqual(h.store.history_minutes(NORMAL_DAY), {})  # these stay as first written
+                h.finalize(bars, at=h.clock + timedelta(minutes=1))
+                self.assertEqual(self.verdict(h), ('OBSERVED', ''))
+
+    def test_what_is_still_missing_after_the_next_trading_day_is_unobserved_with_its_reason(self):
+        for name, cut in self.HOLES.items():
+            with self.subTest(name):
+                h, bars = self.seen(cut)
+                h.kline.unsynced = {self.NEXT}
+                self.next_day(h)
+                self.assertIsNone(self.verdict(h))  # that day is not downloaded yet
+                h.kline.unsynced = set()
+                h.finalize(at=h.clock + timedelta(minutes=1))
+                self.assertEqual(self.verdict(h), ('UNOBSERVED', 'shadow_history_incomplete'))
+                h.finalize(bars, at=h.clock + timedelta(minutes=1))
+                self.assertEqual(self.verdict(h), ('UNOBSERVED', 'shadow_history_incomplete'))
+                self.assertEqual(h.view().observed_days, 0)
+
+    def test_a_day_the_download_never_reached_is_unobserved_too(self):
+        h, bars = self.seen(lambda bars: bars[:135])
+        h.kline.unsynced = {NORMAL_DAY}
+        self.next_day(h)
+        self.assertEqual(self.verdict(h), ('UNOBSERVED', 'shadow_history_incomplete'))
+        self.assertEqual(h.store.history_minutes(NORMAL_DAY), {})  # they may be the live ones
+
+    def test_a_holiday_in_between_does_not_end_the_waiting(self):
+        h, bars = self.seen(lambda bars: bars[:135])
+        h.finalize(at=rules.session_open(self.NEXT).replace(hour=14))  # downloaded, and there is nothing of that day
+        self.assertIsNone(self.verdict(h))
+        h.finalize(bars, at=h.clock + timedelta(minutes=1))
+        self.assertEqual(self.verdict(h), ('OBSERVED', ''))
+
+    def test_a_trading_day_given_up_without_a_trade_is_no_holiday(self):
+        for trading in (True, False):
+            with self.subTest(trading=trading):
+                h = self.harness()
+                h.previous = NORMAL_DAY if trading else NORMAL_DAY - timedelta(days=1)  # what the calendar says before the next day
+                h.clock = rules.session_open(NORMAL_DAY) + timedelta(minutes=5)
+                h.code = 'subscription_limit_reached'
+                h.recorder.periodic()
+                h.code = ''
+                self.next_day(h)
+                self.assertEqual(self.verdict(h), ('UNOBSERVED', 'subscription_limit_reached') if trading else None)
+
+    def test_a_store_that_does_not_answer_is_asked_again(self):
+        h, bars = self.seen(lambda bars: bars[:135])
+        with patch.object(h.kline, 'read', side_effect=OSError()):
+            h.finalize(bars, at=h.clock + timedelta(minutes=1))
+        self.assertEqual((h.recorder.fault, self.verdict(h)), ('', None))
+        h.finalize(at=h.clock + timedelta(minutes=1))
+        self.assertEqual(self.verdict(h), ('OBSERVED', ''))
 
 
 class LateAndNotedTests(RecorderTest):

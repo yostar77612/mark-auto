@@ -8,12 +8,11 @@ A fault stops here: the record says STOPPED and why, and quotes, reconciliation 
 """
 
 from datetime import date, datetime, time, timedelta
-from functools import partial
 import logging
 from threading import Event, Thread
 
 from quantlab.build_info import build_commit
-from quantlab.trading.adapters.storage.shadow_store import ShadowStore, history_downloaded
+from quantlab.trading.adapters.storage.shadow_store import ShadowStore
 from quantlab.trading.application.research_strategy_board import ResearchStrategyBoard
 from quantlab.trading.application.shadow_contracts import ShadowQuery, ShadowView
 from quantlab.trading.application.shadow_record import ShadowRecorder
@@ -149,7 +148,6 @@ def attach_shadow(bundle, *, autostart: bool = True) -> ShadowRuntime:
         history_sessions=history_sessions,
         previous_trading_day=facts.previous_trading_day,
         history_pending=facts.history_pending,
-        downloaded=partial(history_downloaded, bundle.kline_store.path),
         subscription=facts.subscription,
         now=market.now,
         commit=build_commit(),
