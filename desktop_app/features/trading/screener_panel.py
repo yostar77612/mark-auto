@@ -7,6 +7,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QLabel, QMenu, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
+from desktop_app.features.trading.market_quota_notice import traffic_text
 from desktop_app.features.trading.market_terminal_rows import number, price_number
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
 from desktop_app.strings.catalog import ui_text
@@ -221,7 +222,11 @@ class ScreenerPanel(QWidget):
             notes.append(ui_text('screen.reason').format(view.code))
         if not view.rows and not view.downloaded and view.state in ('LIVE', 'STALE', 'CLOSED') and not view.code:
             notes.append(ui_text('screen.none'))
-        self.info.setText(' · '.join(notes))
+        if view.list_id != 'DOWNLOADED' and view.notice != 'QUOTA_SLOWED':  # the pace is named on the sector board
+            notes.append(traffic_text(view.notice, view.resume_at, 0))
+        if view.downloads_held:
+            notes.append(ui_text('market_quota.downloads_held'))
+        self.info.setText(' · '.join(note for note in notes if note))
         rows = view.downloaded if view.list_id == 'DOWNLOADED' else view.rows
         selected = self.table.item(self.table.currentRow(), 0)
         selected_id = selected.data(Qt.ItemDataRole.UserRole) if selected else None

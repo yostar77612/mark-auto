@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QLabel, QListWidget, QLi
 
 from desktop_app.features.trading.market_terminal_rows import state_label
 from desktop_app.features.trading.market_terminal_widgets import QuoteItem
+from desktop_app.features.trading.market_quota_notice import traffic_text
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
 from desktop_app.features.trading.market_watch_rows import series_bars
 from desktop_app.features.trading.order_book_panel import OrderBookPanel
@@ -364,6 +365,9 @@ class SectorBoardWidget(QWidget):
         if view.failed:
             text = ui_text('sector.error') if view.state in ('OFFLINE', 'EMPTY') else text + ' · ' + ui_text('sector.refresh_failed')
             stale = True
+        notice = traffic_text(view.notice, view.resume_at, view.interval_seconds)
+        if notice:
+            text += ' · ' + notice
         self.status.setText(text)
         self._warn(stale)
         if view.state in ('OFFLINE', 'EMPTY'):

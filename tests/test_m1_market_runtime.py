@@ -111,6 +111,37 @@ class MarketRuntimeTests(unittest.TestCase):
         self.assertEqual(len(requests), 2)  # the screener extended today's download to now
         self.assertEqual(requests[1][2], clock['now'])
 
+    def test_the_runtime_shares_the_daily_traffic_between_rounds_and_downloads(self):
+        from quantlab.trading.application.screener_contracts import ScreenerQuery
+        from quantlab.trading.domain.sector import QuoteRow
+        from quantlab.trading.domain.watch import WatchInstrument, WatchKind
+        from quantlab.trading.ports.history import HistoryUsage
+
+        clock = {'now': datetime(2026, 11, 9, 20, 0, tzinfo=timezone(timedelta(hours=8)))}
+        items = tuple(WatchInstrument(f'TWSE:{1000 + index}', WatchKind.STOCK, 'TSE', str(1000 + index), 'N', '24') for index in range(2000))
+        row = QuoteRow('1000', Decimal('110'), Decimal(1), '', 2000, 40_000_000, Decimal(1), clock['now'])
+        sector, minutes, used = self.bundle.sector, [], [0]
+        sector.directory, sector.now = lambda: items, lambda: clock['now']
+        sector.source = SimpleNamespace(connected=True, snapshots=lambda instruments: (row,))
+        self.bundle.sector_minutes.on_round = lambda now, stats: minutes.append(now) or ()
+        self.assertEqual(self.bundle.sector_poller.next_wait, sector.next_wait)
+        with patch.object(SessionBridge, 'usage', lambda bridge: HistoryUsage(used[0], 500_000_000)):
+            sector.usage = self.bundle.session_bridge.usage
+            sector.refresh()
+            self.assertEqual(minutes, [])  # a first load at night carries the last close, not a minute of today
+            clock['now'] = datetime(2026, 11, 10, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+            used[0] = 360_000_000
+            sector.refresh()
+        view = self.bundle.screener_board.view(ScreenerQuery('SURGE'))
+        self.assertEqual((view.notice, view.resume_at), ('QUOTA_PAUSED', datetime(2026, 11, 11, 8, tzinfo=timezone(timedelta(hours=8)))))
+        composed = self.bundle.screener.history  # the runtime's own worker; setUp replaced the bundle's with a manual one
+        self.assertFalse(composed.optional_allowed(HistoryUsage(360_000_000, 500_000_000)))
+        self.assertTrue(composed.optional_allowed(HistoryUsage(0, 500_000_000)))
+        history = self.bundle.market_history
+        history._held_until = history.clock() + 60
+        history.request(items[0], clock['now'] - timedelta(days=1), clock['now'], 10_000)
+        self.assertTrue(self.bundle.screener_board.view(ScreenerQuery('SURGE')).downloads_held)
+
     def test_screener_requests_reach_the_real_bundle_and_saved_thresholds_reach_the_running_screener(self):
         from dataclasses import replace as replace_values
 

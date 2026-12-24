@@ -10,6 +10,7 @@ from .sdk import sdk_decimal, sdk_text, sdk_time, sdk_value
 
 logger = logging.getLogger(__name__)
 BATCH = 500
+FULL_ENOUGH = 50  # a batch this large always has quotes; an empty answer means that the daily traffic ran out
 _LIMITS = {'LimitUp': 'UP', 'LimitDown': 'DOWN'}
 
 
@@ -78,7 +79,11 @@ class ShioajiSnapshotSource:
         try:
             contracts = [self._contract(facade, instrument) for instrument in instruments]
             for start in range(0, len(contracts), BATCH):
-                for raw in facade.snapshots(contracts[start : start + BATCH]):
+                batch = contracts[start : start + BATCH]
+                answer = facade.snapshots(batch)
+                if not answer and len(batch) >= FULL_ENOUGH:
+                    raise DomainError('market_data_snapshot_empty')
+                for raw in answer:
                     try:
                         row = normalise_snapshot(raw)
                     except (DomainError, ValueError, TypeError, ArithmeticError):
@@ -87,6 +92,9 @@ class ShioajiSnapshotSource:
                         continue
                     if row is not None:
                         rows.append(row)
+        except DomainError as error:
+            logger.error('Shioaji snapshot round failed (%s)', error.code)
+            raise DomainError(error.code if error.code == 'market_data_snapshot_empty' else 'market_data_snapshot_failed') from None
         except Exception:
             logger.error('Shioaji snapshot round failed')
             raise DomainError('market_data_snapshot_failed') from None

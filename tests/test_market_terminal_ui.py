@@ -619,6 +619,14 @@ class ScreenerTabTests(unittest.TestCase):
         self.assertIs(tabs.widget(4), self.widget.research)
         self.assertEqual(self.facade.screener_queries, [])  # nothing is fetched while another tab is showing
 
+    def test_the_list_says_why_quotes_or_downloads_wait_for_traffic(self):
+        held = ScreenerView('SURGE', 'ALL', 'STALE', data_at=NOW, notice='QUOTA_PAUSED', resume_at=NOW, downloads_held=True)
+        self.panel.render_view(held)
+        self.assertIn('全市場報價先暫停', self.panel.info.text())
+        self.assertIn('選股的 K 線下載先暫停', self.panel.info.text())
+        self.panel.render_view(ScreenerView('SURGE', 'ALL', 'LIVE', data_at=NOW, notice='QUOTA_SLOWED'))
+        self.assertNotIn('流量', self.panel.info.text())
+
     def test_the_menu_lists_the_choices_in_order_and_ends_with_the_settings(self):
         menu = self.panel.build_menu()
         self.assertEqual(

@@ -12,10 +12,11 @@ from quantlab.trading.adapters.storage.sector_minute_store import SectorMinuteSt
 from quantlab.trading.application.sector_group_editor import SectorGroupEditor
 from quantlab.trading.application.sector_minutes import MinuteAggregator, sector_history
 from quantlab.trading.application.sector_monitor import SectorMonitor
-from quantlab.trading.application.sector_service import SectorService
+from quantlab.trading.application.sector_service import SectorService, in_session
 from quantlab.trading.application.screener_board import ScreenerBoard
 from quantlab.trading.application.stock_screener import StockScreener
 from quantlab.trading.domain.alerts import AlertKind
+from quantlab.trading.domain.market_quota import downloads_allowed
 from quantlab.trading.domain.validation import DomainError
 from .market_daily import attach_market_daily
 from .sector_settings import SectorAlertSettings
@@ -108,8 +109,9 @@ class MonitorSubscriptions:
 class SectorPoller:
     """One round at a time: a slow round delays the next one instead of overlapping it."""
 
-    def __init__(self, service: SectorService):
+    def __init__(self, service: SectorService, next_wait=None):
         self.service = service
+        self.next_wait = next_wait or (lambda elapsed: service.interval_seconds - elapsed)
         self._stop = Event()
         self._kick = Event()
         self._thread: Thread | None = None
@@ -133,7 +135,7 @@ class SectorPoller:
                 except Exception as error:
                     # Only the class name is logged (no vendor text); the poller keeps its schedule.
                     logger.warning('sector snapshot refresh failed (%s)', type(error).__name__)
-            self._kick.wait(max(0.5, self.service.interval_seconds - (monotonic() - started)))
+            self._kick.wait(max(0.5, self.next_wait(monotonic() - started)))
             self._kick.clear()
 
 
@@ -151,6 +153,7 @@ def attach_sector(bundle):
     connection = bundle.market_connection
     store = SectorGroupStore(bundle.launch.root / 'market' / 'sector_groups.json')
     service = SectorService(lambda: connection.directory.items, SnapshotBridge(connection), lambda: datetime.now(timezone.utc), concepts=store.groups)
+    service.usage = bundle.session_bridge.usage
     settings = SectorAlertSettings(bundle.launch.root / 'settings.json', lock=connection.settings_lock)
     service.interval_seconds = settings.get().snapshot_seconds
     try:
@@ -178,13 +181,17 @@ def attach_sector(bundle):
         params,
         lookback_days=lookback,
         daily_code=lambda: '' if daily is not None else 'market_daily_unavailable',
+        traffic=service.traffic_notice,
+        downloads_held=lambda: bundle.market_history.state().optional_held,
     )
+    bundle.market_history.optional_allowed = lambda usage: downloads_allowed(usage.used_bytes, usage.limit_bytes, len(service.stocks()), service.now())
     screener.seed(_logged_screen_triggers(bundle.alerts.service.events))
 
     def on_round(now, stats):
         alerts = ()
         try:
-            if not service.after_close_round:  # the one extra after-close round exists for the screener only
+            # Minutes and flows belong to the session: a first load at night carries the last close, not a minute of today.
+            if not service.after_close_round and in_session(now):
                 alerts = minutes.on_round(now, stats)
                 try:
                     alerts = (*alerts, *monitor.on_round(now, stats))
@@ -204,7 +211,7 @@ def attach_sector(bundle):
     bundle.sector_minutes = minutes
     bundle.session_bridge.monitor = monitor
     service.on_alert = bundle.alerts.record_sector
-    poller = SectorPoller(service)
+    poller = SectorPoller(service, service.next_wait)
     old_connected, old_disconnected = connection.on_connected, connection.on_disconnected
 
     def connected(session):
