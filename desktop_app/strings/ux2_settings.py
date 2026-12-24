@@ -38,4 +38,5 @@ ENTRIES = (
     (78, 4054, 'ux2.settings.separator', '、'),
     (78, 4055, 'ux2.settings.connection_now', '目前連線狀態：{0}'),
     (78, 4056, 'ux2.strategy.kept', '無法刪除：這個版本已有成交紀錄，需要保留。'),
+    (78, 4057, 'ux2.settings.connection_sent', '已送出，結果請看「設定」的「連線」分頁。'),
 )

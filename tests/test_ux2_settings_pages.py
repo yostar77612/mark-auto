@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ from quantlab.trading.application.contracts import (
 )
 from quantlab.trading.domain.models import Environment
 from tests import test_sinopac_window_ui as sinopac
+from tests.test_layout_items import pinned_items
 from tests.test_sinopac_panel_ui import connected_view
 
 ACCEPTED = SinopacConnectionSettings(key_ref='MarkAuto/v2/broker/accepted', fee_discount=Decimal('0.6'), minimum_fee=Decimal('1'))
@@ -483,6 +485,11 @@ class SettingsTabTests(unittest.TestCase):
         self.assertEqual((self.panel.fee_discount.text(), self.panel.key_ref.text()), ('0.9', DRAFT_KEY))
         self.assertEqual(self.tabs.unsaved(), ('connection',))
 
+    def test_reading_the_tab_order_leaves_no_layout_item_behind(self):
+        # Disconnecting deletes the account boxes; a kept wrapper of their layout item would then point at freed memory.
+        self.tabs.refresh()
+        self.assertEqual(pinned_items(self.panel._accounts_layout, self.panel.layout(), *self.tabs.layouts.values()), [])
+
     def test_each_tab_fits_both_sizes_and_every_control_is_named_and_reachable(self):
         self.window.advanced.setChecked(True)
         self.panel.certificate_group.setChecked(True)
@@ -524,6 +531,307 @@ class SettingsTabTests(unittest.TestCase):
             self.click(self.panel.disconnect_button)
         self.assertEqual(defaults, [ui_text('v2.cancel')])
         self.assertEqual([command.action for command in self.facade.commands if command.action is UiAction.DISCONNECT_SINOPAC], [])
+
+
+class LineFacade(sinopac.ConnectionFacade):
+    """The connection answers like the real one; every other command gives `answer`, and one state read can be held."""
+
+    answer = UiReceipt(True, 'completed', '')
+    gate = None
+
+    def snapshot(self):
+        gate, self.gate = self.gate, None  # only the read that was running when it was set
+        if gate is not None and not gate.wait(3):
+            raise TimeoutError('fixture gate was not opened')
+        return super().snapshot()
+
+    def execute(self, command):
+        if command.action in sinopac.CONNECTION_ACTIONS:
+            return super().execute(command)
+        self.commands.append(command)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+class FeedbackOwnerTests(unittest.TestCase):
+    """The line says what became of the last command; an outcome of the connection only replaces a line of its own."""
+
+    setUpClass = classmethod(sinopac.SinopacWindowUiTests.setUpClass.__func__)
+    tearDown = sinopac.SinopacWindowUiTests.tearDown
+    drain = sinopac.SinopacWindowUiTests.drain
+
+    BUTTONS = {
+        'stop all': 'persistent_stop_all',
+        'stop new': 'stop_button',
+        'cancel entries': 'cancel_entries_button',
+        'flatten': 'flatten_button',
+        'resume': 'resume_button',
+        'reconcile': 'reconcile_button',
+    }
+    ANSWERS = {
+        'accepted': (UiReceipt(True, 'completed', 'the engine did it'), 'the engine did it'),
+        'refused': (UiReceipt(False, 'operation_failed', 'the engine refused it'), 'the engine refused it'),
+        'unanswered': (ConnectionError('private'), ui_text('v2.connection_failed') + ' ' + ui_text('v2.failure_code').format('ConnectionError')),
+    }
+    OUTCOMES = {
+        'connected': {'phase': 'CONNECTED'},
+        'failed': {'phase': 'DISCONNECTED', 'error_code': 'broker_login_failed'},
+        'still connecting': {'phase': 'CONNECTING'},
+    }
+    SENT = '已送出，結果請看「設定」的「連線」分頁。'
+
+    def setUp(self):
+        self.facade = LineFacade()
+        self.facade.state = replace(self.facade.state, sinopac_connection=replace(connected_view(), settings=ACCEPTED))
+        self.window = sinopac.TradingWindow(self.facade, self.facade.snapshot())
+        self.window.poll.stop()
+        self.window.setProperty('allow_close_for_tests', True)
+        self.window.show()
+        self.app.processEvents()
+        confirm = patch.object(self.window, '_confirm', return_value=True)
+        confirm.start()
+        self.addCleanup(confirm.stop)
+        self.panel = self.window.broker_panel
+
+    def line(self):
+        return self.window.feedback_bar.message.text()
+
+    def refresh(self):
+        self.window.refresh()
+        self.drain()
+
+    def publish(self, **values):
+        view = self.facade.state.sinopac_connection
+        self.facade.state = replace(self.facade.state, sinopac_connection=replace(view, revision=view.revision + 1, **values))
+
+    def ready(self, **values):
+        """Connected and idle, with an empty line."""
+        self.facade.answer, self.facade.reject_connection, self.facade.hold_connection = LineFacade.answer, False, False
+        self.facade.connection_entered.clear()
+        self.facade.connection_release.clear()
+        self.publish(**{'phase': 'CONNECTED', 'error_code': '', **values})
+        self.refresh()
+        self.window._feedback('')
+        self.window.auto_connect.active = False
+
+    def press(self, name):
+        if name == 'flatten':
+            self.window.positions.selectRow(0)
+        control = self.window.findChild(QPushButton, self.BUTTONS[name])
+        self.assertTrue(control.isEnabled(), name)
+        control.click()
+
+    def wait(self, done):
+        for _ in range(400):
+            self.app.processEvents()
+            if done():
+                return
+            QTest.qWait(5)
+        self.fail('timed out')
+
+    def settle(self, outcome):
+        # Connect-on-startup reports a failure of its own; it obeys the same rule.
+        self.window.auto_connect.active, self.window.auto_connect.attempts = 'error_code' in outcome, 1
+        self.publish(**outcome)
+        for _ in range(2):  # the first brings the state, the second lets connect-on-startup see it
+            self.refresh()
+
+    def cases(self):
+        return ((name, answer, outcome, name.startswith('stop')) for name in self.BUTTONS for answer in self.ANSWERS for outcome in self.OUTCOMES)
+
+    def test_a_command_sent_while_reconnecting_keeps_its_own_answer(self):
+        for name, answer, outcome, _ in self.cases():
+            with self.subTest(command=name, answer=answer, connection=outcome):
+                self.ready()
+                self.panel.save_connect.click()
+                self.drain()
+                self.facade.answer, expected = self.ANSWERS[answer]
+                self.press(name)
+                self.drain()
+                self.assertEqual(self.line(), expected)
+                self.settle(self.OUTCOMES[outcome])
+                self.assertEqual(self.line(), expected)
+
+    def test_a_press_during_a_state_read_while_reconnecting_keeps_its_own_answer(self):
+        for name, answer, outcome, stop in self.cases():
+            with self.subTest(command=name, answer=answer, connection=outcome):
+                self.ready()
+                self.panel.save_connect.click()
+                self.drain()
+                self.facade.answer, expected = self.ANSWERS[answer]
+                expected = expected if stop else ui_text('ux2.not_sent')
+                gate = self.facade.gate = Event()
+                sent = len(self.facade.commands)
+                self.window._run(None)
+                self.wait(lambda: self.facade.gate is None)
+                self.press(name)
+                if stop:  # the priority lane answers while the read is still running
+                    self.wait(lambda: self.window._priority_operation is None)
+                self.assertEqual((self.line(), len(self.facade.commands) - sent), (expected, int(stop)))
+                self.publish(**self.OUTCOMES[outcome])
+                gate.set()
+                self.drain()
+                self.assertEqual(self.line(), expected)
+                self.settle(self.OUTCOMES[outcome])
+                self.assertEqual(self.line(), expected)
+
+    def test_a_press_while_the_connection_command_is_unanswered_keeps_its_own_answer(self):
+        for name, answer, outcome, stop in self.cases():
+            # A connection command that was not accepted starts nothing, so one later state is enough for it.
+            for connection in ('accepted', 'refused', 'unanswered') if outcome == 'connected' else ('accepted',):
+                with self.subTest(command=name, answer=answer, connection=outcome, connection_command=connection):
+                    self.ready()
+                    self.facade.hold_connection, self.facade.reject_connection = True, connection == 'refused'
+                    self.panel.save_connect.click()
+                    self.wait(self.facade.connection_entered.is_set)
+                    self.facade.answer, expected = self.ANSWERS[answer]
+                    expected = expected if stop else ui_text('ux2.not_sent')
+                    self.press(name)
+                    if stop:
+                        self.wait(lambda: self.window._priority_operation is None)
+                    self.assertEqual(self.line(), expected)
+                    self.facade.failure = connection == 'unanswered'
+                    self.facade.connection_release.set()
+                    self.drain()
+                    self.facade.failure = False
+                    self.assertEqual(self.line(), expected)
+                    self.settle(self.OUTCOMES[outcome])
+                    self.assertEqual(self.line(), expected)
+
+    def test_a_second_stop_and_the_answer_of_the_first_stay_over_the_connection(self):
+        self.ready()
+        self.panel.save_connect.click()
+        self.drain()
+        self.facade.answer, expected = self.ANSWERS['refused']
+        gate = self.facade.gate = Event()
+        self.window._run(None)
+        self.wait(lambda: self.facade.gate is None)
+        held = self.facade.gate = Event()
+        self.press('stop all')
+        self.wait(lambda: self.facade.gate is None)
+        self.press('stop all')
+        self.assertEqual(self.line(), ui_text('ux2.stop_already_sent'))
+        self.publish(phase='CONNECTED')
+        gate.set()
+        self.wait(lambda: self.window._operation is None)
+        self.assertEqual(self.line(), ui_text('ux2.stop_already_sent'))
+        held.set()
+        self.drain()
+        self.settle(self.OUTCOMES['connected'])
+        self.assertEqual(self.line(), expected)
+
+    def test_the_automatic_reconciliation_and_resume_keep_their_answer_too(self):
+        self.facade.state = replace(self.facade.state, version=self.facade.state.version + 1, environment=Environment.BROKER_SIMULATION)
+        controls = self.window.automatic_controls
+        for name, press in (('reconcile', controls.reconcile), ('resume', controls.resume)):
+            for outcome in self.OUTCOMES:
+                with self.subTest(command=name, connection=outcome):
+                    self.facade.state = replace(self.facade.state, reconciliation_verified=True)
+                    self.ready()
+                    controls.reconciled_scope = controls.scope(self.window.state)
+                    self.facade.hold_connection = True
+                    self.panel.save_connect.click()
+                    self.wait(self.facade.connection_entered.is_set)
+                    press()
+                    self.assertIn(self.line(), (ui_text('v2.working'), controls._refusal('automatic_request_not_sent')))
+                    self.facade.connection_release.set()
+                    self.drain()
+                    answer = ui_text('v2.event_reconciled') if name == 'reconcile' else controls._refusal('automatic_request_not_sent')
+                    self.assertEqual(self.line(), answer)
+                    self.settle(self.OUTCOMES[outcome])
+                    self.assertEqual(self.line(), answer)
+
+    def send(self, name):
+        view = self.panel.view
+        stamp = {'connection_revision': view.revision, 'connection_generation': view.generation}
+        if name == 'save':
+            self.panel.save_connect.click()
+        elif name == 'fees':
+            self.panel.fee_save.click()
+        elif name == 'accounts':
+            self.panel.account_boxes['future-1'].click()
+        elif name == 'certificate':
+            self.window.command(UiAction.ACTIVATE_SINOPAC_CA, sinopac_settings=view.settings, **stamp)
+        else:
+            self.panel.disconnect_button.click()
+        self.assertEqual(self.line(), ui_text('v2.working'))
+
+    def test_every_connection_command_says_only_what_is_certain(self):
+        sim, reason = ' · ' + ui_text('v2.broker_sim'), ui_text('m2.connection.permission_denied')
+        pending, connected = ui_text('m2.connection.pending') + sim, ui_text('m2.connection.connected') + sim
+        disconnected = ui_text('m2.connection.disconnected')
+        lost = {'phase': 'DISCONNECTED', 'error_code': 'broker_login_failed'}
+        login = disconnected + sim + ' · ' + ui_text('m2.connection.login_failed')
+        for name, answered, success, done, failure, failed in (
+            ('save', pending, {'phase': 'CONNECTED'}, connected, lost, login),
+            ('fees', pending, {'phase': 'CONNECTED'}, connected, lost, login),
+            ('accounts', self.SENT, {}, self.SENT, {'error_code': 'account_query_failed'}, ui_text('m2.connection.account_unavailable')),
+            (
+                *('certificate', self.SENT, {}, self.SENT),
+                *({'error_code': 'certificate_failed', 'certificate_status': 'FAILED'}, ui_text('m2.connection.certificate_failed')),
+            ),
+            (
+                *('disconnect', disconnected, {}, disconnected),
+                *({'error_code': 'logout_unconfirmed'}, disconnected + ' · ' + ui_text('m2.connection.logout_unconfirmed')),
+            ),
+        ):
+            with self.subTest(command=name, result='success'):
+                self.ready()
+                self.send(name)
+                self.drain()
+                self.assertEqual(self.line(), answered)
+                self.settle(success)
+                self.assertEqual(self.line(), done)
+            with self.subTest(command=name, result='refused'):
+                self.ready()
+                self.facade.reject_connection = True
+                self.send(name)
+                self.drain()
+                refused = self.line()
+                self.assertTrue(refused.startswith(reason), refused)
+                self.publish()
+                self.refresh()
+                self.assertEqual(self.line(), refused)
+            with self.subTest(command=name, result='fails later'):
+                self.ready(**({'environment': Environment.BROKER_SIMULATION}))
+                self.send(name)
+                self.drain()
+                self.publish(**failure)
+                self.refresh()
+                self.assertEqual(self.line(), failed)
+            with self.subTest(command=name, result='unanswered'):
+                self.ready(**({'environment': Environment.BROKER_SIMULATION}))
+                self.facade.hold_connection = True
+                self.send(name)
+                self.wait(self.facade.connection_entered.is_set)
+                self.facade.failure = True
+                self.facade.connection_release.set()
+                self.drain()
+                self.assertTrue(self.line().startswith(ui_text('v2.connection_failed')))
+                self.facade.failure = False
+                self.refresh()
+                self.assertEqual(self.line(), '')
+
+    def test_a_failure_from_before_is_not_reported_as_the_answer(self):
+        for name in ('accounts', 'certificate'):
+            with self.subTest(command=name):
+                self.ready(error_code='account_query_failed')
+                self.send(name)
+                self.drain()
+                self.publish()
+                self.refresh()
+                self.assertEqual(self.line(), self.SENT)
+
+    def test_a_lost_engine_is_said_until_it_answers_again(self):
+        self.ready()
+        self.facade.failure = True
+        for _ in range(2):
+            self.refresh()
+            self.assertTrue(self.line().startswith(ui_text('v2.connection_failed')))
+        self.facade.failure = False
+        self.refresh()
+        self.assertEqual(self.line(), '')
 
 
 if __name__ == '__main__':

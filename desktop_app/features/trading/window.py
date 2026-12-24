@@ -37,9 +37,9 @@ from desktop_app.features.trading.minute_research_feedback import minute_capable
 from desktop_app.features.trading.auto_connect import AutoConnect
 from desktop_app.features.trading.auto_preflight import AutoPreflight
 from desktop_app.features.trading.sinopac_panel_text import phase_text, reason_text
-from desktop_app.features.trading.sinopac_ui import CONNECTION_ACTIONS, complete_connection, render_connection
+from desktop_app.features.trading.sinopac_ui import CONNECTION_ACTIONS, complete_connection, connection_line, render_connection
 
-_UNSETTLED_PHASES = ('CONNECTING', 'DISCONNECTING')
+_ENGINE_LOST = 'engine_lost'  # owns the feedback line that says the engine does not answer, until it answers again
 
 
 class _Operation(QThread):
@@ -149,8 +149,8 @@ class TradingWindow(QMainWindow):
         self._quiet_next = False  # the next command is the checklist previewing itself: no 'working' or result line
         self._engine_reachable = True
         self._not_sent = ''  # a press refused while the running command was unanswered; repeated after that answer
-        self._connecting_request = False
-        self._awaiting_connection = False  # a sent connection command whose outcome the line has not said yet
+        self._connecting_request: UiCommand | None = None
+        self._known_error = ''  # the connection error on screen when the last connection command was sent
         self._screen_hooked = False
         self._pending_wizard = None
         self.research_close_guard = None
@@ -188,10 +188,10 @@ class TradingWindow(QMainWindow):
         if not self._context_rendering:
             self._settings_dirty = True
 
-    def _feedback(self, text: str) -> None:
+    def _feedback(self, text: str, owner=None) -> None:
         self._last_feedback = text
         self.notice.setText(text)
-        self.feedback_bar.show_message(text)
+        self.feedback_bar.show_message(text, owner)
 
     def _refuse(self, text: str) -> None:
         self._not_sent = text
@@ -295,14 +295,14 @@ class TradingWindow(QMainWindow):
         self._not_sent = ''
         self._operation = operation
         if command is not None and command.action in CONNECTION_ACTIONS:
+            self._known_error = self.broker_panel.view.error_code
             self.broker_panel.set_busy(True)
         operation.completed.connect(self._completed)
         operation.failed.connect(self._failed)
         operation.failed.connect(self._unanswered)
         operation.finished.connect(self._finished)
         if command is not None and not operation.quiet:
-            self._awaiting_connection = False
-            self._feedback(ui_text('v2.working'))
+            self._feedback(ui_text('v2.working'), command)
         if self.strategy_controls.research_feedback is not None:
             self.strategy_controls.research_feedback.started(command, operation)
         self.auto_strategies.started(command)
@@ -324,9 +324,9 @@ class TradingWindow(QMainWindow):
         self._priority_operation = operation
         self._not_sent = ''  # the answer of a stop speaks of the stop only
         operation.completed.connect(self._priority_completed)
-        operation.failed.connect(self._failed)
+        operation.failed.connect(self._priority_failed)
         operation.finished.connect(self._priority_finished)
-        self._feedback(ui_text('v2.stop_in_progress'))
+        self._feedback(ui_text('v2.stop_in_progress'), operation.command)
         operation.start()
 
     def _priority_completed(self, state: UiState, receipt: UiReceipt | None) -> None:
@@ -343,7 +343,7 @@ class TradingWindow(QMainWindow):
     def _result(self, state: UiState, receipt: UiReceipt | None, action: UiAction | None) -> None:
         state = render_connection(self, state)
         if complete_connection(self, state, receipt, action):
-            self._connection_answered(receipt)
+            self._connection_answered(self._operation.command, receipt)
             return
         operation = self._operation if action is not UiAction.STOP_NEW else self._priority_operation
         self.auto_strategies.received(operation.command if operation is not None else None, receipt)
@@ -353,7 +353,7 @@ class TradingWindow(QMainWindow):
         self.account_risk_controls.received(operation.command if operation is not None else None, state, receipt)
         if self._stamp(state) < self._stamp(self.state):
             return
-        if not self._engine_reachable:
+        if self.feedback_bar.owner is _ENGINE_LOST:
             self.feedback_bar.show_message('')  # the line about the lost connection is over
         self._engine_reachable = True
         if receipt is not None and receipt.accepted:
@@ -363,6 +363,7 @@ class TradingWindow(QMainWindow):
             self._rendered_version = None
         self.apply_state(state)
         if receipt is not None and not (operation is not None and operation.quiet):
+            command = operation.command if operation is not None else None
             message = receipt.message or ui_text('v2.completed' if receipt.accepted else 'v2.connection_failed')
             if action in MANUAL_ACTIONS and not receipt.accepted and receipt.code == 'price_deviation':
                 message = ui_text('u2.price_deviation')
@@ -373,38 +374,46 @@ class TradingWindow(QMainWindow):
             if receipt.accepted and action in (UiAction.CREATE_STRATEGY, UiAction.CREATE_TYPED_STRATEGY, UiAction.REVISE_STRATEGY, UiAction.SWITCH_CONTEXT):
                 self._clear_pending_wizard()
             if receipt.accepted and receipt.code == 'connection_pending':
-                self._connecting_request = state.engine_state == 'CONNECTING'
-                message = ui_text('v2.connection_pending' if self._connecting_request else 'v2.connection_request_finished')
+                self._connecting_request = command if state.engine_state == 'CONNECTING' else None
+                message = ui_text('v2.connection_pending' if self._connecting_request is not None else 'v2.connection_request_finished')
             if action is UiAction.SWITCH_CONTEXT and not receipt.accepted:
                 message = ui_text('v2.context_switch_failed').format(self._environment_label(state.environment), state.account_ref, message)
-            self._feedback(message)
+            self._feedback(message, command)
             self.notice.setAccessibleName(receipt.code)
             automatic = action in (UiAction.AUTO_RECONCILE, UiAction.AUTO_RESUME) and self.automatic_controls.answer
             refused = '' if action is UiAction.STOP_NEW else self._not_sent  # a stop answers for itself alone
-            self.feedback_bar.show_message(' '.join(part for part in (automatic or message, refused) if part))
+            self.feedback_bar.show_message(' '.join(part for part in (automatic or message, refused) if part), command)
             if receipt.accepted and receipt.reference:
                 for row in range(self.strategies.rowCount()):
                     if self.strategies.item(row, 0).data(Qt.ItemDataRole.UserRole) == receipt.reference:
                         self.strategies.selectRow(row)
                         break
 
-    def _connection_answered(self, receipt: UiReceipt | None) -> None:
-        """A connection command answers with the state of the connection; it replaces the "working" line."""
-        if receipt is None:
+    def connection_owns_line(self) -> bool:
+        """An outcome of the connection may only replace a line of the connection, or none at all."""
+        owner = self.feedback_bar.owner
+        return not self.feedback_bar.message.text() or (isinstance(owner, UiCommand) and owner.action in CONNECTION_ACTIONS)
+
+    def _connection_answered(self, command: UiCommand, receipt: UiReceipt | None) -> None:
+        """Replaces the command's own "working" line; a stop or a refused press may have taken the line meanwhile."""
+        if receipt is None or self.feedback_bar.owner is not command:
             return
         view = self.broker_panel.view
-        self._awaiting_connection = receipt.accepted and view.phase in _UNSETTLED_PHASES
-        words = phase_text(view)
-        if not receipt.accepted:
-            words = ' '.join(dict.fromkeys((reason_text(receipt.code), words)))
-        self._feedback(words)
-        self.feedback_bar.show_message(' '.join(part for part in (words, self._not_sent) if part))
+        if receipt.accepted:
+            self._feedback(connection_line(command.action, view, self._known_error), command)
+        else:  # final: what the connection does later is not the answer of this command
+            self._feedback(' '.join(dict.fromkeys((reason_text(receipt.code), phase_text(view)))))
 
     def _follow_connection(self) -> None:
-        view = self.broker_panel.view
-        if self._awaiting_connection and view.phase not in _UNSETTLED_PHASES:
-            self._awaiting_connection = False
-            self._feedback(phase_text(view))
+        """An accepted connection command goes on in the background; its line follows it as long as it is there."""
+        command = self.feedback_bar.owner
+        if not isinstance(command, UiCommand) or command.action not in CONNECTION_ACTIONS:
+            return
+        if self._operation is not None and self._operation.command is command:
+            return  # not answered yet
+        words = connection_line(command.action, self.broker_panel.view, self._known_error)
+        if words != self._last_feedback:
+            self._feedback(words, command)
 
     def _unanswered(self) -> None:
         """Not for the stop: a reconciliation that runs beside it is still answered."""
@@ -412,11 +421,28 @@ class TradingWindow(QMainWindow):
             self.automatic_controls.failed(self._operation.command)
 
     def _failed(self, reason: str = '') -> None:
-        if self._operation is not None and self._operation.command is not None and self._operation.command.action is UiAction.BUILD_AUTO_STRATEGY:
+        operation = self._operation
+        command = operation.command if operation is not None and not operation.quiet else None
+        if command is not None and command.action is UiAction.BUILD_AUTO_STRATEGY:
             self.auto_strategies.failed()
+        self._engine_lost(command, reason)
+
+    def _priority_failed(self, reason: str = '') -> None:
+        self._engine_lost(self._priority_operation.command, reason)
+
+    def _engine_lost(self, command: UiCommand | None, reason: str) -> None:
+        """No answer. A command that got none keeps its line when the engine is back; the line of a state read is over then."""
+        bar, reported = self.feedback_bar, not self._engine_reachable
         self._engine_reachable = False
         self.broker_panel.unavailable(reason)
-        self._feedback(ui_text('v2.connection_failed') + (' ' + ui_text('v2.failure_code').format(reason) if reason else ''))
+        if command is None:
+            owner, speaks = _ENGINE_LOST, not reported or bar.owner is _ENGINE_LOST
+        elif command.action in CONNECTION_ACTIONS:
+            owner, speaks = _ENGINE_LOST, bar.owner is command
+        else:
+            owner, speaks = command, True
+        if speaks:
+            self._feedback(ui_text('v2.connection_failed') + (' ' + ui_text('v2.failure_code').format(reason) if reason else ''), owner)
         refresh_context_header(self, self.state)  # nothing on screen may stay "ready" while the engine does not answer
 
     def _finished(self) -> None:
@@ -703,15 +729,15 @@ class TradingWindow(QMainWindow):
             self._last_feedback = ''
             self.feedback_bar.show_message('')
             self._rendered_version = None
-            self._connecting_request = False
+            self._connecting_request = None
             for table in (self.strategies, self.positions, self.orders, self.reconciliation):
                 table.clearSelection()
                 table.setCurrentCell(-1, -1)
         self.state = state
-        if self._connecting_request and state.engine_state != 'CONNECTING':
-            self._connecting_request = False
-            self._last_feedback = ui_text('v2.connection_request_finished')
-            self.feedback_bar.show_message(self._last_feedback)
+        if self._connecting_request is not None and state.engine_state != 'CONNECTING':
+            if self.feedback_bar.owner is self._connecting_request:
+                self._feedback(ui_text('v2.connection_request_finished'))
+            self._connecting_request = None
         account_caption = state.account_ref
         option = next((item for item in state.contexts if item.context_id == state.context_id), None)
         if option and option.label:

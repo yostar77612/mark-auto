@@ -1,26 +1,32 @@
 """The five tabs of the settings page: which of them hold unsaved changes, and what asks before they are left."""
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
-from PySide6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLayout, QTabWidget, QVBoxLayout, QWidget
 
 from desktop_app.strings.catalog import ui_text
 
 KEYS = ('connection', 'account', 'fees', 'notifications', 'backup')
 
 
-def _reading_order(layout):
-    """The Tab stops under a layout, in the order the layout places them on screen."""
-    for index in range(layout.count()):
-        item = layout.itemAt(index)
-        widget = item.widget()
-        if widget is None:
-            if item.layout() is not None:
-                yield from _reading_order(item.layout())
+def _reading_order(layout, owner):
+    """The Tab stops under a layout of `owner`, in the order the layout places them on screen.
+
+    Never through QLayout.itemAt(): PySide keeps the wrapper of every item it returns, and once Qt deletes the item (an
+    account box goes away on disconnect) that wrapper points at freed memory. See desktop_app/components/layout_items.py.
+    """
+    direct = Qt.FindChildOption.FindDirectChildrenOnly
+    entries = [*owner.findChildren(QWidget, options=direct), *layout.findChildren(QLayout, options=direct)]
+    placed = sorted(((layout.indexOf(entry), position, entry) for position, entry in enumerate(entries)), key=lambda row: row[:2])
+    for index, _, entry in placed:
+        if index < 0:
             continue
-        if widget.focusPolicy() & Qt.FocusPolicy.TabFocus:
-            yield widget
-        if widget.layout() is not None:
-            yield from _reading_order(widget.layout())
+        if isinstance(entry, QLayout):
+            yield from _reading_order(entry, owner)
+            continue
+        if entry.focusPolicy() & Qt.FocusPolicy.TabFocus:
+            yield entry
+        if entry.layout() is not None:
+            yield from _reading_order(entry.layout(), entry)
 
 
 def open_settings(window, key: str) -> None:
@@ -106,7 +112,7 @@ class SettingsTabs(QObject):
 
     def _order_focus(self) -> None:
         """Fields made or moved after the page was built would otherwise be reached out of turn."""
-        chain = [self.widget.tabBar(), *(widget for content in self.contents for widget in _reading_order(content.layout()))]
+        chain = [self.widget.tabBar(), *(widget for content in self.contents for widget in _reading_order(content.layout(), content))]
         if chain != self._chain:
             self._chain = chain
             for first, second in zip(chain, chain[1:]):
