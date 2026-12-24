@@ -387,6 +387,7 @@ QFrame#trading_feedback_bar { background:@notification_info@; border-radius:6px;
 QFrame#trading_feedback_bar QLabel { background:transparent; color:@notification_text@; }
 QFrame#trading_feedback_bar QToolButton { background:transparent; color:@notification_text@; border:0; padding:2px 8px; }
 QFrame#trading_feedback_bar QToolButton:focus { border:2px solid @focus_border@; }
+QLabel#trading_environment_notice[engineWarning="true"] { background:@notification_error@; color:@danger@; border:2px solid @danger@; }
 """
 
 

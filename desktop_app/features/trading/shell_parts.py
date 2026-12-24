@@ -137,10 +137,23 @@ class SelectionActionBar(QWidget):
         layout.addWidget(self.caption)
         self._actions = FlowLayout()
         layout.addLayout(self._actions)
+        self.reason = None
         self.hide()
 
     def add_action(self, control: QWidget) -> None:
         self._actions.addWidget(control)
+
+    def add_below(self, control: QWidget) -> None:
+        self.layout().addWidget(control)
+
+    def show_reason(self, text: str) -> None:
+        """Why some of the actions cannot run, in words under them."""
+        if self.reason is None:
+            self.reason = _sentence(self.objectName() + '_reason')
+            self.add_below(self.reason)
+        self.reason.setText(text)
+        self.reason.setAccessibleName(text)
+        self.reason.setVisible(bool(text))
 
     def show_selection(self, label: str) -> None:
         self.caption.setText(ui_text('ux2.selection.count').format(label) if label else '')

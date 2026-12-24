@@ -11,6 +11,7 @@ from desktop_app.features.trading.manual_exit_preview import ManualExitPreview
 from desktop_app.features.trading.manual_recovery import ManualRecovery, RESOLUTION_ACTIONS
 from desktop_app.features.trading.manual_intents import ManualIntents, scope_matches
 from desktop_app.features.trading.manual_presenter import preview_text, render_manual
+from desktop_app.features.trading.trading_page_state import TradingPageState
 from desktop_app.features.trading.widgets import button, selected_id
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import UiAction
@@ -20,21 +21,22 @@ from quantlab.trading.domain.validation import DomainError
 
 
 class ManualActions:
-    def __init__(self, window, layout):
+    def __init__(self, window, layout, position_bar, order_bar):
         self.window = window
         self.form = ManualForm(window)
         self.intents = ManualIntents()
         self.exit_preview = ManualExitPreview(self)
         self.scope, self.instruments = None, ()
         self._reviewed_inputs = None
-        layout.insertWidget(4, self.form)
-        row = QHBoxLayout()
+        layout.addWidget(self.form)
         self.cancel = button('m2m.cancel', 'manual_cancel', role='danger')
         self.amend = button('m2m.amend', 'manual_amend')
-        row.addWidget(self.cancel)
-        row.addWidget(self.amend)
-        row.addStretch()
+        order_bar.add_action(self.cancel)
+        order_bar.add_action(self.amend)
+        self.page_state = TradingPageState(self, position_bar, order_bar)
+        row = QHBoxLayout()
         self.recovery = ManualRecovery(self, row)
+        row.addStretch()
         layout.addLayout(row)
         self.form.prepare.clicked.connect(self._prepare)
         self.form.preview_button.clicked.connect(self._preview)
@@ -61,6 +63,12 @@ class ManualActions:
             item is not None and item.command is not None and not getattr(item, 'quiet', False)
             for item in (self.window._operation, self.window._priority_operation)
         )
+
+    def refuse_while_busy(self):
+        """Say that a press during the reading of the state, or during another command, was not sent and never will be on its own."""
+        if self.busy():
+            self.window._refuse(ui_text('ux2.not_sent_stop' if self.window._priority_operation is not None else 'ux2.not_sent'))
+        return self.busy()
 
     def matches(self, state):
         return self.window._engine_reachable and scope_matches(state, state.manual.scope)
@@ -92,9 +100,13 @@ class ManualActions:
         self.invalidate()
         self.render(self.window.state)
 
-    def render(self, state):
+    def refresh_controls(self, state):
         self.recovery.render(state)
         render_manual(self, state)
+        self.page_state.render(state)
+
+    def render(self, state):
+        self.refresh_controls(state)
         self.exit_preview.render(state)
 
     def preview(self, state):
@@ -131,7 +143,14 @@ class ManualActions:
 
     def _ready(self, capability):
         state = self.window.state
-        return self.matches(state) and not self.busy() and not self.unresolved(state) and getattr(state.manual, capability)
+        return self.matches(state) and not self.unresolved(state) and getattr(state.manual, capability) and not self.refuse_while_busy()
+
+    def _still_ready(self, capability):
+        """After the confirmation: what was confirmed and is not sent any more has to be said."""
+        ready = self._ready(capability)
+        if not ready and not self.busy():
+            self.window._feedback(ui_text('v2.state_conflict'))
+        return ready
 
     def _confirm(self, text):
         state = self.window.state
@@ -174,7 +193,7 @@ class ManualActions:
         except (InvalidOperation, DomainError):
             self.window._feedback(ui_text('m2m.invalid'))
             return
-        if self._confirm(ui_text('m2m.confirm_book').format(book.capital)) and self._ready('can_prepare'):
+        if self._confirm(ui_text('m2m.confirm_book').format(book.capital)) and self._still_ready('can_prepare'):
             self._send(UiAction.ENABLE_MANUAL_BOOK, book=book)
 
     def _preview(self):
@@ -211,7 +230,10 @@ class ManualActions:
         if not self._ready(capability):
             return
         text = preview_text(preview) + '\n' + (ui_text('m2m.test_warning') if diagnostic else ui_text('m2m.submit_warning'))
-        if not self._confirm(text) or not self._ready(capability) or self.preview(self.window.state) != preview:
+        if not self._confirm(text) or not self._still_ready(capability):
+            return
+        if self.preview(self.window.state) != preview:
+            self.window._feedback(ui_text('v2.state_conflict'))
             return
         order = ManualOrderForm(
             preview.scope,
@@ -254,7 +276,10 @@ class ManualActions:
             self.window._feedback(ui_text('v2.state_conflict'))
             return
         text = (ui_text('m2m.confirm_amend') if amend else ui_text('m2m.confirm_cancel')).format(order.instrument_id, order.order_id, price)
-        if self._confirm(text) and self._ready('can_mutate') and self.selected_order() == order:
+        if self._confirm(text) and self._still_ready('can_mutate'):
+            if self.selected_order() != order:
+                self.window._feedback(ui_text('v2.state_conflict'))
+                return
             mutation = ManualMutationForm(state.manual.scope, str(uuid4()), order.order_id, price=price, confirmed=True)
             self._send(UiAction.AMEND_MANUAL if amend else UiAction.CANCEL_MANUAL, mutation=mutation)
 
@@ -263,27 +288,21 @@ class ManualActions:
         if state.environment is not Environment.BROKER_SIMULATION:
             self.window.command(UiAction.RESUME)
             return
-        if (
-            self.matches(state)
-            and not self.busy()
-            and not self.unresolved(state)
-            and state.manual.confirmed
-            and state.manual.halted
-            and state.manual.capital is not None
-        ):
+        if self._can_resume(state) and not self.refuse_while_busy():
             book = ManualBookForm(state.manual.scope, state.manual.capital, True)
             if not self._confirm(ui_text('m2m.resume_warning')):
                 return
             current = self.window.state
-            if (
-                self.matches(current)
-                and not self.busy()
-                and not self.unresolved(current)
-                and current.manual.confirmed
-                and current.manual.halted
-                and current.manual.capital == book.capital
-            ):
-                self._send(UiAction.RESUME, book=book)
+            if self.refuse_while_busy():
+                return
+            if not self._can_resume(current) or current.manual.capital != book.capital:
+                self.window._feedback(ui_text('v2.state_conflict'))
+                return
+            self._send(UiAction.RESUME, book=book)
+
+    def _can_resume(self, state):
+        manual = state.manual
+        return self.matches(state) and not self.unresolved(state) and manual.confirmed and manual.halted and manual.capital is not None
 
     def flatten(self, position, summary):
         self.exit_preview.start(position)
