@@ -2,6 +2,7 @@
 
 import logging
 from decimal import Decimal
+from typing import Callable
 
 from quantlab.trading.domain.sector import QuoteRow
 from quantlab.trading.domain.validation import DomainError, decimal_value, integer
@@ -57,8 +58,8 @@ def normalise_snapshot(raw: object) -> QuoteRow | None:
 class ShioajiSnapshotSource:
     """Snapshot rounds over the read-only market session; contract objects are resolved once and cached."""
 
-    def __init__(self, session) -> None:
-        self.session = session
+    def __init__(self, session, before_query: Callable[[], None] = lambda: None) -> None:
+        self.session, self.before_query = session, before_query
         self._contracts: dict[str, object] = {}
         self._facade = None
 
@@ -80,6 +81,7 @@ class ShioajiSnapshotSource:
             contracts = [self._contract(facade, instrument) for instrument in instruments]
             for start in range(0, len(contracts), BATCH):
                 batch = contracts[start : start + BATCH]
+                self.before_query()
                 answer = facade.snapshots(batch)
                 if not answer and len(batch) >= FULL_ENOUGH:
                     raise DomainError('market_data_snapshot_empty')

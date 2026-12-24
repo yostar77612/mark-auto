@@ -2,7 +2,7 @@
 
 from collections import deque
 import logging
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from threading import RLock
 from typing import Callable
@@ -10,24 +10,28 @@ from zoneinfo import ZoneInfo
 
 from quantlab.trading.domain.concept_groups import BUILTIN_GROUPS, ConceptGroup
 from quantlab.trading.domain.industry_names import industry_name
-from quantlab.trading.domain.market_quota import SESSION_END, SESSION_START, SMALLEST_LIMIT, SNAPSHOT_ROW_BYTES
-from quantlab.trading.domain.market_quota import in_session as in_session, next_reset, snapshot_pace, traffic_day
+from quantlab.trading.domain.market_quota import FASTEST, SESSION_END, SESSION_START, next_reset
+from quantlab.trading.domain.market_quota import in_session as in_session
 from quantlab.trading.domain.sector_alerts import SectorAlert
 from quantlab.trading.domain.sector import QuoteRow, SectorGroup, SectorStat, compute_stats, eligible_stock, sort_stats
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import WatchInstrument, WatchKind
 from quantlab.trading.ports.history import HistoryUsage
 from quantlab.trading.ports.sector import SnapshotSourcePort
+from .market_traffic import TrafficBudget
 from .sector_contracts import MemberView, MonitorCount, SectorBoardView, ShareBaseline
 
 _TAIPEI = ZoneInfo('Asia/Taipei')
 logger = logging.getLogger(__name__)
-STALE_SECONDS = 30
-# Extra seconds before the next try after 1, 2, ... failures in a row (the poller's own interval comes on top at first).
-SESSION_BACKOFF = (0, 20, 40, 50)
-CLOSED_BACKOFF = (0, 20, 40, 80, 160)  # then nothing until the market or the traffic allowance returns
+STALE_SECONDS = FASTEST + 30
+FAILED_STALE_SECONDS = 30
+CLOSED_BACKOFF = (0, 20, 60, 120)  # seconds before the next try after 1, 2, ... failures in a row outside the session
+RETRY = timedelta(minutes=5)
+EMPTY_TRIES = 3  # so many empty answers in a row mean that the allowance is gone, whatever the usage reading says
 QUOTA_RECHECK = timedelta(minutes=10)
-_GRID_SECOND = 40  # slowed rounds end well inside their own minute
+HOLIDAY_KNOWN, HOLIDAY_RECHECK = time(9, 5), timedelta(minutes=15)
+# Rounds in session start between these seconds of a minute, so every minute has its own and all are about equally long.
+_ROUND_SECOND, _ROUND_SECOND_LAST = 40, 55
 
 
 def _quotes_are_from_today(rows: dict[str, QuoteRow], fetched: datetime) -> bool:
@@ -78,10 +82,9 @@ class SectorService:
         self._data_is_today = True
         self._generation = 0
         self.usage: Callable[[], HistoryUsage | None] = lambda: None
-        self._known_usage: tuple[date, HistoryUsage] | None = None
-        self._spent = 0  # estimated bytes of the rounds since the usage was last readable
-        self._pace: int | None = None
-        self._pace_key: tuple[date, int] | None = None
+        self.traffic: TrafficBudget | None = None
+        self._pace: int | None = FASTEST  # None while the rounds are paused
+        self._asked_at: datetime | None = None
         self._notice = ''
         self._failures, self._failed_in_session = 0, False
         self._retry_at: datetime | None = None
@@ -118,59 +121,57 @@ class SectorService:
                 return False
             return not self._rows or self._failed or in_session(now) or self._closing_due(now)
 
-    def next_wait(self, elapsed: float) -> float:
-        """Seconds until the poller looks again. A slowed pace keeps to fixed seconds of the minute, so no minute is skipped."""
-        with self.lock:
-            now, pace = self.now(), self._pace
-        if pace is None or pace <= self.interval_seconds or not in_session(now):
-            return max(0.5, self.interval_seconds - elapsed)
-        return max(0.5, pace - (now.timestamp() - _GRID_SECOND) % pace)
+    def round_in(self) -> float:
+        """Seconds until the next round may be asked for in session, at a fixed second of the minute; 0 when nothing forbids it.
 
-    def _current_usage(self, now: datetime) -> HistoryUsage:
-        """The broker's figure; while it cannot be read, the last one (or an empty smallest tier) plus our own rounds."""
-        day, usage = traffic_day(now), self.usage()
+        Holds across a reconnect: the broker's rule against polling does not start anew with a connection."""
         with self.lock:
-            if usage is not None:
-                self._known_usage, self._spent = (day, usage), 0
-                return usage
-            if self._known_usage is None or self._known_usage[0] != day:
-                limit = SMALLEST_LIMIT if self._known_usage is None else self._known_usage[1].limit_bytes
-                self._known_usage, self._spent = (day, HistoryUsage(0, limit)), 0
-            known = self._known_usage[1]
-            return HistoryUsage(known.used_bytes + self._spent, known.limit_bytes)
+            now = self.now()
+            if self._asked_at is None or not in_session(now):
+                return 0
+            earliest = self._asked_at.timestamp() + (self._pace or FASTEST)
+            late = (earliest - _ROUND_SECOND) % 60  # a slow timer moves the rounds a little, never closer together
+            start = earliest if late < _ROUND_SECOND_LAST - _ROUND_SECOND else earliest + 60 - late
+            return max(0, start - now.timestamp())
 
-    def _budgeted(self, stocks: int, now: datetime) -> bool:
-        """Choose the pace that lasts until the close, or put the rounds off when the allowance is needed elsewhere."""
-        usage = self._current_usage(now)
-        pace = snapshot_pace(usage.used_bytes, usage.limit_bytes, stocks, now, self.interval_seconds)
-        key = now.astimezone(_TAIPEI).date(), self.interval_seconds
+    def _budgeted(self, now: datetime) -> bool:
+        """Choose the pace that lasts until the close, or put the round off when the allowance is needed elsewhere."""
+        pace = FASTEST
+        if self.traffic is not None:
+            self.traffic.observe(self.usage())
+            pace = self.traffic.round_pace()
         with self.lock:
-            if pace is not None and self._pace is not None and self._pace_key == key and in_session(now):
-                pace = max(pace, self._pace)  # slow down only: the shown pace must not flip back and forth all day
-            self._pace, self._pace_key = pace, key
+            self._pace = pace
             if pace is None:
                 self._notice = 'QUOTA_PAUSED'
-                self._retry_at = now + QUOTA_RECHECK if in_session(now) else _next_opportunity(now)
-            elif not self._failed:
-                self._notice = 'QUOTA_SLOWED' if pace > self.interval_seconds else ''
-        return pace is not None
+                close = datetime.combine(now.astimezone(_TAIPEI).date(), SESSION_END, _TAIPEI) + timedelta(seconds=1)
+                self._retry_at = min(now + QUOTA_RECHECK, close) if in_session(now) else _next_opportunity(now)
+                return False
+            self._asked_at = now
+            return True
 
     def _round_failed(self, now: datetime, notice: str) -> None:
+        """In session the next minute tries again. Outside it a few quick tries, then every five minutes, so the closing
+        round is made up for; only empty answers wait for the next day's allowance."""
         during = in_session(now)
         self._failures = self._failures + 1 if self._failed_in_session == during else 1
         self._failed_in_session, self._notice = during, notice
+        gone = notice == 'NO_DATA' and self._failures >= EMPTY_TRIES
         if during:
-            self._retry_at = now + timedelta(seconds=SESSION_BACKOFF[min(self._failures, len(SESSION_BACKOFF)) - 1])
+            self._retry_at = now + RETRY if gone else None
+        elif gone:
+            self._retry_at = _next_opportunity(now)
         elif self._failures <= len(CLOSED_BACKOFF):
             self._retry_at = now + timedelta(seconds=CLOSED_BACKOFF[self._failures - 1])
         else:
-            self._retry_at = _next_opportunity(now)
+            self._retry_at = now + RETRY
 
     def traffic_notice(self) -> tuple[str, datetime | None]:
         """Why the quotes are slower, paused or old, and when the allowance returns; empty when nothing is wrong."""
         with self.lock:
             now = self.now()
-            if not self._notice or (self._rows and not in_session(now)):
+            wanted = in_session(now) or not self._rows or self._failed or self._closing_due(now)
+            if not self._notice or not self._data_is_today or not wanted:
                 return '', None
             return self._notice, next_reset(now) if self._notice == 'QUOTA_PAUSED' else None
 
@@ -192,15 +193,16 @@ class SectorService:
             generation = self._generation
             now = self.now()
             extra_closing = bool(self._rows) and not in_session(now) and self._closing_due(now) and (not self._failed or self._failed_closing)
-        if not self._budgeted(len(stocks), now):
+        if not self._budgeted(now):
             return
         try:
             rows = {row.code: row for row in self.source.snapshots(stocks)}
             notice = '' if rows else 'NO_DATA'
         except DomainError as error:
             rows, notice = {}, 'NO_DATA' if error.code == 'market_data_snapshot_empty' else ''
+        if self.traffic is not None and notice != 'NO_DATA':
+            self.traffic.spent(rows=len(stocks), answered=bool(rows))
         with self.lock:
-            self._spent += len(stocks) * SNAPSHOT_ROW_BYTES
             if not rows:
                 # An empty market does not exist: beyond the daily traffic the broker answers with empty lists. The last
                 # round stays on screen, ages, and nothing reaches the minutes, the screener or the alerts.
@@ -214,7 +216,7 @@ class SectorService:
                 return
             self._failed = self._failed_closing = False
             self._failures, self._retry_at = 0, None
-            self._notice = 'QUOTA_SLOWED' if self._pace is not None and self._pace > self.interval_seconds else ''
+            self._notice = 'QUOTA_SLOWED' if self._pace is not None and self._pace > FASTEST else ''
             self._rows, self._fetched_at = rows, self.now()
             if self._closing_due(self._fetched_at):
                 self._closing_day = self._fetched_at.astimezone(_TAIPEI).date()
@@ -225,6 +227,8 @@ class SectorService:
             fetched, stats = self._fetched_at, self._stats
             self._data_is_today = _quotes_are_from_today(rows, fetched)
             from_today = self._data_is_today
+            if not from_today and fetched.astimezone(_TAIPEI).time() >= HOLIDAY_KNOWN:
+                self._retry_at = now + HOLIDAY_RECHECK
         if not from_today:
             # A weekday holiday (no calendar here): the exchange is closed and every snapshot still carries the last
             # trading day's closing totals. Storing them under today's date would pollute the 5-day baseline and
@@ -284,7 +288,7 @@ class SectorService:
             self._rows, self._stats, self._groups, self._fetched_at = {}, (), {}, None
             self._first_limit_up, self._limit_day, self._failed, self._failed_closing = {}, None, False, False
             self._data_is_today = True
-            self._failures, self._retry_at, self._notice, self._pace = 0, None, '', None
+            self._failures, self._retry_at, self._notice = 0, None, ''
 
     def _state(self, now: datetime) -> str:
         if not self.source.connected:
@@ -293,10 +297,8 @@ class SectorService:
             return 'EMPTY'
         if not in_session(now) or not self._data_is_today:
             return 'CLOSED'
-        return 'STALE' if (now - self._fetched_at).total_seconds() > max(STALE_SECONDS, self._shown_pace() + 20) else 'LIVE'
-
-    def _shown_pace(self) -> int:
-        return max(self.interval_seconds, self._pace or 0)
+        limit = FAILED_STALE_SECONDS if self._failed else (self._pace or FASTEST) + STALE_SECONDS - FASTEST
+        return 'STALE' if (now - self._fetched_at).total_seconds() > limit else 'LIVE'
 
     def board(self, group_id: str = '', sort_key: str = 'equal_pct') -> SectorBoardView:
         with self.lock:
@@ -304,14 +306,14 @@ class SectorService:
             state = self._state(now)
             notice, resume_at = self.traffic_notice()
             if state in ('OFFLINE', 'EMPTY'):
-                return SectorBoardView(state, interval_seconds=self.interval_seconds, failed=self._failed, notice=notice, resume_at=resume_at)
+                return SectorBoardView(state, interval_seconds=self._pace or FASTEST, failed=self._failed, notice=notice, resume_at=resume_at)
             selected = group_id if group_id in self._groups else ''
             monitored, counts = self.monitor_info()
             return SectorBoardView(
                 state,
                 max((row.at for row in self._rows.values()), default=None),
                 int((now - self._fetched_at).total_seconds()),
-                self._shown_pace(),
+                self._pace or FASTEST,
                 sum(1 for code in self._rows if eligible_stock(code)),
                 sort_stats(self._stats, sort_key),
                 selected,

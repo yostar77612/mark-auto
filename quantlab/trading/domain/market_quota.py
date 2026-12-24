@@ -1,28 +1,48 @@
-"""How the broker's daily market-data traffic is shared out. Pure rules; no clock, no broker.
+"""How the broker's daily market-data allowance is shared out. Pure rules; no clock, no broker.
 
-Snapshots, ticks and K-line queries share one daily allowance of 500 MB, 2 GB or 10 GB that returns at 08:00 of a trading
-day; beyond it the broker answers with empty lists instead of an error (https://sinotrade.github.io/zh/tutor/limit/).
-Shares that must stay unused, largest claim last:
+The broker's published limits (https://sinotrade.github.io/zh/tutor/limit/, read 2026-12-24):
+- snapshots, ticks and K-line queries share 500 MB, 2 GB or 10 GB a day, returned at 08:00 of a trading day; beyond it
+  they answer with empty lists instead of an error;
+- those queries together: at most 50 in ten seconds; K-line queries during the session: at most 270 (the page names neither
+  the hours nor the period; a weekday from 08:30 to 13:45 is assumed);
+- snapshots must not be polled as a live quote source while the market is open. The market-wide round is therefore never
+  asked for more often than once a minute, whatever the allowance.
 
-    10 %  every K-line query stops here (HistorySettings.quota_reserve_ratio)
-    20 %  optional downloads (the stock screener's) stop here, so the day's own bars can still be fetched after the close
-    30 %  market-wide snapshots stop here while the session is open
+Shares of the daily allowance that a purpose must leave unused, in percent:
+    10  any K-line query (also HistorySettings.quota_reserve_ratio)
+    11  a market-wide round in session; the pace is planned to end at 13
+    15  older history of a chart, so the day's own bars of the watchlist and the strategy futures fit after the close
+    20  optional downloads (the stock screener's); early in the session more, falling towards the close
 """
 
 from datetime import date, datetime, time, timedelta
+from enum import Enum
 from zoneinfo import ZoneInfo
 
 _TAIPEI = ZoneInfo('Asia/Taipei')
 SESSION_START, SESSION_END = time(8, 55), time(13, 35)
+COUNTED_START, COUNTED_END = time(8, 30), time(13, 45)
 RESET = time(8)
 SMALLEST_LIMIT = 500_000_000
 # Measured 2026-12-24: 612 rounds of 1,998 stocks and no K-line query used up the day's allowance, some 430 bytes a stock.
 SNAPSHOT_ROW_BYTES = 450
-HISTORY_RESERVE, DOWNLOAD_RESERVE, SNAPSHOT_RESERVE = 10, 20, 30  # percent of the limit
-# Divisors of a minute, so slowed rounds fall on the same second of every minute and the per-minute amounts stay comparable.
-PACES = (5, 6, 10, 12, 15, 20, 30, 60)
-SLOWEST = PACES[-1]
-MARGIN_SECONDS = 600  # plan for a session this much longer, so an estimate slightly off cannot cost the last minutes
+KLINE_BAR_BYTES = 120  # some 65 stock years of 1-minute bars fill 500 MB
+PACES = (60, 120, 180, 300, 600)
+FASTEST = PACES[0]
+KBARS_PER_SESSION = 260  # of the broker's 270; the rest is left to the trading connection
+
+
+class Purpose(Enum):
+    """Whose K-line query it is, most important first."""
+
+    TODAY = 'TODAY'  # the last days of anything the user follows or a strategy trades
+    OLDER = 'OLDER'  # the years behind a chart
+    OPTIONAL = 'OPTIONAL'  # downloads nobody is looking at
+
+
+_RESERVE = {Purpose.TODAY: 10, Purpose.OLDER: 15, Purpose.OPTIONAL: 20}
+_QUERIES = {Purpose.TODAY: KBARS_PER_SESSION, Purpose.OLDER: 230, Purpose.OPTIONAL: 130}
+ROUND_RESERVE, PLANNED_RESERVE, SINGLE_ROUND_RESERVE = 11, 13, 2
 
 
 def traffic_day(now: datetime) -> date:
@@ -52,30 +72,41 @@ def session_seconds_left(now: datetime) -> int:
     return int((datetime.combine(local.date(), SESSION_END, _TAIPEI) - start).total_seconds())
 
 
+def queries_counted(now: datetime) -> bool:
+    """Inside the hours for which the broker limits the number of K-line queries."""
+    local = now.astimezone(_TAIPEI)
+    return local.weekday() < 5 and COUNTED_START <= local.time() <= COUNTED_END
+
+
 def _spare(used: int, limit: int, reserve: int) -> int:
     return limit - used - limit * reserve // 100
 
 
-def snapshot_pace(used: int, limit: int, stocks: int, now: datetime, wanted: int) -> int | None:
-    """Seconds between two rounds, never faster than the user's `wanted`; None when a round must not be asked for.
+def round_pace(used: int, limit: int, cost: int, now: datetime, current: int = FASTEST) -> int | None:
+    """Seconds between two market-wide rounds of `cost` bytes; None when not even one more may be asked for.
 
-    The pace is the nearest one at or below what the remaining session needs, so the busy opening is served faster and the
-    rounds slow down to one a minute later in the day."""
-    cost = max(1, stocks * SNAPSHOT_ROW_BYTES)
+    The fastest pace that lasts until the close. Going faster than `current` needs five percent to spare, so the pace does
+    not flip back and forth."""
     if not in_session(now):
-        return wanted if _spare(used, limit, HISTORY_RESERVE) >= cost else None  # single rounds: a first load, the close
-    spare = _spare(used, limit, SNAPSHOT_RESERVE)
-    if spare < cost:
+        return FASTEST if _spare(used, limit, SINGLE_ROUND_RESERVE) >= cost else None  # one round: a first load, the close
+    if _spare(used, limit, ROUND_RESERVE) < cost:
         return None
-    needed = (session_seconds_left(now) + MARGIN_SECONDS) * cost / spare
-    if needed <= wanted:
-        return wanted
-    return max(wanted, *(pace for pace in PACES if pace <= max(needed, PACES[0])))
+    left, spare = session_seconds_left(now), _spare(used, limit, PLANNED_RESERVE)
+    for pace in PACES:
+        need = (left // pace + 1) * cost
+        if (need * 105 // 100 if pace < current else need) <= spare:
+            return pace
+    return PACES[-1]
 
 
-def downloads_allowed(used: int, limit: int, stocks: int, now: datetime) -> bool:
-    """Optional downloads may use only what the rest of the session does not need at the slowest pace."""
+def bytes_allowed(purpose: Purpose, used: int, limit: int, cost: int, now: datetime) -> bool:
     left = session_seconds_left(now)
-    if not left:
-        return _spare(used, limit, DOWNLOAD_RESERVE) > 0
-    return _spare(used, limit, SNAPSHOT_RESERVE) > (left + MARGIN_SECONDS) * stocks * SNAPSHOT_ROW_BYTES // SLOWEST
+    if purpose is not Purpose.OPTIONAL or not left:
+        return _spare(used, limit, _RESERVE[purpose]) > 0
+    session = (SESSION_END.hour * 60 + SESSION_END.minute - SESSION_START.hour * 60 - SESSION_START.minute) * 60
+    reserve = _RESERVE[purpose] + 10 * left // session
+    return _spare(used, limit, reserve) > (left // FASTEST + 1) * cost
+
+
+def queries_allowed(purpose: Purpose, asked: int) -> bool:
+    return asked < _QUERIES[purpose]

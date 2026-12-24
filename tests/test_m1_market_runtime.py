@@ -121,22 +121,27 @@ class MarketRuntimeTests(unittest.TestCase):
         items = tuple(WatchInstrument(f'TWSE:{1000 + index}', WatchKind.STOCK, 'TSE', str(1000 + index), 'N', '24') for index in range(2000))
         row = QuoteRow('1000', Decimal('110'), Decimal(1), '', 2000, 40_000_000, Decimal(1), clock['now'])
         sector, minutes, used = self.bundle.sector, [], [0]
+        snapshots = sector.source
         sector.directory, sector.now = lambda: items, lambda: clock['now']
         sector.source = SimpleNamespace(connected=True, snapshots=lambda instruments: (row,))
         self.bundle.sector_minutes.on_round = lambda now, stats: minutes.append(now) or ()
-        self.assertEqual(self.bundle.sector_poller.next_wait, sector.next_wait)
+        self.assertEqual(self.bundle.sector_poller.round_in, sector.round_in)
         with patch.object(SessionBridge, 'usage', lambda bridge: HistoryUsage(used[0], 500_000_000)):
             sector.usage = self.bundle.session_bridge.usage
             sector.refresh()
             self.assertEqual(minutes, [])  # a first load at night carries the last close, not a minute of today
             clock['now'] = datetime(2026, 11, 10, 10, 0, tzinfo=timezone(timedelta(hours=8)))
-            used[0] = 360_000_000
+            used[0] = 450_000_000
             sector.refresh()
         view = self.bundle.screener_board.view(ScreenerQuery('SURGE'))
         self.assertEqual((view.notice, view.resume_at), ('QUOTA_PAUSED', datetime(2026, 11, 11, 8, tzinfo=timezone(timedelta(hours=8)))))
-        composed = self.bundle.screener.history  # the runtime's own worker; setUp replaced the bundle's with a manual one
-        self.assertFalse(composed.optional_allowed(HistoryUsage(360_000_000, 500_000_000)))
-        self.assertTrue(composed.optional_allowed(HistoryUsage(0, 500_000_000)))
+        # The runtime's own download worker shares the tally of the rounds, and the tally is a file of the market folder.
+        self.assertIs(self.bundle.screener.history.budget, sector.traffic)
+        self.assertTrue((Path(self.temp.name) / 'market' / 'market_traffic.json').exists())
+        asked = []
+        self.bundle.market_history.reserve_rate = lambda: asked.append(1)
+        snapshots.before_query()
+        self.assertEqual(asked, [1])  # snapshots share the limit of queries per ten seconds
         history = self.bundle.market_history
         history._held_until = history.clock() + 60
         history.request(items[0], clock['now'] - timedelta(days=1), clock['now'], 10_000)

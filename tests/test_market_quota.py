@@ -1,33 +1,36 @@
-"""The broker's daily market-data traffic: empty answers are failures, the day's rounds are budgeted, work resumes by itself."""
+"""The broker's daily market-data allowance: empty answers are failures, rounds are rare and budgeted, limits are kept."""
 
-from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
 from quantlab.trading.adapters.shioaji.snapshot_poller import ShioajiSnapshotSource
-from quantlab.trading.adapters.storage.kline_store import KlineStore
+from quantlab.trading.adapters.storage.market_traffic_store import MarketTrafficStore
 from quantlab.trading.application.codec import dumps, loads
-from quantlab.trading.application.history_sync import HistorySync
+from quantlab.trading.application.market_traffic import TrafficBudget
 from quantlab.trading.application.sector_contracts import SectorBoardView
-from quantlab.trading.application.sector_service import SectorService, in_session
-from quantlab.trading.application.stock_screener import SCREENER_PRIORITY
+from quantlab.trading.application.sector_service import SectorService
+from quantlab.trading.domain.market_quota import Purpose, bytes_allowed, next_reset, queries_allowed, round_pace, traffic_day
 from quantlab.trading.domain.sector import QuoteRow
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import WatchInstrument, WatchKind
 from quantlab.trading.ports.history import HistoryUsage
+from quantlab.trading.runtime.sector_board import SectorPoller
+from tests.market_quota_day import CASES, run_day
 
 import quantlab.trading.runtime.protocol  # noqa: F401  (registers wire types)
 
 TAIPEI = timezone(timedelta(hours=8))
-MB = 1024 * 1024
+MB = 1_000_000
 LIMIT = 500 * MB
 OPEN = datetime(2026, 12, 24, 10, 0, tzinfo=TAIPEI)  # a Thursday, in session
 STOCKS = 1998
+COST = STOCKS * 450
 
 
 def stock(code):
@@ -40,10 +43,12 @@ def quote(code, at, amount=100):
 
 class Source:
     def __init__(self, rows=()):
-        self.rows, self.connected, self.calls = list(rows), True, 0
+        self.rows, self.connected, self.fail, self.calls = list(rows), True, False, 0
 
     def snapshots(self, instruments):
         self.calls += 1
+        if self.fail:
+            raise DomainError('market_data_snapshot_failed')
         return tuple(self.rows)
 
 
@@ -67,6 +72,17 @@ class EmptyRoundTests(unittest.TestCase):
         self.assertEqual(view.notice, 'NO_DATA')
         self.assertTrue(view.groups)
         self.assertEqual(self.rounds, [OPEN])  # nothing reached the minutes, the screener or the alerts
+        self.now = OPEN.replace(hour=13, minute=36)
+        self.assertEqual(self.service.board().notice, 'NO_DATA')  # the closing totals are still missing
+        self.source.rows = [quote('2330', self.now)]
+        self.service.refresh()
+        self.assertEqual(self.service.board().notice, '')
+
+    def test_one_failure_right_after_a_good_round_is_not_yet_old_data(self):
+        self.service.refresh()
+        self.source.fail, self.now = True, OPEN + timedelta(seconds=20)
+        self.service.refresh()
+        self.assertEqual((self.service.board().state, self.service.board().failed), ('LIVE', True))
 
     def test_an_empty_answer_outside_the_session_is_not_stored_either(self):
         self.source.rows = []
@@ -75,36 +91,90 @@ class EmptyRoundTests(unittest.TestCase):
         self.assertEqual(self.rounds, [])
         self.assertEqual((self.service.board().state, self.service.board().failed), ('EMPTY', True))
 
-    def test_empty_answers_do_not_poll_all_night(self):
+    def test_empty_answers_do_not_poll_all_night_and_ask_again_just_after_the_reset(self):
         self.source.rows = []
         self.now = OPEN.replace(hour=13, minute=36)
-        end = OPEN.replace(hour=7, minute=59) + timedelta(days=1)
-        while self.now < end:
+        reset = OPEN.replace(hour=8) + timedelta(days=1)
+        while self.now < reset + timedelta(seconds=30):
             if self.service.due():
                 self.service.refresh()
             self.now += timedelta(seconds=10)
-        self.assertLessEqual(self.source.calls, 8)
-        self.source.rows = [quote('2330', OPEN)]
-        self.now = end + timedelta(minutes=2)  # the traffic is back at 08:00 and so is the board
+        self.assertEqual(self.source.calls, 3)
+        self.assertTrue(self.service.due())  # 08:00:30: the reading may lag the reset by a moment
+
+    def test_an_empty_allowance_before_the_open_waits_for_the_session_and_not_for_the_next_day(self):
+        self.source.rows = []
+        self.now = OPEN.replace(hour=8, minute=1)
+        for _ in range(3):
+            self.service.refresh()
+        self.now = OPEN.replace(hour=8, minute=54)
+        self.assertFalse(self.service.due())
+        self.now = OPEN.replace(hour=8, minute=55)
         self.assertTrue(self.service.due())
 
-    def test_repeated_failures_in_session_back_off_but_retry_within_a_minute(self):
-        self.source.rows = []
-        times = []
-        for _ in range(60):
+    def fail_after_the_close(self, minutes):
+        """Broken connection from 13:36 on; the moments the poller would try."""
+        self.service.refresh()
+        self.source.fail, tries = True, []
+        self.now = OPEN.replace(hour=13, minute=36)
+        until = self.now + timedelta(minutes=minutes)
+        while self.now < until:
             if self.service.due():
-                times.append(self.now)
+                tries.append(self.now)
                 self.service.refresh()
             self.now += timedelta(seconds=10)
-        self.assertEqual(times[1] - times[0], timedelta(seconds=10))
-        gaps = [second - first for first, second in zip(times, times[1:])]
-        self.assertGreaterEqual(gaps[-1], timedelta(seconds=30))
-        self.assertLessEqual(max(gaps), timedelta(minutes=1))
-        self.source.rows = [quote('2330', self.now)]
-        self.now += timedelta(minutes=1)
-        self.service.refresh()
-        self.assertEqual((self.service.board().state, self.service.board().failed, self.service.board().notice), ('LIVE', False, ''))
+        return tries
+
+    def test_a_broken_connection_keeps_trying_until_the_closing_round_is_in(self):
+        tries = self.fail_after_the_close(60)
+        gaps = [second - first for first, second in zip(tries, tries[1:])]
+        self.assertEqual(gaps[-1], timedelta(minutes=5))
+        self.assertGreaterEqual(len(tries), 12)
+        self.source.fail = False
+        self.now += timedelta(minutes=5)
         self.assertTrue(self.service.due())
+        self.service.refresh()
+        self.assertEqual(self.rounds, [OPEN, self.now])
+        self.assertTrue(self.service.after_close_round)
+        self.assertFalse(self.service.due())
+
+    def test_a_success_and_a_new_connection_both_forget_earlier_failures(self):
+        self.fail_after_the_close(30)
+        self.service.disconnected()
+        self.assertTrue(self.service.due())
+        self.service.refresh()
+        self.now += timedelta(seconds=10)
+        self.assertTrue(self.service.due())  # the first failure again, not the ninth
+        self.source.fail = False
+        self.service.refresh()
+        self.source.fail, self.now = True, OPEN.replace(hour=13, minute=36) + timedelta(days=1)
+        self.service.refresh()
+        self.assertTrue(self.service.due())
+
+    def test_failures_in_session_and_after_the_close_are_counted_apart(self):
+        self.service.refresh()
+        self.source.fail = True
+        for _ in range(6):
+            self.now += timedelta(minutes=1)
+            self.service.refresh()
+            self.assertTrue(self.service.due())  # in session the next minute tries again
+        self.now = OPEN.replace(hour=13, minute=36)
+        self.service.refresh()
+        self.now += timedelta(seconds=10)
+        self.assertTrue(self.service.due())
+
+    def test_repeated_empty_answers_in_session_are_asked_for_every_five_minutes(self):
+        self.source.rows = []
+        for _ in range(3):
+            self.service.refresh()
+        self.now += timedelta(minutes=4)
+        self.assertFalse(self.service.due())
+        self.now += timedelta(minutes=1)
+        self.assertTrue(self.service.due())
+        self.source.rows = [quote('2330', self.now)]
+        self.service.refresh()
+        view = self.service.board()
+        self.assertEqual((view.state, view.failed, view.notice), ('LIVE', False, ''))
 
     def test_a_round_that_runs_dry_half_way_is_a_failed_round_not_a_smaller_market(self):
         codes = tuple(stock(str(1000 + index)) for index in range(1100))
@@ -124,44 +194,160 @@ class EmptyRoundTests(unittest.TestCase):
             source.snapshots(codes)
 
 
+class HolidayTests(unittest.TestCase):
+    """No exchange calendar here: a weekday whose quotes all carry an earlier date is a holiday."""
+
+    def setUp(self):
+        self.now = OPEN.replace(hour=8, minute=56)
+        self.source = Source([quote('2330', OPEN - timedelta(days=1))])
+        self.service = SectorService(lambda: (stock('2330'),), self.source, lambda: self.now)
+        self.service.usage = lambda: HistoryUsage(300 * MB, LIMIT)
+        self.service.traffic = TrafficBudget(lambda: self.now, lambda: STOCKS)
+
+    def test_a_holiday_is_looked_at_every_quarter_of_an_hour_without_a_traffic_notice(self):
+        self.service.refresh()
+        self.assertTrue(self.service.due())  # before 09:05 nobody has traded yet
+        self.now = OPEN.replace(hour=9, minute=5)
+        self.service.refresh()
+        view = self.service.board()
+        self.assertEqual((view.state, view.notice), ('CLOSED', ''))
+        self.now += timedelta(minutes=14)
+        self.assertFalse(self.service.due())
+        self.now += timedelta(minutes=1)
+        self.assertTrue(self.service.due())
+        self.source.rows = [quote('2330', self.now)]
+        self.service.refresh()
+        self.assertEqual(self.service.board().state, 'LIVE')
+        self.assertTrue(self.service.due())
+
+
 class PolicyTests(unittest.TestCase):
-    def pace(self, used, now=OPEN, *, limit=LIMIT, wanted=10, stocks=STOCKS):
-        from quantlab.trading.domain.market_quota import snapshot_pace
-
-        return snapshot_pace(used, limit, stocks, now, wanted)
-
-    def test_a_fresh_smallest_tier_starts_at_thirty_seconds_and_a_larger_tier_keeps_the_chosen_pace(self):
+    def test_a_round_is_never_faster_than_a_minute_whatever_the_allowance(self):
         early = OPEN.replace(hour=8, minute=55)
-        self.assertEqual(self.pace(0, early), 30)
-        self.assertEqual(self.pace(0, early, limit=2048 * MB), 10)
-        self.assertEqual(self.pace(0, early, stocks=100, wanted=7), 7)
+        for limit in (LIMIT, 2000 * MB, 10_000 * MB):
+            self.assertEqual(round_pace(0, limit, COST, early), 60)
 
-    def test_the_user_pace_is_never_made_faster(self):
-        self.assertEqual(self.pace(0, OPEN.replace(hour=13, minute=30), wanted=25), 25)
+    def test_the_rounds_slow_down_before_they_stop_and_near_the_close_a_small_rest_is_enough(self):
+        self.assertEqual(round_pace(280 * MB, LIMIT, COST, OPEN), 120)
+        self.assertEqual(round_pace(432 * MB, LIMIT, COST, OPEN), 600)
+        self.assertIsNone(round_pace(445 * MB, LIMIT, COST, OPEN))
+        late = OPEN.replace(hour=13, minute=20)
+        self.assertEqual(round_pace(int(LIMIT * 0.8), LIMIT, COST, late), 60)
 
-    def test_snapshots_stop_at_their_reserve_and_the_closing_round_at_the_history_reserve(self):
-        self.assertIsNone(self.pace(int(LIMIT * 0.71)))
+    def test_a_slower_pace_is_left_only_with_room_to_spare(self):
+        used = LIMIT * 87 // 100 - COST * 216  # exactly what a minute's pace needs from 10:00
+        self.assertEqual(round_pace(used, LIMIT, COST, OPEN), 60)
+        self.assertEqual(round_pace(used, LIMIT, COST, OPEN, 120), 120)
+
+    def test_the_closing_round_may_use_what_the_session_must_leave(self):
         evening = OPEN.replace(hour=13, minute=36)
-        self.assertEqual(self.pace(int(LIMIT * 0.71), evening), 10)
-        self.assertIsNone(self.pace(int(LIMIT * 0.91), evening))
+        self.assertEqual(round_pace(480 * MB, LIMIT, COST, evening), 60)
+        self.assertIsNone(round_pace(490 * MB, LIMIT, COST, evening))
 
-    def test_optional_downloads_leave_room_for_the_rest_of_the_session(self):
-        from quantlab.trading.domain.market_quota import downloads_allowed
-
+    def test_purposes_give_way_in_order(self):
         early, late = OPEN.replace(hour=8, minute=55), OPEN.replace(hour=14)
-        self.assertTrue(downloads_allowed(0, LIMIT, STOCKS, early))
-        self.assertFalse(downloads_allowed(int(LIMIT * 0.30), LIMIT, STOCKS, early))
-        self.assertTrue(downloads_allowed(int(LIMIT * 0.75), LIMIT, STOCKS, late))
-        self.assertFalse(downloads_allowed(int(LIMIT * 0.81), LIMIT, STOCKS, late))
+
+        def allowed(share, now):
+            return [purpose.value for purpose in Purpose if bytes_allowed(purpose, int(LIMIT * share), LIMIT, COST, now)]
+
+        self.assertEqual(allowed(0.10, early), ['TODAY', 'OLDER', 'OPTIONAL'])
+        self.assertEqual(allowed(0.30, early), ['TODAY', 'OLDER'])
+        self.assertEqual(allowed(0.79, late), ['TODAY', 'OLDER', 'OPTIONAL'])
+        self.assertEqual(allowed(0.82, late), ['TODAY', 'OLDER'])
+        self.assertEqual(allowed(0.87, late), ['TODAY'])
+        self.assertEqual(allowed(0.91, late), [])
+        self.assertEqual([[queries_allowed(purpose, asked) for purpose in Purpose] for asked in (129, 130, 230, 260)],
+                         [[True, True, True], [True, True, False], [True, False, False], [False, False, False]])  # fmt: skip
 
     def test_the_traffic_day_turns_at_eight(self):
-        from quantlab.trading.domain.market_quota import next_reset, traffic_day
-
         self.assertEqual(traffic_day(OPEN.replace(hour=7, minute=59)), date(2026, 12, 23))
         self.assertEqual(traffic_day(OPEN.replace(hour=8)), date(2026, 12, 24))
         self.assertEqual(next_reset(OPEN.replace(hour=7)), OPEN.replace(hour=8))
         friday = OPEN + timedelta(days=1)
         self.assertEqual(next_reset(friday), datetime(2026, 12, 28, 8, tzinfo=TAIPEI))  # the broker resets on trading days
+
+
+class BudgetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / 'market' / 'market_traffic.json'
+        self.now = OPEN
+        self.budget = self.make()
+
+    def make(self):
+        return TrafficBudget(lambda: self.now, lambda: STOCKS, MarketTrafficStore(self.path))
+
+    def rounds(self, count, bytes_a_row=None):
+        for _ in range(count):
+            self.budget.spent(rows=STOCKS, answered=True)
+            if bytes_a_row:
+                self.reading += STOCKS * bytes_a_row
+                self.budget.observe(HistoryUsage(self.reading, LIMIT))
+            self.now += timedelta(minutes=1)
+
+    def test_the_cost_of_a_row_follows_the_reading_but_never_below_the_known_one(self):
+        self.reading = 0
+        self.rounds(20, 900)
+        self.assertEqual(self.budget.row_bytes, 900)
+        self.budget = self.make()
+        self.budget._reading, self.reading = None, 0
+        self.rounds(20, 200)
+        self.assertEqual(self.budget.row_bytes, 450)
+
+    def test_the_larger_of_reading_and_own_tally_counts(self):
+        self.budget.observe(HistoryUsage(0, LIMIT))
+        self.rounds(10)
+        self.budget.observe(HistoryUsage(0, LIMIT))
+        self.assertEqual(self.budget.used(), 10 * COST)  # a stuck reading does not hide our own rounds
+        self.budget.observe(HistoryUsage(300 * MB, LIMIT))
+        self.assertEqual(self.budget.used(), 300 * MB)  # other programs count too
+
+    def test_a_reading_that_still_shows_yesterday_is_corrected_when_it_drops(self):
+        self.now = OPEN.replace(hour=8)
+        self.budget.observe(HistoryUsage(LIMIT, LIMIT))
+        self.assertFalse(self.budget.allows(Purpose.TODAY))
+        self.budget.observe(HistoryUsage(0, LIMIT))
+        self.assertTrue(self.budget.allows(Purpose.OPTIONAL))
+
+    def test_without_readings_the_tally_starts_from_nothing_at_the_reset_only(self):
+        self.rounds(200)
+        self.assertEqual(self.budget.used(), 200 * COST)
+        self.now = OPEN.replace(hour=7, minute=59) + timedelta(days=1)
+        self.assertEqual(self.budget.used(), 200 * COST)
+        self.now += timedelta(minutes=1)
+        self.assertEqual(self.budget.used(), 0)
+
+    def test_a_restart_keeps_the_tally_and_the_number_of_queries(self):
+        self.rounds(10)
+        self.budget.spent(bars=1000, answered=True)
+        for _ in range(260):
+            self.budget.count_kbars_query()
+        self.budget = self.make()
+        self.assertEqual(self.budget.used(), 10 * COST + 120_000)
+        self.assertFalse(self.budget.allows(Purpose.TODAY))
+        with self.assertRaises(DomainError) as caught:
+            self.budget.count_kbars_query()
+        self.assertEqual(caught.exception.code, 'history_quota_low')
+        self.now = OPEN.replace(hour=13, minute=46)  # the limit is one of the session
+        self.budget.count_kbars_query()
+        self.assertTrue(self.budget.allows(Purpose.TODAY))
+        self.now = OPEN + timedelta(days=1)
+        self.budget.count_kbars_query()
+        self.assertEqual(self.budget.tally.queries, 1)
+
+    def test_a_damaged_or_unwritable_file_is_ignored_and_the_tally_goes_on(self):
+        self.path.parent.mkdir(parents=True)
+        good = asdict(self.budget.tally)
+        for text in ('{', '[]', '{"day": 1}', json.dumps({**good, 'rows': -1}), json.dumps({**good, 'rows': '1'})):
+            self.path.write_text(text, encoding='utf-8')
+            with self.assertLogs('quantlab.trading.adapters.storage.market_traffic_store', 'WARNING'):
+                self.assertEqual(self.make().used(), 0)
+        self.path.unlink()
+        self.path.mkdir()
+        with self.assertLogs('quantlab.trading.adapters.storage.market_traffic_store', 'WARNING'):
+            self.rounds(1)
+        self.assertEqual(self.budget.used(), COST)
 
 
 class ServiceQuotaTests(unittest.TestCase):
@@ -171,20 +357,21 @@ class ServiceQuotaTests(unittest.TestCase):
         self.source = Source([quote('1000', OPEN)])
         self.service = SectorService(lambda: self.stocks, self.source, lambda: self.now)
         self.service.usage = lambda: None if self.used is None else HistoryUsage(self.used, LIMIT)
+        self.service.traffic = TrafficBudget(lambda: self.now, lambda: STOCKS)
 
     def test_a_slowed_board_names_its_pace_and_stays_live_between_two_rounds(self):
-        self.used = 200 * MB
+        self.used = 280 * MB
         self.service.refresh()
         view = self.service.board()
-        self.assertEqual((view.state, view.interval_seconds, view.notice), ('LIVE', 60, 'QUOTA_SLOWED'))
-        self.now += timedelta(seconds=65)
+        self.assertEqual((view.state, view.interval_seconds, view.notice), ('LIVE', 120, 'QUOTA_SLOWED'))
+        self.now += timedelta(seconds=125)
         self.assertEqual(self.service.board().state, 'LIVE')
         self.now += timedelta(seconds=30)
         self.assertEqual(self.service.board().state, 'STALE')
 
     def test_a_paused_board_asks_for_nothing_and_names_the_reset(self):
         self.service.refresh()
-        self.used = 400 * MB
+        self.used = 450 * MB
         self.now += timedelta(minutes=2)
         self.service.refresh()
         self.assertEqual(self.source.calls, 1)
@@ -193,142 +380,96 @@ class ServiceQuotaTests(unittest.TestCase):
         self.assertEqual(view.resume_at, OPEN.replace(hour=8) + timedelta(days=1))
         self.assertEqual(loads(dumps(view)), view)
         self.assertFalse(self.service.due())
-
-    def test_unreadable_usage_is_counted_locally_against_the_smallest_tier(self):
-        self.used = None
+        self.now = OPEN.replace(hour=13, minute=29)
         self.service.refresh()
-        self.assertEqual(self.service.board().interval_seconds, 30)
-        for _ in range(500):
-            self.now += timedelta(seconds=1)
-            self.service.refresh()
-        self.assertLess(self.source.calls, 420)
+        self.now = OPEN.replace(hour=13, minute=35, second=2)
+        self.assertTrue(self.service.due())  # the closing round does not wait for the recheck
         self.assertEqual(self.service.board().notice, 'QUOTA_PAUSED')
+        self.service.refresh()
+        self.assertEqual((self.source.calls, self.service.board().notice), (2, ''))
 
-    def test_a_slowed_pace_does_not_speed_up_again_during_the_same_session(self):
-        self.used = 200 * MB
+    def test_the_saved_interval_cannot_make_the_rounds_faster(self):
+        self.service.interval_seconds = 5
         self.service.refresh()
-        self.now = OPEN.replace(hour=12)  # what is left would now allow thirty seconds
-        self.service.refresh()
-        self.assertEqual(self.service.board().interval_seconds, 60)
+        view = self.service.board()
+        self.assertEqual((view.interval_seconds, view.notice), (60, ''))
+        self.assertEqual(self.service.round_in(), 100)  # 10:00:00 -> 10:01:40, then every minute at that second
 
-    def test_a_new_chosen_interval_or_a_new_day_is_not_held_to_the_slower_pace(self):
-        self.source.rows = [quote('1000', OPEN)]
-        self.service.usage = lambda: HistoryUsage(0, 100 * LIMIT)
-        self.service.interval_seconds = 30
-        self.service.refresh()
-        self.service.interval_seconds = 10
-        self.service.refresh()
-        self.assertEqual((self.service.board().interval_seconds, self.service.board().notice), (10, ''))
-        self.used, self.service.usage = 200 * MB, lambda: HistoryUsage(self.used, LIMIT)
-        self.service.refresh()
-        self.assertEqual(self.service.board().interval_seconds, 60)
-        self.used, self.now = 0, OPEN.replace(hour=9) + timedelta(days=1)
-        self.service.refresh()
-        self.assertEqual(self.service.board().interval_seconds, 30)
+    def test_rounds_keep_a_full_minute_apart_and_none_of_the_minutes_is_left_out(self):
+        self.now = OPEN.replace(hour=8, minute=55, second=1)
+        asked = []
+        while self.now < OPEN.replace(hour=13, minute=34, second=30):
+            self.now += timedelta(seconds=self.service.round_in() + 0.04)  # a timer is always a little late
+            asked.append(self.now)
+            self.service.refresh()
+        self.assertGreaterEqual(min(second - first for first, second in zip(asked, asked[1:])), timedelta(seconds=60))
+        self.assertEqual(len({moment.strftime('%H:%M') for moment in asked}), 280)
+        self.now = OPEN  # after a long stall: back to the usual second, and not sooner
+        self.service._asked_at = OPEN.replace(second=5)
+        self.assertEqual((self.now + timedelta(seconds=self.service.round_in())).second, 40)
 
-    def test_slowed_rounds_land_once_in_every_minute(self):
-        self.used = 200 * MB
+    def test_a_reconnect_does_not_start_the_minute_anew(self):
         self.service.refresh()
-        self.now += timedelta(seconds=self.service.next_wait(0))
-        self.assertEqual(self.now.second, 40)
-        self.assertEqual(self.service.next_wait(0), 60)
+        self.now += timedelta(seconds=5)
+        self.service.disconnected()
+        self.assertTrue(self.service.due())
+        self.assertGreaterEqual(self.service.round_in(), 55)
+        self.now = OPEN.replace(hour=14)
+        self.assertEqual(self.service.round_in(), 0)  # the rule is one of the session
+
+    def test_the_poller_asks_only_when_a_round_is_allowed(self):
+        calls, answers = [], iter((30, 0, 0))
+
+        def round_in():
+            left = next(answers, 0)
+            poller._kick.set()
+            return left
+
+        def refresh():
+            calls.append(1)
+            poller.stop()
+
+        poller = SectorPoller(SimpleNamespace(due=lambda: True, refresh=refresh, interval_seconds=0), round_in)
+        poller._run()
+        self.assertEqual((calls, next(answers, 'used')), ([1], 'used'))
 
     def test_the_views_carry_a_known_notice_only(self):
         with self.assertRaises(DomainError):
             SectorBoardView('LIVE', notice='vendor text')
 
 
-class Broker:
-    """A broker with one daily quota: measured bytes per row, empty answers beyond it, a reset at 08:00."""
-
-    ROW, BAR = 450, 120
-
-    def __init__(self, clock, rows):
-        self.clock, self.rows, self.connected = clock, rows, True
-        self.day, self.used, self.rounds, self.bars = None, LIMIT, [], []
-
-    def _roll(self):
-        now = self.clock()
-        day = (now - timedelta(hours=8)).date()
-        if self.day is not None and day != self.day:
-            self.used = 0
-        self.day = day
-
-    def usage(self):
-        self._roll()
-        return HistoryUsage(self.used, LIMIT)
-
-    def spend(self, size):
-        self._roll()
-        if self.used >= LIMIT:
-            return False
-        self.used += size
-        return True
-
-    def snapshots(self, instruments):
-        if not self.spend(len(instruments) * self.ROW):
-            return ()
-        self.rounds.append(self.clock())
-        return tuple(replace(row, at=self.clock()) for row in self.rows)
-
-    def history(self, instrument, start, end):
-        if self.spend(int((end - start) / timedelta(days=7) * 5 * 270 * self.BAR)):
-            self.bars.append((self.clock(), instrument.code))
-        return ()
-
-
 class WholeDayTests(unittest.TestCase):
-    def test_the_smallest_tier_lasts_the_whole_day_with_downloads_and_an_overnight_start_on_an_empty_quota(self):
-        from quantlab.trading.domain.market_quota import downloads_allowed
+    """Every situation an independent review asked for; see tests/market_quota_day.py for the broker."""
 
-        now = [OPEN.replace(hour=7, minute=39)]
-        stocks = tuple(stock(str(1000 + index)) for index in range(STOCKS))
-        broker = Broker(lambda: now[0], (quote('1000', OPEN), quote('1001', OPEN)))
-        service = SectorService(lambda: stocks, broker, lambda: now[0], concepts=lambda: ())
-        service.usage = broker.usage
-        accepted, lowest, at_close, notices, paces = [], LIMIT, None, set(), []
-        service.on_round = lambda moment, stats: accepted.append(moment) or ()
-        with TemporaryDirectory() as folder, closing(KlineStore(Path(folder) / 'klines.sqlite3')) as store:
-            sync = HistorySync(store, broker, now=lambda: now[0], clock=lambda: now[0].timestamp(), wait=lambda seconds: None, autostart=False)
-            sync.optional_allowed = lambda usage: downloads_allowed(usage.used_bytes, usage.limit_bytes, STOCKS, now[0])
-            for index in range(5):  # the watchlist and the strategy future after a day away
-                sync.request(stock(str(2000 + index)), now[0] - timedelta(days=2), now[0], index)
-            surged, next_round, end = False, now[0], OPEN.replace(hour=7, minute=30) + timedelta(days=1)
-            while now[0] < end:
-                sync.resume_if_new_day()
-                while sync.run_next():
-                    pass
-                if now[0] >= next_round:
-                    if service.due():
-                        service.refresh()
-                    next_round = now[0] + timedelta(seconds=max(1, service.next_wait(0)))
-                if not surged and now[0] >= OPEN.replace(hour=9, minute=10):
-                    surged = True
-                    for index in range(14):  # fourteen surging stocks ask for a year each
-                        sync.request(stock(str(1100 + index)), now[0] - timedelta(days=365), OPEN - timedelta(hours=21), SCREENER_PRIORITY)
-                if now[0] >= OPEN.replace(hour=8):
-                    lowest = min(lowest, LIMIT - broker.used)
-                if in_session(now[0]):
-                    notices.add(service.board().notice)
-                    paces.append(service.board().interval_seconds)
-                    at_close = broker.used
-                now[0] += timedelta(seconds=1 if in_session(now[0]) else 5)
-            sync.close()
-        session = [moment for moment in accepted if in_session(moment)]
-        minutes = {moment.strftime('%H:%M') for moment in session}
-        wanted = {(OPEN.replace(hour=8, minute=56) + timedelta(minutes=index)).strftime('%H:%M') for index in range(279)}
-        self.assertEqual(wanted - minutes, set())  # every minute of the session has its round
-        self.assertEqual(notices, {'QUOTA_SLOWED'})
-        self.assertEqual(list(dict.fromkeys(paces)), [30, 60])
-        self.assertEqual(paces, sorted(paces))  # slowed once, never back and forth
-        self.assertLessEqual(max(second - first for first, second in zip(session, session[1:])), timedelta(seconds=61))
-        self.assertLessEqual(at_close, LIMIT * 0.71)
-        self.assertGreaterEqual(lowest, LIMIT * 0.10)
-        needed = [moment for moment, code in broker.bars if code.startswith('200')]
-        self.assertLess(max(needed), OPEN.replace(hour=8, minute=15))  # no restart needed after the 07:39 pause
-        self.assertEqual(sync.state().pending, 0)  # the held downloads finished after the close
-        self.assertTrue(any(moment > OPEN.replace(hour=13, minute=35) for moment, code in broker.bars if code.startswith('11')))
-        self.assertLessEqual(len([moment for moment in broker.rounds if not in_session(moment)]), 3)
+    FULL = {
+        '500 B a row',
+        '600 B a row',
+        '15 downloads',
+        'reading 5 min late',
+        'reading 30 min late',
+        '30 % unreadable',
+        'reading stuck at 0',
+        '12 year charts',
+        '20 year charts',
+        '2 GB',
+    }
+
+    def test_every_situation_reaches_the_close(self):
+        for case in CASES:
+            with self.subTest(case.name):
+                day = run_day(case)
+                self.assertEqual(day.last_round, '13:34')
+                self.assertGreaterEqual(day.shortest_gap, 60)
+                self.assertTrue(day.closing and day.today_after_close and day.followed_complete)
+                self.assertGreater(day.lowest_left, 0.10)
+                self.assertLessEqual(day.queries, 260)
+                if case.name in self.FULL:
+                    self.assertEqual((day.minutes, [pace for _, pace in day.paces]), (280, [60]))
+                else:  # the allowance cannot pay a round a minute: every two minutes first, every minute towards the close
+                    self.assertGreaterEqual(day.minutes, 220)
+                    self.assertEqual((day.longest_gap <= 160, day.paces[-1][1]), (True, 60))
+                if case.charts == 12:
+                    self.assertEqual(day.charts_done, 12)
 
 
 if __name__ == '__main__':

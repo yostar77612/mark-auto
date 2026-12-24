@@ -9,6 +9,8 @@ from time import monotonic
 from quantlab.trading.adapters.shioaji.snapshot_poller import ShioajiSnapshotSource
 from quantlab.trading.adapters.storage.sector_store import SectorGroupStore
 from quantlab.trading.adapters.storage.sector_minute_store import SectorMinuteStore
+from quantlab.trading.adapters.storage.market_traffic_store import MarketTrafficStore
+from quantlab.trading.application.market_traffic import TrafficBudget
 from quantlab.trading.application.sector_group_editor import SectorGroupEditor
 from quantlab.trading.application.sector_minutes import MinuteAggregator, sector_history
 from quantlab.trading.application.sector_monitor import SectorMonitor
@@ -16,7 +18,6 @@ from quantlab.trading.application.sector_service import SectorService, in_sessio
 from quantlab.trading.application.screener_board import ScreenerBoard
 from quantlab.trading.application.stock_screener import StockScreener
 from quantlab.trading.domain.alerts import AlertKind
-from quantlab.trading.domain.market_quota import downloads_allowed
 from quantlab.trading.domain.validation import DomainError
 from .market_daily import attach_market_daily
 from .sector_settings import SectorAlertSettings
@@ -62,8 +63,8 @@ class NullMinuteStore:
 class SnapshotBridge:
     """Resolve the connected session per call; never construct or log in to one."""
 
-    def __init__(self, connection):
-        self.connection = connection
+    def __init__(self, connection, before_query=lambda: None):
+        self.connection, self.before_query = connection, before_query
         self._session = None
         self._source = None
 
@@ -77,7 +78,7 @@ class SnapshotBridge:
         if session is None or not session.connected:
             raise DomainError('market_data_not_connected')
         if session is not self._session:
-            self._session, self._source = session, ShioajiSnapshotSource(session)
+            self._session, self._source = session, ShioajiSnapshotSource(session, self.before_query)
         return self._source.snapshots(instruments)
 
 
@@ -109,9 +110,8 @@ class MonitorSubscriptions:
 class SectorPoller:
     """One round at a time: a slow round delays the next one instead of overlapping it."""
 
-    def __init__(self, service: SectorService, next_wait=None):
-        self.service = service
-        self.next_wait = next_wait or (lambda elapsed: service.interval_seconds - elapsed)
+    def __init__(self, service: SectorService, round_in=lambda: 0):
+        self.service, self.round_in = service, round_in
         self._stop = Event()
         self._kick = Event()
         self._thread: Thread | None = None
@@ -129,13 +129,14 @@ class SectorPoller:
     def _run(self) -> None:
         while not self._stop.is_set():
             started = monotonic()
-            if self.service.due():
+            if self.round_in() <= 0 and self.service.due():
                 try:
                     self.service.refresh()
                 except Exception as error:
                     # Only the class name is logged (no vendor text); the poller keeps its schedule.
                     logger.warning('sector snapshot refresh failed (%s)', type(error).__name__)
-            self._kick.wait(max(0.5, self.next_wait(monotonic() - started)))
+            # While a round is not allowed yet (round_in) wait exactly that long; otherwise look again every few seconds.
+            self._kick.wait(max(0.5, self.round_in() or self.service.interval_seconds - (monotonic() - started)))
             self._kick.clear()
 
 
@@ -152,8 +153,15 @@ def _logged_screen_triggers(events):
 def attach_sector(bundle):
     connection = bundle.market_connection
     store = SectorGroupStore(bundle.launch.root / 'market' / 'sector_groups.json')
-    service = SectorService(lambda: connection.directory.items, SnapshotBridge(connection), lambda: datetime.now(timezone.utc), concepts=store.groups)
+    service = SectorService(
+        lambda: connection.directory.items,
+        SnapshotBridge(connection, lambda: bundle.market_history.reserve_rate()),
+        lambda: datetime.now(timezone.utc),
+        concepts=store.groups,
+    )
     service.usage = bundle.session_bridge.usage
+    tally = MarketTrafficStore(bundle.launch.root / 'market' / 'market_traffic.json')
+    service.traffic = bundle.market_history.budget = TrafficBudget(lambda: service.now(), lambda: len(service.stocks()), tally)
     settings = SectorAlertSettings(bundle.launch.root / 'settings.json', lock=connection.settings_lock)
     service.interval_seconds = settings.get().snapshot_seconds
     try:
@@ -184,7 +192,6 @@ def attach_sector(bundle):
         traffic=service.traffic_notice,
         downloads_held=lambda: bundle.market_history.state().optional_held,
     )
-    bundle.market_history.optional_allowed = lambda usage: downloads_allowed(usage.used_bytes, usage.limit_bytes, len(service.stocks()), service.now())
     screener.seed(_logged_screen_triggers(bundle.alerts.service.events))
 
     def on_round(now, stats):
@@ -211,7 +218,7 @@ def attach_sector(bundle):
     bundle.sector_minutes = minutes
     bundle.session_bridge.monitor = monitor
     service.on_alert = bundle.alerts.record_sector
-    poller = SectorPoller(service, service.next_wait)
+    poller = SectorPoller(service, service.round_in)
     old_connected, old_disconnected = connection.on_connected, connection.on_disconnected
 
     def connected(session):
