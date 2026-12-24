@@ -3,6 +3,7 @@
 The notice loop of runtime/server.py runs on its own thread beside the three others, on the same bundle.
 """
 
+from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import patch
 import unittest
@@ -10,6 +11,7 @@ import unittest
 import full_day_rehearsal as rehearsal
 from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.application.notice_contracts import NoticeQuery
+from quantlab.trading.domain.models import OrderStatus
 from quantlab.trading.runtime import notices
 from quantlab.trading.runtime.protocol import Operation, Request
 
@@ -73,6 +75,24 @@ class GoodDayTests(Day):
         filled = [(1 if row[1] == 'Sell' else -1) * row[2] * row[3] for row in app.orders()]
         costs = sum(order.costs for order in app.engine.state.orders if order.filled)
         self.assertEqual((points[-1].equity, points[-1].costs), (sum(filled) * value - costs, costs))  # from what the broker filled
+
+    def test_only_a_close_the_engine_stands_by_gives_a_point(self):
+        self.begin(1)
+        self.app.close_of_day(DAY)
+        engine, reader = self.app.engine, rehearsal.server.NoticeReader(self.app.bundle)
+        state = engine.state
+        self.assertEqual([row.point.trade_date for row in reader._broker_closes(engine, state)], [DAY])
+        self.assertEqual(reader._revoked(state), ())
+        doubted = replace(state, daily_account_closes=tuple(replace(row, invalidated=True) for row in state.daily_account_closes))
+        self.assertEqual(reader._broker_closes(engine, doubted), ())
+        self.assertIn(DAY.isoformat(), {row[0] for row in reader._revoked(doubted)})
+        self.assertEqual(reader._broker_closes(engine, replace(state, daily_account_closes=())), ())
+        order, record = state.orders[-1], next(row for row in state.strategies if row.parameters is not None)
+        plan = replace(order.plan, strategy_id=record.strategy_id, strategy_version=record.version)
+        for minutes, points in ((-1, 1), (1, 0)):  # an order after the close: these are no longer the books of that close
+            moment = rehearsal.taipei(DAY, 13, 45) + timedelta(minutes=minutes)
+            later = replace(order, plan=replace(plan, decision_at=moment, deadline=moment + timedelta(seconds=30)))
+            self.assertEqual(len(reader._broker_closes(engine, replace(state, orders=(later,)))), points)
 
     def test_a_restart_before_the_open_tells_nothing_wrong_until_the_owner_resumes(self):
         self.begin(1)
@@ -200,6 +220,19 @@ class FaultTests(Day):
         app.run(DAY, self.path, 290, 293)
         self.assert_urgent('EXIT_UNSENT')
         self.assertEqual(app.broker.net(), 4)
+
+    def test_an_exit_at_the_broker_is_sent_until_the_market_closes_over_it(self):
+        self.begin()
+        engine, reader = self.app.engine, rehearsal.server.NoticeReader(self.app.bundle)
+        state = engine.state
+        (lot,) = (lot for lot in state.positions if lot.quantity)
+        entry = next(order for order in state.orders if order.order_id == lot.lot_id)
+        working = replace(entry, order_id='exit', status=OrderStatus.ACCEPTED, plan=replace(entry.plan, reduce_only=True, exit_lot_id=lot.lot_id))
+        sent = replace(state, orders=(*state.orders, working))
+        for clock, alone, with_order in (((10, 0), (), ()), ((13, 36), ('EXIT_UNSENT',), ()), ((13, 46), ('EXIT_UNSENT',), ('EXIT_OVERDUE',))):
+            self.app.clock.value = rehearsal.taipei(DAY, *clock)
+            self.assertEqual(tuple(code for _subject, code in reader._exits(engine, state)), alone, clock)
+            self.assertEqual(tuple(code for _subject, code in reader._exits(engine, sent)), with_order, clock)
 
     def test_an_exit_whose_result_is_unknown(self):
         self.begin()
