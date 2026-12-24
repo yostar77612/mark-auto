@@ -22,7 +22,7 @@ from quantlab.trading.application.contracts import (
 )
 from quantlab.trading.domain.models import Environment
 
-from desktop_app.features.trading.conclusion import engine_text
+from desktop_app.features.trading.conclusion import engine_status
 from desktop_app.features.trading.labels import policy_label, state_label
 from desktop_app.features.trading.widgets import fit_available_screen, label, selected_id
 from desktop_app.features.trading.rendering import render_tables
@@ -662,7 +662,9 @@ class TradingWindow(QMainWindow):
             or tuple((item.strategy_id, item.version, item.net_pnl is None, item.unrealized_pnl is None) for item in state.performance)
             != tuple((item.strategy_id, item.version, item.net_pnl is None, item.unrealized_pnl is None) for item in self.state.performance)
         )
-        if market_only and not freshness_changed:
+        # An engine that stops after a fault cannot write that into its ledger, so its version and its quotes stay the same.
+        facts_changed = self._engine_facts(state) != self._engine_facts(self.state)
+        if market_only and not freshness_changed and not facts_changed:
             self.dashboard.render_market(state)
             self.state = state
             refresh_context_header(self, state)
@@ -690,7 +692,7 @@ class TradingWindow(QMainWindow):
             ui_text('v2.context_line').format(
                 self._environment_label(state.environment),
                 account_caption,
-                engine_text(state.engine_state),
+                engine_status(state),
                 state.trading_day or ui_text('v2.context_unknown_day'),
                 policy_label(state.policy_label) if state.policy_label else ui_text('v2.context_no_policy'),
             )
@@ -712,10 +714,10 @@ class TradingWindow(QMainWindow):
         self.strategy_step.setVisible(state.environment == Environment.LOCAL)
         self.add_context_button.setVisible(bool(state.contexts))
         render_version = self._stamp(state)
-        if self._rendered_version == render_version and not freshness_changed:
+        if self._rendered_version == render_version and not freshness_changed and not facts_changed:
             self.strategy_controls.render(state)
             return
-        state_changed = self._rendered_version is None or self._rendered_version[:2] != render_version[:2]
+        state_changed = facts_changed or self._rendered_version is None or self._rendered_version[:2] != render_version[:2]
         self._rendered_version = render_version
         self.auto_strategies.render(state)
         render_tables(self, state, state_changed=state_changed)
@@ -746,6 +748,12 @@ class TradingWindow(QMainWindow):
     @staticmethod
     def _stamp(state: UiState) -> tuple[int, int, int]:
         return state.context_epoch, state.version, state.quote_revision
+
+    @staticmethod
+    def _engine_facts(state: UiState) -> tuple:
+        """What the engine derives for the screen without an event of its own. It only decides whether to draw again."""
+        protection = tuple((item.lot_id, item.protection) for item in state.positions)
+        return state.engine_state, state.reconciliation_verified, state.automatic.state, state.automatic.reasons, state.issues, protection
 
     def closeEvent(self, event) -> None:
         if self.auto_strategies.worker is not None:
