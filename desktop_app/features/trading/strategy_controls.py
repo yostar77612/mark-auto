@@ -13,6 +13,7 @@ from desktop_app.features.trading.research_model_view import (
 )
 from desktop_app.features.trading.strategy_actions import KNOWN_STATES
 from desktop_app.features.trading.widgets import selected_id
+from desktop_app.features.trading.wizard import value_index
 from desktop_app.features.trading.strategy_explain import explain_prompt
 from desktop_app.features.trading.strategy_research_feedback import StrategyResearchFeedback
 from desktop_app.strings.catalog import ui_text
@@ -276,7 +277,8 @@ class StrategyControls:
         wizard.maximum.setValue(int(maximum))
         wizard.name.setText(strategy.name)
         wizard.allocation.setText(str(strategy.allocation))
-        wizard.risk.setCurrentIndex(wizard.risk.findData(strategy.risk_fraction))
+        wizard.saved_risk = strategy.risk_fraction
+        wizard.risk.setCurrentIndex(value_index(wizard.risk, strategy.risk_fraction))
         wizard.expiry_action.setCurrentIndex(wizard.expiry_action.findData(strategy.expiry_action))
         if strategy.expiry_action == 'ROLL':
             wizard.roll_contract.setCurrentIndex(wizard.roll_contract.findData(strategy.roll_contract_id))

@@ -39,6 +39,11 @@ POLICIES = (
 )
 
 
+def value_index(box: QComboBox, value) -> int:
+    """findData compares Python objects by identity, so an equal Decimal is missed: compare the values. -1 when absent."""
+    return next((index for index in range(box.count()) if box.itemData(index) == value), -1)
+
+
 class MarketPage(QWizardPage):
     def isComplete(self) -> bool:
         return self.wizard().market.count() > 0
@@ -102,6 +107,7 @@ class StrategyWizard(QWizard):
         self.allocation.setObjectName('strategy_allocation')
         self.allocation.setAccessibleName(ui_text('v2.allocation'))
         self.risk = combo((('v2.risk_2', Decimal('0.02')), ('v2.risk_3', Decimal('0.03'))), 'risk')
+        self.saved_risk = None  # the revised strategy's own, when there is one
         self.rules = combo((('v2.rule_ma', 'MA_CROSS'), ('v2.rule_breakout', 'BREAKOUT'), ('v2.rule_json', 'STRUCTURED_JSON')), 'rules')
         self.draft = QPlainTextEdit()
         self.draft.setObjectName('strategy_draft_json')
@@ -311,6 +317,11 @@ class StrategyWizard(QWizard):
                 )
             )
 
+    def risk_fraction(self):
+        """The chosen risk. A revised value the list has no entry for leaves the box blank and is kept as it was."""
+        chosen = self.risk.currentData()
+        return self.saved_risk if chosen is None else chosen
+
     def form(self) -> StrategyForm:
         amount = Decimal(self.allocation.text())
         if (
@@ -340,7 +351,7 @@ class StrategyWizard(QWizard):
             self.account.currentData(),
             self.state.environment,
             amount,
-            self.risk.currentData(),
+            self.risk_fraction(),
             self.rules.currentData(),
             self.parent_strategy_id,
             draft_json=draft_json,
@@ -358,7 +369,7 @@ class StrategyWizard(QWizard):
                 state_label(self.state.environment.value),
                 self.account.currentData() or '',
                 self.allocation.text(),
-                self.risk.currentText(),
+                self.risk.currentText() or f'{self.risk_fraction():.1%}',
             )
             + '\n'
             + ui_text('v2.expiry_summary').format(

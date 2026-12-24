@@ -27,7 +27,7 @@ from desktop_app.features.trading.labels import policy_label, state_label
 from desktop_app.features.trading.widgets import fit_available_screen, label, selected_id
 from desktop_app.features.trading.rendering import render_tables
 from desktop_app.features.trading.workspaces import build
-from desktop_app.features.trading.wizard import StrategyWizard
+from desktop_app.features.trading.wizard import StrategyWizard, value_index
 from desktop_app.features.trading.research_model_dialog import ResearchModelDialog
 from desktop_app.features.trading.research_model_view import is_research_model_view, research_model_simulation_tooltip
 from desktop_app.features.trading.context_header import install_context_header, refresh_context_header
@@ -559,8 +559,11 @@ class TradingWindow(QMainWindow):
             self.command(UiAction.SHUTDOWN_ENGINE)
 
     def save_settings(self) -> None:
+        # Blank only when the saved value has no entry in the list: saving something else must not replace it.
+        risk = self.setting_risk.currentData()
+        risk = self.state.settings.risk_fraction if risk is None else risk
         try:
-            settings = SettingsForm(Decimal(self.stock_budget.text()), Decimal(self.futures_budget.text()), self.setting_risk.currentData())
+            settings = SettingsForm(Decimal(self.stock_budget.text()), Decimal(self.futures_budget.text()), risk)
             if not settings.stock_allocation.is_finite() or not settings.futures_allocation.is_finite():
                 raise ValueError('nonfinite')
         except (InvalidOperation, ValueError):
@@ -742,7 +745,7 @@ class TradingWindow(QMainWindow):
         if not self._settings_dirty:
             self.stock_budget.setText(str(state.settings.stock_allocation))
             self.futures_budget.setText(str(state.settings.futures_allocation))
-            self.setting_risk.setCurrentIndex(self.setting_risk.findData(state.settings.risk_fraction))
+            self.setting_risk.setCurrentIndex(value_index(self.setting_risk, state.settings.risk_fraction))
         self._context_rendering = False
 
     @staticmethod
