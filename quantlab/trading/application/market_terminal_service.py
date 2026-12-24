@@ -708,6 +708,15 @@ class MarketTerminalService:
         for item in self.background:
             self.history.request(item, start, end, _BACKGROUND_PRIORITY, force=True)
 
+    def download_background(self, ranges: tuple[tuple[datetime, datetime], ...]) -> bool:
+        """Fetch what is not stored yet of the series kept in the background; False while nothing can be asked."""
+        if not self.background or not self.session.connected:
+            return False
+        for item in self.background:
+            for start, end in ranges:
+                self.history.request(item, start, end, _BACKGROUND_PRIORITY)
+        return True
+
     def _remember_loss(self, loss: TickLoss) -> None:
         key, first, last = loss.instrument_id, loss.first_source_at, loss.last_source_at
         self._lost[key] = _merged_loss(self._lost.get(key, ()), first, last)

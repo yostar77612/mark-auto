@@ -165,7 +165,7 @@ def _ds18_decision_text(strategy: StrategyView) -> str:
 def research_model_decision_text(strategy: StrategyView, state: UiState | None = None) -> str:
     """Plain-Chinese summary of the model's latest decision or non-action reason."""
     if strategy.state != 'ACTIVE':
-        return ui_text('u3.no_signal')
+        return research_model_reason_text(strategy.model_notice_code) or ui_text('u3.no_signal')
     if research_model_id(strategy) in ('DS18', 'DS18_MXF'):
         return _ds18_decision_text(strategy)
     reason = research_model_reason_text(strategy.model_notice_code)

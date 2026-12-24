@@ -449,7 +449,9 @@ def observe_models(engine: 'TradingEngine') -> None:
         today, now = engine.state.trading_day, engine.clock.now()
         evaluations = _evaluate_candidates(engine, source, candidates, now)
         with engine.lock.suspended():  # may ask the store; everything it could race with is checked again below
-            whole = {key: _today_session_complete(source, snapshot, today) for key, (_, snapshot) in evaluations.items()}
+            whole = {
+                key: source.history_whole(snapshot, today) and _today_session_complete(source, snapshot, today) for key, (_, snapshot) in evaluations.items()
+            }
         if (
             engine.state.engine_closed
             or engine.storage_failed

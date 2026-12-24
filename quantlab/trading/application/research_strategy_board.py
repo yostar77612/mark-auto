@@ -1,4 +1,4 @@
-"""Builds the research-strategy tab from the stored TMF minutes. Reads only; it never queues downloads or orders.
+"""Builds the research-strategy tab from the stored TMF minutes. It never queues orders; showing the tab only reads.
 
 The models (ES10, ES18) run on the closed day sessions of roughly the last year: the warm-up needs 80 kept sessions,
 and the rest gives the model position and its recent trades, so the owner can watch the models on fresh data.
@@ -56,6 +56,12 @@ _DAY_OPEN, _DAY_CLOSE = time(8, 45), time(13, 45)
 _SETTLEMENT_CLOSE = time(13, 30)
 _SETTLE_DELAY = timedelta(minutes=10)
 _CAPITAL_STEP = Decimal('10000')
+_ASK_EVERY = timedelta(minutes=30)  # longer than a failing download is retried, so its retries never overlap
+
+
+def _day_session(day: date, settle: frozenset[date]) -> tuple[datetime, datetime]:
+    close = _SETTLEMENT_CLOSE if day in settle else _DAY_CLOSE
+    return tuple(datetime.combine(day, at, TAIPEI).astimezone(timezone.utc) for at in (_DAY_OPEN, close))
 
 
 def _post_settle_delay(today: date, settle: frozenset[date], current: datetime) -> bool:
@@ -81,7 +87,10 @@ class ResearchStrategyBoard:
     """store needs read(instrument_id, start, end) and last_bar(instrument_id), as KlineStore has them.
 
     settlement_days returns the TAIFEX final settlement dates known to the app (the bundled official list plus the
-    listed TMF contracts); a settlement day ends at 13:30 and flattens the models at 13:25."""
+    listed TMF contracts); a settlement day ends at 13:30 and flattens the models at 13:25.
+
+    download asks for stretches of the series that are not stored yet and says whether it could; only an automatic decision
+    that lacks a day calls it."""
 
     def __init__(
         self,
@@ -91,9 +100,12 @@ class ResearchStrategyBoard:
         capital: Decimal = DEFAULT_CAPITAL,
         *,
         is_trading_day: Callable[[date], bool] | None = None,
+        download: Callable[[tuple[tuple[datetime, datetime], ...]], bool] = lambda ranges: False,
     ) -> None:
         self.store, self.settlement_days, self.now, self.capital = store, settlement_days, now, capital
-        self.is_trading_day = is_trading_day
+        self.is_trading_day, self.download = is_trading_day, download
+        self._asked_at: datetime | None = None
+        self._agreed: ModelSessionSnapshot | None = None  # whose thin and empty days are known to be all the store has
         self._cache: tuple[tuple, ResearchStrategyView] | None = None
         self._session_cache: tuple[tuple, ModelSessionSnapshot] | None = None
         self._model_cache: dict[tuple, tuple[ModelResult, ModelSessionSnapshot]] = {}
@@ -145,6 +157,76 @@ class ResearchStrategyBoard:
     def forget_sessions(self) -> None:
         """Minutes that were filled in before the last one do not change its time, so the key of the cache does not show them."""
         self._session_cache = None
+
+    def history_whole(self, snapshot: ModelSessionSnapshot, today: date) -> bool:
+        """Whether ``snapshot`` misses no day session between its first one and ``today``; asks for those that are missing.
+
+        A day is there with every minute of it, or once its whole session was downloaded: the official history has few
+        minutes of some days and none of a holiday or a day closed by a typhoon. Only the day sessions are looked at, as
+        nights may never have been fetched. ``today`` is asked for like the others; whether it is whole is judged elsewhere."""
+        settle, now = snapshot.settlement_days, self.now()
+        kept = {session.trade_date: session for session in snapshot.sessions.sessions}
+        if not kept:
+            return False
+        thin, day = [], min(kept)
+        last = today if session_closed(today, today in settle, now) and _post_settle_delay(today, settle, now) else today - timedelta(days=1)
+        while day <= last:
+            if day.weekday() < 5 and (day not in kept or len(kept[day].minutes) != kept[day].expected):
+                thin.append(day)
+            day += timedelta(days=1)
+        if not thin:
+            return True
+        instrument_id = snapshot.cache_key[0]
+        try:
+            fetched = self._not_fetched(instrument_id, thin, settle)
+            missing = [day for day in fetched if self._is_trading_day(day)]
+            if missing:
+                self._ask_for(missing, settle, now)
+            if any(day < today for day in missing):
+                return False
+            return self._agrees(snapshot, [day for day in thin if day < today and day not in fetched], kept, now)
+        except (DomainError, OSError) as error:  # the store is a disk boundary: what it cannot say is not there
+            logger.warning('model history not checked (%s)', type(error).__name__)
+            return False
+
+    def _not_fetched(self, instrument_id: str, days: list[date], settle: frozenset[date]) -> list[date]:
+        query = getattr(self.store, 'missing_ranges', None)
+        if query is None:
+            return days
+        sessions = {day: _day_session(day, settle) for day in days}
+        gaps = query(instrument_id, sessions[days[0]][0], sessions[days[-1]][1])
+        return [day for day, (opens, closes) in sessions.items() if any(start < closes and end > opens for start, end in gaps)]
+
+    def _agrees(self, snapshot: ModelSessionSnapshot, days: list[date], kept: dict, now: datetime) -> bool:
+        """The sessions were read once; a day downloaded since then does not show in them, so they are read again."""
+        if self._agreed is snapshot:
+            return True
+        settle = snapshot.settlement_days
+        for day in days:
+            stored = build_sessions(self._read_day_minutes(snapshot.cache_key[0], now, day, settle, day), settle)
+            if stored.sessions != ((kept[day],) if day in kept else ()) or bool(stored.skipped) != (day in snapshot.sessions.skipped):
+                self.forget_sessions()
+                return False
+        self._agreed = snapshot
+        return True
+
+    def _ask_for(self, days: list[date], settle: frozenset[date], now: datetime) -> None:
+        if self._asked_at is not None and timedelta(0) <= now - self._asked_at < _ASK_EVERY:
+            return
+        stretches: list[list[date]] = []  # the trading day before the first missing one, and the last missing one
+        for day in days:
+            before = day - timedelta(days=1)
+            while before.weekday() >= 5 or not self._is_trading_day(before):
+                before -= timedelta(days=1)
+            if stretches and stretches[-1][1] == before:
+                stretches[-1][1] = day
+            else:
+                stretches.append([before, day])
+        # From the close before on: an answer with nothing in it does not count as fetched, and the night has trades even
+        # when the day turns out to have been closed.
+        if self.download(tuple((_day_session(before, settle)[1], _day_session(last, frozenset())[1]) for before, last in stretches)):
+            self._asked_at = now
+            logger.info('model history lacks %d day(s) from %s to %s; asked for again', len(days), days[0], days[-1])
 
     def evaluate_model(
         self,

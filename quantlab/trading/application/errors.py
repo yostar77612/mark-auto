@@ -13,7 +13,9 @@ V2_ERROR_TEXT = {
     'research_model_simulation_only': ErrorText('研究模型策略只允許在永豐模擬環境建立與執行。', '請切換至永豐模擬環境；正式環境與本機模擬不支援。'),
     'research_model_data_insufficient': ErrorText('微台近月日盤歷史資料不足 120 個交易日，無法產生研究證據。', '待 K 線庫補齊微台近月日盤資料後再重新研究。'),
     'research_model_source_unavailable': ErrorText('尚未接上研究模型資料來源。', '確認本機 K 線庫與研究模型來源可用後重試。'),
-    'research_model_data_missing': ErrorText('模型資料未更新，今日不動作。', '確認微台近月日盤分 K 已同步至今天收盤。'),
+    'research_model_data_missing': ErrorText(
+        '模型資料未更新，今日不動作。', '微台近月日盤分 K 有缺日，或還沒同步到今天收盤；連線後會自動補抓，補齊後重新判定。'
+    ),
     'research_model_size_zero': ErrorText('目前研究模型資金不足以承作 1 口。', '維持不進場，不影響自動交易；需要時可調整新版本的資金配置。'),
     'research_model_margin_insufficient': ErrorText(
         '策略可用資金不足以支付 1 口小台保證金與成本，今日不進場。', '維持不進場，不暫停自動執行；需要時可調整新版本的資金配置。'
