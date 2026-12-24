@@ -12,7 +12,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QWidget
 
 from desktop_app.features.trading.broker_panel import BrokerPanel
-from desktop_app.features.trading.sinopac_panel_text import reason_text
+from desktop_app.features.trading.sinopac_panel_text import phase_text, reason_text
 from desktop_app.features.trading.widgets import button
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import UiAction
@@ -38,6 +38,10 @@ class SettingsBrokerPanel(BrokerPanel):
     draft_changed = Signal()
     _fee_dirty = False
     _fee_failure = ''
+
+    def _certificate_fields(self):
+        super()._certificate_fields()
+        self.certificate_group.setAccessibleName(self.certificate_group.title())
 
     def _fee_fields(self):
         super()._fee_fields()
@@ -113,7 +117,7 @@ class SettingsBrokerPanel(BrokerPanel):
 
     def _fee_changed(self):
         if not self._loading:
-            self._fee_dirty, self._fee_failure = True, ''
+            self._fee_dirty, self._fee_failure, self._failure = True, '', ''
             self._enabled()
 
     def _emit(self, signal, draft) -> bool:
@@ -146,14 +150,27 @@ class SettingsBrokerPanel(BrokerPanel):
         self._update_accounts()
         self._enabled()
 
+    def _fee_lines(self) -> str:
+        """What the fee tab has to say about its save: a connection command answers there as much as on its own tab."""
+        if self._busy:
+            return ui_text('m2.connection.busy')
+        lines = []
+        state = phase_text(self.view) if self._available else ''
+        failure = self._fee_failure or self._failure
+        if failure and failure not in state:
+            lines.append(failure)
+        if self.fees_unsaved():
+            lines.append(ui_text('ux2.settings.fees_unsaved'))
+        if state:
+            lines.append(ui_text('ux2.settings.connection_now').format(state))
+        return '\n'.join(lines)
+
     def _enabled(self):
         super()._enabled()
         busy = self._busy or self.view.phase in ('CONNECTING', 'DISCONNECTING')
         self.fee_save.setEnabled(not busy)
         self.fee_save.setToolTip(ui_text('m2.connection.busy') if busy else ui_text('ux2.settings.fees_hint'))
-        status = ui_text('m2.connection.busy') if busy else self._fee_failure or (ui_text('ux2.settings.fees_unsaved') if self.fees_unsaved() else '')
-        self.fee_status.setText(status)
-        self.fee_status.setVisible(bool(status))
+        self.fee_status.setText(self._fee_lines())
         self.draft_notice.setVisible(self._connection_dirty or self._certificate_dirty)
         self.draft_changed.emit()
 

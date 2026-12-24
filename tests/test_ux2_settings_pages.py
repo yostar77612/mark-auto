@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractButton, QAbstractSpinBox, QComboBox, QLineEdit, QMessageBox, QPushButton, QWidget
+from PySide6.QtWidgets import QAbstractButton, QAbstractSpinBox, QComboBox, QLabel, QLineEdit, QMessageBox, QPushButton, QWidget
 
 from desktop_app.features.trading.settings_tabs import KEYS, open_settings
 from desktop_app.features.trading.wizard import StrategyWizard
@@ -201,12 +201,127 @@ class SettingsTabTests(unittest.TestCase):
         sent = len(self.facade.commands)
         self.click(self.panel.fee_save)
         self.assertEqual(len(self.facade.commands), sent)
-        self.assertEqual(self.panel.fee_status.text(), ui_text('m2.connection.invalid'))
+        connected = ui_text('m2.connection.connected') + ' · ' + ui_text('v2.broker_sim')
+        lines = (ui_text('m2.connection.invalid'), ui_text('ux2.settings.fees_unsaved'), ui_text('ux2.settings.connection_now').format(connected))
+        self.assertEqual(self.panel.fee_status.text(), '\n'.join(lines))
         self.assertTrue(self.panel.fee_status.isVisibleTo(self.window))
         with self.answer(True):
             self.show_tab('connection')
         self.click(self.panel.save_connect)
         self.assertEqual(self.facade.commands[-1].sinopac_settings, ACCEPTED)
+
+    def bar(self):
+        return self.window.feedback_bar.message.text()
+
+    def test_a_refused_fee_save_says_why_on_its_own_tab_and_ends_the_working_line(self):
+        self.facade.reject_connection = True
+        for key, button in (('fees', self.panel.fee_save), ('connection', self.panel.save_connect)):
+            with self.subTest(tab=key):
+                self.show_tab(key)
+                self.click(button)
+                reason = ui_text('m2.connection.permission_denied')
+                self.assertIn(reason, self.bar())
+                self.assertNotIn(ui_text('v2.working'), self.bar())
+        self.show_tab('fees')
+        status = self.panel.fee_status
+        self.assertTrue(status.isVisibleTo(self.window))
+        for words in (ui_text('m2.connection.permission_denied'), ui_text('m2.connection.connected')):
+            self.assertIn(words, status.text())
+
+    def test_fees_saved_but_a_failed_login_is_reported_on_the_fee_tab(self):
+        self.show_tab('fees')
+        type_into(self.panel.fee_discount, '0.25')
+        self.click(self.panel.fee_save)
+        self.assertIn(ui_text('m2.connection.pending'), self.panel.fee_status.text())
+        self.assertIn(ui_text('m2.connection.pending'), self.bar())
+        self.assertNotIn(ui_text('v2.working'), self.bar())
+        sent = self.facade.state.sinopac_connection
+        failed = replace(sent, revision=sent.revision + 1, phase='DISCONNECTED', error_code='broker_login_failed')
+        self.apply(sinopac_connection=failed)
+        for shown in (self.panel.fee_status.text(), self.bar()):
+            self.assertIn(ui_text('m2.connection.disconnected'), shown)
+            self.assertIn(ui_text('m2.connection.login_failed'), shown)
+        self.assertEqual((self.panel.fee_discount.text(), self.marked()), ('0.25', ()))  # the fees themselves were saved
+
+    def test_an_accepted_draft_stops_being_one_and_later_values_show(self):
+        self.dirty_tab('fees')
+        accepted = replace(ACCEPTED, fee_discount=Decimal('0.25'))
+        self.apply(sinopac_connection=replace(connected_view(self.panel.view.revision + 1), settings=accepted))
+        self.assertEqual((self.panel.dirty, self.marked()), (False, ()))
+        later = replace(ACCEPTED, fee_discount=Decimal('0.9'))
+        self.apply(sinopac_connection=replace(connected_view(self.panel.view.revision + 1), settings=later))
+        self.assertEqual(self.panel.fee_discount.text(), '0.9')
+
+    def test_the_fee_tab_warns_that_saving_reconnects(self):
+        self.show_tab('fees')
+        warning = '有部位或自動交易執行中時，重新連線會短暫中斷行情與回報'
+        shown = [label.text() for label in self.tabs.widget.currentWidget().findChildren(QLabel) if label.isVisibleTo(self.window)]
+        self.assertTrue(any(warning in text for text in shown))
+        self.assertIn(warning, self.panel.fee_save.toolTip())
+
+    def test_every_go_to_connection_control_opens_the_connection_tab(self):
+        unconnected = replace(self.window.state.manual, scope=None, reasons=('not_connected',))
+        self.apply(environment=Environment.BROKER_SIMULATION, manual=unconnected, positions=(), orders=())
+        window = self.window
+        controls = {
+            'top bar badge': (0, lambda: window.connection_badge),
+            'manual order form': (3, lambda: window.manual_controls.form.connect_button),
+            'empty positions': (3, lambda: window.positions_empty.next),
+            'empty orders': (3, lambda: window.orders_empty.next),
+        }
+        for name, (page, control) in controls.items():
+            with self.subTest(control=name):
+                self.show_tab('backup')
+                window.navigation.setCurrentRow(page)
+                self.app.processEvents()
+                button = control()
+                if page:
+                    window.pages.widget(page).ensureWidgetVisible(button)
+                    self.app.processEvents()
+                self.assertTrue(button.isVisibleTo(window) and button.isEnabled())
+                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+                self.app.processEvents()
+                self.assertEqual((window.pages.currentIndex(), self.tabs.widget.currentIndex()), (5, KEYS.index('connection')))
+
+    def focus_order(self):
+        # What Tab reaches inside the shown tab, in the order it reaches it.
+        shown = self.tabs.widget.currentWidget()
+        self.tabs.widget.tabBar().setFocus()
+        reached = []
+        for _ in range(80):
+            QTest.keyClick(self.window.focusWidget(), Qt.Key.Key_Tab)
+            widget = self.window.focusWidget()
+            if not shown.isAncestorOf(widget) or widget in reached:
+                break
+            reached.append(widget)
+        return shown, reached
+
+    def test_tab_follows_the_screen_from_top_to_bottom_on_every_tab(self):
+        self.window.resize(1366, 768)
+        self.window.activateWindow()
+        for unfolded in (False, True):
+            self.window.advanced.setChecked(unfolded)
+            self.panel.certificate_group.setChecked(unfolded)
+            for key in KEYS:
+                with self.subTest(tab=key, unfolded=unfolded):
+                    self.show_tab(key)
+                    shown, reached = self.focus_order()
+                    expected = [
+                        control
+                        for control in shown.findChildren(QWidget)
+                        if control.isVisibleTo(shown)
+                        and control.isEnabled()
+                        and control.focusPolicy() & Qt.FocusPolicy.TabFocus
+                        and not isinstance(control.parentWidget(), (QAbstractSpinBox, QComboBox))
+                    ]
+                    self.assertEqual(sorted(map(id, reached)), sorted(map(id, expected)), [c.objectName() for c in expected])
+                    places = [(control.mapTo(shown, QPoint(0, 0)), control.objectName() or control.accessibleName()) for control in reached]
+                    for (before, first), (after, second) in zip(places, places[1:]):
+                        below = after.y() > before.y() + 12
+                        beside = abs(after.y() - before.y()) <= 12 and after.x() > before.x()
+                        self.assertTrue(below or beside, f'{first} at {before.toTuple()} then {second} at {after.toTuple()}')
+                    for control in reached:
+                        self.assertTrue(control.accessibleName() or getattr(control, 'text', str)(), type(control).__name__)
 
     def test_leaving_a_tab_with_a_draft_asks_and_cancel_stays(self):
         for key in ('connection', 'account', 'fees'):

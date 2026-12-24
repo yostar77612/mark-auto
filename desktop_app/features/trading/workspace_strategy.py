@@ -50,12 +50,13 @@ def strategy_page(self) -> None:
             ('v2.deploy', 'deploy_button', self.deploy_selected),
             ('u3.clone', 'clone_strategy_button', lambda: self.strategy_controls.manage(UiAction.CLONE_STRATEGY)),
             ('u3.disable', 'disable_strategy_button', lambda: self.strategy_controls.manage(UiAction.DISABLE_STRATEGY)),
+            ('u3.disable', 'more_disable_strategy_button', lambda: self.strategy_controls.manage(UiAction.DISABLE_STRATEGY)),
             ('u3.delete', 'delete_strategy_button', lambda: self.strategy_controls.manage(UiAction.DELETE_STRATEGY)),
             ('u3.go_research', 'go_strategy_research', lambda: self.strategy_controls.research()),
             ('v2.local_step', 'strategy_step', lambda: self.command(UiAction.STEP)),
         ),
     )
-    for name in ('disable_strategy_button', 'delete_strategy_button'):
+    for name in ('disable_strategy_button', 'more_disable_strategy_button', 'delete_strategy_button'):
         getattr(self, name).setProperty('role', 'danger')
     listing_layout.addWidget(label('v2.version_hint'))
     self.strategies = table(
@@ -76,6 +77,7 @@ def strategy_page(self) -> None:
     )
     self.strategy_fit = NameColumnFirst(self.strategies)
     self.strategies.setWordWrap(False)
+    self.strategies.setTabKeyNavigation(False)  # Tab leaves the table; the arrow keys move between its cells
     self.strategies.setTextElideMode(Qt.TextElideMode.ElideRight)
     self.strategy_columns = PositionColumns(
         self.strategies,

@@ -36,7 +36,10 @@ from desktop_app.features.trading.manual_intents import MANUAL_ACTIONS
 from desktop_app.features.trading.minute_research_feedback import minute_capable
 from desktop_app.features.trading.auto_connect import AutoConnect
 from desktop_app.features.trading.auto_preflight import AutoPreflight
+from desktop_app.features.trading.sinopac_panel_text import phase_text, reason_text
 from desktop_app.features.trading.sinopac_ui import CONNECTION_ACTIONS, complete_connection, render_connection
+
+_UNSETTLED_PHASES = ('CONNECTING', 'DISCONNECTING')
 
 
 class _Operation(QThread):
@@ -147,6 +150,7 @@ class TradingWindow(QMainWindow):
         self._engine_reachable = True
         self._not_sent = ''  # a press refused while the running command was unanswered; repeated after that answer
         self._connecting_request = False
+        self._awaiting_connection = False  # a sent connection command whose outcome the line has not said yet
         self._screen_hooked = False
         self._pending_wizard = None
         self.research_close_guard = None
@@ -297,6 +301,7 @@ class TradingWindow(QMainWindow):
         operation.failed.connect(self._unanswered)
         operation.finished.connect(self._finished)
         if command is not None and not operation.quiet:
+            self._awaiting_connection = False
             self._feedback(ui_text('v2.working'))
         if self.strategy_controls.research_feedback is not None:
             self.strategy_controls.research_feedback.started(command, operation)
@@ -338,6 +343,7 @@ class TradingWindow(QMainWindow):
     def _result(self, state: UiState, receipt: UiReceipt | None, action: UiAction | None) -> None:
         state = render_connection(self, state)
         if complete_connection(self, state, receipt, action):
+            self._connection_answered(receipt)
             return
         operation = self._operation if action is not UiAction.STOP_NEW else self._priority_operation
         self.auto_strategies.received(operation.command if operation is not None else None, receipt)
@@ -381,6 +387,24 @@ class TradingWindow(QMainWindow):
                     if self.strategies.item(row, 0).data(Qt.ItemDataRole.UserRole) == receipt.reference:
                         self.strategies.selectRow(row)
                         break
+
+    def _connection_answered(self, receipt: UiReceipt | None) -> None:
+        """A connection command answers with the state of the connection; it replaces the "working" line."""
+        if receipt is None:
+            return
+        view = self.broker_panel.view
+        self._awaiting_connection = receipt.accepted and view.phase in _UNSETTLED_PHASES
+        words = phase_text(view)
+        if not receipt.accepted:
+            words = ' '.join(dict.fromkeys((reason_text(receipt.code), words)))
+        self._feedback(words)
+        self.feedback_bar.show_message(' '.join(part for part in (words, self._not_sent) if part))
+
+    def _follow_connection(self) -> None:
+        view = self.broker_panel.view
+        if self._awaiting_connection and view.phase not in _UNSETTLED_PHASES:
+            self._awaiting_connection = False
+            self._feedback(phase_text(view))
 
     def _unanswered(self) -> None:
         """Not for the stop: a reconciliation that runs beside it is still answered."""
@@ -644,6 +668,7 @@ class TradingWindow(QMainWindow):
 
     def apply_state(self, state: UiState) -> None:
         state = render_connection(self, state)
+        self._follow_connection()
         if self._stamp(state) < self._stamp(self.state):
             return
         self.manual_controls.render(state)

@@ -1,11 +1,26 @@
 """The five tabs of the settings page: which of them hold unsaved changes, and what asks before they are left."""
 
-from PySide6.QtCore import QEvent, QObject, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
 
 from desktop_app.strings.catalog import ui_text
 
 KEYS = ('connection', 'account', 'fees', 'notifications', 'backup')
+
+
+def _reading_order(layout):
+    """The Tab stops under a layout, in the order the layout places them on screen."""
+    for index in range(layout.count()):
+        item = layout.itemAt(index)
+        widget = item.widget()
+        if widget is None:
+            if item.layout() is not None:
+                yield from _reading_order(item.layout())
+            continue
+        if widget.focusPolicy() & Qt.FocusPolicy.TabFocus:
+            yield widget
+        if widget.layout() is not None:
+            yield from _reading_order(widget.layout())
 
 
 def open_settings(window, key: str) -> None:
@@ -39,6 +54,7 @@ class SettingsTabs(QObject):
             self.layouts[key] = QVBoxLayout(content)
             self.widget.addTab(page, ui_text('ux2.settings.tab.' + key))
         self._tab, self._page = 0, window.pages.currentIndex()
+        self._chain = []
         self._quiet = self._asking = self._shown = False
         self._fit()
         self.widget.currentChanged.connect(self._tab_changed)
@@ -86,10 +102,20 @@ class SettingsTabs(QObject):
             text = ui_text('ux2.settings.unsaved_tab').format(name) if key in unsaved else name
             if self.widget.tabText(index) != text:
                 self.widget.setTabText(index, text)
+        self._order_focus()
+
+    def _order_focus(self) -> None:
+        """Fields made or moved after the page was built would otherwise be reached out of turn."""
+        chain = [self.widget.tabBar(), *(widget for content in self.contents for widget in _reading_order(content.layout()))]
+        if chain != self._chain:
+            self._chain = chain
+            for first, second in zip(chain, chain[1:]):
+                QWidget.setTabOrder(first, second)
 
     def adopt(self, group: QWidget, position: int) -> None:
         """Take over a settings group that another module placed on the page."""
         self.layouts['account'].insertWidget(position, group)
+        self.refresh()
 
     def select(self, key: str) -> None:
         """Preselect a tab for a page that is about to be shown: nothing is being left."""

@@ -11,13 +11,19 @@ from PySide6.QtWidgets import QApplication
 
 from desktop_app.features.trading.wizard import StrategyWizard
 from desktop_app.strings.catalog import ui_text
-from quantlab.trading.application.contracts import UiAction
-from quantlab.trading.domain.models import Environment
+from quantlab.trading.application.context import Catalog
+from quantlab.trading.application.contracts import StrategyForm, UiAction
+from quantlab.trading.application.state import StrategyRecord
+from quantlab.trading.domain.models import Environment, HoldingKind, HoldingPolicy, Market, Side
+from tests import test_m2_preflight_runtime as runtime
 from tests import test_trading_ui as support
 from tests.test_research_model_strategy_ui import _model_strategy
 
 LOCAL, SIMULATED, LIVE = Environment.LOCAL, Environment.BROKER_SIMULATION, Environment.LIVE
 ACTIVATE, DISABLE = 'deploy_button', 'disable_strategy_button'
+MORE_DISABLE = 'more_disable_strategy_button'
+# Not running, yet still part of the opening checks: disabling stays possible, under "more".
+STILL_CHECKED = ('DRAFT', 'RULE_VALID', 'RESEARCHED')
 LONG_NAME = '台積電波段策略' * 12
 
 
@@ -111,16 +117,22 @@ class StrategyActionTests(unittest.TestCase):
                 if state in ('', 'BRAND_NEW'):
                     self.assertFalse(self.enabled(ACTIVATE))
                 self.assertTrue(self.enabled('go_strategy_research'))
+                self.assertFalse(self.shown(MORE_DISABLE))  # folded
+                self.click(self.bar.more)
+                self.assertEqual(self.shown(MORE_DISABLE), state in STILL_CHECKED)
+                if state in STILL_CHECKED:
+                    self.assertTrue(self.enabled(MORE_DISABLE))
+                self.click(self.bar.more)
 
     def test_more_holds_the_rest_and_the_step_only_in_the_local_simulation(self):
         for environment in (LOCAL, SIMULATED, LIVE):
             with self.subTest(environment=environment.value):
                 self.window.strategies.clearSelection()
                 self.select(environment)
-                names = ('version_button', 'clone_strategy_button', 'delete_strategy_button')
-                self.assertEqual([self.shown(name) for name in (*names, 'strategy_step')], [False] * 4)
+                names = (MORE_DISABLE, 'version_button', 'clone_strategy_button', 'delete_strategy_button')
+                self.assertEqual([self.shown(name) for name in (*names, 'strategy_step')], [False] * 5)
                 self.click(self.bar.more)
-                self.assertEqual([self.shown(name) for name in names], [True] * 3)
+                self.assertEqual([self.shown(name) for name in names], [True] * 4)
                 self.assertEqual(self.shown('strategy_step'), environment is LOCAL)
                 self.assertEqual(self.bar.more.text(), ui_text('ux2.strategy.less'))
                 self.click(self.bar.more)
@@ -148,6 +160,74 @@ class StrategyActionTests(unittest.TestCase):
         self.assertNotIn(ui_text('ux2.strategy.cannot_delete'), self.reason())  # not until "more" shows the button
         self.click(self.bar.more)
         self.assertIn(ui_text('ux2.strategy.cannot_delete'), self.reason())
+
+    def test_whatever_disabling_would_change_in_the_opening_checks_has_a_disable_that_can_be_pressed(self):
+        fixture = runtime.RuntimePreflightTests('test_client_command_cannot_supply_preflight_facts')
+        fixture.setUp()
+        unquoted = replace(fixture.stock, instrument_id='TWSE:2454')
+        fixture.engine.catalog = Catalog((fixture.stock, fixture.future, unquoted))
+        form = StrategyForm(
+            'x', Market.STOCK, HoldingKind.SWING, 3, 5, Side.BUY, 'TWSE:2454', 'stock', SIMULATED, Decimal('60000'), Decimal('0.02'), 'MA_CROSS', ''
+        )
+        policy = HoldingPolicy(HoldingKind.SWING, 3, 5)
+        running = StrategyRecord('s0', 1, replace(form, instrument_id=fixture.stock.instrument_id), policy, state='ACTIVE')
+
+        def passes(state):
+            # The engine's own opening check, with a quote for the running strategy only.
+            rows = (running, StrategyRecord('s1', 1, form, policy, state=state))
+            fixture.engine.state = replace(fixture.engine.state, strategies=rows)
+            return runtime.sinopac_preflight_facts(fixture.bundle, 'stock').realtime
+
+        states = ('DRAFT', 'RULE_VALID', 'RESEARCHED', 'ACTIVE', 'DISABLED', 'RETIRED', '', 'BRAND_NEW')
+        affected = [state for state in states if passes(state) != passes('DISABLED')]
+        self.assertEqual(affected, ['DRAFT', 'RULE_VALID', 'RESEARCHED', 'ACTIVE', '', 'BRAND_NEW'])  # the fixture proves something
+        for state in affected:
+            for readable in (True, False):
+                with self.subTest(state=state, readable=readable):
+                    self.facade.failure = False
+                    self.window.refresh()
+                    self.drain()
+                    self.window.strategies.clearSelection()
+                    self.select(state=state, evidence='fixture')
+                    if not readable:
+                        self.unreachable()
+                    name = DISABLE
+                    if not self.shown(name):
+                        self.click(self.bar.more)
+                        name = MORE_DISABLE
+                    sent = len(self.facade.commands)
+                    with patch.object(self.window, '_confirm', return_value=True):
+                        self.click(getattr(self.window, name))
+                    self.assertEqual([command.action for command in self.facade.commands[sent:]], [UiAction.DISABLE_STRATEGY])
+
+    def test_a_filled_version_says_that_disabling_is_left_only_where_it_is(self):
+        kept = ui_text('ux2.strategy.kept')
+        only_disable = ui_text('ux2.strategy.cannot_delete')
+        for state, words in (('DRAFT', only_disable), ('ACTIVE', only_disable), ('DISABLED', kept), ('RETIRED', kept)):
+            with self.subTest(state=state):
+                self.window.strategies.clearSelection()
+                strategy = replace(support.state_fixture().strategies[0], state=state)
+                self.apply(strategies=(strategy,), positions=support.state_fixture().positions)
+                self.window.strategies.selectRow(0)
+                self.app.processEvents()
+                self.click(self.bar.more)
+                self.assertIn(words, self.reason())
+                self.assertNotIn(kept if words == only_disable else only_disable, self.reason())
+
+    def test_a_selection_that_changes_while_the_question_is_open_sends_nothing(self):
+        first = replace(support.state_fixture().strategies[0], allocation=Decimal('60000'))
+        for name, state in ((ACTIVATE, 'RESEARCHED'), (DISABLE, 'ACTIVE'), (MORE_DISABLE, 'RESEARCHED'), ('delete_strategy_button', 'RESEARCHED')):
+            with self.subTest(control=name):
+                self.window.strategies.clearSelection()
+                self.apply(strategies=(replace(first, state=state), replace(first, strategy_id='strategy-2', state=state)), positions=())
+                self.window.strategies.selectRow(0)
+                self.app.processEvents()
+                if not self.shown(name):
+                    self.click(self.bar.more)
+                sent = len(self.facade.commands)
+                with patch.object(self.window, '_confirm', side_effect=lambda _text: self.window.strategies.selectRow(1) or True):
+                    self.click(getattr(self.window, name))
+                self.assertEqual((self.facade.commands[sent:], self.window.notice.text().split(' / ')[0]), ([], ui_text('v2.state_conflict')))
 
     def test_an_unreadable_engine_leaves_only_what_stops_or_navigates(self):
         for state, control in (('RESEARCHED', ACTIVATE), ('ACTIVE', DISABLE)):
@@ -207,6 +287,7 @@ class StrategyActionTests(unittest.TestCase):
             window.deploy_button,
             window.go_strategy_research,
             self.bar.more,
+            window.more_disable_strategy_button,
             window.version_button,
             window.clone_strategy_button,
             window.strategy_step,
@@ -219,6 +300,8 @@ class StrategyActionTests(unittest.TestCase):
             QTest.keyClick(window.focusWidget(), Qt.Key.Key_Tab)
             reached.append(window.focusWidget())
         self.assertEqual([widget.objectName() for widget in reached], [widget.objectName() for widget in chain])
+        QTest.keyClick(window.strategies, Qt.Key.Key_Tab)  # the table does not keep Tab to itself
+        self.assertIsNot(window.focusWidget(), window.strategies)
         for widget in chain:
             self.assertTrue(widget.accessibleName(), widget.objectName())
 

@@ -10,8 +10,10 @@ from desktop_app.strings.catalog import ui_text
 
 # Every state the engine gives a listed strategy. Anything else is unknown and must not be offered for activation.
 KNOWN_STATES = ('DRAFT', 'RULE_VALID', 'RESEARCHED', 'ACTIVE', 'DISABLED', 'RETIRED')
+# Not running, yet the opening checks still want a quote for them: activation stays in front, disabling is under "more".
+DISABLE_UNDER_MORE = ('DRAFT', 'RULE_VALID', 'RESEARCHED')
 _PRIMARY = ('deploy_button', 'disable_strategy_button', 'go_strategy_research')
-_MORE = ('version_button', 'clone_strategy_button', 'strategy_step', 'delete_strategy_button')
+_MORE = ('more_disable_strategy_button', 'version_button', 'clone_strategy_button', 'strategy_step', 'delete_strategy_button')
 
 
 class StrategyActions(SelectionActionBar):
@@ -47,13 +49,14 @@ class StrategyActions(SelectionActionBar):
         self.more_row.setVisible(shown)
         self._show_reasons()
 
-    def show_strategy(self, identity: str, caption: str, *, disable: bool, reasons: tuple, more_reasons: tuple) -> None:
+    def show_strategy(self, identity: str, caption: str, *, disable: bool, under_more: bool, reasons: tuple, more_reasons: tuple) -> None:
         """`reasons` explain the controls in view; `more_reasons` the ones under "more"."""
         if identity != self.selected:
             self.selected = identity
             self.more.setChecked(False)
         self.buttons['deploy_button'].setVisible(not disable)
         self.buttons['disable_strategy_button'].setVisible(disable)
+        self.buttons['more_disable_strategy_button'].setVisible(under_more)
         self._reasons = reasons, more_reasons
         self._show_reasons()
         self.show_selection(caption)

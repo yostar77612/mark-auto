@@ -11,7 +11,12 @@ ENTRIES = (
     (78, 4037, 'ux2.settings.leave', '「{0}」有尚未儲存的變更。欄位內容會保留，但儲存前不會生效。要離開嗎？'),
     (78, 4038, 'ux2.settings.leave_close', '「{0}」有尚未儲存的變更，關閉後會遺失。要繼續關閉嗎？'),
     (78, 4039, 'ux2.settings.fees_group', '永豐手續費'),
-    (78, 4040, 'ux2.settings.fees_hint', '費用和永豐連線一起儲存：按下儲存會用已儲存的連線設定重新連線；「連線」分頁尚未儲存的內容不會帶入。'),
+    (
+        78,
+        4040,
+        'ux2.settings.fees_hint',
+        '費用和永豐連線一起儲存：按下儲存會用已儲存的連線設定重新連線；「連線」分頁尚未儲存的內容不會帶入。有部位或自動交易執行中時，重新連線會短暫中斷行情與回報。',
+    ),
     (78, 4041, 'ux2.settings.save_fees', '儲存費用並重新連線'),
     (78, 4042, 'ux2.settings.fees_unsaved', '費用有尚未儲存的變更。'),
     (
@@ -31,4 +36,6 @@ ENTRIES = (
     (78, 4052, 'ux2.strategy.unknown_state', '策略狀態未知，只提供停用。'),
     (78, 4053, 'ux2.selection.strategy', '{0} · 第 {1} 版'),
     (78, 4054, 'ux2.settings.separator', '、'),
+    (78, 4055, 'ux2.settings.connection_now', '目前連線狀態：{0}'),
+    (78, 4056, 'ux2.strategy.kept', '無法刪除：這個版本已有成交紀錄，需要保留。'),
 )

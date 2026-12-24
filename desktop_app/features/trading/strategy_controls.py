@@ -11,7 +11,7 @@ from desktop_app.features.trading.research_model_view import (
     research_model_research_summary_lines,
     research_model_simulation_tooltip,
 )
-from desktop_app.features.trading.strategy_actions import KNOWN_STATES
+from desktop_app.features.trading.strategy_actions import DISABLE_UNDER_MORE, KNOWN_STATES
 from desktop_app.features.trading.widgets import selected_id
 from desktop_app.features.trading.wizard import value_index
 from desktop_app.features.trading.strategy_explain import explain_prompt
@@ -129,6 +129,7 @@ class StrategyControls:
         for control in (self.window.version_button, self.window.clone_strategy_button):
             control.setEnabled(current)
         self.window.disable_strategy_button.setEnabled(strategy is not None)
+        self.window.more_disable_strategy_button.setEnabled(strategy is not None)
         self.window.version_button.setToolTip(research_model_simulation_tooltip(self.window.strategy_error_texts) if is_model and not sim_only else '')
         if is_model and not sim_only:
             self.window.version_button.setEnabled(False)
@@ -164,7 +165,7 @@ class StrategyControls:
         """Which of activate and disable is shown, and in words why anything shown cannot run."""
         bar = self.window.strategy_actions
         if strategy is None:
-            bar.show_strategy('', '', disable=False, reasons=(), more_reasons=())
+            bar.show_strategy('', '', disable=False, under_more=False, reasons=(), more_reasons=())
             return
         known = strategy.state in KNOWN_STATES
         disable = strategy.state == 'ACTIVE' or not known
@@ -178,9 +179,17 @@ class StrategyControls:
         if self.window.version_button.toolTip():
             more_reasons.append(ui_text('ux2.strategy.cannot_revise').format(self.window.version_button.toolTip()))
         if has_fills:
-            more_reasons.append(ui_text('ux2.strategy.cannot_delete'))
+            # Disabled and retired versions have nothing left to disable.
+            more_reasons.append(ui_text('ux2.strategy.kept' if strategy.state in ('DISABLED', 'RETIRED') else 'ux2.strategy.cannot_delete'))
         caption = ui_text('ux2.selection.strategy').format(strategy.name, strategy.version)
-        bar.show_strategy(f'{strategy.strategy_id}:{strategy.version}', caption, disable=disable, reasons=tuple(reasons), more_reasons=tuple(more_reasons))
+        bar.show_strategy(
+            f'{strategy.strategy_id}:{strategy.version}',
+            caption,
+            disable=disable,
+            under_more=strategy.state in DISABLE_UNDER_MORE,
+            reasons=tuple(reasons),
+            more_reasons=tuple(more_reasons),
+        )
 
     def research(self):
         self.window.strategy_tabs.setCurrentIndex(1)
