@@ -69,7 +69,7 @@ def faults_text(summary: DailySummaryView, unsure: bool) -> str:
             lasted = ui_text('noticeui.not_ended')
         else:
             lasted = ui_text('noticeui.minutes').format(fault.seconds // 60) if fault.seconds >= 60 else ui_text('noticeui.under_minute')
-        lines.append(ui_text('noticeui.head').format(what, ui_text('noticeui.duration').format(moment(fault.started_at), lasted)))
+        lines.append(ui_text('noticeui.head').format(ui_text('noticeui.duration').format(moment(fault.started_at), lasted), what))
     lines = _listed(lines, _FAULTS_SHOWN)
     if unsure:
         lines.append(ui_text('noticeui.faults_unsure'))

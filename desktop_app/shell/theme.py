@@ -392,6 +392,7 @@ QListWidget#notice_list:focus { border:1px solid @focus_border@; }
 QListWidget#notice_list::item { padding:6px 8px; border-radius:0; border-bottom:1px solid @table_grid@; }
 QListWidget#notice_list::item:selected { background:@market_selection@; color:@text@; }
 QLabel#notice_problems, QLabel#daily_summary_note, QLabel#daily_summary_no_strategies { color:@warning@; font-weight:600; }
+QLabel#notice_state[doubtful="true"] { color:@warning@; font-weight:600; }
 """
 
 

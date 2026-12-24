@@ -8,20 +8,23 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from itertools import product
 import os
+from threading import Event
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QCheckBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QSystemTrayIcon, QVBoxLayout, QWidget
 
-from desktop_app.features.trading import TradingWindow
+from desktop_app.features.trading import TradingWindow, notice_ui
 from desktop_app.features.trading.notice_feed import (
     ACTION_PAGES,
     ENGINE_SILENT,
     EngineWatch,
+    Toast,
     ToastRules,
     action_text,
     entry_text,
@@ -708,6 +711,120 @@ class SummaryPanelTests(DeskCase):
         self.step(1)
         self.assertEqual(self.window.pages.currentIndex(), 0)
         self.assertEqual(self.panel().dates.currentIndex(), 1)
+
+
+class HungFacade(Facade):
+    """An engine that takes a request and never answers until the test lets go."""
+
+    def __init__(self):
+        super().__init__()
+        self.hang = Event()
+        self.hang.set()
+
+    def notices(self, query):
+        self.hang.wait(10)
+        return super().notices(query)
+
+
+class HungEngineTests(DeskCase):
+    facade_type = HungFacade
+
+    def wait_on(self, seconds):
+        self.seconds += seconds
+        self.desk.tick()
+        self.app.processEvents()
+
+    def test_a_request_without_an_answer_is_told_and_its_late_answer_ends_it(self):
+        self.step(1)
+        self.facade.hang.clear()
+        self.addCleanup(self.facade.hang.set)
+        for _ in range(5):
+            self.wait_on(3)
+        self.assertEqual(self.toaster.sent, [])
+        for _ in range(2):
+            self.wait_on(3)
+        (toast,) = self.toaster.sent
+        self.assertIn(ui_text('notice.what.ENGINE_SILENT'), toast.body)
+        self.facade.hang.set()
+        self.pump()
+        self.wait_on(6)
+        self.pump()
+        self.assertIn(ui_text('notice.recovered').format(ui_text('notice.what.ENGINE_SILENT')), self.toaster.sent[-1].body)
+
+    def test_waiting_for_a_change_of_account_the_owner_asked_for_is_no_alarm(self):
+        self.step(1)
+        self.facade.hang.clear()
+        self.addCleanup(self.facade.hang.set)
+        for action in (UiAction.SWITCH_CONTEXT, UiAction.ADD_CONTEXT, UiAction.SHUTDOWN_ENGINE):
+            with self.subTest(action=action):
+                self.window._operation = SimpleNamespace(command=SimpleNamespace(action=action))
+                for _ in range(10):
+                    self.wait_on(3)
+                self.window._operation = None
+                self.assertEqual(self.toaster.sent, [])
+        for _ in range(7):  # still no answer once the change is over
+            self.wait_on(3)
+        self.assertEqual(len(self.toaster.sent), 1)
+        self.facade.hang.set()
+        self.pump()
+
+
+class WindowsToasterTests(unittest.TestCase):
+    """The real sender on a stand-in for the system tray: nothing reaches Windows."""
+
+    setUpClass = classmethod(support.TradingUiTests.setUpClass.__func__)
+
+    def test_it_shows_one_tray_message_or_says_that_it_could_not(self):
+        shown, clicked = [], []
+
+        class Signal(list):
+            def connect(self, callback):
+                self.append(callback)
+
+        class Tray:
+            MessageIcon = QSystemTrayIcon.MessageIcon
+            available, supported, visible = True, True, True
+            made = []
+
+            def __init__(self, icon, parent):
+                self.messageClicked, self.activated = Signal(), Signal()
+                Tray.made.append(self)
+
+            isSystemTrayAvailable = staticmethod(lambda: Tray.available)
+            supportsMessages = staticmethod(lambda: Tray.supported)
+
+            def setToolTip(self, text):
+                pass
+
+            def show(self):
+                pass
+
+            def hide(self):
+                self.visible = False
+
+            def isVisible(self):
+                return self.visible
+
+            def showMessage(self, title, body, icon, milliseconds):
+                shown.append((title, body, icon))
+
+        window = QWidget()
+        self.addCleanup(window.deleteLater)
+        with patch.object(notice_ui, 'QSystemTrayIcon', Tray):
+            toaster = notice_ui.WindowsToaster(window, lambda: clicked.append(True))
+            self.assertTrue(toaster.send(Toast('title', 'body', True)))
+            self.assertTrue(toaster.send(Toast('title', 'more', False)))
+            self.assertEqual(shown, [('title', 'body', Tray.MessageIcon.Critical), ('title', 'more', Tray.MessageIcon.Warning)])
+            self.assertEqual(len(Tray.made), 1)
+            Tray.made[0].messageClicked[0]()
+            self.assertEqual(clicked, [True])
+            toaster.close()
+            self.assertFalse(toaster.send(Toast('title', 'hidden', True)))
+            for name in ('available', 'supported'):
+                setattr(Tray, name, False)
+                self.assertFalse(notice_ui.WindowsToaster(window, lambda: None).send(Toast('title', 'body', True)), name)
+                setattr(Tray, name, True)
+        self.assertEqual(len(shown), 2)
 
 
 class WithoutNoticesTests(DeskCase):

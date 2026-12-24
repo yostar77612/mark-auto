@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QListView,
+    QSizePolicy,
     QStyle,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -168,8 +169,9 @@ class NoticeDialog(QDialog):
         self.list = NoticeList()
         self.empty = _text_line('notice_empty')
         for widget in (self.state, self.problems, self.history, self.list, self.empty):
-            layout.addWidget(widget)
-        layout.addStretch(0)
+            layout.addWidget(widget, 1 if widget is self.list else 0)
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.empty.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)  # takes the room of the hidden list
         row = QHBoxLayout()
         self.open_page = button('noticeui.open_page', 'notice_open_page')
         self.close_button = button('noticeui.close', 'notice_close')
@@ -180,6 +182,12 @@ class NoticeDialog(QDialog):
         layout.addLayout(row)
         for first, second in zip((self.history, self.list, self.open_page), (self.list, self.open_page, self.close_button)):
             QWidget.setTabOrder(first, second)
+
+    def mark_state(self, doubtful: bool) -> None:
+        if self.state.property('doubtful') != doubtful:
+            self.state.setProperty('doubtful', doubtful)
+            self.state.style().unpolish(self.state)
+            self.state.style().polish(self.state)
 
 
 class NoticeDesk:
@@ -459,6 +467,7 @@ class NoticeDesk:
     def _render_dialog(self, current: tuple[NoticeView, ...]) -> None:
         dialog = self.dialog
         _say(dialog.state, self._state_text())
+        dialog.mark_state(not self._trusted())
         problems = []
         if self.send_failed:
             problems.append(ui_text('noticeui.send_failed'))
