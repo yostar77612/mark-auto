@@ -22,6 +22,7 @@ from .contracts import MarketSeriesPage, MarketSeriesQuery, MarketWatchView, Ove
 from .history_sync import AFTER_CLOSE, HistorySync, HistorySyncState
 from .market_terminal_views import watch_view
 from .order_book_contracts import OrderBookView, TapeEntry
+from .research_strategy_contracts import REFETCH_PRIORITY
 
 logger = logging.getLogger(__name__)
 
@@ -714,7 +715,7 @@ class MarketTerminalService:
             return False
         for item in self.background:
             for start, end in ranges:
-                self.history.request(item, start, end, _BACKGROUND_PRIORITY)
+                self.history.request(item, start, end, REFETCH_PRIORITY)
         return True
 
     def _remember_loss(self, loss: TickLoss) -> None:

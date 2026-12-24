@@ -57,6 +57,7 @@ _SETTLEMENT_CLOSE = time(13, 30)
 _SETTLE_DELAY = timedelta(minutes=10)
 _CAPITAL_STEP = Decimal('10000')
 _ASK_EVERY = timedelta(minutes=30)  # longer than a failing download is retried, so its retries never overlap
+_STRETCHES = 20  # queries asked for at once; the rest of many separate holes has its turn at the next time
 
 
 def _day_session(day: date, settle: frozenset[date]) -> tuple[datetime, datetime]:
@@ -224,7 +225,7 @@ class ResearchStrategyBoard:
                 stretches.append([before, day])
         # From the close before on: an answer with nothing in it does not count as fetched, and the night has trades even
         # when the day turns out to have been closed.
-        if self.download(tuple((_day_session(before, settle)[1], _day_session(last, frozenset())[1]) for before, last in stretches)):
+        if self.download(tuple((_day_session(before, settle)[1], _day_session(last, frozenset())[1]) for before, last in stretches[:_STRETCHES])):
             self._asked_at = now
             logger.info('model history lacks %d day(s) from %s to %s; asked for again', len(days), days[0], days[-1])
 

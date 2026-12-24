@@ -15,7 +15,7 @@ from quantlab.trading.domain.validation import DomainError, aware, decimal_value
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.watch import WatchInstrument
 from .market_traffic import TrafficBudget
-from .research_strategy_contracts import MODEL_SERIES
+from .research_strategy_contracts import MODEL_SERIES, REFETCH_PRIORITY
 from quantlab.trading.ports.history import HistorySessionPort, HistoryTarget, HistoryUsage, KlineStorePort
 
 logger = logging.getLogger(__name__)
@@ -113,6 +113,7 @@ class HistorySync:
         self._checking_deferred: list[HistoryRequest] = []
         self._check_callback_registered = False
         self._attempts: dict[str, int] = {}
+        self._gave_up: set[str] = set()  # series of which one part fetched again was given up while more of them wait
         self._running = ''
         self._paused = False
         self._paused_day: date | None = None  # traffic day of a quota pause; None for any other pause
@@ -258,6 +259,13 @@ class HistorySync:
         waiting = (*self._queue, *(other for _, other in self._deferred), *self._checking_deferred)
         return any(other.instrument.instrument_id == item.instrument.instrument_id and other.start < item.start for other in waiting)
 
+    def _urgency(self, item: HistoryRequest) -> int:
+        """What waits for an earlier part of a models' series lends that part its place in the queue."""
+        if item.instrument.instrument_id not in MODEL_SERIES:
+            return item.priority
+        same = (other for other in self._queue if other.instrument.instrument_id == item.instrument.instrument_id)
+        return min(other.priority for other in same if other.start >= item.start)
+
     def _ready(self) -> list[int]:
         """Queue positions that may run now."""
         waits = self._optional_waits()
@@ -378,6 +386,8 @@ class HistorySync:
     def _schedule_retry(self, item: HistoryRequest) -> bool:
         with self._condition:
             instrument_id = item.instrument.instrument_id
+            if item.priority == REFETCH_PRIORITY and instrument_id in self._gave_up:
+                return False
             attempt = self._attempts.get(instrument_id, 0)
             if attempt >= len(RETRY_DELAYS) or item.generation != self._generations.get(instrument_id, 0):
                 self._attempts.pop(instrument_id, None)
@@ -391,8 +401,16 @@ class HistorySync:
         """Show the failure and keep the range for the retry button, which starts with a full set of retries."""
         with self._condition:
             self._attempts.pop(item.instrument.instrument_id, None)
+            if item.priority == REFETCH_PRIORITY and self._more_to_refetch(item):
+                self._gave_up.add(item.instrument.instrument_id)
+            else:
+                self._gave_up.discard(item.instrument.instrument_id)
             self._errors[item.instrument.instrument_id] = code
             self._failed[item.instrument.instrument_id] = item
+
+    def _more_to_refetch(self, item: HistoryRequest) -> bool:
+        """Each of them would be retried for as long again, with the day's own bars waiting behind them all: they get one try."""
+        return any(other.priority == REFETCH_PRIORITY and other.instrument.instrument_id == item.instrument.instrument_id for other in self._queue)
 
     def _work(self) -> None:
         while not self._stopped.is_set():
@@ -476,7 +494,7 @@ class HistorySync:
                 ready = self._ready()
                 if self._stopped.is_set() or self._paused or not ready:
                     return False
-                index = min(ready, key=lambda i: self._queue[i].priority)
+                index = min(ready, key=lambda i: self._urgency(self._queue[i]))
                 item = self._queue.pop(index)
                 self._running = item.instrument.instrument_id
             try:
@@ -509,7 +527,7 @@ class HistorySync:
     def _held_back(self, item: HistoryRequest, start: datetime, rest: datetime) -> bool:
         """Put a request off, from `rest` on, while the purpose of its next part must leave the allowance to a more important one."""
         optional = item.priority >= OPTIONAL_PRIORITY
-        purpose = Purpose.OPTIONAL if optional else Purpose.TODAY if start >= self._recent_since() else Purpose.OLDER
+        purpose = Purpose.OPTIONAL if optional else Purpose.TODAY if start >= self._recent_since() or item.priority == REFETCH_PRIORITY else Purpose.OLDER
         if self.budget is None or self.budget.allows(purpose):
             return False
         if self.clock() - self._read_at >= QUOTA_RECHECK:  # the figure that holds it back may be out of date
@@ -634,6 +652,7 @@ class HistorySync:
         self._failed.pop(item.instrument.instrument_id, None)
         with self._condition:
             self._attempts.pop(item.instrument.instrument_id, None)
+            self._gave_up.discard(item.instrument.instrument_id)
         self.on_complete(item.instrument.instrument_id)
 
     def close(self, timeout: float = 2) -> bool:
