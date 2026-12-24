@@ -500,6 +500,27 @@ class TerminalTests(unittest.TestCase):
             self.widget.setParent(None)
             shiboken6.delete(window)
 
+    def test_a_lost_connection_is_not_called_a_used_up_allowance(self):
+        def shown(connection, code, paused):
+            self.widget.state = replace(self.facade.state, market_connection=connection)
+            self.widget._terminal_status = SimpleNamespace(
+                subscription_count=1,
+                subscription_limit=20,
+                temporary_id='',
+                usage=None,
+                warning_code=code,
+                history_state=SimpleNamespace(paused=paused),
+            )
+            self.widget._render_status()
+            return self.widget.history_error.text() == ui_text('terminal.quota_paused')
+
+        self.widget.history_error.setText('')
+        self.assertFalse(shown('DISCONNECTED', '', True))  # history stops with the connection
+        self.assertTrue(shown('CONNECTED', '', True))
+        self.assertFalse(shown('DISCONNECTED', '', True))  # and the earlier text does not stay
+        self.assertTrue(shown('CONNECTED', 'history_quota_low', False))
+        self.assertFalse(shown('CONNECTED', '', False))
+
     def test_real_trading_window_contains_terminal_at_both_sizes(self):
         window = TradingWindow(self.facade, self.facade.state, market_watch=self.widget)
         window.poll.stop()
