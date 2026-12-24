@@ -28,7 +28,7 @@ from quantlab.trading.application.workflows import fill_local_pending, mark_risk
 from quantlab.trading.domain import shadow_events
 from quantlab.trading.domain.auto_cycle import EvaluationCursor
 from quantlab.trading.domain.live_bars import LiveBar
-from quantlab.trading.domain.models import OrderStatus, Side
+from quantlab.trading.domain.models import Environment, OrderStatus, Side
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.shadow_events import strategy_version
 from quantlab.trading.domain.ticks import Tick
@@ -165,6 +165,24 @@ class ReaderTests(Program):
         for day, expected in ((MORNING.date(), [('MARKET_INTERRUPTED', 280, True)]), (self.now.date(), [])):
             summary = self.notices.center._with_faults(DailySummaryView(day, True, self.now), self.notices.center.store.notices())
             self.assertEqual([(fault.code, fault.seconds, fault.unresolved) for fault in summary.faults], expected)
+
+    def test_the_answer_of_a_former_connection_does_not_count_for_the_next(self):
+        self.bundle.manual_runtime, self.bundle.sinopac_connection = object(), owner()
+        rows = {'a': SimpleNamespace(as_of=MORNING)}
+        engine = SimpleNamespace(clock=SimpleNamespace(now=lambda: self.now), manual_observations=rows, gateways={'a': None})
+        state = SimpleNamespace(environment=Environment.BROKER_SIMULATION, positions=())
+        reader = self.reader
+
+        def asked(seconds, connected=True):
+            self.now = reader._now = MORNING + timedelta(seconds=seconds)
+            reader._started = MORNING
+            self.bundle.sinopac_connection.session.connected = connected
+            return reader._reconciliation(engine, state, reader._broker(state, 'YES')[0])
+
+        self.assertEqual([asked(0), asked(30), asked(31)], ['UP', 'UP', 'DOWN'])
+        self.assertEqual([asked(60, False), asked(100), asked(399), asked(400)], ['', '', '', 'DOWN'])
+        rows['a'] = SimpleNamespace(as_of=MORNING + timedelta(seconds=401))
+        self.assertEqual(asked(402), 'UP')
 
     def test_the_loops_tell_an_exception_once_met_and_a_backup_until_a_whole_copy(self):
         faults = self.bundle.loop_faults
@@ -387,6 +405,9 @@ class DecidedExitTests(unittest.TestCase):
             self.assertEqual(asked.call_count, 2)
         board, whole = self.model(None)
         self.now += timedelta(minutes=5)
+        with board, patch.object(notice_exits, '_today_session_complete', return_value=False):
+            self.assertFalse(self.decided())  # minutes of that day are missing
+        self.now += timedelta(minutes=5)
         with board, whole:
             self.assertTrue(self.decided())
 
@@ -413,6 +434,7 @@ class DecidedExitTests(unittest.TestCase):
             self.assertTrue(self.decided())  # it is still due although the signal has gone
             self.assertEqual(asked, [bars[1].end, bars[2].end])
             self.assertFalse(self.decided(self.states(paused=False)))  # running, the engine decides on each bar
+            self.assertFalse(self.decided())  # and what was missed before is its business
 
 
 class LocalBookTests(Program):

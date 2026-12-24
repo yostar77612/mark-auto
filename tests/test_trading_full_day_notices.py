@@ -76,6 +76,14 @@ class GoodDayTests(Day):
         costs = sum(order.costs for order in app.engine.state.orders if order.filled)
         self.assertEqual((points[-1].equity, points[-1].costs), (sum(filled) * value - costs, costs))  # from what the broker filled
 
+    def test_the_first_day_of_a_version_begins_from_nothing(self):
+        app = rehearsal.installed(self)
+        reader = rehearsal.server.NoticeReader(app.bundle)
+        self.assertEqual([(row.model, row.began) for row in reader._broker_closes(app.engine, app.engine.state)], [('DS18', True)])
+        app.open_running(DAY, rehearsal.day_path())
+        app.close_of_day(DAY)
+        self.assertEqual([(row.model, row.began) for row in reader._broker_closes(app.engine, app.engine.state)], [('DS18', False)])
+
     def test_only_a_close_the_engine_stands_by_gives_a_point(self):
         self.begin(1)
         self.app.close_of_day(DAY)

@@ -557,6 +557,12 @@ class SummaryTests(Folder):
         self.center.turn(well(at(date(2026, 12, 28), 15)))
         self.assertEqual(self.simulated(), {'DS18': D(120)})
 
+    def test_an_older_close_does_not_stand_in_for_the_missing_one(self):
+        self.ran(FRIDAY)
+        self.center.turn(well(at(hour=14)), (), (Close(close(FRIDAY, 500), 'DS18'), Close(close(DAY, 620), 'DS18')))
+        self.center.add_day(DAY, (ShadowDay('DS18', True),), at(hour=14), late=False)
+        self.assertEqual(self.simulated(), {'DS18': None})
+
     def test_one_of_two_versions_without_its_close_makes_the_result_unknown(self):
         self.ran(self.BEFORE)
         both = Close(close(self.BEFORE, 500), 'DS18'), Close(close(self.BEFORE, 100, version='2'), 'DS18')
