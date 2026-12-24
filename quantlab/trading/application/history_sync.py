@@ -15,6 +15,7 @@ from quantlab.trading.domain.validation import DomainError, aware, decimal_value
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.watch import WatchInstrument
 from .market_traffic import TrafficBudget
+from .research_strategy_contracts import MODEL_SERIES
 from quantlab.trading.ports.history import HistorySessionPort, HistoryTarget, HistoryUsage, KlineStorePort
 
 logger = logging.getLogger(__name__)
@@ -250,10 +251,17 @@ class HistorySync:
     def _optional_waits(self) -> bool:
         return self.clock() < self._held_until
 
+    def _earlier_waits(self, item: HistoryRequest) -> bool:
+        """The daily models' series are stored oldest first, so a part to be asked for again holds back everything after it."""
+        if item.instrument.instrument_id not in MODEL_SERIES:
+            return False
+        waiting = (*self._queue, *(other for _, other in self._deferred), *self._checking_deferred)
+        return any(other.instrument.instrument_id == item.instrument.instrument_id and other.start < item.start for other in waiting)
+
     def _ready(self) -> list[int]:
         """Queue positions that may run now."""
         waits = self._optional_waits()
-        return [index for index, item in enumerate(self._queue) if not waits or item.priority < OPTIONAL_PRIORITY]
+        return [index for index, item in enumerate(self._queue) if (not waits or item.priority < OPTIONAL_PRIORITY) and not self._earlier_waits(item)]
 
     def state(self) -> HistorySyncState:
         with self._condition:
@@ -493,13 +501,13 @@ class HistorySync:
             return True
 
     def _pause_for_quota(self, item: HistoryRequest, start: datetime) -> None:
-        self.request(item.instrument, item.start if self._split(item) else start, item.end, item.priority, force=item.force)
+        self.request(item.instrument, start, item.end, item.priority, force=item.force)
         with self._condition:
             self._paused, self._paused_day, self._paused_at = True, traffic_day(self.now()), self.clock()
         self._errors[item.instrument.instrument_id] = 'history_quota_low'
 
-    def _held_back(self, item: HistoryRequest, start: datetime) -> bool:
-        """Put a request off while its purpose must leave the allowance to a more important one."""
+    def _held_back(self, item: HistoryRequest, start: datetime, rest: datetime) -> bool:
+        """Put a request off, from `rest` on, while the purpose of its next part must leave the allowance to a more important one."""
         optional = item.priority >= OPTIONAL_PRIORITY
         purpose = Purpose.OPTIONAL if optional else Purpose.TODAY if start >= self._recent_since() else Purpose.OLDER
         if self.budget is None or self.budget.allows(purpose):
@@ -512,10 +520,10 @@ class HistorySync:
         if optional:
             with self._condition:
                 self._held_until = until  # holds all of them, so a long queue asks once
-            self.request(item.instrument, start, item.end, item.priority, force=item.force)
+            self.request(item.instrument, rest, item.end, item.priority, force=item.force)
             return True
         with self._condition:
-            self._deferred.append((until, item if self._split(item) else replace(item, start=start)))
+            self._deferred.append((until, replace(item, start=rest)))
         self._errors[item.instrument.instrument_id] = 'history_quota_low'
         return True
 
@@ -558,18 +566,16 @@ class HistorySync:
         # On a full hour, so the seconds a request waits do not turn its last weeks into older history.
         return self.now().astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0) - TODAY_SPAN + timedelta(hours=1)
 
-    def _split(self, item: HistoryRequest) -> bool:
-        return self.budget is not None and not item.force and item.priority < OPTIONAL_PRIORITY
-
     def _wanted(self, item: HistoryRequest, ranges: tuple[tuple[datetime, datetime], ...]) -> tuple[tuple[datetime, datetime], ...]:
         """What is still to be asked for. A range answered with nothing today is not asked for again before the reset, and
-        the last weeks of a chart come first: they have a share of the allowance of their own."""
+        the last weeks of a chart come first: they have a share of the allowance of their own. Not so for the daily models'
+        series: their readers take a new last bar as the sign that everything before it is there."""
         if self.budget is None or item.force:
             return ranges
         for _, other, start, stop in self._unproven:
             if other.instrument.instrument_id == item.instrument.instrument_id:
                 ranges = tuple(part for first, last in ranges for part in ((first, min(last, start)), (max(first, stop), last)) if part[0] < part[1])
-        if not self._split(item):
+        if item.priority >= OPTIONAL_PRIORITY or item.instrument.instrument_id in MODEL_SERIES:
             return ranges
         cut = self._recent_since()
         recent = tuple((max(first, cut), last) for first, last in ranges if last > cut)
@@ -582,16 +588,19 @@ class HistorySync:
         local = self.now().astimezone(_TAIPEI)
         intraday = local.weekday() < 5 and time(9) <= local.time() < time(13, 30)
         ranges = ((item.start, item.end),) if item.force and not intraday else self.store.missing_ranges(item.instrument.instrument_id, item.start, item.end)
-        for start, end in self._wanted(item, ranges):
+        wanted = self._wanted(item, ranges)
+        for index, (start, end) in enumerate(wanted):
+            later = [first for first, _ in wanted[index + 1 :]]
             while start < end:
+                rest = min((start, *later))  # where an interrupted request goes on: older parts may still be to come
                 with self._condition:
                     if self._stopped.is_set() or item.generation != self._generations.get(item.instrument.instrument_id, 0):
                         return
                 stop = min(end, start + timedelta(days=self.settings.chunk_days))
-                if self._held_back(item, start):
+                if self._held_back(item, start, rest):
                     return
                 if not self._available():
-                    self._pause_for_quota(item, start)
+                    self._pause_for_quota(item, rest)
                     return
                 self.reserve_query()
                 asked = self.now()
@@ -603,7 +612,7 @@ class HistorySync:
                     raise DomainError('history_query_failed', 'history range identity')
                 if not bars and not self._available():
                     # Beyond the daily traffic the broker answers with nothing: never record that range as fetched.
-                    self._pause_for_quota(item, start)
+                    self._pause_for_quota(item, rest)
                     return
                 fetched = self._record_answer(item, bars, asked, start, stop)
                 with self._condition:
@@ -617,8 +626,9 @@ class HistorySync:
                 # Yield between chunks so a newly selected main chart takes priority.
                 with self._condition:
                     higher = any(other.priority < item.priority for other in self._queue)
-                if higher and (start < item.end or self._split(item)):
-                    self.request(item.instrument, item.start if self._split(item) else start, item.end, item.priority, force=item.force)
+                rest = min(([start] if start < item.end else []) + later, default=None)
+                if higher and rest is not None:
+                    self.request(item.instrument, rest, item.end, item.priority, force=item.force)
                     return
         self._errors.pop(item.instrument.instrument_id, None)
         self._failed.pop(item.instrument.instrument_id, None)

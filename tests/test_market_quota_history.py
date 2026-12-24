@@ -15,6 +15,7 @@ from quantlab.trading.application.history_sync import HistorySync
 from quantlab.trading.application.market_traffic import TrafficBudget
 from quantlab.trading.application.stock_screener import SCREENER_PRIORITY
 from quantlab.trading.domain.live_bars import LiveBar
+from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import WatchInstrument, WatchKind
 from quantlab.trading.ports.history import HistoryUsage
 
@@ -225,6 +226,53 @@ class HistoryResumeTests(unittest.TestCase):
         self.run_all()
         self.assertEqual(self.store.missing_ranges('TWSE:2330', now - timedelta(days=60), now), ())
         self.assertEqual(self.store.missing_ranges('TWSE:2454', now - timedelta(days=365), now), ())
+
+    def test_an_interrupted_chart_goes_on_where_it_stopped_and_leaves_no_stretch_out(self):
+        self.now, self._usage = OPEN.replace(hour=14), HistoryUsage(0, 500_000_000)
+        now, days = self.now, 200
+        for at in range(8):  # 0: before the first answer
+            for reason in ('chart', 'quota', 'held', 'failed'):
+                with self.subTest(at=at, reason=reason), closing(KlineStore(Path(self.temp.name) / f'{at}{reason}.sqlite3')) as store:
+                    self.now, self._usage, asked = now, HistoryUsage(0, 500_000_000), []
+                    sync = HistorySync(store, self, now=lambda: self.now, clock=lambda: self.now.timestamp(), wait=lambda seconds: None, autostart=False)
+                    sync.budget = TrafficBudget(lambda: self.now, lambda: 1998)
+
+                    def history(instrument, start, end):
+                        asked.append((instrument.code, start, end))
+                        if instrument.code == '2330' and len(asked) == at:
+                            if reason == 'chart':
+                                sync.request(stock('2454'), now - timedelta(days=5), now, 0)
+                            elif reason == 'quota':
+                                self._usage = HistoryUsage(460_000_000, 500_000_000)
+                            elif reason == 'held':
+                                self._usage = HistoryUsage(430_000_000, 500_000_000)
+                                sync.budget.observe(self._usage)
+                            else:
+                                raise DomainError('history_query_failed')
+                        return self.bars(instrument, start, end)
+
+                    self.history = history
+                    if at == 0 and reason in ('quota', 'held'):  # nothing may be asked for; by the tally alone when held
+                        self._usage = HistoryUsage(460_000_000, 500_000_000)
+                        sync.budget.observe(self._usage)
+                        self._usage = self._usage if reason == 'quota' else None
+                    sync.request(stock('2330'), now - timedelta(days=days), now, 5)
+                    while sync.run_next():
+                        pass
+                    self.now, self._usage = OPEN.replace(hour=8, minute=1) + timedelta(days=1), HistoryUsage(0, 500_000_000)
+                    for _ in range(5):
+                        sync.resume_if_new_day()
+                        while sync.run_next():
+                            pass
+                        self.now += timedelta(minutes=11)
+                    self.assertEqual(store.missing_ranges('TWSE:2330', now - timedelta(days=days), now), ())
+                    if reason == 'chart' and at:
+                        self.assertEqual(asked[at][0], '2454')  # the newly opened chart is served next
+                    chart = [(start, end) for code, start, end in asked if code == '2330']
+                    answered = [span for index, span in enumerate(chart) if not (reason == 'failed' and index == at - 1)]
+                    self.assertEqual(len(answered), len(set(answered)))
+                    self.assertFalse(any(a < d and c < b for i, (a, b) in enumerate(answered) for c, d in answered[:i]))  # nothing twice
+                    sync.close()
 
     def test_a_chart_without_trades_is_asked_for_once_a_day_however_often_it_is_opened(self):
         self.now, self._usage = OPEN.replace(hour=14), HistoryUsage(0, 500_000_000)

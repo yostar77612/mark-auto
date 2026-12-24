@@ -300,6 +300,19 @@ class BudgetTests(unittest.TestCase):
         self.budget.spent(rows=STOCKS, answered=True)
         self.assertEqual(self.budget.tally.spent - before, STOCKS * 900)
 
+    def test_a_reading_that_stopped_does_not_make_the_rows_cheaper(self):
+        self.reading = 0
+        self.rounds(20, 900)
+        for _ in range(30):
+            self.budget.spent(rows=STOCKS, answered=True)
+            self.now += timedelta(minutes=1)
+            self.budget.observe(HistoryUsage(self.reading, LIMIT))
+            self.assertEqual(self.budget.row_bytes, 900)
+        self.budget.observe(HistoryUsage(self.reading - MB, LIMIT))
+        self.assertEqual(self.budget.row_bytes, 450)  # a falling reading starts anew
+        self.rounds(15, 450)
+        self.assertEqual(self.budget.row_bytes, 450)
+
     def test_a_new_day_forgets_the_cost_of_a_row(self):
         self.reading = 0
         self.rounds(15, 900)
@@ -507,6 +520,21 @@ class ServiceQuotaTests(unittest.TestCase):
         self.assertLessEqual(self.now, OPEN + timedelta(seconds=10) - timedelta(hours=1) + timedelta(seconds=90))
         self.assertGreaterEqual(len(waits), 12)
 
+    def test_a_clock_put_forward_does_not_shorten_the_minute(self):
+        elapsed = [0.0]
+        self.service.clock = lambda: elapsed[0]
+        for jump in (0, 20, 120, 3600, -120, -3600):
+            with self.subTest(jump):
+                self.service.refresh()
+                self.now += timedelta(seconds=jump)
+                waited = 0
+                while self.service.round_in() > 0:
+                    self.now += timedelta(seconds=1)
+                    elapsed[0] += 1
+                    waited += 1
+                self.assertGreaterEqual(waited, 60)
+                self.assertLessEqual(waited, 146)
+
     def test_the_first_rounds_of_a_session_are_never_shown_as_late_but_a_real_delay_is(self):
         self.now = OPEN.replace(hour=8, minute=55, second=1)
         self.source.rows = [quote('1000', self.now)]
@@ -562,7 +590,7 @@ class WholeDayTests(unittest.TestCase):
                 self.assertEqual(day.last_round, '13:34')
                 self.assertGreaterEqual(day.shortest_gap, 60)
                 self.assertTrue(day.closing and day.today_after_close)
-                self.assertGreater(day.lowest_left, 0.10)
+                self.assertGreater(day.lowest_left, 0.10)  # the share no K-line query may touch
                 self.assertLessEqual(day.queries, 260)
                 if case.name in self.FULL:
                     self.assertEqual((day.minutes, [pace for _, pace in day.paces]), (280, [60]))
@@ -589,7 +617,11 @@ class WholeDayTests(unittest.TestCase):
                     self.assertGreaterEqual(day.shortest_gap, 60)
                     self.assertTrue(day.closing and day.today_after_close)
                     self.assertGreaterEqual(day.last_round, '13:24')
-                    self.assertGreater(day.lowest_left, 0.09)
+                    # One point below the 10 % of a single trouble, for one case only: with readings 30 minutes late the
+                    # price of a 900-byte row is learned 30 minutes late, and what was spent by then is already spent.
+                    # Not to be lowered further: a new case that needs it means that the rules spend too much.
+                    late = case.lag_minutes >= 30 and case.row_bytes >= 900
+                    self.assertGreater(day.lowest_left, 0.09 if late else 0.10)
                     self.assertLessEqual(day.queries, 260)
                     self.assertLessEqual(day.longest_gap, 720)  # one wrong reading costs some ten minutes
                     self.assertGreaterEqual(day.minutes, least.get(case.name, (150, 150, 150))[index])
