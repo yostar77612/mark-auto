@@ -398,7 +398,7 @@ class MarketTerminalService:
         A program that runs through the night holds a reference price of the day before; without this the first look of the
         user would have to break the record in the middle of the day."""
         local = now.astimezone(_TAIPEI)
-        if self.observed is None or self.observed.instrument_id in self.subscriptions or not _RENEW_FROM <= local.time() < _RENEW_UNTIL:
+        if self.observed is None or not _RENEW_FROM <= local.time() < _RENEW_UNTIL:
             return
         if self._observed_at.astimezone(_TAIPEI) >= local.replace(hour=_RENEW_FROM.hour, minute=0, second=0, microsecond=0) or now < self._renew_again_at:
             return
@@ -406,7 +406,7 @@ class MarketTerminalService:
         if self._observed_live:
             self._end_delivery(self.observed.instrument_id)
             self._observed_live = False
-        self._sync_observed()
+        self._sync_observed()  # what the user holds is left as it is
 
     def _drop(self, instrument_id: str) -> None:
         """The user no longer watches it. The observed instrument goes on being delivered, to the record alone."""

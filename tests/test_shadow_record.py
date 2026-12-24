@@ -809,6 +809,15 @@ class OlderFileTests(RecorderTest):
         h.store.add_history(NORMAL_DAY, 'two')
         self.assertEqual(h.store.history_used(NORMAL_DAY), 'one')  # the first stays
 
+    def test_a_day_of_the_first_format_is_judged_without_the_mark_it_never_had(self):
+        seed, day, settlements, bars = es_day('entry')
+        h = self.harness(day=day, settlements=settlements, history=history_before(seed, day))
+        h.feed(bars)
+        with closing(sqlite3.connect(h.path, isolation_level=None)) as db:
+            db.execute('DELETE FROM history_used')
+        h.finalize(bars)
+        self.assertEqual(h.store.days('ES10', rules.strategy_version('ES10'))[day], ('OBSERVED', ''))
+
     def test_a_file_of_a_later_format_is_left_alone(self):
         path = Path(self.folder.name) / 'later.sqlite3'
         with closing(sqlite3.connect(path)) as db:

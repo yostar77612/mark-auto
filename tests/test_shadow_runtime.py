@@ -899,14 +899,17 @@ class TakenOverTests(unittest.TestCase):
                     self.assertEqual({row[2].reference_price for row in run.heard}, {Decimal('20010')})
 
     def test_opened_before_the_first_trade_of_a_later_day(self):
-        def script(run):
-            self.trades(run, rules.session_open(NORMAL_DAY), 3)
-            run.reference = Decimal('20010')
-            run.poll(datetime.combine(self.NEXT, time(8, 30), TAIPEI))  # without a night session in between
-            run.service.select(FUTURE.instrument_id)
-            self.trades(run, rules.session_open(self.NEXT), 3)
+        for clicked in (time(8, 30), time(8, 41)):  # the computer slept through the night, and through the time to renew
+            with self.subTest(clicked=clicked):
 
-        self.assertEqual(self.both(script).quote().reference_price, Decimal('20010'))
+                def script(run, clicked=clicked):
+                    self.trades(run, rules.session_open(NORMAL_DAY), 3)
+                    run.reference = Decimal('20010')
+                    run.poll(datetime.combine(self.NEXT, clicked, TAIPEI))
+                    run.service.select(FUTURE.instrument_id)
+                    self.trades(run, rules.session_open(self.NEXT), 3)
+
+                self.assertEqual(self.both(script).quote().reference_price, Decimal('20010'))
 
     def test_left_and_opened_again_between_the_sessions(self):
         def script(run):
@@ -958,6 +961,8 @@ class TakenOverTests(unittest.TestCase):
                     if refused:  # by the broker, the first time
                         run.api.contracts.values['TMFR1'] = contract
                         run.poll(eight + timedelta(seconds=59))
+                        if run.shadow is not None:
+                            self.assertEqual(run.service.observed_code, 'market_data_subscription_failed')  # not asked again at every round
                         run.poll(eight + timedelta(seconds=61))
                     for minutes in (5, 30, 44):
                         run.poll(eight + timedelta(minutes=minutes))
@@ -972,6 +977,20 @@ class TakenOverTests(unittest.TestCase):
                 self.assertEqual(len(self.unsubscribed(run)), 1)
                 self.assertEqual(run.quote().reference_price, Decimal('20010'))
                 self.assertNotIn('*', dict(run.shadow.recorder.store.notes(self.NEXT)))
+
+    def test_what_the_user_left_in_the_day_he_opens_again_without_a_break(self):
+        def script(run):
+            run.at = rules.session_open(self.NEXT) - timedelta(minutes=2)
+            run.service.select(FUTURE.instrument_id)  # subscribed afresh: the record has received it since the day before
+            self.trades(run, rules.session_open(self.NEXT), 3)
+            run.service.select(STOCKS[0].instrument_id)
+            self.trades(run, rules.session_open(self.NEXT) + timedelta(seconds=10), 3)
+            run.service.select(FUTURE.instrument_id)
+            self.trades(run, rules.session_open(self.NEXT) + timedelta(minutes=1), 3)
+
+        run = self.both(script)
+        self.assertEqual(len(self.unsubscribed(run)), 1)
+        self.assertFalse(run.service._observed_feed.complete[-1].incomplete)
 
     def test_what_the_user_holds_is_never_renewed(self):
         def script(run):

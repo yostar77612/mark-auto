@@ -279,6 +279,16 @@ class ComparisonTests(unittest.TestCase):
         # A minute without trades is not stored either, so it is not missing.
         self.assertEqual(rules.observation_gap(bars[:7] + bars[8:], {k: v for k, v in seen.items() if k != 7}, SETTLEMENTS), '')
 
+    def test_a_download_covers_a_day_with_every_minute_seen_complete(self):
+        _, bars = ds18_day('normal')
+        seen = {index: False for index in range(len(bars))}
+        self.assertTrue(rules.history_covers(bars, seen, SETTLEMENTS))
+        self.assertTrue(rules.history_covers(bars, {}, SETTLEMENTS))
+        self.assertFalse(rules.history_covers(bars[:7] + bars[8:], seen, SETTLEMENTS))
+        self.assertFalse(rules.history_covers(bars[:-1], seen, SETTLEMENTS))
+        # Of a minute that was not seen complete nothing can be demanded.
+        self.assertTrue(rules.history_covers(bars[:7] + bars[8:], {**seen, 7: True}, SETTLEMENTS))
+
     def test_only_weekday_day_session_minutes_count(self):
         saturday = bar(date(2026, 3, 14), 0, 1, 1, 1, 1)
         self.assertIsNone(rules.minute_index(saturday, SETTLEMENTS))
