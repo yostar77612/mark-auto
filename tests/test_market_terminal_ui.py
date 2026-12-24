@@ -487,6 +487,19 @@ class TerminalTests(unittest.TestCase):
         self.assertIn(ui_text('terminal.source_sim'), text)
         self.assertEqual(quote_values(FIXED_INDICES[0], quote(FIXED_INDICES[0]))[-1], ui_text('watch.unknown'))
 
+    def test_the_shadow_record_leads_to_the_settings_of_the_window(self):
+        window = TradingWindow(self.facade, self.facade.state, market_watch=self.widget)
+        window.poll.stop()
+        try:
+            window.navigation.setCurrentRow(2)
+            self.widget.research.shadow.empty.next.click()
+            self.assertEqual((window.navigation.currentRow(), window.pages.currentIndex()), (5, 5))
+        finally:
+            QThreadPool.globalInstance().waitForDone(3000)
+            self.app.processEvents()
+            self.widget.setParent(None)
+            shiboken6.delete(window)
+
     def test_real_trading_window_contains_terminal_at_both_sizes(self):
         window = TradingWindow(self.facade, self.facade.state, market_watch=self.widget)
         window.poll.stop()

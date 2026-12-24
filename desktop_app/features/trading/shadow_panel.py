@@ -7,7 +7,7 @@ import csv
 from io import StringIO
 import logging
 
-from PySide6.QtCore import QIODevice, QSaveFile, Qt
+from PySide6.QtCore import QIODevice, QSaveFile, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QHeaderView, QLabel, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
@@ -260,6 +260,8 @@ def write_file(path: str, text: str) -> bool:
 
 
 class ShadowPanel(QWidget):
+    settings_requested = Signal()  # the window decides how its settings are opened
+
     def __init__(self, host, parent=None):
         super().__init__(parent)
         self.host = host
@@ -293,7 +295,7 @@ class ShadowPanel(QWidget):
         self.note = HelpText(ui_text('shadow.note_short'), ui_text('shadow.note'), 'shadow_note')  # next to the prices it speaks of
         layout.addWidget(self.note)
         self.table = self._table('shadow_trades', 'shadow.table_name', _COLUMNS)
-        self.empty = EmptyTableState(self.table, '', self._open_settings)
+        self.empty = EmptyTableState(self.table, '', lambda: self.settings_requested.emit())
         self.empty.next.setText(ui_text('shadow.open_settings'))
         self.empty.next.setAccessibleName(ui_text('shadow.open_settings'))
         self.table.itemSelectionChanged.connect(self._selected_row)
@@ -424,9 +426,6 @@ class ShadowPanel(QWidget):
         return ui_text('shadow.export_done').format(len(value.today) + len(value.comparisons))
 
     # ---- Display.
-
-    def _open_settings(self) -> None:
-        self.window().navigation.setCurrentRow(5)
 
     def _rows(self) -> tuple:
         return (*self.view.today, *self.view.comparisons) if self.view is not None else ()
