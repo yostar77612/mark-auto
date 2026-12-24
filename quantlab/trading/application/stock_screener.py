@@ -16,12 +16,14 @@ from quantlab.trading.domain.market_daily import DailyStats, volume_breakout
 from quantlab.trading.domain.screener import BREAKOUT, SURGE_BLACK, SURGE_RED, ScreenerParams
 from quantlab.trading.domain.sector import QuoteRow, eligible_stock
 from quantlab.trading.domain.watch import WatchInstrument
+from .history_sync import OPTIONAL_PRIORITY
 from .sector_service import SESSION_END, in_session
 
 logger = logging.getLogger(__name__)
 _TAIPEI = ZoneInfo('Asia/Taipei')
-# Below the main chart (0) and every watchlist entry (2 + position): the screener never delays what the user is watching.
-SCREENER_PRIORITY = 10_000
+# Below the main chart (0) and every watchlist entry (2 + position): the screener never delays what the user is watching,
+# and its downloads wait while the daily traffic is needed elsewhere.
+SCREENER_PRIORITY = OPTIONAL_PRIORITY
 
 
 @dataclass(frozen=True)

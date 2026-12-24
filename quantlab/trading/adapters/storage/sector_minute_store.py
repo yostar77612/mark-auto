@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS sector_alert_marks (
 '''
 
 
+# Builds before 2026-12-24 stored minutes from empty broker answers: rows without a single quoted member. They stay in the
+# file and are left out of every read that judges, averages or lists.
 class SectorMinuteStore:
     def __init__(self, path: Path):
         if not path.is_absolute() or path.is_symlink():
@@ -94,7 +96,9 @@ class SectorMinuteStore:
     def load_day(self, trade_date: date) -> tuple[MinuteStat, ...]:
         try:
             with self._lock:
-                rows = self._db.execute('SELECT * FROM sector_minutes WHERE trade_date=? ORDER BY minute, group_id', (trade_date.isoformat(),)).fetchall()
+                rows = self._db.execute(
+                    'SELECT * FROM sector_minutes WHERE trade_date=? AND members > 0 ORDER BY minute, group_id', (trade_date.isoformat(),)
+                ).fetchall()
         except sqlite3.Error:
             raise DomainError('sector_minutes_unavailable', 'load') from None
         result = []
@@ -139,10 +143,10 @@ class SectorMinuteStore:
         before `before`; each day contributes its last stored minute at or before `minute`. -> {group: (bps, days)}"""
         query = '''
             WITH days AS (
-                SELECT DISTINCT trade_date FROM sector_minutes WHERE trade_date < ? ORDER BY trade_date DESC LIMIT ?
+                SELECT DISTINCT trade_date FROM sector_minutes WHERE trade_date < ? AND members > 0 ORDER BY trade_date DESC LIMIT ?
             ), last AS (
                 SELECT trade_date, group_id, MAX(minute) AS minute FROM sector_minutes
-                WHERE trade_date IN (SELECT trade_date FROM days) AND minute <= ? AND amount_share_bps > 0
+                WHERE trade_date IN (SELECT trade_date FROM days) AND minute <= ? AND amount_share_bps > 0 AND members > 0
                 GROUP BY trade_date, group_id
             )
             SELECT s.group_id, AVG(s.amount_share_bps), COUNT(*) FROM sector_minutes s
@@ -160,7 +164,7 @@ class SectorMinuteStore:
         """Stored trading days, newest first."""
         try:
             with self._lock:
-                rows = self._db.execute('SELECT DISTINCT trade_date FROM sector_minutes ORDER BY trade_date DESC').fetchall()
+                rows = self._db.execute('SELECT DISTINCT trade_date FROM sector_minutes WHERE members > 0 ORDER BY trade_date DESC').fetchall()
         except sqlite3.Error:
             raise DomainError('sector_minutes_unavailable', 'days') from None
         try:
@@ -172,7 +176,9 @@ class SectorMinuteStore:
         """Stored minutes (HH:MM, Taipei) of one day in order."""
         try:
             with self._lock:
-                rows = self._db.execute('SELECT DISTINCT minute FROM sector_minutes WHERE trade_date=? ORDER BY minute', (trade_date.isoformat(),)).fetchall()
+                rows = self._db.execute(
+                    'SELECT DISTINCT minute FROM sector_minutes WHERE trade_date=? AND members > 0 ORDER BY minute', (trade_date.isoformat(),)
+                ).fetchall()
         except sqlite3.Error:
             raise DomainError('sector_minutes_unavailable', 'minutes') from None
         return tuple(minute for (minute,) in rows)
