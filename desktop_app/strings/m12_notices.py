@@ -14,7 +14,7 @@ ENTRIES = (
     (78, 3840, 'notice.what.ENGINE_FAULT', '交易引擎發生錯誤，已停止送出所有委託，包含停損與平倉。'),
     (78, 3841, 'notice.what.ENGINE_STALLED', '電腦睡眠或停頓太久，交易引擎已鎖住，不再送出任何委託。'),
     (78, 3842, 'notice.what.BROKER_DISCONNECTED', '券商連線中斷，程式無法送單或查詢部位。'),
-    (78, 3843, 'notice.what.RECONCILE_INTERRUPTED', '對帳中斷，程式拿不到券商的最新部位。'),
+    (78, 3843, 'notice.what.RECONCILE_INTERRUPTED', '對帳沒有成功，停損與出場單送不出去；有部位的話，目前沒有保護。'),
     (78, 3844, 'notice.what.MARKET_INTERRUPTED', '盤中行情中斷。'),
     (78, 3845, 'notice.what.AUTOMATIC_PAUSED', '自動交易被暫停，不會再開新倉。'),
     (78, 3846, 'notice.what.STRATEGY_DISABLED', '策略已停用，不會再開新倉。'),
@@ -61,4 +61,5 @@ ENTRIES = (
     (78, 3887, 'notice.task.HEARTBEAT', '帳本寫入權'),
     (78, 3888, 'notice.task.REQUEST', '畫面查詢'),
     (78, 3889, 'notice.task.NOTICES', '異常監看'),
+    (78, 3890, 'notice.what.QUOTE_INTERRUPTED', '持倉合約的報價中斷，程式無法判斷停損，部位目前沒有保護。'),
 )

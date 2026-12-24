@@ -19,13 +19,13 @@ from quantlab.trading.application.notice_contracts import ClosingPoint
 from quantlab.trading.application.performance import liquidation_value
 from quantlab.trading.application.shadow_contracts import SHADOW_STRATEGIES, ShadowQuery
 from quantlab.trading.application.shadow_record import compose_view
-from quantlab.trading.application.state import ACTIVE
-from quantlab.trading.domain.auto_cycle import force_exit_window, position_overdue
+from quantlab.trading.domain.auto_cycle import QUOTE_VALID_FOR, quote_usable
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
-from quantlab.trading.domain.models import Environment, OrderStatus, Side
+from quantlab.trading.domain.models import Environment, OrderStatus
 from quantlab.trading.domain.notices import DOWN, NO, UNKNOWN, UP, YES, Snapshot, Strategy
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.shadow_events import session_end, session_open, strategy_version
+from . import notice_exits
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +33,7 @@ logger = logging.getLogger(__name__)
 # resumes, the forced exit at the end of the day.
 ROUTINE = frozenset(('program_restarted', 'reconciled_waiting_resume', 'automatic_paused', 'intraday_force_exit', 'daily_waiting_session'))
 OBSERVED_SECONDS = 30  # as every check of an account observation in this program
-QUOTE_SECONDS = 30  # as the protective stop asks for
-BOOT_SECONDS = 300.0  # a program started with a position in its book and never connected is not merely starting
+BOOT_SECONDS = 300.0  # a program that has a position and has not connected or reconciled by then is not merely starting
 _SHADOW_EVERY = 10.0
 _CLOSES_EVERY = 30.0
 _DAYS_EVERY = 30.0
@@ -58,6 +57,9 @@ class NoticeReader:
         self._now: datetime | None = None
         self._broker_ready = self._market_ready = False
         self._observed: dict[str, datetime] = {}
+        self._broker_since: datetime | None = None  # the connection there is now
+        self._unreconciled: datetime | None = None  # since when a connected broker has not answered once
+        self._watch = notice_exits.ExitWatch(bundle.kline_store, lambda: self._settlements or frozenset())
         self._counts: dict[str, int] = {}
         self._due: dict[str, datetime] = {}  # when each was last asked
         self._settlements: frozenset[date] | None = None
@@ -89,8 +91,7 @@ class NoticeReader:
             for day, late in center.due_days(now):
                 rows = self._part('shadow day', lambda day=day, late=late: self._day(day, late), None)
                 if rows is not None:
-                    simulated = self._part('closes', lambda: self._broker_closes(engine, state), ()) if state is not None else ()
-                    center.add_day(day, rows, now, late=late, simulated=simulated, deployed=self._deployed(state))
+                    center.add_day(day, rows, now, late=late, deployed=self._deployed(state))
 
     def _is_due(self, name: str, seconds: float) -> bool:
         last = self._due.get(name)
@@ -110,33 +111,44 @@ class NoticeReader:
             return missing
 
     def _snapshot(self, center: NoticeCenter, engine, state, now: datetime) -> Snapshot:
-        bundle = self.bundle
-        position = self._part('position', lambda: self._position(state), UNKNOWN)
+        bundle, remembered = self.bundle, center.position
         lock = self._part('engine', lambda: self._lock(engine, state), None)
-        broker, broker_code = self._part('broker', lambda: self._broker(state, center.position), ('', ''))
-        market = self._part('market', self._market, '')
+        broker, broker_code = self._part('broker', lambda: self._broker(state, remembered), ('', ''))
         automatic, automatic_code = self._part('automatic trading', lambda: self._automatic(state, lock), ('', ''))
         shadow, shadow_code = self._part('shadow record', self._shadow_state, ('', ''))
+        reconciliation = self._part('reconciliation', lambda: self._reconciliation(engine, state, broker), '')
+        book = {}
+        if state is not None:
+            exits, sending, known = self._part('exits', lambda: self._exits(engine, state), (None, (), True))
+            entries, on_the_way = self._part('orders', lambda: self._entries(state), (None, ()))
+            book = dict(
+                exits=exits,
+                exits_known=known,
+                unknown_orders=entries,
+                sending=(*sending, *on_the_way),
+                quotes=self._part('quotes', lambda: self._quotes(engine, state), None) if reconciliation == UP else None,
+                strategies=self._part('strategies', lambda: self._strategies(state), None),
+                resumed_at=state.automatic.resumed_at,
+            )
         values = dict(
             in_session=self._part('session', lambda: self._in_session(now, center.trading_days), None),
-            position=position,
+            # Before the ledger is open the book is as the last run left it, or not known at all.
+            position=self._part('position', lambda: self._position(state), UNKNOWN) if state is not None else NO if remembered == NO else UNKNOWN,
+            book=state is not None or remembered is not None,
             lock=lock,
-            exits=self._part('exits', lambda: self._exits(engine, state), None) if state is not None else None,
-            unknown_orders=self._part('orders', lambda: self._unknown_orders(state), None) if state is not None else None,
             broker=broker,
             broker_code=broker_code,
-            reconciliation=self._part('reconciliation', lambda: self._reconciliation(engine, state), ''),
-            market=market,
+            reconciliation=reconciliation,
+            market=self._part('market', self._market, ''),
             automatic=automatic,
             automatic_code=automatic_code,
-            strategies=self._part('strategies', lambda: self._strategies(state), None) if state is not None else None,
             shadow=shadow,
             shadow_code=shadow_code,
             backup={True: DOWN, False: UP}.get(bundle.loop_faults.failing.get('BACKUP'), ''),
             market_connected=bool(self._part('market', lambda: bundle.market_terminal.session.connected, False)),
             settlements=self._settlements,
         )
-        return Snapshot(now, faulted=self._faulted(), **values)  # last: it also tells what could not be read
+        return Snapshot(now, faulted=self._faulted(), **book, **values)  # last: it also tells what could not be read
 
     def _in_session(self, now: datetime, trading_days: tuple[date, ...]) -> bool | None:
         day = now.astimezone(TAIPEI).date()
@@ -163,8 +175,6 @@ class NoticeReader:
 
     @staticmethod
     def _position(state) -> str:
-        if state is None:
-            return UNKNOWN
         if any(lot.quantity for lot in state.positions):
             return YES
         return UNKNOWN if state.reconciliation or any(order.status in _IN_DOUBT for order in state.orders) else NO
@@ -180,53 +190,43 @@ class NoticeReader:
         return 'LEDGER' if bundle.control_failed or state is not None and 'journal_failed' in state.issues else 'FAULT'
 
     @staticmethod
-    def _unknown_orders(state) -> tuple[str, ...]:
-        orders = [order.plan.instrument_id for order in state.orders if order.status is OrderStatus.UNKNOWN and not order.plan.reduce_only]
-        entries = [row.instrument_id for row in state.automatic.daily.intents if row.phase == 'UNKNOWN' and row.action == 'ENTRY']
-        return tuple(dict.fromkeys((*orders, *entries)))
+    def _entries(state) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+        """The instruments of entries whose result is unknown, and of those on their way to the broker."""
+        orders = [(order.plan.instrument_id, order.status) for order in state.orders if not order.plan.reduce_only]
+        intents = [(row.instrument_id, row.phase) for row in state.automatic.daily.intents if row.action == 'ENTRY']
+        unknown = [key for key, status in orders if status is OrderStatus.UNKNOWN] + [key for key, phase in intents if phase == 'UNKNOWN']
+        sending = [key for key, status in orders if status is OrderStatus.SUBMITTING] + [key for key, phase in intents if phase == 'CLAIMED']
+        return tuple(dict.fromkeys(unknown)), tuple((key, 'ORDER_UNKNOWN') for key in dict.fromkeys(sending))
 
-    def _exits(self, engine, state) -> tuple[tuple[str, str], ...]:
-        """The exits that are due and were not sent, whose result is unknown, or that did not close the position."""
-        now, found = engine.clock.now(), []
-        found += [(order.plan.instrument_id, 'EXIT_UNKNOWN') for order in state.orders if order.plan.reduce_only and order.status is OrderStatus.UNKNOWN]
-        attempts = {row.lot_id: row for row in state.automatic.forced_attempts}
-        intents = {row.lot_id: row for row in state.automatic.daily.intents if row.action == 'EXIT'}  # the last one of each lot
+    def _exits(self, engine, state) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], bool]:
+        """(instrument, code) of every exit that is due and in doubt, those on their way, and whether all positions could be judged."""
+        exits = [order for order in state.orders if order.plan.reduce_only]
+        found = [(order.plan.instrument_id, notice_exits.IN_DOUBT) for order in exits if order.status is OrderStatus.UNKNOWN]
+        sending = [(order.plan.instrument_id, notice_exits.IN_DOUBT) for order in exits if order.status is OrderStatus.SUBMITTING]
+        known = True
         for lot in state.positions:
-            if not lot.quantity or lot.origin != 'MANAGED' or lot.strategy_id.startswith(MANUAL_PREFIX):
-                continue
-            attempt, intent, instrument = attempts.get(lot.lot_id), intents.get(lot.lot_id), lot.instrument_id
-            if attempt is not None and attempt.status in _IN_DOUBT or intent is not None and intent.phase in ('UNKNOWN', 'CLAIMED'):
-                found.append((instrument, 'EXIT_UNKNOWN'))
-                continue
-            working = any(order.plan.exit_lot_id == lot.lot_id and order.status in ACTIVE for order in state.orders)
-            window = self._window(engine, state, lot)
-            if working:
-                if window is not None and position_overdue(window, now, lot.quantity):
-                    found.append((instrument, 'EXIT_OVERDUE'))
-                continue
-            missed = intent is not None and (
-                intent.phase in ('EXPIRED', 'INVALIDATED', 'KNOWN_NO_ORDER') or intent.phase == 'READY' and now >= intent.not_before
-            )
-            if missed or window is not None and now >= window.due_at or self._stop_reached(engine, state, lot, now):
-                found.append((instrument, 'EXIT_UNSENT'))
-        return tuple(dict.fromkeys(found))
+            if lot.quantity and lot.origin == 'MANAGED' and not lot.strategy_id.startswith(MANUAL_PREFIX):
+                code = self._part('exits', lambda lot=lot: self._watch.of(engine, state, lot), None)
+                known = known and code is not None
+                if code == notice_exits.SENDING:
+                    sending.append((lot.instrument_id, notice_exits.IN_DOUBT))
+                elif code:
+                    found.append((lot.instrument_id, code))
+        return tuple(dict.fromkeys(found)), tuple(dict.fromkeys(sending)), known
 
     @staticmethod
-    def _window(engine, state, lot):
-        typed = any((row.strategy_id, row.version) == (lot.strategy_id, lot.strategy_version) and row.parameters is not None for row in state.strategies)
-        if not typed or state.environment is not Environment.BROKER_SIMULATION:
+    def _quotes(engine, state) -> tuple[tuple[str, bool], ...] | None:
+        """Open positions whose quote no stop can be judged by, while their market is open."""
+        if state.environment is not Environment.BROKER_SIMULATION:
             return None
-        spec = engine.catalog.resolve(lot.instrument_id)
-        return force_exit_window(lot.policy.kind, spec.market, calendar_for_instrument(engine.calendar, spec).day_session(lot.holding_origin))
-
-    @staticmethod
-    def _stop_reached(engine, state, lot, now: datetime) -> bool:
-        quote = engine.quotes.get(lot.instrument_id)
-        entry = next((order for order in state.orders if order.order_id == lot.lot_id), None)
-        if quote is None or entry is None or not 0 <= (now - quote.source_at).total_seconds() <= QUOTE_SECONDS:
-            return False
-        stop = dict(state.protection_stops).get(lot.lot_id, entry.plan.stop_price)
-        return quote.last <= stop if lot.direction is Side.BUY else quote.last >= stop
+        now, found = engine.clock.now(), {}
+        for lot in state.positions:
+            if not lot.quantity:
+                continue
+            session = calendar_for_instrument(engine.calendar, engine.catalog.resolve(lot.instrument_id)).day_session(state.trading_day)
+            if session.opens_at + QUOTE_VALID_FOR < now < session.closes_at and not quote_usable(engine.quotes.get(lot.instrument_id), now):
+                found[lot.instrument_id] = found.get(lot.instrument_id, False) or not lot.strategy_id.startswith(MANUAL_PREFIX)
+        return tuple(found.items())
 
     @staticmethod
     def _automatic(state, lock: str | None) -> tuple[str, str]:
@@ -252,25 +252,36 @@ class NoticeReader:
 
     def _broker(self, state, remembered: str) -> tuple[str, str]:
         owner = self.bundle.sinopac_connection
-        if owner is None:
-            return '', ''
+        if owner is None or state is not None and state.environment is not Environment.BROKER_SIMULATION:
+            return '', ''  # the local simulation has no broker to lose
         view, session, shared = owner._view, owner.session, owner.shared  # snapshot() would take the owner's lock and may write settings
         if view.phase == 'CONNECTED' and session is not None and session.connected and not (shared is not None and shared.callback_errors):
+            if not self._broker_ready or self._broker_since is None:
+                self._broker_since = self._now
             self._broker_ready = True
             return UP, ''
-        if self._broker_ready:
-            return DOWN, view.error_code
-        waited = state is None and remembered == YES and (self._now - self._started).total_seconds() >= BOOT_SECONDS
-        return (DOWN, view.error_code) if waited else ('', '')
+        self._broker_since = None
+        if state is None and remembered in (None, NO):
+            return '', ''  # there is no position of the program that anybody knows of
+        waited = (self._now - self._started).total_seconds() >= BOOT_SECONDS
+        return (DOWN, view.error_code) if self._broker_ready or waited else ('', '')
 
-    def _reconciliation(self, engine, state) -> str:
+    def _reconciliation(self, engine, state, broker: str) -> str:
         if state is None or state.environment is not Environment.BROKER_SIMULATION or self.bundle.manual_runtime is None:
             return ''
-        for reference, row in tuple(getattr(engine, 'manual_observations', {}).items()):
-            self._observed[reference] = row.as_of
         accounts = {lot.account_ref for lot in state.positions if lot.quantity} or set(engine.gateways)
-        if not accounts or not accounts <= self._observed.keys():
-            return ''  # not reconciled once since the start
+        if not accounts or broker != UP:
+            self._unreconciled = None
+            self._observed = {}  # what a former connection said is no answer of the next one
+            return ''
+        since = self._broker_since
+        for reference, row in tuple(getattr(engine, 'manual_observations', {}).items()):
+            if row.as_of >= since:
+                self._observed[reference] = row.as_of
+        if not accounts <= self._observed.keys():
+            # Not once since the program started or connected: it may still be on its way, but not for ever.
+            self._unreconciled = self._unreconciled or self._now
+            return DOWN if (self._now - self._unreconciled).total_seconds() >= BOOT_SECONDS else ''
         oldest = min(self._observed[reference] for reference in accounts)
         return UP if (engine.clock.now() - oldest).total_seconds() <= OBSERVED_SECONDS else DOWN
 

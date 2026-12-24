@@ -1,8 +1,9 @@
 """M12-B: what the notices read of the program, and that nothing they hold leads back into it or to an order."""
 
 import ast
+from contextlib import closing
 from dataclasses import dataclass, replace
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import tempfile
@@ -17,21 +18,27 @@ from test_market_terminal_service import Session as MarketSession
 from test_shadow_runtime import import_graph, reachable
 import trading_runtime
 from quantlab.trading.adapters.storage.kline_store import KlineStore
+from quantlab.trading.adapters.storage.notice_store import NoticeStore
 from quantlab.trading.adapters.storage.shadow_store import ShadowStore
 from quantlab.trading.application.history_sync import HistorySync
 from quantlab.trading.application.market_terminal_service import MarketTerminalService
-from quantlab.trading.application.notice_contracts import NoticeQuery
+from quantlab.trading.application.notice_contracts import DailySummaryView, NoticeQuery
 from quantlab.trading.application.shadow_contracts import SHADOW_STRATEGIES
 from quantlab.trading.application.workflows import fill_local_pending, mark_risk, step
-from quantlab.trading.domain.models import OrderStatus
+from quantlab.trading.domain import shadow_events
+from quantlab.trading.domain.auto_cycle import EvaluationCursor
+from quantlab.trading.domain.live_bars import LiveBar
+from quantlab.trading.domain.models import OrderStatus, Side
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.shadow_events import strategy_version
 from quantlab.trading.domain.ticks import Tick
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import FIXED_INDICES
-from quantlab.trading.runtime import server
+from quantlab.trading.runtime import notice_exits, server
+from quantlab.trading.runtime.notice_exits import ExitWatch
 from quantlab.trading.runtime.notice_reader import NoticeReader
 from quantlab.trading.runtime.notices import LoopFaults, attach_notices
+from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
 from tools.owned_trading_engine import OwnedEngineProcesses
 
 D = Decimal
@@ -61,6 +68,7 @@ class Program(unittest.TestCase):
             sinopac_connection=None,
             manual_runtime=None,
             shadow=None,
+            kline_store=None,
             market_terminal=SimpleNamespace(now=lambda: self.now, session=SimpleNamespace(connected=True), index_freshness=lambda: self.freshness),
             research_strategies=SimpleNamespace(settlement_days=lambda: frozenset()),
         )
@@ -96,20 +104,67 @@ class ReaderTests(Program):
         self.look()
         self.assertEqual(self.shown()['MARKET_INTERRUPTED'].position, 'UNKNOWN')
 
-    def test_a_program_opened_with_a_position_in_its_book_and_never_connected(self):
-        """The ledger opens with the connection, so only the last run knows of the position."""
+    def remembered(self, position):
+        """A program started again after a run that left its book like this."""
+        self.notices.close()
+        with closing(NoticeStore(self.root / 'market' / 'notices.sqlite3')) as store:
+            store.add([('remembered', ('position', position))])
+        self.start()
+
+    def test_a_program_that_never_connects_tells_so_when_its_book_may_hold_a_position(self):
+        """S6. The ledger opens with the connection, so only the last run knows of the position."""
         self.bundle.sinopac_connection = owner('DISCONNECTED', False, 'not_connected')
         self.look(600)
+        self.assertEqual(self.shown(), {})  # there never was a ledger
+        self.remembered('NO')
+        self.look(600)
         self.assertEqual(self.shown(), {})
-        self.notices.center._memory.position = 'YES'
-        self.start()
-        self.notices.center._loaded = True
-        self.notices.center._memory.position = 'YES'
-        self.look(290)
-        self.assertEqual(self.shown(), {})  # still starting
+        for position in ('YES', 'UNKNOWN'):
+            with self.subTest(position):
+                self.setUp()
+                self.bundle.sinopac_connection = owner('DISCONNECTED', False, 'not_connected')
+                self.remembered(position)
+                self.look(290)
+                self.assertEqual(self.shown(), {})  # still starting
+                self.look(30)
+                row = self.shown()['BROKER_DISCONNECTED']
+                self.assertEqual((row.level, row.position, row.detail_code), ('URGENT', 'UNKNOWN', 'not_connected'))
+
+    def test_a_connection_lost_before_there_ever_was_a_ledger_is_not_urgent(self):
+        self.bundle.sinopac_connection = owner()
+        self.look()
+        self.bundle.sinopac_connection = owner('DISCONNECTED', False, 'session_lost')
+        self.look(600)
+        self.assertEqual(self.shown(), {})
+        self.bundle.control_failed = True
         self.look(30)
-        row = self.shown()['BROKER_DISCONNECTED']
-        self.assertEqual((row.position, row.detail_code), ('UNKNOWN', 'not_connected'))
+        self.assertEqual(self.shown()['LEDGER_FAILED'].level, 'WARNING')
+
+    def test_a_connection_whose_callbacks_fail_is_no_connection(self):
+        self.remembered('YES')
+        self.bundle.sinopac_connection = owner()
+        self.look()
+        self.bundle.sinopac_connection.shared = SimpleNamespace(callback_errors=1)
+        self.look(30)
+        self.assertEqual(self.shown()['BROKER_DISCONNECTED'].level, 'URGENT')
+
+    def test_a_market_that_closed_while_it_was_interrupted(self):
+        """S7: it ends with the session, unresolved, and the next day is judged anew."""
+        self.now = datetime(2026, 12, 24, 13, 40, tzinfo=TAIPEI)
+        self.look(20)
+        self.bundle.market_terminal.session.connected = False
+        self.look(20)
+        self.bundle.market_terminal.session.connected, self.freshness = True, 'CLOSED'  # the indices closed at 13:30
+        self.look(1200)
+        row = self.shown()['MARKET_INTERRUPTED']
+        self.assertEqual((row.ended_at, row.unresolved, row.superseded), (datetime(2026, 12, 24, 13, 45, tzinfo=TAIPEI), True, True))
+        self.now, self.freshness = datetime(2026, 12, 28, 9, 2, tzinfo=TAIPEI), 'LIVE'
+        self.look(120)
+        self.assertNotIn('MARKET_INTERRUPTED', self.shown())
+        self.assertIn(row, self.notices.view(NoticeQuery('HISTORY')).notices)
+        for day, expected in ((MORNING.date(), [('MARKET_INTERRUPTED', 280, True)]), (self.now.date(), [])):
+            summary = self.notices.center._with_faults(DailySummaryView(day, True, self.now), self.notices.center.store.notices())
+            self.assertEqual([(fault.code, fault.seconds, fault.unresolved) for fault in summary.faults], expected)
 
     def test_the_loops_tell_an_exception_once_met_and_a_backup_until_a_whole_copy(self):
         faults = self.bundle.loop_faults
@@ -128,6 +183,7 @@ class ReaderTests(Program):
         self.assertIsNotNone(self.shown()['BACKUP_FAILED'].ended_at)
 
     def test_a_dead_loop_is_told_and_without_the_trading_loop_the_engine_is_down(self):
+        self.remembered('UNKNOWN')  # there is a ledger
         gone = SimpleNamespace(is_alive=lambda: False)
         self.bundle.loop_faults.threads = (('BROKER_QUERY', gone), ('TRADING', RUNNING))
         self.look(20)
@@ -210,6 +266,155 @@ class ReaderTests(Program):
         self.assertEqual((seen, faults.failing['BACKUP']), ([None, True, True], False))  # "there is one of today" cures nothing
 
 
+class ShadowCloseTests(Program):
+    """S1, with the real store and the real comparison of M12-A."""
+
+    FIRST, SECOND = date(2026, 12, 21), date(2026, 12, 22)
+
+    def record(self):
+        store = ShadowStore(self.root / 'market' / 'shadow_record.sqlite3')
+        self.addCleanup(store.close)
+        self.bundle.shadow = SimpleNamespace(alive=True, recorder=SimpleNamespace(status=lambda strategy_id: ('RECORDING', ''), store=store))
+        self.entry = shadow_events.ShadowEvent('ENTER', self.FIRST, self.FIRST, 'es10', 1, 0, D(20001))
+        self.leave = shadow_events.ShadowEvent('EXIT', self.FIRST, self.SECOND, 'es10', 1, 0, D(20199), 'rule_exit', 1, D(1))
+        self.decide(store, self.entry, 20000)
+        self.now = datetime.combine(self.FIRST, time(9), TAIPEI)
+        self.look()
+        return store
+
+    def decide(self, store, event, price):
+        moment = datetime.combine(event.trade_date, time(9), TAIPEI)
+        event = replace(event, net_pnl=None)
+        store.add_decision(shadow_events.ShadowDecision('ES10', strategy_version('ES10'), 'p', 'c', -1, event, D(price), moment, moment, D(0)))
+
+    def judge(self, store, day, *events, status='OBSERVED'):
+        prices = {0: (D(20000),) * 4, 299: (D(20000), D(20000), D(20000), D(20100))}
+        for strategy_id in SHADOW_STRATEGIES:
+            store.finalize(day, strategy_id, strategy_version(strategy_id), status, '', events if strategy_id == 'ES10' else (), prices)
+
+    def points(self):
+        rows = self.notices.view(NoticeQuery('CLOSES')).closes
+        return {row.trade_date: (row.unrealized, row.equity) for row in rows if row.strategy_id == 'ES10'}
+
+    def at(self, day, hour, minute, seconds=60):
+        self.now = datetime.combine(day, time(hour, minute), TAIPEI)
+        self.look(seconds)
+
+    def expected(self):
+        value = shadow_events.round_trip_net('ES10', 1, D(20001), D(20099), 1)
+        self.assertEqual(value, 910)
+        return value, value
+
+    def test_judged_on_the_same_day(self):
+        store = self.record()
+        self.judge(store, self.FIRST, self.entry)
+        self.at(self.FIRST, 13, 56)
+        self.assertEqual(self.points(), {self.FIRST: self.expected()})
+
+    def test_judged_when_the_next_day_already_left_the_trade(self):
+        store = self.record()
+        self.at(self.FIRST, 14, 31)
+        self.decide(store, self.leave, 20200)
+        self.at(self.SECOND, 13, 51)
+        self.judge(store, self.FIRST, self.entry)
+        self.look(60)
+        self.assertEqual(self.points(), {})  # the trade is not decided yet: no point, and above all no zero
+        self.assertFalse(self.notices.view(NoticeQuery('SUMMARY', self.FIRST)).summary.complete)
+        self.judge(store, self.SECOND, self.leave)
+        self.at(self.SECOND, 14, 5)
+        self.assertEqual(self.points()[self.FIRST], self.expected())
+        self.assertEqual(self.points()[self.SECOND][0], 0)
+        summary = self.notices.view(NoticeQuery('SUMMARY', self.FIRST)).summary
+        self.assertEqual((summary.complete, {row.strategy_id: row.shadow_net_pnl for row in summary.strategies}['ES10']), (True, 0))
+
+    def test_a_next_day_that_nobody_saw_leaves_it_unknown(self):
+        store = self.record()
+        self.decide(store, self.leave, 20200)
+        self.judge(store, self.FIRST, self.entry)
+        self.judge(store, self.SECOND, self.leave, status='UNOBSERVED')
+        self.at(self.SECOND, 14, 5)
+        self.assertEqual(self.points(), {})
+
+
+class DecidedExitTests(unittest.TestCase):
+    """B2: what the strategy decides at a close, asked with the rules of the engine while the engine itself is not asking."""
+
+    def setUp(self):
+        self.now = datetime(2026, 12, 24, 10, tzinfo=TAIPEI)
+        self.engine = SimpleNamespace(clock=SimpleNamespace(now=lambda: self.now), history={}, calendar=built_in_calendar(), automatic_minute_bars={})
+        self.watch = ExitWatch(None, frozenset)
+        self.lot = SimpleNamespace(
+            lot_id='lot', instrument_id='X', holding_origin=date(2026, 12, 22), direction=Side.BUY, policy=SimpleNamespace(min_days=0), quantity=1
+        )
+        self.record = SimpleNamespace(
+            strategy_id='s',
+            version=1,
+            parameters=SimpleNamespace(bar_interval='1d', research_model='ES10'),
+            form=SimpleNamespace(allocation=D(1), risk_fraction=D(1)),
+        )
+        self.state = self.states()
+
+    def states(self, paused=True, evaluations=()):
+        automatic = SimpleNamespace(auto_paused=paused, evaluations=evaluations)
+        return SimpleNamespace(trading_day=self.now.date(), automatic=automatic, orders=())
+
+    def decided(self, state=None):
+        return self.watch._decided(self.engine, state or self.state, self.lot, self.record, self.engine.calendar, self.now)
+
+    def model(self, position, kind='HOLD', last=date(2026, 12, 23)):
+        action = SimpleNamespace(kind=kind, reason='rule_exit')
+        result = SimpleNamespace(last_date=last, position=position and SimpleNamespace(side=position), action=action), SimpleNamespace()
+        return patch.object(notice_exits.ResearchStrategyBoard, 'evaluate_model', return_value=result), patch.object(
+            notice_exits, '_today_session_complete', return_value=True
+        )
+
+    def test_the_daily_model_left_while_nobody_asked_it(self):
+        for position, kind, expected in ((1, 'HOLD', False), (1, 'EXIT', True), (None, 'HOLD', True), (-1, 'HOLD', True)):
+            with self.subTest(position=position, kind=kind):
+                self.setUp()
+                board, whole = self.model(position, kind)
+                with board as asked, whole:
+                    self.assertEqual([self.decided(), self.decided()], [expected] * 2)
+                self.assertEqual(asked.call_count, 1)  # a second of work, once a day
+
+    def test_a_model_without_its_history_is_asked_again_and_says_nothing_meanwhile(self):
+        board, whole = self.model(None, last=date(2026, 12, 22))
+        with board as asked, whole:
+            self.assertFalse(self.decided())
+            self.assertFalse(self.decided())
+            self.now += timedelta(minutes=5)
+            self.assertFalse(self.decided())
+            self.assertEqual(asked.call_count, 2)
+        board, whole = self.model(None)
+        self.now += timedelta(minutes=5)
+        with board, whole:
+            self.assertTrue(self.decided())
+
+    def test_the_decision_the_engine_made_itself_stands(self):
+        cursor = EvaluationCursor('s', 1, 'X', '1d', datetime(2026, 12, 23, 13, 45, tzinfo=TAIPEI))
+        done = self.states(evaluations=(SimpleNamespace(phase='COMPLETED', cursor=cursor),))
+        with patch.object(notice_exits.ResearchStrategyBoard, 'evaluate_model', side_effect=AssertionError('asked')):
+            self.assertFalse(self.decided(done))
+            self.lot.lot_id, self.lot.holding_origin = 'new', self.now.date()  # entered this morning
+            self.assertFalse(self.decided())
+
+    def test_a_minute_strategy_wanted_out_while_it_was_paused(self):
+        self.record.parameters = SimpleNamespace(bar_interval='1m', research_model='')
+        opens = self.engine.calendar.day_session(self.now.date()).opens_at
+        bars = tuple(
+            LiveBar('X', opens + timedelta(minutes=n), opens + timedelta(minutes=n + 1), self.now.date(), 'DAY', D(1), D(1), D(1), D(1), 1, final=True)
+            for n in range(3)
+        )
+        self.engine.automatic_minute_bars = {'X': bars[:2]}
+        asked = []
+        with patch.object(notice_exits, 'exit_signal', lambda record, history, end: asked.append(end) or end == bars[1].end):
+            self.assertTrue(self.decided())
+            self.engine.automatic_minute_bars = {'X': bars}
+            self.assertTrue(self.decided())  # it is still due although the signal has gone
+            self.assertEqual(asked, [bars[1].end, bars[2].end])
+            self.assertFalse(self.decided(self.states(paused=False)))  # running, the engine decides on each bar
+
+
 class LocalBookTests(Program):
     """The real engine of the local simulation behind the reader."""
 
@@ -254,13 +459,23 @@ class LocalBookTests(Program):
         self.look()
         self.assertEqual(self.closes(), ())
 
+    def test_a_position_of_the_local_simulation_has_no_broker_to_lose(self):
+        """S5"""
+        self.lab.submit(self.lab.deploy())
+        fill_local_pending(self.lab.engine)
+        self.bundle.sinopac_connection = owner()
+        self.look(30)
+        self.bundle.sinopac_connection = owner('DISCONNECTED', False, 'not_connected')
+        self.look(600)
+        self.assertEqual({row.level for row in self.shown().values()} - {'INFO'}, set())
+
     def test_position_and_orders(self):
         engine, reader = self.lab.engine, self.reader
-        self.assertEqual((reader._position(None), reader._position(engine.state)), ('UNKNOWN', 'NO'))
+        self.assertEqual(reader._position(engine.state), 'NO')
         self.lab.submit(self.lab.deploy())
         order = engine.state.orders[-1]
         doubt = replace(engine.state, orders=(replace(order, status=OrderStatus.UNKNOWN),))
-        self.assertEqual((reader._position(doubt), reader._unknown_orders(doubt)), ('UNKNOWN', (order.plan.instrument_id,)))
+        self.assertEqual((reader._position(doubt), reader._entries(doubt)), ('UNKNOWN', ((order.plan.instrument_id,), ())))
         fill_local_pending(engine)
         self.assertEqual(reader._position(engine.state), 'YES')
 
@@ -281,14 +496,16 @@ class LocalBookTests(Program):
         def found(phase, before):
             intents = SimpleNamespace(intents=(Intent(phase, now + timedelta(hours=before)),))
             state = SimpleNamespace(**{**vars(engine.state), 'automatic': SimpleNamespace(forced_attempts=(), daily=intents)})
-            return [code for _instrument, code in reader._exits(engine, state)]
+            exits, sending, known = reader._exits(engine, state)
+            self.assertTrue(known)
+            return [code for _instrument, code in exits], [code for _instrument, code in sending]
 
-        self.assertEqual(found('READY', 1), [])  # tomorrow's
-        self.assertEqual(found('DISPATCHED', -1), [])
+        self.assertEqual(found('READY', 1), ([], []))  # tomorrow's
+        self.assertEqual(found('DISPATCHED', -1), ([], []))
         for phase in ('READY', 'EXPIRED', 'INVALIDATED', 'KNOWN_NO_ORDER'):
-            self.assertEqual(found(phase, -1), ['EXIT_UNSENT'], phase)
-        for phase in ('UNKNOWN', 'CLAIMED'):
-            self.assertEqual(found(phase, -1), ['EXIT_UNKNOWN'], phase)
+            self.assertEqual(found(phase, -1), (['EXIT_UNSENT'], []), phase)
+        self.assertEqual(found('UNKNOWN', -1), (['EXIT_UNKNOWN'], []))
+        self.assertEqual(found('CLAIMED', -1), ([], ['EXIT_UNKNOWN']))  # on its way; the rules wait before they doubt it
 
 
 class RealEngineTests(unittest.TestCase):
@@ -366,7 +583,7 @@ class NoWayBackTests(Program):
         found = reachable(self.notices)
         self.assertTrue(any(value is self.notices.center.store for value in found))  # the walk really goes in
         forbidden = {'engine': engine, 'reader': self.reader, **vars(self.bundle), 'bundle': self.bundle}
-        for own in ('notices', 'closing', 'control_failed', 'engine', 'sinopac_connection', 'manual_runtime', 'shadow'):
+        for own in ('notices', 'closing', 'control_failed', 'kline_store', 'engine', 'sinopac_connection', 'manual_runtime', 'shadow'):
             forbidden.pop(own)
         self.assertEqual([name for name, value in forbidden.items() if any(other is value for other in found)], [])
 
@@ -401,7 +618,8 @@ class NoWayBackTests(Program):
 
     def test_the_reader_calls_nothing_that_changes_the_program(self):
         """It is handed the program, so what it may call is written down here; the rehearsal proves that a look changes nothing."""
-        tree = ast.parse((ROOT / 'quantlab/trading/runtime/notice_reader.py').read_text(encoding='utf-8'))
+        sources = [(ROOT / 'quantlab/trading/runtime' / name).read_text(encoding='utf-8') for name in ('notice_reader.py', 'notice_exits.py')]
+        tree = ast.parse('\n'.join(sources))
         called = {node.func.attr for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
         assigned = {
             ast.unparse(target)
@@ -410,12 +628,15 @@ class NoWayBackTests(Program):
             for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
             if isinstance(target, (ast.Attribute, ast.Subscript))
         }
-        self.assertTrue(all(target.startswith(('self._', 'points[')) or target == 'self.bundle' for target in assigned), assigned)
+        self.assertTrue(
+            all(target.startswith(('self._', 'points[', 'found[')) or target in ('self.bundle', 'self.store', 'self.settlement_days') for target in assigned),
+            assigned,
+        )
         words = {part for name in called for part in name.lower().split('_')}
         forbidden = {'submit', 'cancel', 'execute', 'resume', 'reconcile', 'pump', 'poll', 'persist', 'fence', 'refresh', 'snapshot', 'quote', 'exit', 'lock'}
-        self.assertEqual(words & forbidden, {'snapshot', 'lock'} & words)
+        self.assertEqual(words & forbidden, {'snapshot', 'lock', 'exit'} & words)
         own = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
-        self.assertTrue({name for name in called if {'snapshot', 'lock'} & set(name.lower().split('_'))} <= own)
+        self.assertTrue({name for name in called if {'snapshot', 'lock', 'exit'} & set(name.lower().split('_'))} <= own)
 
 
 if __name__ == '__main__':

@@ -231,8 +231,8 @@ class FaultTests(Day):
         sent = replace(state, orders=(*state.orders, working))
         for clock, alone, with_order in (((10, 0), (), ()), ((13, 36), ('EXIT_UNSENT',), ()), ((13, 46), ('EXIT_UNSENT',), ('EXIT_OVERDUE',))):
             self.app.clock.value = rehearsal.taipei(DAY, *clock)
-            self.assertEqual(tuple(code for _subject, code in reader._exits(engine, state)), alone, clock)
-            self.assertEqual(tuple(code for _subject, code in reader._exits(engine, sent)), with_order, clock)
+            self.assertEqual(tuple(code for _subject, code in reader._exits(engine, state)[0]), alone, clock)
+            self.assertEqual(tuple(code for _subject, code in reader._exits(engine, sent)[0]), with_order, clock)
 
     def test_an_exit_whose_result_is_unknown(self):
         self.begin()

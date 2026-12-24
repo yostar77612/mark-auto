@@ -7,7 +7,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from quantlab.trading.domain.arithmetic import decimal_operation
-from quantlab.trading.domain.auto_cycle import EvaluationCursor, complete_buckets, evaluation_key, force_exit_window
+from quantlab.trading.domain.auto_cycle import EvaluationCursor, complete_buckets, evaluation_key, force_exit_window, held_bars_over
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
 from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT
 from quantlab.trading.domain.intraday_models import (
@@ -345,6 +345,14 @@ def _set_signal(engine: 'TradingEngine', record: StrategyRecord, signal: str) ->
         engine.update_strategy(replace(record, recent_signal=signal), 'strategy_signal_evaluated')
 
 
+def model_exit_reason(model_result, lot) -> str | None:
+    """Why a daily research model no longer holds this position after its last closed session; None while it does."""
+    act, pos = model_result.action, model_result.position
+    if pos is None or (pos.side > 0) != (lot.direction is Side.BUY):
+        return 'model_flat'
+    return act.reason if act.kind == 'EXIT' else None
+
+
 def _plan_record_actions(
     engine: 'TradingEngine',
     record: StrategyRecord,
@@ -358,15 +366,12 @@ def _plan_record_actions(
     target,
     now,
 ):
-    act, pos = model_result.action, model_result.position
+    act = model_result.action
     if owned:
         exits = []
         for lot in owned:
-            if pos is None or (pos.side > 0) != (lot.direction is Side.BUY):
-                reason = 'model_flat'
-            elif act.kind == 'EXIT':
-                reason = act.reason
-            else:
+            reason = model_exit_reason(model_result, lot)
+            if reason is None:
                 continue
             lot_calendar = calendar_for_instrument(engine.calendar, engine.catalog.resolve(lot.instrument_id))
             lot_origin = lot_calendar.day_session(today)
@@ -832,9 +837,8 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
                         None,
                     )
                     if decision is not None and decision.max_hold_bars is not None:
-                        bars_held = sum(1 for b, _ in pairs if decision.bar_end < b.end <= bar.end)
-                        time_due = pairs[0][1].minute_idx != 0 and bar.end >= decision.bar_end + timedelta(minutes=decision.max_hold_bars)
-                        if bars_held >= decision.max_hold_bars or time_due:
+                        ends = (b.end for b, _ in pairs)
+                        if held_bars_over(decision.max_hold_bars, decision.bar_end, ends, bar.end, from_open=pairs[0][1].minute_idx == 0):
                             engine.exit_lot(lot.lot_id, protective=False, key=key + ':exit:' + lot.lot_id)
                             _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'DS18:EXITED')
 

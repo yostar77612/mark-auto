@@ -41,6 +41,7 @@ def well(now, **values):
         lock='',
         exits=(),
         unknown_orders=(),
+        quotes=(),
         broker=UP,
         reconciliation=UP,
         market=UP,
@@ -65,6 +66,7 @@ WRONG = {
     'ENGINE_STALLED': (dict(lock='STALLED'), ''),
     'BROKER_DISCONNECTED': (dict(broker=DOWN), ''),
     'RECONCILE_INTERRUPTED': (dict(reconciliation=DOWN), ''),
+    'QUOTE_INTERRUPTED': (dict(quotes=(('TMF', True),)), 'TMF'),
     'MARKET_INTERRUPTED': (dict(market=DOWN), ''),
     'AUTOMATIC_PAUSED': (dict(automatic='HALTED', automatic_code='automatic_market_gap'), ''),
     'STRATEGY_EVIDENCE_EXPIRED': (dict(strategies=(Strategy('s1', 1, 'DS18', 'RULE_VALID', True),)), 'DS18'),
@@ -106,7 +108,7 @@ class Folder(unittest.TestCase):
 
 class RuleTests(Folder):
     def test_each_condition_begins_lasts_repeats_when_urgent_and_ends(self):
-        self.assertEqual(set(WRONG), {code for code, kind in KINDS.items() if kind.level != 'INFO'} - {'STRATEGY_DISABLED'})
+        self.assertEqual(set(WRONG), {code for code, kind in KINDS.items() if kind.level != 'INFO'})
         for code, (wrong, subject) in WRONG.items():
             with self.subTest(code):
                 self.setUp()
@@ -126,7 +128,7 @@ class RuleTests(Folder):
                 self.assertTrue(timedelta(minutes=10) <= waited <= timedelta(minutes=10, seconds=12) if code in URGENT else not waited, waited)
                 over = now + timedelta(seconds=2)
                 self.run_from(over, 58)
-                self.assertIsNone(self.shown()[0].ended_at)
+                self.assertEqual(self.shown()[0].ended_at, None if KINDS[code].clear else over)
                 self.run_from(over + timedelta(seconds=60), 0)
                 (row,) = self.shown()
                 self.assertEqual((row.ended_at, row.superseded), (over, False))
@@ -165,14 +167,66 @@ class RuleTests(Folder):
             facts = well(now, broker=DOWN, reconciliation=DOWN, market=DOWN, exits=(('TMF', 'EXIT_UNKNOWN'),))
             self.assertEqual([row.code for row in judge(facts).raised], ['EXIT_UNKNOWN'], now)
 
-    def test_a_lost_connection_waits_over_the_weekend_without_repeating_or_recovering(self):
-        now = self.run_from(at(FRIDAY, 13, 44), 30, broker=DOWN)
-        told = self.shown()[0].notified_at
-        self.run_from(at(FRIDAY, 13, 46), 60 * 60 * 24, 600, broker=DOWN)
-        self.assertEqual([(row.notified_at, row.ended_at) for row in self.shown()], [(told, None)])
-        self.run_from(at(MONDAY, 8, 30), 60, broker=UP)
-        self.assertEqual([row.ended_at for row in self.shown()], [at(MONDAY, 8, 30)])
-        self.assertLess(now, at(MONDAY))
+    def test_what_lasts_at_the_close_ends_with_it_unresolved_and_is_judged_anew(self):
+        for code in ('BROKER_DISCONNECTED', 'RECONCILE_INTERRUPTED', 'QUOTE_INTERRUPTED', 'MARKET_INTERRUPTED'):
+            with self.subTest(code):
+                self.setUp()
+                wrong = WRONG[code][0]
+                self.run_from(at(FRIDAY, 13, 44), 30, **wrong)
+                self.run_from(at(FRIDAY, 13, 46), 60 * 60 * 20, 600, **wrong)
+                (row,) = self.shown()
+                self.assertEqual((row.ended_at, row.unresolved, row.superseded), (at(FRIDAY, 13, 45), True, True))
+                self.run_from(at(MONDAY, 8, 30), 60, **wrong)
+                self.assertEqual([row for row in self.shown() if not row.ended_at], [])  # the market is still closed
+                self.run_from(at(MONDAY, 8, 45), 20, **wrong)
+                self.assertEqual([row.started_at >= at(MONDAY, 8, 45) for row in self.shown() if not row.ended_at], [True])
+
+    def test_one_left_open_by_a_program_that_was_closed_ends_where_it_was_last_watched(self):
+        self.run_from(at(FRIDAY, 10, 0), 90, market=DOWN)
+        self.restart()
+        self.run_from(at(MONDAY, 9, 0), 0)
+        (row,) = (row for row in self.shown(kind='HISTORY') if row.code == 'MARKET_INTERRUPTED')
+        self.assertEqual((row.ended_at, row.unresolved), (at(FRIDAY, 10, 2), True))
+
+    def test_the_position_follows_what_is_known_now(self):
+        halted = dict(automatic='HALTED', automatic_code='preflight_market')
+        self.center.turn(well(at(second=0), position=NO))
+        self.center.turn(well(at(second=2), position=NO, **halted))
+        self.assertEqual(self.shown()[0].position, NO)
+        for second, position in ((4, YES), (6, UNKNOWN), (8, YES)):
+            self.center.turn(well(at(second=second), position=position, automatic='HALTED'))
+            self.assertEqual((self.shown()[0].position, self.shown()[0].notified_at), (position, at(second=2)))  # and nobody is told again
+        self.restart()
+        self.center.turn(Snapshot(at(second=30), settlements=frozenset()))
+        self.assertEqual(self.shown()[0].position, YES)
+
+    def test_a_pause_right_after_the_owner_resumed_is_another_one(self):
+        halted = dict(automatic='HALTED', automatic_code='preflight_market')
+        self.center.turn(well(at(second=0)))
+        self.center.turn(well(at(second=2), **halted))
+        self.center.turn(well(at(second=20)))
+        self.center.turn(well(at(second=22), **halted))
+        self.assertEqual([row.ended_at for row in self.shown()], [None, at(second=20)])
+        self.center.turn(well(at(second=24), resumed_at=at(second=23), **halted))  # both between two looks
+        self.assertEqual([row.ended_at for row in self.shown()], [None, at(second=23), at(second=20)])
+        self.center.turn(well(at(second=26), resumed_at=at(second=23), **halted))
+        self.assertEqual(len(self.shown()), 3)
+
+    def test_an_order_on_its_way_is_in_doubt_only_after_a_while(self):
+        for code in ('EXIT_UNKNOWN', 'ORDER_UNKNOWN'):
+            self.setUp()
+            now = self.run_from(at(), 8, sending=(('TMF', code),))
+            self.assertEqual(self.shown(), [])
+            self.run_from(now, 4, sending=(('TMF', code),))
+            self.assertEqual([(row.code, row.level) for row in self.shown()], [(code, 'URGENT')])
+
+    def test_the_quote_of_a_position_the_owner_guards_himself_is_a_warning(self):
+        self.run_from(at(), 12, quotes=(('TMF', False),))
+        self.assertEqual([(row.code, row.level) for row in self.shown()], [('QUOTE_INTERRUPTED', 'WARNING')])
+
+    def test_without_a_ledger_ever_nothing_is_urgent(self):
+        for lock in ('LEDGER', 'STALLED', 'FAULT'):
+            self.assertEqual(judge(well(at(), position=UNKNOWN, book=False, lock=lock)).raised[0].level, 'WARNING')
 
     def test_a_flapping_condition_does_not_fill_the_screen(self):
         now = at(hour=9)
@@ -219,7 +273,7 @@ class RuleTests(Folder):
         off = (Strategy('s1', 1, 'DS18', 'DISABLED'), Strategy('old', 1, 'Old', 'DISABLED'))
         self.center.turn(well(at(second=0)))
         self.run_from(at(second=2), 20, strategies=off)
-        self.assertEqual([(row.subject, row.level) for row in self.shown('STRATEGY_DISABLED')], [('DS18', 'WARNING')])
+        self.assertEqual([(row.subject, row.level) for row in self.shown('STRATEGY_DISABLED')], [('DS18', 'INFO')])
         self.center.turn(well(at(minute=1)))
         self.center.turn(well(at(minute=2), strategies=off))
         self.assertEqual(len(self.shown('STRATEGY_DISABLED')), 2)
@@ -366,13 +420,28 @@ class DiskTests(Folder):
                 other.execute('BEGIN EXCLUSIVE')
                 with self.assertLogs(level='ERROR'):
                     self.center.turn(well(at(second=2), lock='STALLED'))
-                    self.assertEqual(self.shown(), [])  # what an earlier run told is not known yet
-                    self.run_from(at(second=4), 40, lock='STALLED')
-                self.assertEqual(self.shown()[0].code, 'ENGINE_STALLED')  # but not for ever
+                self.assertEqual(self.shown()[0].code, 'ENGINE_STALLED')  # at the first look: only the file has to wait
+                self.assertEqual(self.center.board(NoticeQuery(), 'RECORDING').state, 'UNSAVED')
                 other.execute('ROLLBACK')
         self.run_from(at(minute=1), 0, lock='STALLED')
         self.assertEqual(self.center.board(NoticeQuery(), 'RECORDING').state, 'RECORDING')
         self.assertEqual([row.code for row in self.center.store.notices()], ['ENGINE_STALLED'])
+
+    def test_what_an_earlier_run_wrote_is_there_as_soon_as_the_file_answers(self):
+        point = ClosingPoint(FRIDAY, 'SHADOW', 'DS18', 'v', D(1), D(0), D(1), D(1))
+        self.run_from(at(), 20, lock='STALLED', backup=DOWN)
+        self.center.turn(well(at(second=22), lock='STALLED', backup=DOWN), (), (Close(point),))
+        self.restart()
+        with patch.object(self.center.store, '_open', side_effect=sqlite3.OperationalError('database is locked')), self.assertLogs(level='ERROR'):
+            self.assertEqual(self.center.position, UNKNOWN)
+            self.run_from(at(minute=1), 4, lock='STALLED')
+            self.assertEqual([row.code for row in self.shown()], ['ENGINE_STALLED'])
+        self.run_from(at(minute=2), 0, lock='STALLED', backup=DOWN)
+        self.assertEqual(self.center.board(NoticeQuery('CLOSES'), 'RECORDING').closes, (point,))
+        self.assertEqual(sorted(row.code for row in self.shown() if not row.ended_at), ['BACKUP_FAILED', 'ENGINE_STALLED'])
+        self.restart()
+        self.run_from(at(minute=3), 0, lock='STALLED', backup=DOWN)
+        self.assertEqual(sorted(row.code for row in self.shown() if not row.ended_at), ['BACKUP_FAILED', 'ENGINE_STALLED'])
 
     def test_reading_does_not_create_the_file_and_nothing_is_written_after_closing(self):
         for kind in ('CURRENT', 'HISTORY', 'SUMMARY', 'CLOSES'):
@@ -395,6 +464,9 @@ class DiskTests(Folder):
             codes = {row.code for row in self.shown(kind='HISTORY')} - {'UNOBSERVED_SESSIONS'}
             self.assertEqual(codes, {'BACKUP_FAILED', 'ENGINE_STALLED', 'SUMMARY_PARTIAL'} if summaries else {'BACKUP_FAILED'})
             self.assertEqual(len(self.center.board(NoticeQuery('SUMMARY'), 'RECORDING').summary_dates), summaries)
+            self.assertEqual(self.center.board(NoticeQuery('CLOSES'), 'RECORDING').closes, (point,))
+            self.restart()  # also on disk
+            self.run_from(old + timedelta(days=days, minutes=1), 0, backup=DOWN)
             self.assertEqual(self.center.board(NoticeQuery('CLOSES'), 'RECORDING').closes, (point,))
 
 
@@ -460,9 +532,37 @@ class SummaryTests(Folder):
         today = (Close(close(DAY, 620), 'DS18'), Close(close(DAY, 9, strategy='gap')), Close(close(DAY, -30, strategy='new'), 'ES10', True))
         self.center.turn(well(at(hour=14)), (), today)
         rows = (ShadowDay('DS18', True, D(1), D(1)), ShadowDay('ES10', True), ShadowDay('ES18', True))
-        self.center.add_day(DAY, rows, at(hour=14), late=False, simulated=today)
+        self.center.add_day(DAY, rows, at(hour=14), late=False)
         found = {row.strategy_id: row.simulated_net_pnl for row in self.summary().strategies}
         self.assertEqual(found, {'DS18': D(120), 'ES10': D(-30), 'ES18': None, 'gap': None})
+
+    def simulated(self):
+        return {row.strategy_id: row.simulated_net_pnl for row in self.summary(DAY).strategies}
+
+    def test_the_simulated_result_is_read_from_the_points_whenever_they_come(self):
+        """S2: neither a later rewrite of the summary nor a point sealed after it makes a known result unknown."""
+        self.ran(self.BEFORE)
+        self.center.turn(well(at(self.BEFORE, 14)), (), (Close(close(self.BEFORE, 500), 'DS18'),))
+        self.ran()
+        self.center.add_day(DAY, (ShadowDay('DS18', False),), at(hour=14, minute=30), late=True)
+        self.assertEqual(self.simulated(), {'DS18': None})
+        self.center.turn(well(at(hour=15)), (), (Close(close(DAY, 620), 'DS18'),))
+        self.assertEqual(self.simulated(), {'DS18': D(120)})
+        self.restart()
+        self.center.turn(well(at(date(2026, 12, 28), 14)))
+        self.center.add_day(DAY, (ShadowDay('DS18', True, D(1), D(1)),), at(date(2026, 12, 28), 14), late=False)
+        self.assertEqual((self.summary(DAY).complete, self.simulated()), (True, {'DS18': D(120)}))
+        self.restart()
+        self.assertEqual(self.simulated(), {'DS18': None})  # nothing was read yet
+        self.center.turn(well(at(date(2026, 12, 28), 15)))
+        self.assertEqual(self.simulated(), {'DS18': D(120)})
+
+    def test_one_of_two_versions_without_its_close_makes_the_result_unknown(self):
+        self.ran(self.BEFORE)
+        both = Close(close(self.BEFORE, 500), 'DS18'), Close(close(self.BEFORE, 100, version='2'), 'DS18')
+        self.center.turn(well(at(hour=14)), (), (*both, Close(close(DAY, 620), 'DS18')))
+        self.center.add_day(DAY, (ShadowDay('DS18', True),), at(hour=14), late=False)
+        self.assertEqual(self.simulated(), {'DS18': None})
 
     def test_it_is_shown_although_the_disk_refuses_it(self):
         self.ran()
@@ -480,9 +580,20 @@ class CloseTests(Folder):
         for _ in range(2):
             self.center.turn(well(at()), (), tuple(Close(point) for point in points))
             self.restart()
-        self.center.turn(well(at()), (), (Close(close(DAY, 999)),))  # the first one stays
+        self.center.turn(well(at()))
         self.assertEqual(sorted(self.closes(), key=lambda row: row.equity), points)
         self.assertEqual([row.trade_date for row in self.closes() if (row.source, row.version) == ('BROKER_SIMULATION', '1')], [FRIDAY, DAY])  # no day between
+
+    def test_a_correction_is_a_new_revision_and_the_former_value_stays_on_file(self):
+        self.center.turn(well(at()), (), (Close(close(DAY, 5)),))
+        with self.assertLogs('quantlab.trading.application.notice_center', 'WARNING'):
+            self.center.turn(well(at(second=2)), (), (Close(close(DAY, 999)),))
+        self.center.turn(well(at(second=4)), (), (Close(close(DAY, 999)),))
+        for _ in range(2):
+            self.assertEqual([(row.equity, row.revision) for row in self.closes()], [(D(999), 1)])
+            self.restart()
+            self.center.turn(well(at(second=6)), (), (Close(close(DAY, 999)),))
+        self.assertEqual(self.center.store._rows('SELECT equity,revision FROM closes ORDER BY revision'), [('5', 0), ('999', 1)])
 
     def test_a_close_the_engine_no_longer_stands_by_is_gone(self):
         self.center.turn(well(at()), (), (Close(close(DAY, 5)), Close(close(DAY, 6, 'SHADOW'))))
