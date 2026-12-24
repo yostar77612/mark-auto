@@ -702,6 +702,24 @@ class LateAndNotedTests(RecorderTest):
         h.drain()
         self.assertEqual(h.day_notes(), [])
 
+    def test_a_drop_of_the_day_is_found_behind_one_of_the_night(self):
+        _, bars = ds18_day('normal')
+        tick, forming = next(ticks_of(bars[3]))
+        for name, stamps, code in (
+            ('day after night', (-600, 0), 'shadow_queue_overflow'),  # minutes from the trade: the thread was stuck since the night
+            ('only the night', (-600, -300), None),
+            ('after the close', (400, 700), None),
+        ):
+            with self.subTest(name), patch.object(shadow_record, 'QUEUE_LIMIT', 1):
+                h = self.harness()
+                h.recorder.wake()
+                for shift in stamps:
+                    h.clock = tick.received_at + timedelta(minutes=shift)
+                    h.recorder.offer_tick(replace(tick, source_at=tick.source_at + timedelta(minutes=shift), received_at=h.clock), (forming,))
+                h.clock = tick.received_at + timedelta(minutes=701)
+                h.drain()
+                self.assertEqual(h.day_notes(), [code] if code else [])
+
     def test_a_trade_received_before_the_decision_is_not_the_price_seen(self):
         _, bars = ds18_day('normal')
         h = self.harness()
