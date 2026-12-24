@@ -411,6 +411,8 @@ class MarketTerminalService:
 
         A program that runs through the night holds a reference price of the day before; without that renewal the first look
         of the user would have to break the record in the middle of the day. Nothing is lost when it is refused."""
+        if not self._last_connected:  # a session is there before connected() gives the user his subscriptions: they come first
+            return
         if self.observed is None or timedelta(0) < self._keep_again_at - now <= _KEEP_EVERY:  # further away: the clock was set back
             return
         if not self._observed_received():
