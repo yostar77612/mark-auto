@@ -24,11 +24,11 @@ def _identity(intent):
     return replace(intent, phase='READY', order_id='', code='')
 
 
-def _prove_unsent(engine, intent):
+def _prove_unsent(engine, intent, history=None):
     """A missing current row is insufficient: inspect the complete verified history."""
     previous = claim = None
     sequence = 0
-    for event in engine.journal.replay():
+    for event in (history or engine.journal.replay)():
         sequence += 1
         snapshot = loads(event.payload)
         if (
@@ -127,19 +127,22 @@ def declare_daily_not_sent(engine, form: DailyNotSentForm, *, account_ref: str =
             return intent.key
 
 
-def _never_journaled(engine, keys):
-    """A claim stores its lot and attempt; only an order row ever carries the joined key."""
+def _never_journaled(engine, keys, history=None):
+    """A claim stores its lot and attempt; only an order row ever carries the joined key.
+
+    history returns the verified events, for a caller that shares one reading of them; the count below refuses an old one.
+    """
     marks = {key: json.dumps(key) for key in keys}
     found, count = set(), 0
-    for event in engine.journal.replay():
+    for event in (history or engine.journal.replay)():
         count += 1
         found.update(key for key, mark in marks.items() if mark in event.payload)
     return keys - found if count == engine.state.version else frozenset()
 
 
-def _proven_daily(engine, intent):
+def _proven_daily(engine, intent, history=None):
     try:
-        _expected_side(_prove_unsent(engine, intent), intent)
+        _expected_side(_prove_unsent(engine, intent, history), intent)
     except DomainError as error:
         if error.code != 'daily_not_sent_unproven':
             raise
@@ -167,7 +170,7 @@ def _broker_shows_no_exit(engine, lot):
     return sum(row.quantity * (1 if row.direction is Side.BUY else -1) for row in owned) == sum(held)
 
 
-def unsent_exit_claims(engine) -> frozenset[str]:
+def unsent_exit_claims(engine, history=None) -> frozenset[str]:
     """Keys of interrupted exit claims that provably never became an order. Reads only; any doubt leaves a claim out.
 
     The order row is written before the adapter call, so a key missing from the complete verified history was never
@@ -180,8 +183,8 @@ def unsent_exit_claims(engine) -> frozenset[str]:
     daily = {row.key: row for row in automatic.daily.intents if row.phase == 'UNKNOWN' and row.action == 'EXIT' and not row.order_id and row.lot_id in lots}
     if not forced and not daily:
         return frozenset()
-    unsent = _never_journaled(engine, frozenset(forced)) if forced else frozenset()
-    unsent |= {key for key, intent in daily.items() if _proven_daily(engine, intent)}
+    unsent = _never_journaled(engine, frozenset(forced), history) if forced else frozenset()
+    unsent |= {key for key, intent in daily.items() if _proven_daily(engine, intent, history)}
     # A long journal takes seconds to verify; the broker facts must still be fresh after it.
     for reference in engine.gateways:
         assert_automatic_observation(engine, reference)

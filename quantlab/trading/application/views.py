@@ -310,7 +310,7 @@ def _position_views(engine: 'TradingEngine', state, verified, health):
         except DomainError:
             exit_window, held = 'CALENDAR_MISSING', 0
         protection = 'EXIT_BLOCKED' if not lot.sellable_quantity else 'LOCAL_DAY_ONLY'
-        if lot.strategy_id.startswith('manual-sim-'):
+        if engine.storage_failed or lot.strategy_id.startswith('manual-sim-'):
             protection = 'UNPROTECTED'
         positions.append(
             PositionView(
@@ -480,13 +480,22 @@ def _automatic_view(engine: 'TradingEngine', state) -> AutomaticView:
     )
 
 
+def _after_fault(state):
+    """After a fault nothing is sent any more until a restart, not even an exit, whatever the last journaled state says.
+
+    A fault of a thread never reached the journal, and none can be written now, so this is derived for the screen only.
+    """
+    automatic = replace(state.automatic, auto_paused=True, reasons=('engine_fault', *(code for code in state.automatic.reasons if code != 'engine_fault')))
+    return replace(state, stopped=True, reconciled=False, automatic=automatic, issues=tuple(sorted({*state.issues, 'engine_fault'})))
+
+
 @decimal_operation
 def snapshot(engine: 'TradingEngine') -> UiState:
     from quantlab.trading.domain.strategy import is_tmf
 
     from .auto_strategy_service import auto_strategy_views
 
-    state = engine.state
+    state = _after_fault(engine.state) if engine.storage_failed else engine.state
     verified = _financial_facts_current(engine)
     tracks = {(track.strategy_id, track.version): track for track in state.performance_tracks}
     market_watch = engine.live_market.views() if engine.live_market is not None else ()
@@ -512,7 +521,17 @@ def snapshot(engine: 'TradingEngine') -> UiState:
         )
         for ref in engine.gateways
     )
-    status = 'CLOSED' if state.engine_closed else 'WAITING_RECONCILIATION' if not state.reconciled else 'STOPPED' if state.stopped else 'RUNNING'
+    status = (
+        'CLOSED'
+        if state.engine_closed
+        else 'STOPPED'
+        if engine.storage_failed
+        else 'WAITING_RECONCILIATION'
+        if not state.reconciled
+        else 'STOPPED'
+        if state.stopped
+        else 'RUNNING'
+    )
     # Derived, never persisted: it disappears with its cause, so it cannot become an issue nobody can clear.
     codes = sorted({*state.issues, 'journal_failed'}) if engine.journal_nearly_full else state.issues
     issues = tuple(ERROR_TABLE.get(code, ERROR_TABLE['operation_failed']).explanation for code in codes)

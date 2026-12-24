@@ -45,9 +45,9 @@ The single regression job reached 32.8 minutes of its 35-minute cap (one run was
 cancelled at the cap), with only about 30 seconds of setup: the time is the
 serial suite. The cap is unchanged. The regression job is now a matrix with one
 leg per shard of the partition the offline Windows CI already runs
-(`tools/run_test_group.py`): the four whole-module core shards `desktop`,
-`paper`, `remaining`, `trading` (`--group core --core-shard <name>`) and the
-`research` group with its two owned workers (`--group research --workers 2`).
+(`tools/run_test_group.py`): the five whole-module core shards `desktop`,
+`paper`, `remaining`, `trading`, `rehearsal` (`--group core --core-shard <name>`)
+and the `research` group with its two owned workers (`--group research --workers 2`).
 Each leg has its own 35-minute cap and uploads
 `desktop-full-regression-<run>-<attempt>-<sha>-<shard>`.
 

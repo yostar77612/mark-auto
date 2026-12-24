@@ -1,9 +1,11 @@
 """Display names for Application state codes; no domain decisions."""
 
+import logging
 import re
 
 from desktop_app.strings.catalog import ui_text
 
+logger = logging.getLogger(__name__)
 
 STATE_KEYS = {
     'LOCAL': 'v2.local',
@@ -24,6 +26,7 @@ STATE_KEYS = {
     'CLOSED': 'v2.engine_closed',
     'LOCAL_DAY_ONLY': 'v2.protect_day',
     'EXIT_BLOCKED': 'v2.protect_blocked',
+    'UNPROTECTED': 'prepare.unprotected',
     'PROTECTED_WHEN_ENGINE_RUNNING': 'v2.protect_running',
     'FRESH': 'v2.quote_fresh',
     'STALE': 'v2.quote_stale',
@@ -72,9 +75,21 @@ EVENT_KEYS = {
     'account_reconciled': 'v2.event_account_reconciled',
 }
 
+_logged: set[str] = set()  # the table is redrawn with every quote; each unknown code is logged once
+
 
 def state_label(code: str) -> str:
     return ui_text(STATE_KEYS[code]) if code in STATE_KEYS else code
+
+
+def protection_label(code: str) -> str:
+    """Whether a position is protected is never shown as a code, nor guessed: one this version does not know is unknown."""
+    if code in STATE_KEYS:
+        return ui_text(STATE_KEYS[code])
+    if code not in _logged:
+        _logged.add(code)
+        logger.warning('Unknown protection code %r shown as unknown', code)
+    return ui_text('ux2.unknown_state')
 
 
 def event_label(code: str) -> str:

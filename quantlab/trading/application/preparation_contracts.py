@@ -11,6 +11,7 @@ class PreparationItem:
     key: str
     state: str  # PASS, FAIL or UNKNOWN
     code: str = ''  # the reason, a key of the error table, which also names the remedy
+    account_ref: str = ''  # which account, when there are several
 
 
 @dataclass(frozen=True)

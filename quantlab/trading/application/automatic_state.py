@@ -183,6 +183,16 @@ def claim_cursor(state: AutomaticState, cursor: EvaluationCursor, evaluated_at: 
     return replace(state, evaluations=(*retained, row))
 
 
+def entry_expired(state: AutomaticState, cursor: EvaluationCursor) -> bool:
+    """The claimed bar was judged only when the next one of the strategy had ended already.
+
+    A preserved run can wait minutes for the facts of the morning. What was a signal then is history now: the evaluation is
+    recorded and nothing is bought on it. Exits are not asked here, a late one still closes the position.
+    """
+    row = next(row for row in state.evaluations if row.cursor == cursor)
+    return row.next_evaluation_at is not None and row.next_evaluation_at <= row.evaluated_at
+
+
 def complete_evaluation(
     state: AutomaticState, cursor: EvaluationCursor, result: OrderStatus | None = None, *, order_id: str = '', code: str = '', observed: bool = False
 ) -> AutomaticState | None:

@@ -142,6 +142,10 @@ class ResearchStrategyBoard:
         self._model_cache.clear()
         return snapshot
 
+    def forget_sessions(self) -> None:
+        """Minutes that were filled in before the last one do not change its time, so the key of the cache does not show them."""
+        self._session_cache = None
+
     def evaluate_model(
         self,
         model_id: str,

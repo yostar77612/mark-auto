@@ -272,6 +272,8 @@ def reconcile(engine: 'TradingEngine', *, snapshots: dict[str, RemoteSnapshot] |
     if any(job.status != 'APPLIED' for job in engine.state.corporate_actions):
         unresolved.append('reconciliation_required')
     issues = (*unresolved, BASELINE_ISSUE) if engine.state.daily_baseline_required else tuple(unresolved)
+    if engine.configuration.environment is not Environment.LOCAL and 'state_conflict' in engine.state.issues:
+        issues = (*issues, 'state_conflict')  # agreeing accounts say nothing about the date; only the owner removes it
     state = replace(engine.state, reconciled=not unresolved, stopped=True, issues=tuple(sorted(set(issues))))
     engine._persist('reconciliation_complete' if not unresolved else 'reconciliation_unresolved', state)
     if unresolved:

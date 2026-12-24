@@ -474,15 +474,30 @@ class AutomaticApplicationTests(unittest.TestCase):
         self.engine.automatic_minute_bars = {tmf: self.bars(instrument_id=tmf, offset=15)}
         self.assertFalse(self.evaluate(self.bars()).called)
 
-    def test_version_and_interval_get_independent_cursors(self):
+    def two_versions_and_another_interval(self):
         self.start()
-        self.at(9, 5)
         self.engine.state = replace(
             self.engine.state,
             strategies=(self.engine.record, replace(self.engine.record, version=2), self.engine.make_record(strategy_id='other', interval='1m')),
         )
-        self.assertEqual(self.evaluate(self.bars()).call_count, 7)
+
+    def test_version_and_interval_get_independent_cursors(self):
+        self.two_versions_and_another_interval()
+        calls = 0
+        for minute in range(1, 6):  # each minute is judged when it ends
+            self.at(9, minute)
+            calls += self.evaluate(self.bars(count=1, offset=minute - 1)).call_count
+        self.assertEqual(calls, 7)
         self.assertEqual(len(self.engine.state.automatic.cursors), 3)
+
+    def test_minutes_that_arrive_together_are_all_registered_and_only_the_last_may_enter(self):
+        self.two_versions_and_another_interval()
+        self.at(9, 5)
+        with patch.object(automatic.claims, 'claim_cursor', side_effect=automatic.claims.claim_cursor) as claim:
+            self.assertEqual(self.evaluate(self.bars()).call_count, 3)
+        self.assertEqual(claim.call_count, 7)
+        self.assertEqual({row.cursor.bar_end for row in self.engine.state.automatic.evaluations}, {self.bars()[-1].end})
+        self.assertEqual({row.phase for row in self.engine.state.automatic.evaluations}, {'COMPLETED'})
 
     def test_resume_does_not_replay_earlier_or_equal_bars(self):
         self.at(9, 5)

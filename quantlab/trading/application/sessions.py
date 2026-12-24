@@ -184,7 +184,10 @@ def _synchronize_session(engine: 'TradingEngine') -> bool:
         )
     context = resolve_session(calendar, engine.clock.now(), night_enabled=engine.state.settings.night_enabled)
     state = engine.state
-    rollback = context.trade_date < state.trading_day
+    # A new ledger starts with the date of the clock, which is no trading day yet before the opening or on a holiday.
+    # Until a session was synchronized once there is no day the clock could have gone back from.
+    unsynchronized = set(state.events) == {'startup_reconciliation_required'} and len(state.events) == state.version
+    rollback = context.trade_date < state.trading_day and not unsynchronized
     required = rollback or state.daily_baseline_required or not _matches_committed_baseline(engine, context)
     changed = context.trade_date != state.trading_day
     if not changed and required == state.daily_baseline_required:

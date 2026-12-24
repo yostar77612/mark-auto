@@ -60,10 +60,12 @@ jobs:
           - {os: windows-latest, python: '3.11', group: core, shard: paper}
           - {os: windows-latest, python: '3.11', group: core, shard: remaining}
           - {os: windows-latest, python: '3.11', group: core, shard: trading}
+          - {os: windows-latest, python: '3.11', group: core, shard: rehearsal}
           - {os: windows-latest, python: '3.12', group: core, shard: desktop}
           - {os: windows-latest, python: '3.12', group: core, shard: paper}
           - {os: windows-latest, python: '3.12', group: core, shard: remaining}
           - {os: windows-latest, python: '3.12', group: core, shard: trading}
+          - {os: windows-latest, python: '3.12', group: core, shard: rehearsal}
           - {os: windows-latest, python: '3.11', group: research}
           - {os: windows-latest, python: '3.12', group: research}
     steps:

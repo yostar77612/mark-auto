@@ -94,20 +94,47 @@ def _make_actions(engine, record, cursor, calendar, history):
     return tuple(result)
 
 
-def observe_daily(engine, bars):
-    """Trusted same-owner completed bars only; this phase never submits orders."""
+def baseline_due(engine):
+    """A book without any daily strategy still needs today's baseline, from the same sealed closes.
+
+    Accounts without a strategy or a book did not need one on the first day and do not make it due.
+    """
+    state = engine.state
+    accounts = {row.form.account_ref for row in state.strategies if row.parameters is not None}
+    if not accounts:
+        return False
+    accounts |= {book.account_ref for book in state.manual_books}
+    return not accounts <= {row.account_ref for row in state.account_daily_baselines if row.trade_date == state.trading_day}
+
+
+def observe_closes(engine, bars):
+    """Seal the closes of the day from trusted completed bars and quotes; what cannot be proven stays missing."""
     from . import automatic
 
     with engine.lock:
         _simulation(engine)
         cache = automatic.remember_bars(engine, bars)
         closing_bars = []
+        built = getattr(engine, 'closing_bars_built', {})  # by instrument: from which minutes, for which session, the result
         for instrument_id, minutes in cache.items():
             calendar = calendar_for_instrument(engine.calendar, engine.catalog.resolve(instrument_id))
             session = calendar.day_session(engine.state.trading_day)
             if engine.clock.now() >= session.closes_at:
-                closing_bars.extend(complete_buckets(minutes, '1d', session, engine.clock.now()))
+                former = built.get(instrument_id)
+                if former is None or former[0] is not minutes or former[1] != session:
+                    former = built[instrument_id] = minutes, session, complete_buckets(minutes, '1d', session, engine.clock.now())
+                closing_bars.extend(former[2])
+        engine.closing_bars_built = built
         observe_daily_closes(engine, tuple(closing_bars))
+        return cache
+
+
+def observe_daily(engine, bars):
+    """Trusted same-owner completed bars only; this phase never submits orders."""
+    from . import automatic
+
+    with engine.lock:
+        cache = observe_closes(engine, bars)
         if engine.state.automatic.auto_paused or not engine.state.automatic.daily.authorized_run:
             return
         _authorized(engine)

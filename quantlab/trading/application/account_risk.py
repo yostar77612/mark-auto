@@ -21,6 +21,22 @@ if TYPE_CHECKING:
     from quantlab.trading.application.engine import TradingEngine
 
 ZERO = Decimal('0')
+# An issue has no date of its own. Whatever adds one of these codes writes the dated lock in the same event, or was refused
+# by a lock of that day, so the latest dated lock proves the day of the loss.
+LOSS_LOCKS = {
+    'account_daily_loss_limit': lambda state: tuple(day for _, day in state.account_daily_locks),
+    'research_model_daily_loss_limit': lambda state: state.automatic.research_model_daily_locks,
+}
+
+
+def loss_lock_age(state, code: str) -> str:
+    """'' without a lock; CURRENT, which nothing may release; EARLIER; or UNDATED when no record proves the day."""
+    days = LOSS_LOCKS[code](state)
+    if any(day >= state.trading_day for day in days):
+        return 'CURRENT'
+    if code not in state.issues:
+        return ''
+    return 'EARLIER' if days else 'UNDATED'
 
 
 def seed_account_baseline(engine: 'TradingEngine', account_ref: str) -> tuple[AccountDailyBaseline, ...]:

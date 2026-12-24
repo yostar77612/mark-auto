@@ -30,11 +30,14 @@ class LinuxOverflowSliceTests(unittest.TestCase):
             'test_desktop_unified_research',
             'test_e1_minute',
             'test_live_market_service',
+            'test_m12_late_morning_rounds',
             'test_m2_daily_runtime',
             'test_m2_manual_daily_baseline',
             'test_smoke_timeout_diagnostics',
             'test_trading_application',
             'test_trading_e1_host_tool',
+            'test_trading_full_day_market',
+            'test_trading_full_day_normal',
             'test_ui_snapshot',
         }
     )
@@ -48,6 +51,8 @@ class LinuxOverflowSliceTests(unittest.TestCase):
             'test_import_graph',
             'test_layout_items',
             'test_m11b_ds18_mxf',
+            'test_m12_minute_only_days',
+            'test_m12_model_day',
             'test_m2_automatic_engine',
             'test_m2_daily_native',
             'test_m2_daily_retention',
@@ -61,19 +66,29 @@ class LinuxOverflowSliceTests(unittest.TestCase):
             'test_research_analysis',
             'test_research_model_strategies',
             'test_research_strategy_board',
+            'test_trading_full_day_exits',
+            'test_trading_full_day_threads',
+            'test_trading_full_day_week',
             'test_trading_lifecycle',
             'test_wf_wizard',
         }
     )
+    EXPECTED_REHEARSAL_DESKTOP_TRADING = frozenset({'test_m12_preparation', 'test_trading_full_day_broker', 'test_trading_full_day_restart'})
 
     def test_the_overflow_modules_are_pinned_and_real(self):
         self.assertEqual(group.LINUX_CORE_SLICES, ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2'))
-        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v3')
+        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v4')
         self.assertEqual(group.LINUX_OVERFLOW_MODULES, self.EXPECTED)
         self.assertEqual(group.LINUX_SECOND_OVERFLOW_MODULES, self.EXPECTED_SECOND)
+        self.assertEqual(group.LINUX_REHEARSAL_DESKTOP_TRADING_MODULES, self.EXPECTED_REHEARSAL_DESKTOP_TRADING)
         self.assertFalse(self.EXPECTED & self.EXPECTED_SECOND)
+        self.assertFalse(self.EXPECTED_REHEARSAL_DESKTOP_TRADING & (self.EXPECTED | self.EXPECTED_SECOND))
         tests = Path(__file__).resolve().parent
-        for name, modules in (('overflow', self.EXPECTED), ('overflow-2', self.EXPECTED_SECOND)):
+        for name, modules in (
+            ('overflow', self.EXPECTED),
+            ('overflow-2', self.EXPECTED_SECOND),
+            ('desktop-trading', self.EXPECTED_REHEARSAL_DESKTOP_TRADING),
+        ):
             for module in modules:
                 self.assertTrue((tests / (module + '.py')).is_file(), module)
                 self.assertEqual(group.linux_core_slice_for_module(module), name, module)
@@ -83,10 +98,13 @@ class LinuxOverflowSliceTests(unittest.TestCase):
         tests = Path(__file__).resolve().parent
         for path in sorted(tests.glob('test_*.py')):
             module = path.stem
-            if module in group.RESEARCH_MODULES or module in self.EXPECTED | self.EXPECTED_SECOND:
+            if module in group.RESEARCH_MODULES or module in self.EXPECTED | self.EXPECTED_SECOND | self.EXPECTED_REHEARSAL_DESKTOP_TRADING:
                 continue
             shard = group.core_shard_for_module(module)
             self.assertEqual(group.linux_core_slice_for_module(module), 'desktop-trading' if shard in ('desktop', 'trading') else 'paper-remaining', module)
+        # an unlisted module of a rehearsal family, the shadow record ones among them, has one known owner
+        for module in ('test_m12_future', 'test_trading_full_day_future', 'test_shadow_record', 'test_ux2_future'):
+            self.assertEqual(group.linux_core_slice_for_module(module), 'paper-remaining', module)
         # the Windows side of a moved module is whatever it always was
         self.assertEqual(group.core_shard_for_module('test_e1_minute'), 'paper')  # Windows balance, no effect on Linux
         self.assertEqual(group.core_shard_for_module('test_trading_e1_host_tool'), 'trading')
@@ -132,7 +150,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
             reports = []
             for name, modules in (
                 ('desktop-trading', ('test_desktop_synthetic', 'test_trading_synthetic')),
-                ('paper-remaining', ('test_future_synthetic', 'test_paper')),
+                ('paper-remaining', ('test_future_synthetic', 'test_m12_synthetic', 'test_paper')),
                 ('overflow', (OVERFLOW_FIXTURE,)),
                 ('overflow-2', (SECOND_OVERFLOW_FIXTURE,)),
             ):
@@ -143,7 +161,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
                     self.assertEqual(report[key], expected)
                 self.assertEqual(report['tests_run'], len(expected))
                 self.assertTrue(report['run_completed'])
-                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v3')
+                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v4')
                 self.assertEqual(report['local_identity_before'], report['local_identity_after'])
                 self.assertEqual(report['source_sha256_after'], report['core_slice_context']['source_sha256'])
                 self.assertEqual(report['core_slice_context']['run_attempt'], '2')

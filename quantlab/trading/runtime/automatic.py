@@ -3,14 +3,18 @@
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from datetime import timedelta
+from datetime import timedelta, timezone
 from threading import Lock
 from hashlib import sha256
+from pathlib import Path
+import sqlite3
 
+from quantlab.trading.adapters.storage.ledger import Ledger
 from quantlab.trading.application.contracts import UiAction, UiCommand, UiReceipt
 from quantlab.trading.application.codec import dumps
+from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
 from quantlab.trading.domain.live_bars import LiveBar, compose_minute, finalize_minute
-from quantlab.trading.domain.models import Environment
+from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.strategy import is_index_future_contract
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation
@@ -18,7 +22,8 @@ from .preflight import sinopac_preflight_facts
 
 MAX_QUEUED_BATCHES = 4096
 MAX_BATCH_BARS = 4096
-AUTOMATIC_ACTIONS = frozenset((UiAction.AUTO_RESUME, UiAction.AUTO_RECONCILE, UiAction.DECLARE_DAILY_NOT_SENT))
+PREPARATION_ACTIONS = frozenset((UiAction.PREPARE_AUTOMATIC, UiAction.CONFIRM_AUTOMATIC, UiAction.CLEAR_STATE_CONFLICT))
+AUTOMATIC_ACTIONS = frozenset((UiAction.AUTO_RESUME, UiAction.AUTO_RECONCILE, UiAction.DECLARE_DAILY_NOT_SENT)) | PREPARATION_ACTIONS
 
 
 def _facts_reason(facts):
@@ -35,6 +40,32 @@ def _facts_reason(facts):
     return ''
 
 
+def back_up_ledger(journal: Ledger, now) -> str:
+    """A copy beside the daily ones. It gets its name only after it was opened again and every event of it was verified."""
+    source: Path = journal.path
+    target = source.parent / 'backups' / f'{source.stem}-before-conflict-clear-{now.astimezone(timezone.utc):%Y%m%dT%H%M%S%f}{source.suffix}'
+    partial = target.with_name(target.name + '.partial')
+    try:
+        target.parent.mkdir(exist_ok=True)
+        journal.backup(partial)
+        copy = Ledger(partial, 'conflict-clear-check', now)
+        try:
+            same = copy.replay() == journal.replay()
+        finally:
+            copy.close()
+        if not same:
+            raise DomainError('journal_failed', 'the copy differs from the ledger')
+        partial.rename(target)  # never over an existing file
+    except (OSError, sqlite3.Error, DomainError) as error:
+        for leftover in target.parent.glob(partial.name + '*'):  # with the write-ahead files beside it
+            try:
+                leftover.unlink()
+            except OSError:
+                pass  # its name says that it is no copy
+        raise DomainError('state_conflict_backup_failed') from error
+    return target.name
+
+
 class AutomaticRuntime:
     """Market callbacks hold only the queue lock; engine work follows terminal.poll."""
 
@@ -49,6 +80,9 @@ class AutomaticRuntime:
         self.future_minutes = {}
         self.future_losses = {}
         self.future_since = None
+        self.delivered, self.delivered_for = {}, None  # what the display has handed over already, by instrument
+        self.undecided = None  # (receiver, the last bar of each contract) while the facts of the morning are not there yet
+        self.prepared = ''  # the token of the last preparation of this process; a confirmation uses it up
 
     def owner_stamp(self):
         """Bind a run to the authenticated owner; closed-market quotes are irrelevant."""
@@ -88,14 +122,56 @@ class AutomaticRuntime:
 
         def on_tick(tick, bars):
             old_tick(tick, bars)
-            self._enqueue(bars)
+            self._enqueue(self._undelivered(bars))
 
         def on_bars(instrument_id, bars, now, trade_date):
             old_bars(instrument_id, bars, now, trade_date)
-            self._enqueue(bars)
+            self._enqueue(self._undelivered(bars))
 
         terminal.on_tick, terminal.on_bars = on_tick, on_bars
         self.terminal = terminal
+
+    def _undelivered(self, bars):
+        """The minutes of this call that were not queued before. The display repeats all it retains, weeks of it, with each trade.
+
+        It repeats the same objects; a minute with other content is another object and passes, so that it conflicts as ever.
+        A new connection and lost batches start over. Only what the engine can take now counts as handed over: without a strategy,
+        without the contract in its catalogue or before the ledger has reached that day the minutes come again with a later trade.
+        """
+        bundle, manual = self.bundle, self.bundle.manual_runtime
+        engine = bundle.engine
+        if not bars or engine is None or not any(row.parameters is not None for row in engine.state.strategies):
+            return ()
+        receiver = engine, bundle.sinopac_connection, manual.stamp if manual is not None else None
+        with self.queue_lock:
+            former = self.delivered_for
+            if former is None or former[0] is not receiver[0] or former[1] is not receiver[1] or former[2] != receiver[2]:
+                self.delivered, self.delivered_for = {}, receiver
+            instrument_id = bars[0].instrument_id  # one instrument in each call
+            seen = self.delivered.get(instrument_id, {})
+            day = engine.state.trading_day
+            fresh = [bar for bar in bars if id(bar) not in seen and isinstance(bar, LiveBar) and bar.final and not bar.incomplete and bar.trade_date == day]
+            if not fresh or not any(spec.instrument_id == instrument_id for spec in engine.catalog.instruments):
+                return ()
+            # Keeping the objects keeps their identities from being used again.
+            kept = {id(bar): bar for bar in bars if id(bar) in seen}
+            kept.update((id(bar), bar) for bar in fresh)
+            self.delivered[instrument_id] = kept
+        return tuple(fresh)
+
+    def _deliver_again(self):
+        with self.queue_lock:
+            self.delivered = {}
+
+    def _still_undecided(self, receiver, trading_day):
+        """The bars earlier rounds could not decide on, for the same engine and connection and for this day only."""
+        waiting, self.undecided = self.undecided, None
+        if waiting is None:
+            return {}
+        former, bars = waiting
+        if former[0] is not receiver[0] or former[1] is not receiver[1] or former[2] != receiver[2]:
+            return {}
+        return {key: bar for key, bar in bars.items() if bar.trade_date == trading_day}
 
     def _enqueue(self, bars):
         completed = tuple(bar for bar in bars if isinstance(bar, LiveBar) and bar.final and not bar.incomplete)
@@ -316,6 +392,38 @@ class AutomaticRuntime:
                 return reason
         return ''
 
+    def _owner_facts(self):
+        """Cached facts of every account. An owner that is not available is an answer here, not a fault."""
+        from quantlab.trading.application.preparation import OwnerFacts
+
+        engine = self.bundle.engine
+        settings_error = self.bundle.sinopac_connection.settings_error
+        rows = []
+        try:
+            for reference in sorted(engine.gateways):
+                rows.append((reference, sinopac_preflight_facts(self.bundle, reference)))
+            return OwnerFacts(self.owner_stamp(), '', tuple(rows), settings_error)
+        except DomainError as error:
+            return OwnerFacts('', error.code, tuple(rows), settings_error)
+
+    def _preparation(self, engine, command):
+        """Runs with the composition, engine and owner locks held, so nothing changes between the checks and the resume."""
+        from quantlab.trading.application import preparation
+
+        if command.action is UiAction.PREPARE_AUTOMATIC:
+            self.prepared = ''
+            view = preparation.prepare(engine, self._owner_facts)
+            self.prepared = view.token
+            return UiReceipt(True, 'completed', '', preparation=view)
+        prepared, self.prepared = self.prepared, ''
+        if not prepared or command.preparation is not None and command.preparation.token != prepared:
+            raise DomainError('preparation_required')
+        if command.action is UiAction.CONFIRM_AUTOMATIC:
+            preparation.confirm(engine, command.preparation, self._owner_facts)
+            return UiReceipt(True, 'completed', '')
+        copy = preparation.clear_conflict(engine, command.preparation, lambda: back_up_ledger(engine.journal, engine.ownership_clock()))
+        return UiReceipt(True, 'completed', '', copy)
+
     def execute(self, command):
         from quantlab.trading.application import automatic
 
@@ -353,6 +461,10 @@ class AutomaticRuntime:
                     and command.account_ref not in engine.gateways
                 ):
                     raise DomainError('state_conflict')
+                if engine.storage_failed:
+                    raise DomainError('engine_fault')  # only a restart helps; every other answer would name a remedy that cannot work
+                if command.action in PREPARATION_ACTIONS:
+                    return self._preparation(engine, command)
                 resolved_reference = ''
                 if command.action is UiAction.DECLARE_DAILY_NOT_SENT:
                     from quantlab.trading.application.daily_resolution import declare_daily_not_sent
@@ -378,6 +490,36 @@ class AutomaticRuntime:
         except DomainError as error:
             return UiReceipt(False, error.code, '')
 
+    @staticmethod
+    def _market_closed(engine):
+        """Any tradable market is past its close. The minutes of the others still count towards their own close."""
+        try:
+            day, now = engine.state.trading_day, engine.clock.now()
+            specs = tuple(row for row in engine.catalog.instruments if row.market is Market.STOCK or is_index_future_contract(row))
+            return any(calendar_for_instrument(engine.calendar, row).day_session(day).closes_at <= now for row in specs)
+        except DomainError:
+            return False  # no verified session: there is no close to observe
+
+    def _observe_closes(self, engine):
+        """The closes of a book whose strategies all run on minutes. Books with a daily strategy are routed before this.
+
+        Once in a round and after the exits: the writer is held meanwhile, and one market is still open when the other closes.
+        """
+        from quantlab.trading.application.daily_execution import observe_closes
+
+        if not engine.state.manual_books or not self._market_closed(engine):
+            return
+        observations = getattr(engine, 'manual_observations', {})
+        now = engine.clock.now()
+        if set(observations) != set(engine.gateways) or any(not 0 <= (now - row.as_of).total_seconds() <= 30 for row in observations.values()):
+            return
+        try:
+            observe_closes(engine, ())  # the bars of this round are remembered already
+        except DomainError:
+            if engine.storage_failed:
+                raise
+            # Nothing is sealed without its proof. The next reconciliation names what is missing, and new risk waits for it.
+
     def pump(self):
         from quantlab.trading.application import automatic
 
@@ -401,7 +543,9 @@ class AutomaticRuntime:
                 return
             manual = bundle.manual_runtime
             stamp = manual.stamp if manual is not None else None
+            undecided = self._still_undecided((engine, owner, stamp), engine.state.trading_day)  # kept on only below, by a waiting run
             if overflow or any(old_engine is not engine or old_owner is not owner or old_stamp != stamp for old_engine, old_owner, old_stamp, _ in batches):
+                self._deliver_again()  # these batches are gone
                 automatic.pause_automatic(engine, 'automatic_market_gap')
                 automatic.pump_automatic(engine)
                 return
@@ -411,14 +555,25 @@ class AutomaticRuntime:
                     automatic.on_completed_bars(engine, bars)  # paused: remembers the bars, evaluates nothing
                 automatic.pump_automatic(engine)
                 return
+            # The first minutes of the day arrive while the owner still prepares it. They are complete and come only once, so
+            # they are kept whatever the health check says; only a resumed run decides on them, and only from then on.
+            for _, _, _, bars in batches:
+                automatic.remember_bars(engine, bars)
             from quantlab.trading.application.daily_execution import records
 
             if records(engine):
                 from .daily_automatic import route_daily
 
                 if route_daily(self, engine, batches):
+                    if undecided:
+                        automatic.on_completed_bars(engine, tuple(undecided.values()))
                     for _, _, _, bars in batches:
                         automatic.on_completed_bars(engine, bars)
+                elif not engine.state.automatic.auto_paused:
+                    # The engine remembers every minute. One bar of a contract is enough to ask it again in the first round that
+                    # is ready; its producer may deliver it only once, and the signal is over when the next bar has ended.
+                    undecided.update((bar.instrument_id, bar) for _, _, _, bars in batches for bar in bars)
+                    self.undecided = ((engine, owner, stamp), undecided) if undecided else None
                 automatic.pump_automatic(engine)
                 return
             try:
@@ -435,3 +590,4 @@ class AutomaticRuntime:
                 for _, _, _, bars in batches:
                     automatic.on_completed_bars(engine, bars)
             automatic.pump_automatic(engine)
+            self._observe_closes(engine)

@@ -79,7 +79,14 @@ class LocalFacade:
 
         if action in AUTO_STRATEGY_ACTIONS:
             return engine.execute_auto_strategy(command)
-        if action in (UiAction.AUTO_RESUME, UiAction.AUTO_RECONCILE, UiAction.DECLARE_DAILY_NOT_SENT):
+        if action in (
+            UiAction.AUTO_RESUME,
+            UiAction.AUTO_RECONCILE,
+            UiAction.DECLARE_DAILY_NOT_SENT,
+            UiAction.PREPARE_AUTOMATIC,
+            UiAction.CONFIRM_AUTOMATIC,
+            UiAction.CLEAR_STATE_CONFLICT,
+        ):
             if engine.configuration.environment is Environment.LIVE:
                 raise DomainError('production_orders_disabled')
             raise DomainError('capability_missing', 'automatic actions require the accepted broker runtime')

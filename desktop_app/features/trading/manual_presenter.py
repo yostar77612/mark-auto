@@ -91,11 +91,18 @@ def reason_text(code):
         'ownership_conflict': ui_text('m2m.ownership_conflict'),
         'broker_rejected': ui_text('m2m.broker_rejected'),
         'journal_failed': ui_text('m2m.journal_failed'),
+        'engine_fault': ui_text('prepare.fault_manual'),
         'price_deviation': ui_text('u2.price_deviation'),
         'exit_unavailable': ui_text('u2.exit_unavailable'),
         'exit_already_pending': ui_text('u2.exit_unavailable'),
     }
     return reasons.get(code, ui_text('m2m.not_ready'))
+
+
+def reasons_text(manual):
+    """After a fault only a restart helps, so the steps that belong to the other reasons are not shown beside it."""
+    codes = ('engine_fault',) if 'engine_fault' in manual.reasons else manual.reasons
+    return ' '.join(dict.fromkeys(reason_text(code) for code in codes))
 
 
 def _role(widget, role):
@@ -152,7 +159,7 @@ def render_manual(controller, state):
             state.account_ref, money(manual.capital), money(manual.available_cash), ui_text('m2m.halted') if manual.halted else ui_text('m2m.enabled')
         )
     )
-    reasons = tuple(dict.fromkeys(reason_text(code) for code in manual.reasons))
+    reasons = reasons_text(manual)
     tests = {
         'UNTESTED': ui_text('m2m.test_untested'),
         'PENDING': ui_text('m2m.test_pending'),
@@ -163,7 +170,7 @@ def render_manual(controller, state):
     test = tests.get(manual.test_status, ui_text('m2m.test_unknown'))
     if manual.test_reason:
         test += ' ' + reason_text(manual.test_reason)
-    form.status.setText(status + ('\n' + ' '.join(reasons) if reasons else '') + '\n' + test)
+    form.status.setText(status + ('\n' + reasons if reasons else '') + '\n' + test)
     identities = tuple(
         identity
         for identity, scope in controller.intents.pending.items()
