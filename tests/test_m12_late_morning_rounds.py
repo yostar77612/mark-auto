@@ -250,11 +250,12 @@ class WaitingBarTests(unittest.TestCase):
                 self.assertIn('automatic_market_gap', self.engine.state.automatic.reasons)
 
     def test_a_new_connection_or_engine_does_not_get_the_bar_of_the_former_one(self):
-        engine, owner, stamp = self.runtime.undecided[0]
-        for name, former in (('stamp', (engine, owner, ('former',))), ('owner', (engine, object(), stamp)), ('engine', (object(), owner, stamp))):
+        for index, name in enumerate(('engine', 'owner', 'stamp')):
             with self.subTest(name):
                 self.setUp()
-                self.runtime.undecided = former, self.runtime.undecided[1]
+                former = list(self.runtime.undecided[0])
+                former[index] = object()  # only this one is another
+                self.runtime.undecided = tuple(former), self.runtime.undecided[1]
                 self.ready()
                 self.assertEqual((self.waiting(), self.host.entries()), ({}, []))
 
