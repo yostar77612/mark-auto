@@ -94,10 +94,9 @@ def _stuck_view(engine: 'TradingEngine', key: str, claim, ledger: str, broker: s
     return StuckExitView(key, lot.instrument_id if lot is not None else '', day, ledger, broker or _broker_evidence(engine, claim, lot), settled)
 
 
-def _stuck_exits(engine: 'TradingEngine', before: dict[str, object]) -> tuple[StuckExitView, ...]:
-    """Claims that are still open, and those the reconciliation has just proven never sent."""
+def _stuck_exits(engine: 'TradingEngine', before: dict[str, object], absent: frozenset[str]) -> tuple[StuckExitView, ...]:
+    """Claims that are still open, and those the reconciliation has just proven never sent. absent: without an order in the whole ledger."""
     now = _exit_claims(engine)
-    absent = _never_journaled(engine, frozenset(now)) if now else frozenset()
     ordered = {row.key for row in engine.state.orders}
     ledger = {key: 'exit_order_recorded' if key in ordered else 'exit_never_journaled' if key in absent else 'exit_ledger_unverified' for key in now}
     rows = [_stuck_view(engine, key, row, ledger[key], '') for key, row in now.items()]
@@ -112,6 +111,15 @@ def _stuck_exits(engine: 'TradingEngine', before: dict[str, object]) -> tuple[St
     return tuple(rows)
 
 
+def _permission(engine: 'TradingEngine', view, row):
+    """The permission is proven by a test order. That one needs the connection and the account first, and room for its risk."""
+    if row.key != 'permission':
+        return row
+    if any(other.state != 'PASS' for other in view.checks if other.key == 'account'):  # never ready without the connection
+        return replace(row, code='preflight_permission_waiting')
+    return replace(row, code='preflight_permission_position') if any(lot.quantity for lot in engine.state.positions) else row
+
+
 def _preflight_items(engine: 'TradingEngine', owner: OwnerFacts, reconcile_code: str) -> list[PreparationItem]:
     """The worst answer of any account for each check. ca is not needed for simulated orders."""
     day, now = engine.state.trading_day, engine.clock.now()
@@ -121,17 +129,15 @@ def _preflight_items(engine: 'TradingEngine', owner: OwnerFacts, reconcile_code:
     extra = {'connection': absent, 'reconciliation': reconcile_code}
     result = []
     for key in ('connection', 'account', 'permission', 'market', 'service', 'reconciliation'):
-        failed = [(view.account_ref, row) for view in views for row in view.checks if row.key == key and row.state != 'PASS']
+        failed = [(view.account_ref, _permission(engine, view, row)) for view in views for row in view.checks if row.key == key and row.state != 'PASS']
         account, worst = next((pair for pair in failed if pair[1].state == 'FAIL'), failed[0] if failed else ('', None))
         code = extra.get(key, '')
-        if key == 'permission' and worst is not None and any(lot.quantity for lot in engine.state.positions):
-            worst = replace(worst, code='preflight_permission_position')
         if worst is not None and not (key == 'reconciliation' and code):
             result.append(PreparationItem(key, worst.state, worst.code, account if len(views) > 1 else ''))
         elif views or key in extra:
             result.append(_item(key, code))
         else:
-            result.append(PreparationItem(key, 'UNKNOWN', 'preflight_' + key))
+            result.append(PreparationItem(key, 'UNKNOWN', 'preflight_permission_waiting' if key == 'permission' else 'preflight_' + key))
     return result
 
 
@@ -156,8 +162,17 @@ def _manual_stop(engine: 'TradingEngine') -> PreparationItem:
     """What the owner stopped by hand stays stopped. A run on daily bars would end tonight on it, although it resumed today."""
     state = engine.state
     daily = any(row.parameters is not None and row.parameters.bar_interval == '1d' for row in state.strategies)
-    book = next((row.account_ref for row in state.manual_books if row.halted), '') if daily else ''
-    return _item('manual', 'manual_stop_active' if state.manual_stopped or book else '', book if len(state.manual_books) > 1 else '')
+    halted = tuple(row for row in state.manual_books if row.halted) if daily else ()
+    if not halted and not state.manual_stopped:
+        return _item('manual', '')
+    # The resume of a book is refused while it holds a position. A daily run needs every halted book back, any other one of them.
+    held = {lot.strategy_id for lot in state.positions if lot.quantity}
+    stuck = tuple(row for row in halted or state.manual_books if row.book_id in held)
+    if stuck and (halted or len(stuck) == len(state.manual_books)):
+        book, code = stuck[0], 'manual_stop_position'
+    else:
+        book, code = halted[0] if halted else None, 'manual_stop_active' if state.manual_stopped else 'manual_book_halted'
+    return _item('manual', code, book.account_ref if book is not None and len(state.manual_books) > 1 else '')
 
 
 def earlier_locks(engine: 'TradingEngine') -> tuple[str, ...]:
@@ -299,7 +314,14 @@ def assess_conflict(engine: 'TradingEngine') -> tuple[str, str]:
     return ('BLOCKED', reason) if reason else ('CLEARABLE', 'state_conflict_latched')
 
 
-def survey(engine: 'TradingEngine', owner: OwnerFacts, *, reconcile_code: str = '', before: dict[str, object] | None = None) -> PreparationView:
+def survey(
+    engine: 'TradingEngine',
+    owner: OwnerFacts,
+    *,
+    reconcile_code: str = '',
+    before: dict[str, object] | None = None,
+    absent: frozenset[str] = frozenset(),
+) -> PreparationView:
     """before holds the exit claims from ahead of the reconciliation; without it the evidence about them is not collected."""
     items = _items(engine, owner, reconcile_code)
     conflict, reason = assess_conflict(engine)
@@ -310,58 +332,44 @@ def survey(engine: 'TradingEngine', owner: OwnerFacts, *, reconcile_code: str = 
         all(row.state == 'PASS' for row in items),
         items,
         earlier_locks(engine),
-        () if before is None else _stuck_exits(engine, before),
+        () if before is None else _stuck_exits(engine, before, absent),
         conflict,
         reason,
         _facts_digest(engine, owner, items) + '.' + _digest((engine.state.trading_day, conflict, reason)),
     )
 
 
-def _reconcile(engine: 'TradingEngine') -> None:
+def _reconcile(engine: 'TradingEngine', history: Callable[[], tuple] | None = None) -> None:
     """The ordinary reconciliation. What the survey reports by itself does not hide whether the accounts agree."""
-    automatic.reconcile_automatic(engine, reported=frozenset((*LOSS_LOCKS, CONFLICT, 'account_daily_baseline_required')))
+    automatic.reconcile_automatic(engine, reported=frozenset((*LOSS_LOCKS, CONFLICT, 'account_daily_baseline_required')), history=history)
 
 
-class _JournalReadOnce:
+def _read_once(engine: 'TradingEngine') -> Callable[[], tuple]:
     """A long ledger takes seconds to verify while the writer is held; the proof and its display share one reading.
 
-    Only used under the engine lock, so nobody else appends meanwhile.
+    It is read again only when events were appended in between. The engine keeps its own ledger all the while: the heartbeat
+    of another thread recognizes it by its identity and would take a fault of any other object for one of the control records.
     """
+    events = ()
 
-    def __init__(self, journal):
-        self.journal, self.events = journal, None
+    def read():
+        nonlocal events
+        if len(events) != engine.state.version:
+            events = engine.journal.replay()
+        return events
 
-    def append(self, kind, payload, now, *, expected_sequence):
-        event = self.journal.append(kind, payload, now, expected_sequence=expected_sequence)
-        if self.events is not None:
-            self.events = (*self.events, event)
-        return event
-
-    def replay(self):
-        if self.events is None:
-            self.events = self.journal.replay()
-        return self.events
-
-    def __getattr__(self, name):
-        return getattr(self.journal, name)
+    return read
 
 
 def prepare(engine: 'TradingEngine', read: Callable[[], OwnerFacts]) -> PreparationView:
-    journal = engine.journal
-    engine.journal = _JournalReadOnce(journal)
-    try:
-        return _prepare(engine, read)
-    finally:
-        engine.journal = journal
-
-
-def _prepare(engine: 'TradingEngine', read: Callable[[], OwnerFacts]) -> PreparationView:
-    before, code = _exit_claims(engine), ''
+    before, code, history = _exit_claims(engine), '', _read_once(engine)
+    # Read before the reconciliation: it sends nothing, so a claim that is still open after it has the same history.
+    absent = _never_journaled(engine, frozenset(before), history) if before else frozenset()
     if engine.state.automatic.auto_paused:  # looking must not stop a run that is going on, and reconciling pauses it
-        code = _code_of(lambda: _reconcile(engine))
+        code = _code_of(lambda: _reconcile(engine, history))
     if engine.storage_failed:
         raise DomainError('journal_failed')
-    return survey(engine, read(), reconcile_code=code, before=before)
+    return survey(engine, read(), reconcile_code=code, before=before, absent=absent)
 
 
 def _assert_ready(view: PreparationView, token: str) -> None:

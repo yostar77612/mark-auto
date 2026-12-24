@@ -9,10 +9,10 @@ from decimal import Decimal
 from pathlib import Path
 import sqlite3
 import tempfile
-from threading import Event, Thread
+from threading import Event, RLock, Thread, current_thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_ds18_engine as ds18
 import test_m2_daily_runtime as daily
@@ -29,12 +29,12 @@ from quantlab.trading.application.engine import TradingEngine
 from quantlab.trading.application.errors import ERROR_TABLE
 from quantlab.trading.application.events import reconcile
 from quantlab.trading.application.facade import LocalFacade
-from quantlab.trading.application.preparation_contracts import PreparationConfirm
+from quantlab.trading.application.preparation_contracts import PreparationConfirm, PreparationItem
 from quantlab.trading.application.sessions import synchronize_session
 from quantlab.trading.domain.auto_cycle import EvaluationCursor
-from quantlab.trading.domain.models import Environment, Market, OrderStatus
+from quantlab.trading.domain.models import Environment, Market, OrderStatus, PositionLot
 from quantlab.trading.domain.validation import DomainError
-from quantlab.trading.runtime.bootstrap import build_runtime
+from quantlab.trading.runtime.bootstrap import RuntimeBundle, build_runtime
 from quantlab.trading.runtime.build import synthetic_calendar
 from quantlab.trading.runtime.config import RuntimeLaunch
 from quantlab.trading.runtime.protocol import Operation
@@ -94,6 +94,10 @@ class PreparedDay:
         return [event.kind for event in self.engine.journal.replay()]
 
 
+def words(code):
+    return ERROR_TABLE[code].explanation + ERROR_TABLE[code].action
+
+
 def failed(view):
     return {row.key: row.code for row in view.items if row.state != 'PASS'}
 
@@ -103,6 +107,11 @@ class PreparationTests(unittest.TestCase):
         self.host = PreparedDay(self.addCleanup, **options)
         self.engine, self.fixture = self.host.engine, self.host.fixture
         return self.host
+
+    def manual_lot(self):
+        record = self.engine.state.strategies[0]
+        spec = self.fixture.spec
+        return PositionLot('manual-lot', 'account', spec.instrument_id, 'manual', 1, record.policy, 1000, D('20'), self.engine.state.trading_day, 0)
 
     def assert_not_resumed(self, *, released=False):
         state = self.engine.state
@@ -217,20 +226,70 @@ class PreparationTests(unittest.TestCase):
         self.assertTrue(host.prepare().ready)
         books = self.engine.state.manual_books
         halted = tuple(replace(row, halted=True, reasons=('risk_rejected',)) for row in books)
-        for name, change in (('stopped', dict(manual_stopped=True)), ('halted', dict(manual_books=halted))):
+        for name, change, code in (
+            ('stopped', dict(manual_stopped=True), 'manual_stop_active'),
+            ('halted', dict(manual_books=halted), 'manual_book_halted'),
+            ('both', dict(manual_stopped=True, manual_books=halted), 'manual_stop_active'),
+        ):
             with self.subTest(name):
                 host.persist(manual_stopped=False, manual_books=books)
                 host.persist(**change)
                 view = host.prepare()
-                self.assertEqual(failed(view), {'manual': 'manual_stop_active'})
-                self.assertEqual(host.confirm(view).code, 'manual_stop_active')
+                self.assertEqual(failed(view), {'manual': code})
+                self.assertEqual(host.confirm(view).code, code)
+                named = next(row.account_ref for row in view.items if row.key == 'manual')
+                self.assertEqual(named, '' if name == 'stopped' else books[0].account_ref, 'one of two books is halted, so it has a name')
                 for key, value in change.items():
                     self.assertEqual(getattr(self.engine.state, key), value)
         minutes = tuple(row for row in self.engine.state.strategies if row.parameters.bar_interval != '1d')
-        host.persist(strategies=minutes)
+        host.persist(strategies=minutes, manual_stopped=False)
         self.assertNotIn('manual', failed(host.prepare()), 'a halted manual book does not end a run on minutes')
-        self.assertIn('恢復人工新單', ERROR_TABLE['manual_stop_active'].action)
+        host.persist(manual_stopped=True)
+        self.assertEqual(failed(host.prepare()), {'manual': 'manual_stop_active'})
+        self.assertNotIn('日線', words('manual_stop_active'), 'the stop also holds back a book with minute strategies only')
+        for word in ('重新啟動', '重新登入', '日線'):
+            self.assertIn(word, ERROR_TABLE['manual_book_halted'].explanation)
+        for code in ('manual_stop_active', 'manual_book_halted', 'manual_stop_position'):
+            self.assertIn('恢復人工新單', ERROR_TABLE[code].action)
         self.assertNotIn('停止所有新倉', ERROR_TABLE['preparation_already_running'].action)
+
+    def test_a_halted_book_with_a_manual_position_asks_for_the_position_first(self):
+        """The resume of a book is refused while it holds one, so pressing it cannot be the first step."""
+        self.day(lock='')
+        state = self.engine.state
+        first, second = state.manual_books
+        held = replace(self.manual_lot(), account_ref=first.account_ref, strategy_id=first.book_id)
+        halted = tuple(replace(row, halted=True, reasons=('manual_restarted',)) for row in state.manual_books)
+        minutes = tuple(row for row in state.strategies if row.parameters.bar_interval != '1d')
+        both = (held, replace(held, lot_id='other', account_ref=second.account_ref, strategy_id=second.book_id))
+        for name, change, code, account in (
+            ('halted', dict(manual_books=halted, positions=(held,)), 'manual_stop_position', first.account_ref),
+            ('sold', dict(manual_books=halted, positions=(replace(held, quantity=0),)), 'manual_book_halted', first.account_ref),
+            ('stopped, the other book is free', dict(manual_stopped=True, strategies=minutes, positions=(held,)), 'manual_stop_active', ''),
+            ('stopped, no book is free', dict(manual_stopped=True, strategies=minutes, positions=both), 'manual_stop_position', first.account_ref),
+        ):
+            with self.subTest(name):
+                self.engine.state = replace(state, **change)
+                item = preparation._manual_stop(self.engine)
+                self.assertEqual((item.code, item.account_ref), (code, account))
+
+    def test_the_permission_waits_for_the_connection_and_the_account_and_does_not_ask_for_a_test_order(self):
+        host = self.day(lock='')
+        base = self.fixture.base
+        good = base.owner_view
+        unsigned = tuple(replace(row, signed=False) for row in good.accounts)
+        lot = replace(self.manual_lot(), account_ref='stock-alias')
+        for held in ((), (lot,)):
+            self.engine.state = replace(self.engine.state, positions=held)
+            for name, view in (('disconnected', replace(good, phase='DISCONNECTED')), ('unsigned', replace(good, accounts=unsigned))):
+                with self.subTest(name, held=bool(held)):
+                    base.owner_view = view
+                    items = {row.key: row for row in preparation.survey(self.engine, host.bundle.automatic_runtime._owner_facts()).items}
+                    self.assertEqual(items['permission'].code, 'preflight_permission_waiting')
+        self.assertNotIn('測試', words('preflight_permission_waiting'))
+        nobody = preparation.OwnerFacts('', 'capability_missing', ())
+        items = {row.key: row for row in preparation.survey(self.engine, nobody).items}
+        self.assertEqual(items['permission'].code, 'preflight_permission_waiting')
 
     def test_with_several_accounts_the_failing_one_is_named(self):
         host = self.day(lock='')
@@ -264,6 +323,11 @@ class PreparationTests(unittest.TestCase):
                 self.assertNotEqual(digest(), before)
         self.engine.state = state
         self.assertEqual(digest(), before)
+
+        def of(account):
+            return preparation._facts_digest(self.engine, owner, (PreparationItem('account', 'FAIL', 'preflight_account', account),))
+
+        self.assertNotEqual(of('stock-alias'), of('future-alias'), 'the same failure of another account is another situation')
 
     def test_condition_1_an_earlier_and_a_present_lock_together_stay(self):
         host = self.day()
@@ -556,6 +620,43 @@ class StuckExitTests(unittest.TestCase):
         before = preparation._facts_digest(self.engine, self.owner, ())
         self.engine.state = replace(state, positions=tuple(replace(lot, quantity=lot.quantity + 1) for lot in state.positions))
         self.assertNotEqual(preparation._facts_digest(self.engine, self.owner, ()), before)
+
+    def test_a_heartbeat_that_fails_meanwhile_is_a_fault_of_the_ledger_and_not_of_the_control_record(self):
+        """The heartbeat of the program runs on its own thread and knows the ledger of the engine by its identity."""
+        bundle, journal = self.case.fx.bundle, self.engine.journal
+        host = SimpleNamespace(
+            lock=RLock(), journals=(journal,), engine=self.engine, launch=bundle.launch, control_failed=False, _control_failure=Mock(name='control_failure')
+        )
+        beating, replay = [], journal.replay
+
+        def slow():
+            if not beating:
+                beating.append(Thread(target=RuntimeBundle.heartbeat, args=(host,)))
+                beating[0].start()
+                beating[0].join(0.3)  # it waits for the writer, or has gone wrong already
+            return replay()
+
+        beat = journal.heartbeat
+
+        def lost(now):
+            if current_thread() is beating[0]:
+                raise DomainError('ownership_conflict')
+            return beat(now)
+
+        with patch.object(journal, 'replay', slow), patch.object(journal, 'heartbeat', lost):
+            with self.engine.lock:  # as the runtime holds it
+                self.look()
+            beating[0].join(5)
+        self.assertFalse(beating[0].is_alive())
+        host._control_failure.assert_not_called()
+        self.assertTrue(self.engine.storage_failed)
+
+    def test_events_appended_between_the_two_uses_are_read_as_well(self):
+        """The valuation after a restart is written before the proof; an older reading would prove nothing."""
+        state = self.engine.state
+        self.engine._persist('fixture_restart', replace(state, issues=(*state.issues, 'stale_quote')))
+        (row,) = self.look()
+        self.assertEqual((row.ledger_code, row.settled_by_reconciliation), ('exit_never_journaled', True))
 
     def test_a_recorded_order_and_an_unverified_ledger_are_told_apart(self):
         entry = next(row for row in self.engine.state.orders if row.order_id == self.case.lot.lot_id)

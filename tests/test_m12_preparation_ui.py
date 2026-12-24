@@ -18,7 +18,8 @@ from quantlab.trading.application.contextnavigation import CompositeFacade
 from quantlab.trading.application.contracts import UiAction, UiReceipt
 from quantlab.trading.application.errors import ERROR_TABLE
 from quantlab.trading.application.preparation_contracts import PreparationItem, PreparationView, StuckExitView
-from quantlab.trading.domain.models import Environment
+from quantlab.trading.application.sinopac_contracts import SinopacAccountView, SinopacConnectionView
+from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.validation import DomainError
 from tests import test_trading_ui as support
 
@@ -253,6 +254,30 @@ class PreparationDialogTests(unittest.TestCase):
         self.assertTrue(rows[0].startswith(ui_text('prepare.unknown')))
         self.assertTrue(rows[1].startswith(ui_text('prepare.failed') + ui_text('prepare.account').format('future-alias')))
         self.assertEqual(rows[2], ui_text('prepare.passed'))
+
+    def test_an_account_is_called_what_the_settings_page_calls_it(self):
+        accounts = (
+            SinopacAccountView('sinopac-1a2b', '9A95-***321', Market.STOCK, True, True),
+            SinopacAccountView('sinopac-3c4d', 'F002-***654', Market.INDEX_FUTURE, True, True),
+        )
+        self.switch(sinopac_connection=SinopacConnectionView(phase='CONNECTED', accounts=accounts))
+        dialog = self.open(ready=False, items=(PreparationItem('account', 'FAIL', 'preflight_account', 'sinopac-3c4d'),))
+        self.assertIn(ui_text('prepare.account').format('期貨 F002-***654'), self.text(dialog))
+        self.assertNotIn('sinopac-3c4d', self.text(dialog))
+
+    def test_nothing_is_sent_twice_while_an_answer_is_awaited(self):
+        dialog, gate = self.open(), threading.Event()
+        self.addCleanup(gate.set)
+        execute = self.facade.execute
+        self.facade.execute = lambda command: (gate.wait(5), execute(command))[1]
+        view = dialog.view
+        dialog.confirm()
+        for again in (dialog.confirm, dialog.prepare, lambda: open_preparation(self.window)):
+            dialog.view = view  # even with a view that would still allow it
+            again()
+        gate.set()
+        self.settle()
+        self.assertEqual(self.sent(), [UiAction.PREPARE_AUTOMATIC, UiAction.CONFIRM_AUTOMATIC])
 
     def test_the_words_about_the_flag_say_when_it_can_no_longer_be_cleared(self):
         self.assertIn('先清除，再建立虛擬帳本或下單', ui_text('prepare.conflict_clearable'))

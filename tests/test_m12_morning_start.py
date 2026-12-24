@@ -102,6 +102,7 @@ class PositionAfterALoginTests(unittest.TestCase):
         text = ERROR_TABLE[row.code]
         for word in ('停損', '強制平倉', '訊號', '測試委託'):
             self.assertIn(word, text.explanation + text.action)
+        self.assertTrue(text.action.startswith('先做測試委託'), 'a small position leaves room for it; waiting is only for a refused one')
         state = self.host.engine.state
         self.host.engine._persist('fixture_closed', replace(state, positions=tuple(replace(lot, quantity=0) for lot in state.positions)))
         self.host.engine.manual_observations = {key: replace(row, positions=()) for key, row in self.host.engine.manual_observations.items()}

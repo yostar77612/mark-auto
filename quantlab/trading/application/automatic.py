@@ -281,10 +281,11 @@ def _revalue_positions(engine) -> None:
         observe_research_model_limits(engine)
 
 
-def reconcile_automatic(engine: 'TradingEngine', *, reported: frozenset[str] = frozenset()) -> None:
+def reconcile_automatic(engine: 'TradingEngine', *, reported: frozenset[str] = frozenset(), history=None) -> None:
     """Use the runtime worker's accepted cache; reconciliation never resumes trading.
 
     reported names issues the caller shows and judges by itself; they stay in the ledger and the resume still refuses them.
+    history returns the verified events of the ledger, for a caller that needs the same reading.
     """
     with engine.lock:
         _assert_simulation(engine)
@@ -298,7 +299,7 @@ def reconcile_automatic(engine: 'TradingEngine', *, reported: frozenset[str] = f
         from .daily_resolution import release_unsent_exits, unsent_exit_claims
 
         _revalue_positions(engine)
-        unsent = unsent_exit_claims(engine)
+        unsent = unsent_exit_claims(engine, history)
         missing = None
         if records(engine):
             prepare_daily_baseline(engine)
