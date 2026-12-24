@@ -123,7 +123,7 @@ ENTRIES = (
     (78, 3804, 'shadow.col_outcome', '結果\n原因'),
     (78, 3805, 'shadow.short_rule_exit', '規則出場'),
     (78, 3806, 'shadow.short_settlement', '結算平倉'),
-    (78, 3807, 'shadow.short_skipped', '資料缺漏'),
+    (78, 3807, 'shadow.short_skipped', '缺漏平倉'),
     (78, 3808, 'shadow.reason_settlement_days_unavailable', '結算日資料還沒準備好'),
     (78, 3809, 'shadow.note_short', '看到價不含買賣價差，不是實際成交價'),
     (78, 3810, 'shadow.open_settings', '前往設定連線'),
@@ -135,4 +135,6 @@ ENTRIES = (
     (78, 3816, 'shadow.reason_shadow_history_incomplete', '官方資料不完整'),
     (78, 3817, 'shadow.reason_shadow_previous_day_incomplete', '前一交易日的官方資料不完整'),
     (78, 3818, 'shadow.reason_shadow_history_changed', '開盤後歷史資料有變動'),
+    (78, 3819, 'shadow.unknown_reason', '原因未知'),
+    (78, 3820, 'shadow.simulated_not_chosen', '模擬單：沒有選取期貨帳戶'),
 )

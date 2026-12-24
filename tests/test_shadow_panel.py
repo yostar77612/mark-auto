@@ -160,7 +160,7 @@ class ShadowPanelTests(unittest.TestCase):
         self.assertIn('樣本不足（完整觀測日 3/20）', self.panel.threshold.text())
         self.assertFalse(self.panel.threshold.isHidden() or self.panel.simulated.isHidden())
         self.assertIn('樣本不足（已結束交易 2/60）', self.panel.threshold.text())
-        self.assertEqual(self.panel.simulated.text(), '模擬單：尚無期貨帳戶')
+        self.assertEqual(self.panel.simulated.text(), '模擬單：沒有選取期貨帳戶')
         self.assertNotIn('0', self.panel.simulated.text())
         self.assertIn('不含買賣價差，不是實際成交價', self.panel.note.summary.text())
         self.assertIn('每邊 1 點滑價', self.panel.note.details.text())
@@ -312,7 +312,7 @@ class ShadowPanelTests(unittest.TestCase):
     def test_the_futures_account_is_only_missed_where_it_would_be_listed(self):
         futures = SimpleNamespace(market=Market.INDEX_FUTURE, environment=Environment.BROKER_SIMULATION)
         for environment, accounts, expected in (
-            (Environment.BROKER_SIMULATION, (STOCK_ACCOUNT,), '模擬單：尚無期貨帳戶'),
+            (Environment.BROKER_SIMULATION, (STOCK_ACCOUNT,), '模擬單：沒有選取期貨帳戶'),
             (Environment.BROKER_SIMULATION, (), '模擬單：還沒讀到帳戶清單'),
             (Environment.BROKER_SIMULATION, (futures,), '模擬單比對：尚未支援'),
             (Environment.LOCAL, (), '模擬單比對：尚未支援'),
@@ -320,6 +320,8 @@ class ShadowPanelTests(unittest.TestCase):
             self.panel.host.state = SimpleNamespace(environment=environment, accounts=accounts)
             self.panel.render_view(view())
             self.assertEqual(self.panel.simulated.text(), expected)
+        self.panel.render_view(view(simulated='NO_ACCOUNT'))
+        self.assertEqual(self.panel.simulated.text(), '模擬單：尚無期貨帳戶')
         self.panel.render_view(view(simulated='READY'))
         self.assertEqual(self.panel.simulated.text(), '模擬單：已有紀錄')
 
@@ -336,6 +338,24 @@ class ShadowPanelTests(unittest.TestCase):
         self.assertEqual(self.panel.table.rowCount(), 2)
         self.assertEqual({index.row() for index in self.panel.table.selectionModel().selectedRows()}, {1})
         self.assertTrue(self.panel.export.isEnabled())
+
+    def test_the_place_of_the_rows_follows_a_connection_lost_after_an_empty_answer(self):
+        for answer, words, link in (
+            (view(rows=()), 'shadow.empty', False),
+            (ShadowView('ES10', 'OFFLINE', 'market_data_not_connected'), 'shadow.empty_offline', True),
+            (view(rows=()), 'shadow.empty', False),
+            (ShadowView('ES10', 'STOPPED', 'shadow_store_damaged'), 'shadow.empty_failed', False),
+            (view(rows=()), 'shadow.empty', False),
+        ):
+            with self.subTest(words):
+                self.panel.render_view(answer)
+                self.assertEqual(self.panel.empty.reason.text(), ui_text(words))
+                self.assertEqual(self.panel.empty.reason.accessibleName(), ui_text(words))
+                self.assertEqual(self.panel.empty.next.isHidden(), not link)
+
+    def test_a_day_closed_for_missing_minutes_is_named_as_an_exit(self):
+        self.panel.render_view(view(rows=[comparison(reason='skipped_session_exit')]))
+        self.assertEqual(self.panel.table.item(0, 3).text(), '一致\n缺漏平倉')
 
     def test_a_record_never_read_shows_dashes_and_says_so(self):
         self.assertEqual(self.panel.empty.reason.text(), '影子紀錄讀取中')
@@ -423,7 +443,9 @@ class ShadowPanelTests(unittest.TestCase):
         with self.assertLogs(shadow_panel.logger, 'WARNING') as logged:
             self.panel.render_view(view(state='STOPPED', code='a_new_code', rows=[comparison(reason='new_reason', leg='new_leg')]))
         self.assertEqual(self.panel.state_line.text(), '影子紀錄：已停止（行情、對帳與出場照常） · 狀態未知')
-        self.assertEqual(self.panel.table.item(0, 3).text(), '一致\n狀態未知')
+        self.assertEqual(self.panel.table.item(0, 3).text(), '一致\n原因未知')
+        self.panel.table.selectRow(0)
+        self.assertIn('出場原因 原因未知', self.panel.detail.text())
         self.assertIn('a_new_code', '\n'.join(logged.output))
 
     def test_the_minutes_are_loading_until_those_of_the_day_arrive(self):

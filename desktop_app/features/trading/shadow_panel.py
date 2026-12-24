@@ -83,15 +83,19 @@ _LEG_KEYS = {
 }
 
 
-def _unknown(code: str) -> str:
+def _unknown(code: str, words: str = 'shadow.unknown') -> str:
     logger.warning('shadow record code without words: %s', code)
-    return ui_text('shadow.unknown')
+    return ui_text(words)
 
 
-def _known(keys: dict, value: str) -> str:
+def _known(keys: dict, value: str, unknown: str = 'shadow.unknown') -> str:
     """'' stays '': a trade that has not left has no reason yet."""
     key = keys.get(value)
-    return ui_text(key) if key else _unknown(value) if value else ''
+    return ui_text(key) if key else _unknown(value, unknown) if value else ''
+
+
+def _exit_reason(reason: str, words: dict = _EXIT_KEYS) -> str:
+    return _known(words, reason, 'shadow.unknown_reason')
 
 
 def reason_text(code: str) -> str:
@@ -162,7 +166,7 @@ def _day_of(row):
 
 
 def _outcome(row, words: dict) -> str:
-    return _result_text(row.result) + '\n' + (_known(words, row.reason) or ui_text('shadow.none'))
+    return _result_text(row.result) + '\n' + (_exit_reason(row.reason, words) or ui_text('shadow.none'))
 
 
 def _cells(row) -> tuple[str, ...]:
@@ -194,7 +198,7 @@ def _detail_text(row) -> str:
         _number(row.exit_delay_seconds, '.1f'),
         _gap_text(row.price_gap_points, 'shadow.points_value'),
         _gap_text(row.price_gap_twd, 'shadow.money_value'),
-        _known(_EXIT_KEYS, row.reason) or ui_text('shadow.none'),
+        _exit_reason(row.reason) or ui_text('shadow.none'),
     )
 
 
@@ -203,7 +207,7 @@ _CSV_COLUMNS = (
     ('shadow.col_result', lambda row: _result_text(row.result)),
     ('shadow.col_side', lambda row: _side_text(row.side)),
     ('shadow.csv_leg', lambda row: _known(_LEG_KEYS, row.leg)),
-    ('shadow.col_reason', lambda row: _known(_EXIT_KEYS, row.reason)),
+    ('shadow.col_reason', lambda row: _exit_reason(row.reason)),
     ('shadow.csv_quantity', lambda row: row.quantity),
     ('shadow.csv_model_entry_time', lambda row: _clock(row.model_entry_minute)),
     ('shadow.csv_model_entry_price', lambda row: row.model_entry_price),
@@ -443,7 +447,7 @@ class ShadowPanel(QWidget):
         self.state_line.setText(text + ' · ' + reason_text(code) if code else text)
         if self.view is None:
             self.summary.setText(ui_text('shadow.none'))
-            self._render_empty(offline or code == _NOT_CONNECTED)
+        self._render_empty(offline or code == _NOT_CONNECTED)  # also after an answer without rows, which says nothing of now
         self._render_minutes()
 
     def _render_empty(self, offline: bool = False) -> None:
@@ -451,7 +455,7 @@ class ShadowPanel(QWidget):
         if self.view is None and not self._failed:
             text = 'shadow.loading'
         else:
-            text = 'shadow.empty_offline' if offline else 'shadow.empty_failed' if self.view is None else 'shadow.empty'
+            text = 'shadow.empty_offline' if offline else 'shadow.empty_failed' if self._failed else 'shadow.empty'
         self.empty.reason.setText(ui_text(text))
         self.empty.reason.setAccessibleName(ui_text(text))
         self.empty.next.setVisible(offline)
@@ -466,9 +470,9 @@ class ShadowPanel(QWidget):
         if state.environment is Environment.BROKER_SIMULATION and not state.accounts:
             return ui_text('shadow.simulated_accounts_unread')  # an empty list says nothing about the accounts there are
         has_futures = any(account.market is Market.INDEX_FUTURE and account.environment is Environment.BROKER_SIMULATION for account in state.accounts)
-        # Only where the accounts of the broker's simulation are the ones listed can it be said that there is none.
+        # The accounts listed are the ones the user has chosen; there may well be a futures account besides them.
         if state.environment is Environment.BROKER_SIMULATION and not has_futures:
-            return ui_text('shadow.simulated_no_account')
+            return ui_text('shadow.simulated_not_chosen')
         return ui_text('shadow.simulated_unsupported')
 
     def render_view(self, view) -> None:
