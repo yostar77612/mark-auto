@@ -10,6 +10,7 @@ from time import monotonic, sleep
 from typing import Callable
 from zoneinfo import ZoneInfo
 
+from quantlab.trading.domain.market_quota import traffic_day
 from quantlab.trading.domain.validation import DomainError, aware, decimal_value, integer
 from quantlab.trading.domain.watch import WatchInstrument
 from quantlab.trading.ports.history import HistorySessionPort, HistoryTarget, HistoryUsage, KlineStorePort
@@ -56,6 +57,7 @@ class HistorySyncState:
     quota_known: bool
     usage: HistoryUsage | None
     history_error: tuple[tuple[str, str], ...]
+    optional_held: bool = False  # optional downloads wait for traffic; everything else goes on
 
 
 # A failed query (most often the broker timing out while the session opens: every K-line query timed out
@@ -66,6 +68,11 @@ RETRY_DELAYS = (30.0, 60.0, 120.0, 240.0, 300.0)
 CHECKING_RETRY_DELAY = 5.0
 # Bounds how fast the worker can repeat an unexpected failure.
 UNEXPECTED_FAILURE_PAUSE = 1.0
+# Requests from this priority on are optional: they wait while optional_allowed says the traffic is needed elsewhere.
+OPTIONAL_PRIORITY = 10_000
+OPTIONAL_RECHECK = 60.0
+# A quota pause looks at the usage again this often, and at once when the broker's traffic day turns at 08:00.
+QUOTA_RECHECK = 600.0
 
 
 class HistorySync:
@@ -104,7 +111,10 @@ class HistorySync:
         self._attempts: dict[str, int] = {}
         self._running = ''
         self._paused = False
-        self._paused_day: date | None = None
+        self._paused_day: date | None = None  # traffic day of a quota pause; None for any other pause
+        self._paused_at = 0.0
+        self._held_until = 0.0
+        self.optional_allowed: Callable[[HistoryUsage], bool] = lambda usage: True
         self._usage: HistoryUsage | None = None
         self._stopped = Event()
         self._requests: deque[float] = deque()
@@ -184,7 +194,7 @@ class HistorySync:
     def disconnected(self) -> None:
         self._disconnected_at = self.now().astimezone(timezone.utc)
         with self._condition:
-            self._paused = True
+            self._paused, self._paused_day = True, None
 
     def reconnected(self, instruments: tuple[WatchInstrument, ...]) -> None:
         end = self.now().astimezone(timezone.utc).replace(second=0, microsecond=0)
@@ -211,13 +221,23 @@ class HistorySync:
             self._condition.notify_all()
 
     def resume_if_new_day(self) -> None:
+        """End a quota pause once the usage may have changed; the next request then reads it before asking for bars."""
         with self._condition:
-            if self._paused_day is not None and self.now().astimezone(_TAIPEI).date() != self._paused_day:
+            if self._paused_day is not None and (traffic_day(self.now()) != self._paused_day or self.clock() - self._paused_at >= QUOTA_RECHECK):
                 self.resume()
+
+    def _optional_waits(self) -> bool:
+        return self.clock() < self._held_until
+
+    def _ready(self) -> list[int]:
+        """Queue positions that may run now."""
+        waits = self._optional_waits()
+        return [index for index, item in enumerate(self._queue) if not waits or item.priority < OPTIONAL_PRIORITY]
 
     def state(self) -> HistorySyncState:
         with self._condition:
-            return HistorySyncState(len(self._queue), self._running, self._paused, self._usage is not None, self._usage, tuple(self._errors.items()))
+            held = self._optional_waits() and any(item.priority >= OPTIONAL_PRIORITY for item in self._queue)
+            return HistorySyncState(len(self._queue), self._running, self._paused, self._usage is not None, self._usage, tuple(self._errors.items()), held)
 
     def is_backfilling(self, instrument_id: str) -> bool:
         with self._condition:
@@ -360,14 +380,20 @@ class HistorySync:
             while not self._stopped.is_set():
                 self._promote_checking_deferred()
                 self._promote_due_retries()
+                self.resume_if_new_day()
                 checking = self._store_checking()
-                if self._queue and not self._paused and not checking:
+                if self._ready() and not self._paused and not checking:
                     return
                 if checking:
                     self._register_check_wakeup()
                     if not self._store_checking():
                         continue
-                wake = min((due for due, _ in self._deferred), default=None)
+                wakes = [due for due, _ in self._deferred]
+                if self._paused_day is not None:
+                    wakes.append(self._paused_at + QUOTA_RECHECK)
+                elif self._queue and self._optional_waits():
+                    wakes.append(self._held_until)
+                wake = min(wakes, default=None)
                 timeout = None if wake is None else max(0.05, wake - self.clock())
                 if checking and self._queue and not self._paused and not callable(getattr(self.store, 'on_check_done', None)):
                     timeout = CHECKING_RETRY_DELAY if timeout is None else min(timeout, CHECKING_RETRY_DELAY)
@@ -409,9 +435,10 @@ class HistorySync:
             with self._condition:
                 self._promote_checking_deferred()
                 self._promote_due_retries()
-                if self._stopped.is_set() or self._paused or not self._queue:
+                ready = self._ready()
+                if self._stopped.is_set() or self._paused or not ready:
                     return False
-                index = min(range(len(self._queue)), key=lambda i: self._queue[i].priority)
+                index = min(ready, key=lambda i: self._queue[i].priority)
                 item = self._queue.pop(index)
                 self._running = item.instrument.instrument_id
             try:
@@ -435,6 +462,20 @@ class HistorySync:
                     self._condition.notify_all()
             return True
 
+    def _pause_for_quota(self, item: HistoryRequest, start: datetime) -> None:
+        self.request(item.instrument, start, item.end, item.priority, force=item.force)
+        with self._condition:
+            self._paused, self._paused_day, self._paused_at = True, traffic_day(self.now()), self.clock()
+        self._errors[item.instrument.instrument_id] = 'history_quota_low'
+
+    def _hold_optional(self, item: HistoryRequest, start: datetime) -> bool:
+        if item.priority < OPTIONAL_PRIORITY or self._usage is None or self.optional_allowed(self._usage):
+            return False
+        with self._condition:
+            self._held_until = self.clock() + OPTIONAL_RECHECK
+        self.request(item.instrument, start, item.end, item.priority, force=item.force)
+        return True
+
     def _sync(self, item: HistoryRequest) -> None:
         if self._store_checking():
             raise DomainError('kline_store_checking', 'K-line store integrity check in progress')
@@ -448,11 +489,9 @@ class HistorySync:
                         return
                 stop = min(end, start + timedelta(days=self.settings.chunk_days))
                 if not self._available():
-                    self.request(item.instrument, start, item.end, item.priority, force=item.force)
-                    with self._condition:
-                        self._paused = True
-                        self._paused_day = self.now().astimezone(_TAIPEI).date()
-                    self._errors[item.instrument.instrument_id] = 'history_quota_low'
+                    self._pause_for_quota(item, start)
+                    return
+                if self._hold_optional(item, start):
                     return
                 self.reserve_query()
                 with self._condition:
@@ -461,6 +500,10 @@ class HistorySync:
                 bars = self.session.history(item.instrument, start, stop)
                 if any(bar.instrument_id != item.instrument.instrument_id or not start <= bar.start < stop or bar.end > stop for bar in bars):
                     raise DomainError('history_query_failed', 'history range identity')
+                if not bars and not self._available():
+                    # Beyond the daily traffic the broker answers with nothing: never record that range as fetched.
+                    self._pause_for_quota(item, start)
+                    return
                 day = self.now().astimezone(_TAIPEI).date()
                 self.store.record_queried_bars(day, len(bars))
                 with self._condition:
