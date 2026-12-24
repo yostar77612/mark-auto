@@ -28,14 +28,19 @@ from PySide6.QtWidgets import (
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
 from desktop_app.features.trading.notice_feed import (
     ACTION_PAGES,
+    NOTICES_STOPPED,
     TAIPEI,
+    URGENT,
+    WARNING,
     EngineWatch,
+    HaltWatch,
     Toast,
     ToastRules,
     active_counts,
     entry_text,
     moment,
     ordered,
+    position_of,
     spans_text,
     words,
 )
@@ -52,6 +57,7 @@ HISTORY_SECONDS = 30.0
 TOAST_GAP_SECONDS = 5.0  # Windows shows one at a time
 _OFF = 'off'  # the saved preference is a list, as every value of the presentation preferences
 _CHANGES_ENGINE = (UiAction.SWITCH_CONTEXT, UiAction.ADD_CONTEXT, UiAction.SHUTDOWN_ENGINE)
+_DOUBTFUL = ('UNSAVED', 'STOPPED', 'OFFLINE')  # what such an engine lists may be incomplete: never "there is nothing"
 
 
 class WindowsToaster:
@@ -119,11 +125,11 @@ class NoticeList(QListWidget):
         items = self.selectedItems()
         return items[0].data(Qt.ItemDataRole.UserRole) if items else ''
 
-    def show_notices(self, notices: tuple[NoticeView, ...]) -> None:
+    def show_notices(self, notices: tuple[NoticeView, ...], unwatched: set[str]) -> None:
         identities = [row.notice_id for row in notices]
         if identities == self._identities():
             for index, notice in enumerate(notices):
-                text = entry_text(notice)
+                text = entry_text(notice, watched=notice.notice_id not in unwatched)
                 if self.item(index).text() != text:
                     self._write(self.item(index), text)
             return
@@ -135,7 +141,7 @@ class NoticeList(QListWidget):
         for notice in notices:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, notice.notice_id)
-            self._write(item, entry_text(notice))
+            self._write(item, entry_text(notice, watched=notice.notice_id not in unwatched))
             self.addItem(item)
         if chosen in identities:
             self.setCurrentRow(identities.index(chosen))
@@ -200,6 +206,10 @@ class NoticeDesk:
         self._save = save_windows_notices
         self.send_failed = False
         self.watch = EngineWatch()
+        self.halt = HaltWatch()
+        self._lasting: dict[str, NoticeView] = {}  # the urgent and warning ones the engine last listed as going on
+        self._unwatched: dict[str, NoticeView] = {}  # those that went out of sight without ending
+        self._left: dict[tuple, tuple] = {}  # the desktop's own notices of the books that were left
         self.rules = ToastRules(now())
         self.toaster = WindowsToaster(window, self.open)
         self._queue: deque[Toast] = deque()
@@ -207,6 +217,7 @@ class NoticeDesk:
         self._requests = PendingRequests()
         self._generation = 0
         self._context = self._context_key()
+        self._book = self._book_key()
         self._shut_down = False
         self._stopped = False
         self._forget()
@@ -237,18 +248,40 @@ class NoticeDesk:
         self.failed = False
         self.history: tuple[NoticeView, ...] | None = None
         self.history_failed = False
+        self.history_state = ('', '')  # state and code of the engine when it listed it
         self.summary = None
         self.summary_dates: tuple = ()
         self.summary_day = None  # the day the owner picked; None follows the newest
         self.summary_read = False
         self.summary_failed = False
-        self.summary_unsure = False
+        self.summary_state = ('', '')
         self._busy: set[str] = set()
         self._next = dict.fromkeys(('CURRENT', 'SUMMARY', 'HISTORY'), 0.0)
         self._shown_summary = None
 
     def _context_key(self) -> tuple:
         return self.window.state.context_epoch, self.window.state.context_id
+
+    def _book_key(self) -> tuple:
+        state = self.window.state
+        return state.context_id, state.environment, state.account_ref
+
+    def _change_book(self) -> None:
+        """Another engine answers from now on. What lasted is not over: it is only out of sight."""
+        self._context = self._context_key()
+        self._generation += 1
+        self._unwatched.update(self._lasting)
+        self._lasting = {}
+        self.watch.pause()
+        own = tuple(row for row in (self.watch.release(), self.halt.release()) if row is not None)
+        if own:
+            self._left[self._book] = own
+            self._unwatched.update((row.notice_id, row) for row in own)
+        self._book = self._book_key()
+        for row in self._left.pop(self._book, ()):
+            self._unwatched.pop(row.notice_id, None)
+            (self.halt if row.code == NOTICES_STOPPED else self.watch).resume(row)
+        self._forget()
 
     # ---- The window tells.
 
@@ -280,12 +313,10 @@ class NoticeDesk:
             return
         now, wall = self.clock(), self.now()
         if self._context_key() != self._context:
-            self._context = self._context_key()
-            self._generation += 1
-            self.watch.pause()
-            self._forget()
+            self._change_book()
         if self.engine_closed():
             self.watch.closed(wall)
+            self.halt.closed(wall)
         elif self._changing_engine():
             self.watch.pause()
         elif self.supported:
@@ -316,9 +347,11 @@ class NoticeDesk:
 
         def completed(value, error):
             self._requests.discard(result)
-            if generation != self._generation:  # of the book that was left
+            if generation != self._generation or self._context_key() != self._context:  # of the book that was left
                 return
             self._busy.discard(kind)
+            if self._changing_engine():  # whose answer this is cannot be told
+                return
             if error is not None:
                 logger.warning('notices not read (%s, %s)', kind, type(error).__name__)
             done(value, error)
@@ -334,13 +367,25 @@ class NoticeDesk:
         else:
             self.board, self.failed, self.read_at = board, False, self.now()
             self.watch.answered(self.read_at)
+            if not self.engine_closed():
+                self.halt.check(board.state, board.code, position_of(self.window.state, self.window._engine_reachable), self.read_at)
+                self._follow(board.notices)
         self._announce(self.clock())
         self.render()
+
+    def _follow(self, listed: tuple[NoticeView, ...]) -> None:
+        """An urgent or warning one that the engine no longer lists, without having ended it, did not recover."""
+        present = {row.notice_id for row in listed}
+        self._unwatched.update((key, row) for key, row in self._lasting.items() if key not in present)
+        for key in present:
+            self._unwatched.pop(key, None)
+        self._lasting = {row.notice_id: row for row in listed if row.ended_at is None and row.level in (URGENT, WARNING)}
 
     def _history_read(self, board, error) -> None:
         self.history_failed = error is not None
         if error is None:
-            self.history = board.notices
+            self.history_state = board.state, board.code
+            self.history = None if board.state == 'WAITING' else board.notices
         self.render()
 
     def _summary_read(self, wanted, board, error) -> None:
@@ -351,7 +396,7 @@ class NoticeDesk:
         self.summary_failed = error is not None
         if error is None:
             self.summary, self.summary_dates = board.summary, board.summary_dates
-            self.summary_unsure = board.state != 'RECORDING'
+            self.summary_state = board.state, board.code
             if wanted is not None and wanted not in board.summary_dates:  # pruned after 90 days
                 self.summary_day, self._next['SUMMARY'] = None, 0.0
         self.render()
@@ -367,8 +412,26 @@ class NoticeDesk:
     # ---- What it means.
 
     def notices(self) -> tuple[NoticeView, ...]:
-        """What is known now: of the engine, and what the desktop says about the engine itself."""
-        return ordered(self.board.notices if self.board is not None else (), self.watch.notices())
+        """What is known now: of the engine, what the desktop says about it, and what went out of sight."""
+        listed = self.board.notices if self.board is not None else ()
+        return ordered(tuple(self._unwatched.values()), listed, self.halt.notices(), self.watch.notices())
+
+    def _out_of_sight(self) -> set[str]:
+        return set(self._unwatched) | (set(self._lasting) if self.engine_closed() else set())
+
+    def _trouble(self, read: tuple[str, str], failed: bool) -> str:
+        """Why what was read (``read``: state and code) cannot be taken as complete; '' when it can."""
+        if self.engine_closed():
+            return ui_text('noticeui.closed')
+        if self.watch.notice is not None:
+            return ui_text('notice.what.ENGINE_SILENT')
+        if failed or self.failed:
+            return ui_text('noticeui.reason_read_failed')
+        current = (self.board.state, self.board.code) if self.board is not None else ('', '')
+        for state, code in (read, current):
+            if state in _DOUBTFUL:
+                return words('notice.reason.', code, 'shadow.unknown_reason') if code else words('notice.state.', state)
+        return ''
 
     def _announce(self, now: float) -> None:
         toasts = self.rules.take(self.notices())
@@ -411,35 +474,37 @@ class NoticeDesk:
 
     def render(self) -> None:
         notices = self.notices()
-        urgent, warnings = active_counts(notices)
-        self._render_entries(urgent, warnings)
+        self._render_entries(notices)
         if self.dialog.isVisible():
             self._render_dialog(notices)
         self._render_summary()
 
     def _off(self) -> bool:
-        return self.engine_closed() or self.board is not None and self.board.state in ('STOPPED', 'OFFLINE')
+        """Nobody watches: closed by the owner, halted by the engine's own word, or no answer from it."""
+        return self.supported and (self.engine_closed() or self.halt.notice is not None or self.watch.notice is not None)
 
-    def _render_entries(self, urgent: int, warnings: int) -> None:
-        entry = ui_text('noticeui.entry_count').format(urgent + warnings) if urgent + warnings else ui_text('notice.title')
+    def _render_entries(self, notices: tuple[NoticeView, ...]) -> None:
+        total = sum(active_counts(notices))
+        entry = ui_text('noticeui.entry_count').format(total) if total else ui_text('notice.title')
         control = self.window.notice_entry
         if control.text() != entry:
             control.setText(entry)
             control.setAccessibleName(entry)
+        # That nothing is watched has its own words, which no count may push aside.
+        urgent, warnings = active_counts(tuple(row for row in notices if row.code != NOTICES_STOPPED))
+        off = ui_text('noticeui.badge_off') if self._off() else ''
+        counted, name = '', ''
+        if urgent or warnings:
+            counted = ui_text('noticeui.badge_urgent' if urgent else 'noticeui.badge_warning').format(urgent or warnings)
+            name = ui_text('noticeui.badge_name').format(urgent, warnings)
         problem = self.failed or self.send_failed or self.board is not None and self.board.state == 'UNSAVED'
-        if urgent:
-            text, tone = ui_text('noticeui.badge_urgent').format(urgent), 'danger'
-        elif warnings:
-            text, tone = ui_text('noticeui.badge_warning').format(warnings), 'warning'
-        elif self.supported and self._off():
-            text, tone = ui_text('noticeui.badge_off'), 'warning'
-        elif problem:
-            text, tone = ui_text('noticeui.badge_problem'), 'warning'
-        else:
+        if not (off or counted or problem):
             self.badge.hide()
             return
-        counted = urgent or warnings
-        self.badge.show_status(text, ui_text('noticeui.badge_name').format(urgent, warnings) if counted else text, tone)
+        halted = self.halt.notice is not None and self.halt.notice.level == URGENT
+        text = ui_text('noticeui.head').format(off, counted) if off and counted else off or counted or ui_text('noticeui.badge_problem')
+        accessible = ui_text('noticeui.head').format(off, name) if off and name else name or text
+        self.badge.show_status(text, accessible, 'danger' if urgent or halted else 'warning')
         self.badge.setToolTip(self._state_text() + ('\n' + ui_text('noticeui.send_failed') if self.send_failed else ''))
         self.badge.show()
 
@@ -451,7 +516,7 @@ class NoticeDesk:
             return ui_text('noticeui.closed')
         if self.board is None:
             return ui_text('noticeui.unknown_yet')
-        if self.failed:
+        if self.failed or self.watch.notice is not None:
             return ui_text('noticeui.stale').format(moment(self.read_at))
         text = words('notice.state.', self.board.state, 'noticeui.unknown_yet')
         if self.board.code:
@@ -460,61 +525,73 @@ class NoticeDesk:
             text += '\n' + ui_text('noticeui.checked').format(moment(self.board.checked_at))
         return text
 
-    def _trusted(self) -> bool:
-        """Only then does an empty list mean that there is nothing."""
-        return self.board is not None and self.board.state == 'RECORDING' and not self.failed and not self.engine_closed()
-
     def _render_dialog(self, current: tuple[NoticeView, ...]) -> None:
         dialog = self.dialog
         _say(dialog.state, self._state_text())
-        dialog.mark_state(not self._trusted())
+        board = self.board
+        trouble = self._trouble(('', ''), False) if board is not None or self.failed else ''
+        dialog.mark_state(bool(trouble) or board is None or board.state != 'RECORDING')
         problems = []
         if self.send_failed:
             problems.append(ui_text('noticeui.send_failed'))
-        if self.board is not None and self.board.unobserved:
-            problems.append(ui_text('noticeui.unobserved').format(spans_text(self.board.unobserved)))
+        if board is not None and board.unobserved:
+            problems.append(ui_text('noticeui.unobserved').format(spans_text(board.unobserved)))
         shown = current
+        preparing = board is None or board.state == 'WAITING'
         if dialog.history.isChecked():
             shown = ordered(self.history or (), current)
-            if self.history_failed:
-                problems.append(ui_text('noticeui.history_failed'))
+            history_trouble = self._trouble(self.history_state, self.history_failed)
+            if history_trouble:
+                problems += [ui_text('noticeui.history_failed'), ui_text('noticeui.line_reason').format(history_trouble)]
+                trouble = trouble or history_trouble
             elif self.history is None:
                 problems.append(ui_text('noticeui.history_loading'))
+                preparing = True
         _say(dialog.problems, '\n'.join(problems))
-        dialog.list.show_notices(shown)
+        dialog.list.show_notices(shown, self._out_of_sight())
         dialog.list.setVisible(bool(shown))
-        empty = '' if shown else ui_text('noticeui.empty' if self._trusted() else 'noticeui.unknown_yet')
+        empty = ''
+        if not shown and trouble:
+            empty = ui_text('noticeui.unreadable') + '\n' + ui_text('noticeui.line_reason').format(trouble)
+        elif not shown:  # only a record that runs may say that there is nothing
+            empty = ui_text('noticeui.unknown_yet' if preparing else 'noticeui.empty')
         _say(dialog.empty, empty)
 
     def _render_summary(self) -> None:
         if not self.summary_read:
             return
-        day = self.summary_day
-        loading = day is not None and (self.summary is None or self.summary.trade_date != day)
-        newest = self.summary_dates[0] if self.summary_dates else None
-        summary = None if loading else self.summary
+        # Only the numbers of the day the list of dates shows are ever on screen.
+        day = self.summary_day or (self.summary_dates[0] if self.summary_dates else None)
+        matches = self.summary is not None and (day is None or self.summary.trade_date == day)
+        summary = self.summary if matches else None
+        old = self.summary_failed or self.failed or self.watch.notice is not None or self.engine_closed()
         names = {row.strategy_id: row.name for row in self.window.state.strategies}
         shown = (
             self.summary_dates,
             summary,
-            day or newest,
-            self.summary_failed,
-            self.summary_unsure,
-            loading,
+            day,
+            self._trouble(self.summary_state, self.summary_failed),
+            old,
+            self.summary is not None and not matches,
+            'WAITING' in (self.summary_state[0], self.board.state if self.board is not None else ''),
             self.now().astimezone(TAIPEI).date(),
             tuple(names.items()),
         )
         if shown != self._shown_summary:
             self._shown_summary = shown
-            dates, summary, picked, failed, unsure, loading, today, _ = shown
-            self.summary_panel.show_summary(dates, summary, shown=picked, failed=failed, loading=loading, unsure=unsure, today=today, names=names)
+            dates, summary, picked, trouble, old, loading, preparing, today, _ = shown
+            self.summary_panel.show_summary(
+                dates, summary, shown=picked, trouble=trouble, old=old, loading=loading, preparing=preparing, today=today, names=names
+            )
         self.summary_panel.show()
 
     # ---- What the owner does here: look, and go to a page.
 
     def open(self) -> None:
-        if self.window.isMinimized():
-            self.window.showNormal()
+        state = self.window.windowState()
+        if state & Qt.WindowState.WindowMinimized:  # as it was before: a maximized window comes back maximized
+            self.window.setWindowState(state & ~Qt.WindowState.WindowMinimized | Qt.WindowState.WindowActive)
+            self.window.show()
         self.dialog.show()
         fit_available_screen(self.dialog)
         self.dialog.raise_()

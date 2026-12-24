@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from desktop_app.features.trading.shadow_panel import reason_text
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.notice_contracts import NoticeView
+from quantlab.trading.domain.models import Environment
 
 logger = logging.getLogger(__name__)
 TAIPEI = ZoneInfo('Asia/Taipei')
@@ -22,6 +23,10 @@ REPEAT_EVERY = timedelta(minutes=10)
 # Notices told this long before the desktop started still count as new: the engine starts a moment before the window.
 START_GRACE = timedelta(seconds=15)
 ENGINE_SILENT = 'ENGINE_SILENT'
+NOTICES_STOPPED = 'NOTICES_STOPPED'  # the engine answers, and says that nobody keeps the notices
+_HALTED_STATES = ('STOPPED', 'OFFLINE')
+_WATCHING_STATES = ('RECORDING', 'UNSAVED')  # WAITING decides nothing
+_OWN = 'desktop:'  # the identities of what the desktop says itself
 # Events that have an end from their first moment on: they are told once and never "recover".
 _EVENT_WARNINGS = ('STRATEGY_DISABLED',)
 
@@ -53,6 +58,8 @@ def words(prefix: str, code: str, unknown: str = 'noticeui.unknown_code') -> str
 
 
 def what_text(notice: NoticeView) -> str:
+    if notice.code == NOTICES_STOPPED:
+        return ui_text('notice.state.STOPPED')
     return words('notice.what.', notice.code)
 
 
@@ -105,8 +112,8 @@ def reason_of(notice: NoticeView) -> str:
 
 
 def state_of(notice: NoticeView) -> str:
-    if notice.superseded:
-        return ui_text('noticeui.replaced')
+    if notice.superseded:  # one of the desktop is only ever given up, never renamed
+        return ui_text('noticeui.untracked' if notice.notice_id.startswith(_OWN) else 'noticeui.replaced')
     if notice.ended_at is None:
         return ui_text('noticeui.active')
     return ui_text('noticeui.once' if _is_event(notice) else 'noticeui.ended')
@@ -116,11 +123,11 @@ def _is_event(notice: NoticeView) -> bool:
     return notice.level == INFO or notice.code in _EVENT_WARNINGS
 
 
-def entry_text(notice: NoticeView) -> str:
-    """One entry of the list: what happened, the position, what to do, when."""
+def entry_text(notice: NoticeView, *, watched: bool = True) -> str:
+    """One entry of the list: what happened, the position, what to do, when. ``watched``: somebody still looks at it."""
     over = notice.ended_at is not None and not _is_event(notice)
     lines = [
-        ui_text('noticeui.head').format(level_text(notice.level), state_of(notice)),
+        ui_text('noticeui.head').format(level_text(notice.level), state_of(notice) if watched else ui_text('noticeui.unwatched')),
         ui_text('noticeui.line_what').format(what_text(notice)),
         ui_text('noticeui.line_position').format(position_text(notice)),
         ui_text('noticeui.line_action_then' if over else 'noticeui.line_action').format(action_text(notice.action_code)),
@@ -128,7 +135,10 @@ def entry_text(notice: NoticeView) -> str:
     if _is_event(notice):
         lines.append(ui_text('noticeui.line_at').format(moment(notice.started_at)))
     else:
-        end = ui_text('noticeui.not_ended') if notice.ended_at is None else moment(notice.ended_at)
+        if not watched or notice.superseded and notice.notice_id.startswith(_OWN):
+            end = ui_text('watch.unknown')
+        else:
+            end = ui_text('noticeui.not_ended') if notice.ended_at is None else moment(notice.ended_at)
         lines.append(ui_text('noticeui.line_time').format(moment(notice.started_at), end))
     subject = subject_text(notice.code, notice.subject)
     if subject:
@@ -163,7 +173,7 @@ def _toast(notice: NoticeView, recovered: bool) -> Toast:
     """Three short sentences from fixed texts only: no subject and no detail ever leaves the program."""
     if recovered:
         lines = [ui_text('notice.recovered').format(what_text(notice))]
-        if notice.code == ENGINE_SILENT:
+        if notice.code in (ENGINE_SILENT, NOTICES_STOPPED):
             lines.append(ui_text('noticeui.silent_over'))
         return Toast(ui_text('noticeui.toast_title').format(ui_text('noticeui.ended')), '\n'.join(lines), False)
     lines = (what_text(notice), position_text(notice), action_text(notice.action_code))
@@ -203,15 +213,49 @@ class ToastRules:
         return tuple(row[-1] for row in sorted(due, key=lambda row: row[:3]))
 
 
-class EngineWatch:
+def position_of(state, reachable: bool) -> str:
+    """Whether a position is at stake, from the state on screen: YES, NO, or UNKNOWN."""
+    if not reachable:
+        return 'UNKNOWN'
+    if any(lot.quantity for lot in state.positions):
+        return 'YES'
+    broker = state.environment is not Environment.LOCAL  # the local engine has no broker book to reconcile
+    doubtful = not state.financial_facts_verified or state.reconciliation or broker and not state.reconciliation_verified
+    return 'UNKNOWN' if doubtful or any(row.state == 'UNKNOWN' for row in state.orders) else 'NO'
+
+
+class OwnNotice:
+    """A notice the desktop makes itself: the one that lasts, and those that are over."""
+
+    def __init__(self) -> None:
+        self.notice: NoticeView | None = None
+        self.over: list[NoticeView] = []
+
+    def _end(self, wall: datetime, *, superseded: bool) -> None:
+        if self.notice is not None:
+            self.over.append(replace(self.notice, ended_at=wall, superseded=superseded))
+            self.notice = None
+
+    def release(self) -> NoticeView | None:
+        """Hand over what lasts, without ending it: the owner looks at another engine."""
+        notice, self.notice = self.notice, None
+        return notice
+
+    def resume(self, notice: NoticeView | None) -> None:
+        self.notice = notice
+
+    def notices(self) -> tuple[NoticeView, ...]:
+        return (*self.over, *((self.notice,) if self.notice is not None else ()))
+
+
+class EngineWatch(OwnNotice):
     """The notice the desktop makes itself when the engine does not answer for ``SILENT_SECONDS``.
 
     Times of waiting are monotonic seconds; the notice carries the clock of the computer.
     """
 
     def __init__(self) -> None:
-        self.notice: NoticeView | None = None  # while the engine is silent
-        self.over: list[NoticeView] = []
+        super().__init__()
         self._since: float | None = None  # when the first request left of those not answered yet
         self._on_the_way = False  # a request has left and is not answered
         self._failures = 0
@@ -239,11 +283,6 @@ class EngineWatch:
         self.pause()
         self._end(wall, superseded=True)
 
-    def _end(self, wall: datetime, *, superseded: bool) -> None:
-        if self.notice is not None:
-            self.over.append(replace(self.notice, ended_at=wall, superseded=superseded))
-            self.notice = None
-
     def check(self, now: float, wall: datetime) -> None:
         if self.notice is not None:
             if wall - self.notice.notified_at >= REPEAT_EVERY:
@@ -254,7 +293,7 @@ class EngineWatch:
         if waited >= SILENT_SECONDS and (self._on_the_way or self._failures >= 2):
             started = wall - timedelta(seconds=waited)
             self.notice = NoticeView(
-                f'desktop:{ENGINE_SILENT}:{started.isoformat()}',
+                f'{_OWN}{ENGINE_SILENT}:{started.isoformat()}',
                 URGENT,
                 ENGINE_SILENT,
                 started,
@@ -263,5 +302,23 @@ class EngineWatch:
                 action_code='RESTART_AND_RECONCILE',
             )
 
-    def notices(self) -> tuple[NoticeView, ...]:
-        return (*self.over, *((self.notice,) if self.notice is not None else ()))
+
+class HaltWatch(OwnNotice):
+    """The notice that nobody watches any more, while the engine says so. Urgent unless surely nothing is held."""
+
+    def check(self, state: str, code: str, position: str, wall: datetime) -> None:
+        if state in _WATCHING_STATES:
+            self._end(wall, superseded=False)
+        if state not in _HALTED_STATES:
+            return
+        level = WARNING if position == 'NO' else URGENT
+        action = 'RESTART_WHEN_FLAT' if level == WARNING else 'RESTART_AND_RECONCILE'
+        reason = words('notice.reason.', code, 'shadow.unknown_reason') if code else ui_text('notice.state.' + state)
+        if self.notice is None:
+            identity = f'{_OWN}{NOTICES_STOPPED}:{wall.isoformat()}'
+            self.notice = NoticeView(identity, level, NOTICES_STOPPED, wall, wall, None, position, action, '', code or state, reason)
+        elif level == URGENT and self.notice.level != URGENT:  # something is at stake now: told again
+            self.notice = replace(self.notice, level=URGENT, position=position, action_code=action, notified_at=wall)
+
+    def closed(self, wall: datetime) -> None:
+        self._end(wall, superseded=True)

@@ -303,12 +303,15 @@ class Facade(support.RecordingFacade):
         self.older: tuple[NoticeView, ...] = ()
         self.summaries: dict[date, DailySummaryView] = {}
         self.unobserved = ()
+        self.broken_kinds: set[str] = set()
+        self.kind_states: dict[str, tuple[str, str]] = {}  # (state, code) of one kind of query alone
 
     def notices(self, query):
         self.queries.append(query)
-        if self.broken:
+        if self.broken or query.kind in self.broken_kinds:
             raise ConnectionError('private detail')
-        board = NoticeBoard(self.board_state, self.board_code, checked_at=START, unobserved=self.unobserved)
+        state, code = self.kind_states.get(query.kind, (self.board_state, self.board_code))
+        board = NoticeBoard(state, code, checked_at=START, unobserved=self.unobserved)
         if query.kind == 'CURRENT':
             return replace(board, notices=self.current)
         if query.kind == 'HISTORY':
@@ -376,6 +379,16 @@ class DeskCase(unittest.TestCase):
         listed = self.desk.dialog.list
         return [listed.item(row).text() for row in range(listed.count())]
 
+    def identities(self):
+        listed = self.desk.dialog.list
+        return [listed.item(row).data(Qt.ItemDataRole.UserRole) for row in range(listed.count())]
+
+
+def change_book(case, context='other'):
+    """The owner looks at another account: what is read from now on is another engine's."""
+    state = case.window.state
+    case.window.state = replace(state, context_epoch=state.context_epoch + 1, context_id=context)
+
 
 class DeskTests(DeskCase):
     def test_both_entries_open_the_list_with_a_real_click_and_so_does_the_windows_notification(self):
@@ -422,7 +435,7 @@ class DeskTests(DeskCase):
                 self.assertEqual(self.window.feedback_bar.message.text(), ui_text('noticeui.send_failed'))
                 self.desk.open()
                 self.assertIn(ui_text('noticeui.send_failed'), self.desk.dialog.problems.text())
-                self.assertEqual(len(self.texts()), 1)
+                self.assertIn(str(works), self.identities())
                 self.desk.dialog.close()
         self.toaster.works = True
         self.facade.current = (notice('LEDGER_FAILED'),)
@@ -440,11 +453,17 @@ class DeskTests(DeskCase):
                 self.assertIn(ui_text('notice.state.' + state), shown)
                 if code:
                     self.assertIn(ui_text('notice.reason.' + code), shown)
-                self.assertEqual(self.desk.dialog.empty.text(), ui_text('noticeui.empty' if state == 'RECORDING' else 'noticeui.unknown_yet'))
+                empty = self.desk.dialog.empty.text()
+                if state in ('RECORDING', 'WAITING'):
+                    self.assertEqual(empty, ui_text('noticeui.empty' if state == 'RECORDING' else 'noticeui.unknown_yet'))
+                elif state == 'UNSAVED':
+                    self.assertIn(ui_text('noticeui.unreadable'), empty)
+                else:  # nobody keeps them: that is a notice of its own
+                    self.assertIn(ui_text('notice.state.STOPPED'), self.texts()[0])
                 badge = {'STOPPED': 'noticeui.badge_off', 'OFFLINE': 'noticeui.badge_off', 'UNSAVED': 'noticeui.badge_problem'}.get(state)
                 self.assertEqual(self.desk.badge.isVisible(), badge is not None)
                 if badge:
-                    self.assertEqual(self.desk.badge.text(), ui_text(badge))
+                    self.assertIn(ui_text(badge), self.desk.badge.text())
 
     def test_unobserved_sessions_are_listed(self):
         self.facade.unobserved = ((START, START + 30 * MINUTE),)
@@ -494,6 +513,7 @@ class DeskTests(DeskCase):
                 self.window.navigation.setCurrentRow(2)
                 self.desk.open()
                 self.app.processEvents()
+                self.desk.dialog.list.setCurrentRow(self.identities().index(code))
                 page = ACTION_PAGES.get(kind.action)
                 if page is None:
                     self.assertFalse(self.desk.dialog.open_page.isEnabled())
@@ -531,7 +551,7 @@ class DeskTests(DeskCase):
         (toast,) = self.toaster.sent
         self.assertIn(ui_text('notice.what.ENGINE_SILENT'), toast.body)
         self.assertNotIn('private detail', toast.body)
-        self.assertEqual(self.desk.badge.text(), ui_text('noticeui.badge_urgent').format(1))
+        self.assertEqual(self.desk.badge.text(), ui_text('noticeui.head').format(ui_text('noticeui.badge_off'), ui_text('noticeui.badge_urgent').format(1)))
         self.desk.open()
         self.assertIn(ui_text('noticeui.stale').format('12/24 09:00'), self.desk.dialog.state.text())
         self.assertIn(ui_text('notice.position.UNKNOWN'), self.texts()[0])
@@ -649,13 +669,14 @@ class SummaryPanelTests(DeskCase):
     def test_a_failed_read_is_not_no_summary(self):
         self.facade.broken = True
         self.step()
-        self.assertEqual(self.panel().note.text(), ui_text('noticeui.summary_failed'))
+        self.assertIn(ui_text('noticeui.summary_failed'), self.panel().note.text())
+        self.assertIn(ui_text('noticeui.reason_read_failed'), self.panel().note.text())
         self.facade.broken = False
         self.facade.summaries = {DAY: summary()}
         self.step()
         self.facade.broken = True
         self.step()
-        self.assertEqual(self.panel().note.text(), ui_text('noticeui.summary_stale'))
+        self.assertIn(ui_text('noticeui.summary_stale'), self.panel().note.text())
         self.assertTrue(self.panel().body.isVisible())
 
     def test_tomorrow_comes_first_unknown_is_not_zero_and_incomplete_is_marked(self):
@@ -722,12 +743,14 @@ class HungFacade(Facade):
         self.hang.set()
 
     def notices(self, query):
+        answer = super().notices(query)
         self.hang.wait(10)
-        return super().notices(query)
+        return answer
 
 
 class HungEngineTests(DeskCase):
     facade_type = HungFacade
+    change_book = lambda self, context='other': change_book(self, context)
 
     def wait_on(self, seconds):
         self.seconds += seconds
@@ -767,6 +790,331 @@ class HungEngineTests(DeskCase):
         self.assertEqual(len(self.toaster.sent), 1)
         self.facade.hang.set()
         self.pump()
+
+    def test_a_request_already_on_its_way_when_a_change_was_refused_is_still_waited_for(self):
+        self.step(1)
+        self.facade.hang.clear()
+        self.addCleanup(self.facade.hang.set)
+        self.wait_on(3)  # asked, and nothing comes back
+        self.window._operation = SimpleNamespace(command=SimpleNamespace(action=UiAction.SWITCH_CONTEXT))
+        self.wait_on(3)
+        self.window._operation = None
+        for _ in range(7):
+            self.wait_on(3)
+        self.assertEqual(len(self.toaster.sent), 1)
+        self.facade.hang.set()
+        self.pump()
+
+    def test_the_answer_of_the_book_that_was_left_is_dropped_before_and_after_the_change_is_seen(self):
+        for ticked in (True, False):
+            with self.subTest(ticked=ticked):
+                self.facade.hang.set()
+                self.facade.current = ()
+                self.step()
+                self.facade.current = (notice('ORDER_UNKNOWN', identity=f'old-{ticked}'),)
+                self.facade.hang.clear()
+                self.wait_on(3)  # the old book is asked
+                self.facade.current = ()
+                self.change_book()
+                if ticked:
+                    self.wait_on(1)
+                self.facade.hang.set()
+                QTest.qWait(50)
+                self.app.processEvents()
+                self.assertNotIn(f'old-{ticked}', [row.notice_id for row in self.desk.notices()])
+                self.wait_on(1)  # the timer sees the change
+                self.pump()
+
+    def test_a_hung_engine_is_not_taken_for_a_day_without_a_summary(self):
+        self.step(1)
+        self.assertIn(ui_text('noticeui.summary_none'), self.window.daily_summary.note.text())
+        self.facade.hang.clear()
+        self.addCleanup(self.facade.hang.set)
+        for _ in range(7):
+            self.wait_on(3)
+        note = self.window.daily_summary.note.text()
+        self.assertNotIn(ui_text('noticeui.summary_none'), note)
+        self.assertIn(ui_text('noticeui.summary_failed'), note)
+        self.desk.open()
+        self.assertNotEqual(self.desk.dialog.state.text().split('\n')[0], ui_text('notice.state.RECORDING'))
+        self.facade.hang.set()
+        self.pump()
+
+
+class UnreadableTests(DeskCase):
+    """What cannot be read is said to be unreadable, with the reason; only a running record may say there is nothing."""
+
+    CASES = (('UNSAVED', 'notice_store_damaged'), ('UNSAVED', 'journal_failed'), ('STOPPED', 'notice_thread_stopped'), ('OFFLINE', ''))
+
+    def panel_note(self):
+        return self.window.daily_summary.note.text()
+
+    def open_history(self):
+        self.desk.open()
+        if not self.desk.dialog.history.isChecked():
+            self.click(self.desk.dialog.history)
+        self.step()
+
+    @staticmethod
+    def reason(state, code):
+        return ui_text('notice.reason.' + code) if code else ui_text('notice.state.' + state)
+
+    def test_summary_and_history_of_every_doubtful_state(self):
+        for state, code in self.CASES:
+            with self.subTest(state=state, code=code):
+                self.facade.board_state, self.facade.board_code = state, code
+                self.step()
+                self.assertIn(ui_text('noticeui.summary_failed'), self.panel_note())
+                self.assertIn(self.reason(state, code), self.panel_note())
+                self.assertNotIn(ui_text('noticeui.summary_none'), self.panel_note())
+                self.open_history()
+                empty = self.desk.dialog.empty.text()
+                if not self.texts():
+                    self.assertIn(ui_text('noticeui.unreadable'), empty)
+                    self.assertIn(self.reason(state, code), empty)
+                self.assertIn(ui_text('noticeui.history_failed'), self.desk.dialog.problems.text())
+                self.assertNotIn(ui_text('noticeui.empty'), empty)
+                self.desk.dialog.close()
+
+    def test_the_history_alone_cannot_be_read(self):
+        for how in ('UNSAVED', 'raises'):
+            with self.subTest(how=how):
+                self.facade.kind_states = {'HISTORY': ('UNSAVED', 'notice_store_damaged')} if how == 'UNSAVED' else {}
+                self.facade.broken_kinds = {'HISTORY'} if how == 'raises' else set()
+                self.step()
+                self.open_history()
+                problems = self.desk.dialog.problems.text()
+                self.assertIn(ui_text('noticeui.history_failed'), problems)
+                reason = self.reason('UNSAVED', 'notice_store_damaged') if how == 'UNSAVED' else ui_text('noticeui.reason_read_failed')
+                self.assertIn(reason, problems)
+                self.assertIn(ui_text('noticeui.unreadable'), self.desk.dialog.empty.text())
+                self.desk.dialog.close()
+
+    def test_while_the_notices_are_being_prepared(self):
+        self.facade.board_state = 'WAITING'
+        self.step()
+        self.assertEqual(self.panel_note(), ui_text('noticeui.summary_preparing'))
+        self.open_history()
+        self.assertIn(ui_text('noticeui.history_loading'), self.desk.dialog.problems.text())
+        self.assertEqual(self.desk.dialog.empty.text(), ui_text('noticeui.unknown_yet'))
+
+    def test_a_list_read_before_and_failing_now_is_not_empty(self):
+        self.step()
+        self.desk.open()
+        self.assertEqual(self.desk.dialog.empty.text(), ui_text('noticeui.empty'))
+        self.facade.broken = True
+        self.step(3)
+        self.assertIn(ui_text('noticeui.unreadable'), self.desk.dialog.empty.text())
+        self.assertIn(ui_text('noticeui.reason_read_failed'), self.desk.dialog.empty.text())
+
+    def test_a_closed_engine_is_not_a_day_without_a_summary(self):
+        self.step()
+        self.desk.command_answered(UiAction.SHUTDOWN_ENGINE, UiReceipt(True, '', '', ''))
+        self.step()
+        self.assertNotIn(ui_text('noticeui.summary_none'), self.panel_note())
+        self.assertIn(ui_text('noticeui.closed'), self.panel_note())
+
+    def test_a_summary_of_a_doubtful_store_is_shown_as_doubtful(self):
+        self.facade.board_state, self.facade.board_code = 'UNSAVED', 'journal_failed'
+        self.facade.summaries = {DAY: summary()}
+        self.step()
+        self.assertTrue(self.window.daily_summary.body.isVisible())
+        self.assertIn(ui_text('noticeui.summary_doubt'), self.panel_note())
+        self.assertIn(self.reason('UNSAVED', 'journal_failed'), self.panel_note())
+        self.assertIn(ui_text('noticeui.faults_unsure'), self.window.daily_summary.faults.text())
+
+    def test_a_picked_day_never_shows_the_numbers_of_another(self):
+        earlier = DAY - timedelta(days=1)
+        self.facade.summaries = {DAY: summary(), earlier: summary(earlier, strategies=(SummaryStrategy('ES18'),))}
+        self.step()
+        panel = self.window.daily_summary
+        panel.dates.setCurrentIndex(1)
+        self.pump()
+        self.step(1)
+        self.assertEqual(panel.table.item(0, 0).text(), 'ES18')
+        self.facade.broken = True
+        panel.dates.setCurrentIndex(0)  # back to the newest, and it cannot be read
+        self.step(1)
+        self.assertEqual(panel.dates.currentText(), '2026/12/24')
+        self.assertFalse(panel.body.isVisible())
+        self.assertIn(ui_text('noticeui.summary_failed'), panel.note.text())
+        self.facade.broken = False
+        self.step()
+        self.assertTrue(panel.body.isVisible())
+        self.assertEqual(panel.table.item(0, 0).text(), 'DS18')
+
+
+class HaltedWatchTests(DeskCase):
+    """The engine says nobody keeps the notices: said on the bar whatever else is there, and told to Windows once."""
+
+    def holding(self, quantity=0, verified=True):
+        state = self.window.state
+        lot = replace(state.positions[0], quantity=quantity)
+        self.window.state = replace(state, positions=(lot,), financial_facts_verified=verified)
+
+    def test_told_once_at_the_level_of_what_is_held_and_again_when_it_is_back(self):
+        cases = (('STOPPED', 1000, True, True), ('STOPPED', 0, True, False), ('STOPPED', 0, False, True), ('OFFLINE', 0, True, False))
+        for state, quantity, verified, urgent in cases:
+            with self.subTest(state=state, quantity=quantity, verified=verified):
+                self.holding(quantity, verified)
+                self.facade.board_state = 'RECORDING'
+                self.step()
+                self.toaster.sent.clear()
+                self.facade.board_state = state
+                self.step()
+                for _ in range(20):
+                    self.step()
+                (toast,) = self.toaster.sent
+                self.assertEqual(toast.urgent, urgent)
+                self.assertIn(ui_text('notice.state.STOPPED'), toast.body)
+                self.assertEqual(self.desk.badge.text(), ui_text('noticeui.badge_off'))
+                self.assertEqual(self.desk.badge.property('tone'), 'danger' if urgent else 'warning')
+                self.facade.board_state = 'WAITING'  # starting again decides nothing
+                self.step()
+                self.assertEqual(len(self.toaster.sent), 1)
+                self.assertIn(ui_text('noticeui.badge_off'), self.desk.badge.text())
+                self.facade.board_state = 'RECORDING'
+                self.step()
+                self.assertEqual(len(self.toaster.sent), 2)
+                self.assertIn(ui_text('notice.recovered').format(ui_text('notice.state.STOPPED')), self.toaster.sent[1].body)
+                self.assertFalse(self.desk.badge.isVisible())
+
+    def test_counts_never_hide_that_nothing_is_watched(self):
+        for code, counted in (('BACKGROUND_FAULT', 'noticeui.badge_warning'), ('ORDER_UNKNOWN', 'noticeui.badge_urgent')):
+            with self.subTest(code=code):
+                self.facade.board_state = 'STOPPED'
+                self.facade.current = (notice(code),)
+                self.step()
+                for text in (ui_text('noticeui.badge_off'), ui_text(counted).format(1)):
+                    self.assertIn(text, self.desk.badge.text())
+                self.assertIn(ui_text('noticeui.badge_off'), self.desk.badge.accessibleName())
+
+    def test_a_position_that_appears_while_halted_is_told_again_as_urgent(self):
+        self.holding(0)
+        self.facade.board_state = 'STOPPED'
+        self.step()
+        self.holding(1000)
+        self.step()
+        self.step()
+        self.assertEqual([toast.urgent for toast in self.toaster.sent], [False, True])
+
+    def test_closing_the_engine_is_neither_a_halt_nor_a_recovery(self):
+        self.desk.command_answered(UiAction.SHUTDOWN_ENGINE, UiReceipt(True, '', '', ''))
+        self.facade.board_state = 'STOPPED'
+        self.step()
+        self.assertEqual(self.toaster.sent, [])
+        self.desk.command_answered(UiAction.SWITCH_CONTEXT, UiReceipt(True, '', '', ''))
+        self.step()
+        self.assertEqual(len(self.toaster.sent), 1)
+        self.desk.command_answered(UiAction.SHUTDOWN_ENGINE, UiReceipt(True, '', '', ''))
+        self.step()
+        self.assertEqual(len(self.toaster.sent), 1)
+        self.desk.open()
+        self.assertIn(ui_text('noticeui.untracked'), self.texts()[-1])
+        self.assertNotIn(ui_text('noticeui.replaced'), '\n'.join(self.texts()))
+
+    def test_a_silent_engine_closed_by_the_owner_says_it_is_no_longer_followed(self):
+        self.step(1)
+        self.facade.broken = True
+        for _ in range(7):
+            self.step(3)
+        self.desk.command_answered(UiAction.SHUTDOWN_ENGINE, UiReceipt(True, '', '', ''))
+        self.step()
+        self.desk.open()
+        (entry,) = self.texts()
+        self.assertIn(ui_text('noticeui.untracked'), entry)
+        self.assertNotIn(ui_text('noticeui.replaced'), entry)
+
+
+class BookChangeTests(DeskCase):
+    """Another engine is not a recovery, and what was urgent does not leave the bar."""
+
+    def test_what_lasted_stays_on_the_bar_as_not_watched_until_its_engine_is_read_again(self):
+        urgent = notice('EXIT_UNSENT', position='YES')
+        for ended in (None, START + 5 * MINUTE):
+            with self.subTest(ended=ended):
+                first = replace(urgent, notice_id=f'exit-{ended}')
+                self.facade.current = (first,)
+                change_book(self, 'first')
+                self.step()
+                self.toaster.sent.clear()
+                self.facade.current = ()
+                change_book(self, 'other')
+                self.step()
+                self.step()
+                self.assertEqual(self.toaster.sent, [])
+                self.assertIn(ui_text('noticeui.badge_urgent').format(1), self.desk.badge.text())
+                self.desk.open()
+                self.assertIn(ui_text('noticeui.unwatched'), self.texts()[0])
+                self.desk.dialog.close()
+                self.facade.current = (replace(first, ended_at=ended),)
+                change_book(self, 'first')
+                self.step()
+                self.step()
+                recovered = [toast for toast in self.toaster.sent if ui_text('notice.what.EXIT_UNSENT') in toast.body]
+                self.assertEqual(len(recovered), 0 if ended is None else 1)
+                self.desk.open()
+                self.assertNotIn(ui_text('noticeui.unwatched'), self.texts()[0])
+                self.desk.dialog.close()
+                self.facade.current = (replace(first, ended_at=START + 6 * MINUTE),)
+                self.step()
+
+    def test_a_silent_engine_does_not_recover_because_another_one_answers(self):
+        change_book(self, 'first')
+        self.step(1)
+        self.facade.broken = True
+        for _ in range(7):
+            self.step(3)
+        self.assertEqual(len(self.toaster.sent), 1)
+        self.facade.broken = False
+        change_book(self, 'other')
+        self.step()
+        self.step()
+        self.assertEqual(len(self.toaster.sent), 1)
+        self.assertIn(ui_text('noticeui.badge_urgent').format(1), self.desk.badge.text())
+        self.desk.open()
+        self.assertIn(ui_text('noticeui.unwatched'), self.texts()[0])
+        self.desk.dialog.close()
+        change_book(self, 'first')
+        self.step()
+        self.step()
+        self.assertEqual(len(self.toaster.sent), 2)
+        self.assertIn(ui_text('notice.recovered').format(ui_text('notice.what.ENGINE_SILENT')), self.toaster.sent[1].body)
+
+    def test_a_notice_that_vanishes_from_the_engine_without_ending_stays(self):
+        self.facade.current = (notice('LEDGER_FAILED'),)
+        self.step()
+        self.facade.current = ()
+        self.step()
+        self.assertIn(ui_text('noticeui.badge_urgent').format(1), self.desk.badge.text())
+        self.assertEqual(len(self.toaster.sent), 1)
+
+
+class SmallerFindingTests(DeskCase):
+    def test_one_failure_long_ago_is_not_silence(self):
+        self.step(1)
+        self.facade.broken = True
+        self.step(3)
+        self.facade.broken = False
+        self.step(120)  # the computer slept between the failure and the next look
+        self.assertEqual(self.toaster.sent, [])
+
+    def test_an_urgent_one_passes_the_warnings_that_wait(self):
+        first = (notice('MARKET_INTERRUPTED'), notice('BACKUP_FAILED', at=START + MINUTE))
+        self.facade.current = first
+        self.step(1)
+        self.facade.current = (*first, notice('ORDER_UNKNOWN'))
+        self.step(3)
+        self.step(3)
+        self.assertEqual([toast.urgent for toast in self.toaster.sent], [False, True])
+
+    def test_a_notification_brings_a_maximized_window_back_maximized(self):
+        self.window.setWindowState(Qt.WindowState.WindowMaximized)
+        self.window.setWindowState(Qt.WindowState.WindowMaximized | Qt.WindowState.WindowMinimized)
+        self.desk.open()
+        self.app.processEvents()
+        self.assertFalse(self.window.isMinimized())
+        self.assertTrue(self.window.isMaximized())
 
 
 class WindowsToasterTests(unittest.TestCase):

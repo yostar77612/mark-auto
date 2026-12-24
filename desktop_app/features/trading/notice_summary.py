@@ -172,22 +172,25 @@ class DailySummaryPanel(QGroupBox):
         summary: DailySummaryView | None,
         *,
         shown: date | None,
-        failed: bool,
+        trouble: str,
+        old: bool,
         loading: bool,
-        unsure: bool,
+        preparing: bool,
         today: date,
         names: dict[str, str],
     ) -> None:
-        """``shown``: the day the owner looks at. ``failed``: the last read failed. ``loading``: that day is being read.
-        ``unsure``: the faults may be incomplete."""
+        """``shown``: the day the owner looks at, and ``summary`` is of no other. ``trouble``: why it cannot be read as
+        complete; ``old``: what is shown was read before that. Only without trouble may it say that there is none."""
         self._show_dates(dates, shown)
         lines = []
-        if failed:
-            lines.append(ui_text('noticeui.summary_stale' if summary is not None else 'noticeui.summary_failed'))
+        if trouble:
+            doubt = 'noticeui.summary_stale' if old else 'noticeui.summary_doubt'
+            lines.append(ui_text(doubt if summary is not None else 'noticeui.summary_failed'))
+            lines.append(ui_text('noticeui.line_reason').format(trouble))
         elif loading:
             lines.append(ui_text('noticeui.history_loading'))
         elif summary is None:
-            lines.append(ui_text('noticeui.summary_none'))
+            lines.append(ui_text('noticeui.summary_preparing' if preparing else 'noticeui.summary_none'))
         if summary is not None and not summary.complete:
             lines.append(ui_text('noticeui.summary_incomplete'))
         note = '\n'.join(lines)
@@ -197,7 +200,7 @@ class DailySummaryPanel(QGroupBox):
         self.note.setVisible(bool(note))
         self.body.setVisible(summary is not None)
         if summary is not None:
-            self._show_body(summary, unsure, today, names)
+            self._show_body(summary, bool(trouble), today, names)
 
     def _show_body(self, summary: DailySummaryView, unsure: bool, today: date, names: dict[str, str]) -> None:
         _say(self.tomorrow, 'noticeui.tomorrow' if summary.trade_date == today else 'noticeui.tomorrow_then', tomorrow_text(summary))
