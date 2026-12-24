@@ -299,6 +299,10 @@ def history_covers(history: Iterable[LiveBar], seen: Mapping[int, bool], settlem
     return all(incomplete or index in stored for index, incomplete in seen.items())
 
 
+def reaches_the_close(history: Iterable[LiveBar], settlement_days: frozenset[date]) -> bool:
+    return any(minute_index(bar, settlement_days) == session_minutes(bar.trade_date in settlement_days) - 1 for bar in history)
+
+
 @dataclass(frozen=True)
 class TradeSides:
     """The entry and exit of one trade on each side; None where that side has none."""

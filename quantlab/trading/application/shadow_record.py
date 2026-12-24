@@ -45,6 +45,8 @@ _IDLE_FINALIZE_EVERY = timedelta(seconds=30)
 _SESSION_GUARD = time(8, 40), time(13, 50)  # no heavy work while decisions are due
 _ALL = '*'
 _NOT_CONNECTED = 'market_data_not_connected'
+_CLOCK_BEHIND = 'tick_clock_behind'  # the code of trades refused because the clock of this computer is too far behind
+_INCOMPLETE_BEFORE = ('shadow_previous_day_missing', 'shadow_previous_day_incomplete')
 _RECORD_FAILURES = ('journal_failed', 'shadow_store_damaged', 'shadow_failed')
 
 
@@ -121,6 +123,7 @@ class ShadowRecorder:
         history_sessions: Callable[[date], SessionSet],  # the closed day sessions before that date
         previous_trading_day: Callable[[date], date],
         history_pending: Callable[[], bool],
+        ask_again: Callable[[date], None],  # for the download of a day that lacks minutes; it may come or not
         subscription: Callable[[], str],  # why the futures contract is not being received, or ''
         now: Callable[[], datetime],
         commit: str = '',
@@ -130,6 +133,8 @@ class ShadowRecorder:
         self.previous_trading_day = previous_trading_day
         self._preloaded: _History | None = None
         self._preload_at: datetime | None = None
+        self.ask_again = ask_again
+        self._asked: date | None = None  # the last day asked for
         self.subscription, self.now, self.commit = subscription, now, commit
         self.queue: Queue = Queue(QUEUE_LIMIT)
         self.fault = ''  # why nothing could be written the last time
@@ -158,6 +163,11 @@ class ShadowRecorder:
         """A trade whose minute was over already: that minute, already taken as complete, lacks it."""
         if tick.instrument_id == rules.INSTRUMENT_ID:
             self._offer(('late', tick))
+
+    def offer_loss(self, code: str, first: datetime, last: datetime) -> None:
+        """Trades that never became ticks. Their minutes lack them anyway; only a wrong clock is worth its own words."""
+        if code == _CLOCK_BEHIND:
+            self._offer(('refused', first, last))
 
     def offer_note(self, code: str) -> None:
         self._offer(('note', code))
@@ -191,6 +201,10 @@ class ShadowRecorder:
             self._closed(item[1], item[2])
         elif item[0] == 'late':
             self._late(item[1])
+        elif item[0] == 'refused':
+            for at in item[1:]:
+                if self._in_session(at.astimezone(TAIPEI)):
+                    self._break('shadow_clock_behind', at=at)
         elif self._in_session(self.now().astimezone(TAIPEI)):
             self._break(item[1])  # a disconnection after the close takes nothing from the day
         return True
@@ -297,9 +311,15 @@ class ShadowRecorder:
         session, but not for its close to be the close: it has to be downloaded to its end."""
         previous, settlement_days = self.previous_trading_day(day), self.settlement_days()
         code = rules.history_gap(sessions, previous)
-        if not code and not self._whole(previous, self._official(previous, settlement_days), settlement_days):
-            code = 'shadow_previous_day_incomplete'
-        return code
+        if code:
+            return code
+        official = self._official(previous, settlement_days)
+        # A last minute without a trade looks like one that is missing; only a shadow that saw all of that day can tell.
+        ended = bool(official) and (rules.reaches_the_close(official, settlement_days) or self._observed(previous))
+        return '' if ended and self._whole(previous, official, settlement_days) else 'shadow_previous_day_incomplete'
+
+    def _observed(self, day: date) -> bool:
+        return self.store.days('DS18', rules.strategy_version('DS18')).get(day, ('', ''))[0] == 'OBSERVED'
 
     def _still_valid(self, history: _History | None, day: date) -> bool:
         """Any write to the bar store counts: reading a year again takes a second, before the open or at its first trade."""
@@ -312,8 +332,13 @@ class ShadowRecorder:
         if self._preload_at is not None and now < self._preload_at:
             return
         self._preload_at = now + _PRELOAD_EVERY
-        if not self._still_valid(self._preloaded, day):
-            self._preloaded, _ = self._history(day)
+        if self._still_valid(self._preloaded, day):
+            return
+        self._preloaded, code = self._history(day)
+        previous = self.previous_trading_day(day)
+        if code in _INCOMPLETE_BEFORE and self._asked != previous:
+            self._asked = previous
+            self.ask_again(previous)
 
     def _load_history(self, state: _Day) -> None:
         history, code = self._preloaded, ''
@@ -576,7 +601,9 @@ class ShadowRecorder:
             return 'OFFLINE', code
         local = self.now().astimezone(TAIPEI)
         state = self._day if self._day is not None and self._day.date == local.date() else None
-        broken = state.broken_for(strategy_id) if state is not None else ''
+        # A day given up before its first trade has no state yet.
+        noted = (why for day, name, why in tuple(self._noted) if day == local.date() and name in (_ALL, strategy_id))
+        broken = state.broken_for(strategy_id) if state is not None else next(noted, '')
         if broken:
             return 'STOPPED' if broken in _RECORD_FAILURES else 'UNOBSERVED', broken
         if not self._in_session(local):

@@ -7,7 +7,7 @@ from datetime import date, datetime, time, timedelta, timezone
 import logging
 from threading import RLock
 from time import monotonic
-from typing import Callable, Iterator
+from typing import Callable, Iterator, Protocol
 from zoneinfo import ZoneInfo
 
 from quantlab.trading.domain.freshness import LiveMarketSettings
@@ -37,7 +37,8 @@ CHART_BAR_LIMIT = 70_000
 # The round closes a minute of the shadow record only this long after its end. A trade of the next minute closes it at once,
 # so a decision never waits for the margin while there are trades to see. The minutes of the user are closed as ever.
 _OBSERVED_MARGIN = timedelta(seconds=2)
-_RENEW_FROM, _RENEW_UNTIL = time(8), time(8, 40)  # between the night session and the day session
+_RENEW_FROM, _RENEW_UNTIL = time(8), time(8, 45)  # between the night session and the day session
+_KEEP_EVERY = timedelta(minutes=1)  # between attempts to subscribe for the record what the broker refused
 # Daily and weekly charts show every stored trade date this far back; minute charts keep the history lookback.
 DAY_CHART_LOOKBACK_DAYS = 3660
 # The summed days kept for the most recently charted instruments (about a thousand small bars each).
@@ -100,6 +101,14 @@ def _reference_period(moment: datetime) -> tuple[date, bool]:
 def _trade(tick: Tick) -> tuple:
     """A trade whatever time it was received at, which is set only when the clock lets it through."""
     return tick.source_at, tick.price, tick.volume, tick.side
+
+
+class ObservingSessionPort(MarketSessionPort, Protocol):
+    """What the record needs of the session besides: its subscription passes to the user and gives way to him."""
+
+    def hand_over(self, instrument_id: str) -> tuple[tuple[Tick, ...], TickLoss | None]: ...
+    def forget(self, instrument_id: str) -> None: ...
+    def renew(self, instrument: WatchInstrument) -> None: ...
 
 
 class _ObservedFeed:
@@ -174,7 +183,7 @@ class MarketTerminalService:
         self,
         store: KlineStorePort,
         history: HistorySync,
-        session: MarketSessionPort,
+        session: ObservingSessionPort,
         directory: Callable[[], tuple[WatchInstrument, ...]],
         *,
         watchlist: tuple[str, ...] = (),
@@ -185,7 +194,6 @@ class MarketTerminalService:
         settings: LiveMarketSettings = LiveMarketSettings(),
         warning_code: Callable[[], str] = lambda: '',
         clock_behind: Callable[[str], timedelta] = lambda instrument_id: timedelta(0),
-        held_back: Callable[[str], tuple[Tick, ...]] = lambda instrument_id: (),
     ):
         self.store, self.history, self.session = store, history, session
         self.directory = directory
@@ -193,7 +201,6 @@ class MarketTerminalService:
         self.save_watchlist, self.save_selected = save_watchlist, save_selected
         self.now, self.settings = now, settings
         self.warning_code, self.clock_behind = warning_code, clock_behind
-        self.held_back = held_back  # the trades that arrived but wait for a clock that is behind
         self.lock = RLock()
         self.subscriptions: dict[str, WatchInstrument] = {}
         self.background: tuple[WatchInstrument, ...] = ()
@@ -204,9 +211,8 @@ class MarketTerminalService:
         self._observed_refusal = ''
         self._observed_feed = _ObservedFeed()
         self._observed_at = datetime(1970, 1, 2, tzinfo=timezone.utc)  # when that delivery was subscribed
-        self._renew_again_at = self._observed_at
-        self._handed_over: datetime | None = None  # when the user took that delivery over; earlier trades are not theirs
-        self._not_theirs: list[tuple] = []  # nor are these, which had arrived then and are received later
+        self._keep_again_at = self._observed_at
+        self._not_theirs: list[tuple] = []  # the trades that had arrived when the user took that delivery over
         self._observed_details: dict[str, object] | None = None  # its quote details as the user last had them
         self._background_after_close_day: date | None = None
         self.temporary_id = ''
@@ -241,6 +247,7 @@ class MarketTerminalService:
         self.on_observed_tick: Callable[[Tick, tuple[LiveBar, ...]], None] = lambda tick, bars: None
         self.on_observed_bars: Callable[[str, tuple[LiveBar, ...], datetime, date], None] = lambda key, bars, now, day: None
         self.on_observed_late: Callable[[Tick], None] = lambda tick: None
+        self.on_observed_loss: Callable[[str, datetime, datetime], None] = lambda code, first, last: None
         self.on_observed_round: Callable[[], None] = lambda: None
 
     @contextmanager
@@ -347,18 +354,20 @@ class MarketTerminalService:
         try:
             self.session.subscribe(self.observed)
         except DomainError as error:
+            if error.code != self._observed_refusal:  # it is tried again every minute
+                logger.warning('shadow subscription refused (%s)', error.code)
             self._observed_refusal = error.code
-            logger.warning('shadow subscription refused (%s)', error.code)
             return
         self._observed_live, self._observed_refusal, self._observed_at = True, '', self.now()
         self._observed_feed.restart(self._observed_at)
 
     def _end_delivery(self, instrument_id: str) -> None:
-        """A refused unsubscribe changes nothing for the user, so it must not fail what the user asked for."""
+        """A refused unsubscribe must neither fail what the user asked for nor keep the slot he needs for it."""
         try:
             self.session.unsubscribe(instrument_id)
         except DomainError as error:
             logger.warning('shadow unsubscribe refused (%s)', error.code)
+            self.session.forget(instrument_id)
 
     def _release_observed(self) -> None:
         """Free the slot held only for the shadow record."""
@@ -376,8 +385,11 @@ class MarketTerminalService:
         if not self._observed_live:
             self._observed_feed.restart(now)
             return
-        self._observed_live, self._handed_over = False, now
-        self._not_theirs = [_trade(tick) for tick in self.held_back(instrument_id)]
+        self._observed_live = False
+        before, loss = self.session.hand_over(instrument_id)
+        self._not_theirs = [_trade(tick) for tick in before]
+        if loss is not None:
+            self._observed_loss(loss)
         if not self._reference_serves(now):
             # Subscribe afresh, as for one who views it first. After the close that costs the record at most its last minute.
             self._end_delivery(instrument_id)
@@ -394,21 +406,29 @@ class MarketTerminalService:
         known = 'reference_price' in self.session.quote_details(self.observed.instrument_id)
         return in_the_day and known and _reference_period(self._observed_at) == _reference_period(now)
 
-    def _renew_observed(self, now: datetime) -> None:
-        """Before the open, subscribe the delivery of the record afresh, once a day.
+    def _keep_observed(self, now: datetime) -> None:
+        """Subscribe for the record what it does not receive, and once a day before the open what it does.
 
-        A program that runs through the night holds a reference price of the day before; without this the first look of the
-        user would have to break the record in the middle of the day."""
+        A program that runs through the night holds a reference price of the day before; without that renewal the first look
+        of the user would have to break the record in the middle of the day. Nothing is lost when it is refused."""
+        if self.observed is None or timedelta(0) < self._keep_again_at - now <= _KEEP_EVERY:  # further away: the clock was set back
+            return
+        if not self._observed_received():
+            self._keep_again_at = now + _KEEP_EVERY
+            self._sync_observed()
+            return
         local = now.astimezone(_TAIPEI)
-        if self.observed is None or not _RENEW_FROM <= local.time() < _RENEW_UNTIL:
+        eight = local.replace(hour=_RENEW_FROM.hour, minute=0, second=0, microsecond=0)
+        if not self._observed_live or not _RENEW_FROM <= local.time() < _RENEW_UNTIL or self._observed_at >= eight:
             return
-        if self._observed_at.astimezone(_TAIPEI) >= local.replace(hour=_RENEW_FROM.hour, minute=0, second=0, microsecond=0) or now < self._renew_again_at:
+        self._keep_again_at = now + _KEEP_EVERY
+        try:
+            self.session.renew(self.observed)
+        except DomainError as error:
+            logger.warning('shadow renewal refused (%s)', error.code)
+            self._observed_feed.restart(now)  # the delivery goes on, but not what had arrived and was not taken yet
             return
-        self._renew_again_at = now + timedelta(minutes=1)  # when the subscription is refused
-        if self._observed_live:
-            self._end_delivery(self.observed.instrument_id)
-            self._observed_live = False
-        self._sync_observed()  # what the user holds is left as it is
+        self._observed_at = now
 
     def _drop(self, instrument_id: str) -> None:
         """The user no longer watches it. The observed instrument goes on being delivered, to the record alone."""
@@ -429,6 +449,7 @@ class MarketTerminalService:
         with self.lock:
             self.active = True
             self.subscriptions.clear()
+            self._forget_delivery()  # another thread may have subscribed with the old session after it was given up
             self.temporary_id = ''
             self._tape.clear()
             self._tape_totals.clear()
@@ -463,11 +484,15 @@ class MarketTerminalService:
             self._await_tick.update(self._ticks)
             self._interrupt_minutes()
             self.subscriptions.clear()
-            self._observed_live, self._handed_over, self._observed_details, self._not_theirs = False, None, None, []
-            self._observed_feed.interrupt()
+            self._forget_delivery()
             self.temporary_id = ''
             self._bidask_id = ''
             self._revision += 1
+
+    def _forget_delivery(self) -> None:
+        """What the record knows of a session that is over."""
+        self._observed_live, self._observed_details, self._not_theirs = False, None, []
+        self._observed_feed.interrupt()
 
     def _slots(self) -> int:
         """Tick subscriptions plus the one five-level slot, as the session counts them."""
@@ -631,11 +656,12 @@ class MarketTerminalService:
             return
         with self.lock:
             self.history.resume_if_new_day()
-            self._renew_observed(self.now())
+            self._keep_observed(self.now())
             for loss in self.session.drain_tick_losses():
                 if self._is_observed(loss.instrument_id):
-                    self._observed_feed.lose(loss.first_source_at, loss.last_source_at)
-                self._remember_loss(loss)
+                    self._observed_loss(loss)
+                if loss.instrument_id in self.subscriptions:
+                    self._remember_loss(loss)
             for tick in self.session.drain_ticks(self.settings.queue_limit):
                 self._accept(tick, tick.instrument_id in self._gap)
             now = self.now()
@@ -688,6 +714,10 @@ class MarketTerminalService:
         if state is not None and first < state.bar.end and last >= state.bar.start:
             self._minutes[key] = replace(state, bar=replace(state.bar, incomplete=True))
 
+    def _observed_loss(self, loss: TickLoss) -> None:
+        self._observed_feed.lose(loss.first_source_at, loss.last_source_at)
+        self.on_observed_loss(loss.code, loss.first_source_at, loss.last_source_at)
+
     def _observe(self, tick: Tick) -> None:
         """Build the observed instrument's own minute. A fault of it stays out of quotes and trading."""
         if not self._observed_received():
@@ -706,10 +736,7 @@ class MarketTerminalService:
             self.on_observed_tick(tick, (*feed.complete, feed.minute.bar))
 
     def _sent_before_the_user_asked(self, tick: Tick) -> bool:
-        if self._handed_over is None:
-            return False
-        if tick.received_at < self._handed_over:
-            return True
+        """Told by the trade itself: the time it was received at is of a clock that may have been set since."""
         if (trade := _trade(tick)) not in self._not_theirs:
             return False
         self._not_theirs.remove(trade)

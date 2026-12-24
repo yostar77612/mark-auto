@@ -66,6 +66,15 @@ class Session:
         self.unsubscribed.append(key)
         self.subscribed.pop(key, None)
 
+    def hand_over(self, key):
+        return tuple(tick for tick in self.pending if tick.instrument_id == key), None
+
+    def forget(self, key):
+        self.subscribed.pop(key, None)
+
+    def renew(self, item):
+        self.subscribe(item)
+
     def drain_ticks(self, limit):
         ticks, self.pending = tuple(self.pending[:limit]), self.pending[limit:]
         for tick in ticks:
@@ -203,6 +212,46 @@ class SubscriptionTests(Terminal):
         self.assertEqual(service.observed_code, 'subscription_limit_reached')
         self.assertFalse(service.order_book(STOCKS[0].instrument_id).bidask_limited)
         self.assertEqual(service._bidask_id, STOCKS[0].instrument_id)
+
+    def test_a_new_connection_receives_it_whatever_happened_while_the_old_one_ended(self):
+        """S2: between the end of a connection and the next one another thread subscribed it with the old session."""
+
+        def selected(service):
+            service.select(STOCKS[0].instrument_id)
+
+        def renewed(service):
+            self.clock = datetime.combine(NORMAL_DAY + timedelta(days=1), time(8, 10), TAIPEI)
+            service.poll()
+
+        for meanwhile in (selected, renewed):
+            with self.subTest(meanwhile.__name__):
+                service = self.service()
+                service.observe(FUTURE)
+                self.connect(service)
+                service.disconnected()
+                meanwhile(service)
+                self.session.subscribed.clear()  # a session of its own
+                service.connected()
+                self.assertIn(FUTURE.instrument_id, self.session.subscribed)
+                self.assertEqual(service.observed_code, '')
+
+    def test_a_refused_subscription_is_tried_again_while_the_program_runs(self):
+        service = self.service()
+        self.session.refuse = 'market_data_subscription_failed'
+        service.observe(FUTURE)
+        with self.assertLogs(market_terminal_service.logger, 'WARNING') as logged:
+            self.connect(service)
+            for _ in range(20):
+                self.clock += timedelta(seconds=10)
+                service.poll()
+        self.assertEqual(len(logged.output), 1)  # said once
+        self.session.refuse = ''
+        self.clock += timedelta(seconds=40)
+        service.poll()
+        self.assertNotIn(FUTURE.instrument_id, self.session.subscribed)  # once a minute, not at every round
+        self.clock += timedelta(seconds=11)
+        service.poll()
+        self.assertEqual((FUTURE.instrument_id in self.session.subscribed, service.observed_code), (True, ''))
 
     def test_a_refused_subscription_names_its_reason(self):
         service = self.service()
@@ -581,6 +630,37 @@ class RuntimeTests(Terminal):
         self.store.upsert(bars[200:-1])
         self.assertEqual(len(shadow.recorder.history_sessions(day).sessions[0].minutes), 300)
 
+    def test_the_calendar_follows_the_day(self):
+        service = self.service()
+        bundle = self.bundle(service)
+        closed = NORMAL_DAY + timedelta(days=1)
+        bundle.research_strategies.is_trading_day = lambda day: day.weekday() < 5 and day != closed
+        shadow = attach_shadow(bundle, autostart=False)
+        self.closers.append(shadow.close)
+        self.connect(service)
+        self.clock += timedelta(days=2)
+        service.poll()
+        self.assertEqual(shadow.recorder.previous_trading_day(NORMAL_DAY + timedelta(days=2)), NORMAL_DAY)
+        self.assertEqual(shadow.recorder.previous_trading_day(NORMAL_DAY + timedelta(days=3)), NORMAL_DAY + timedelta(days=2))
+
+    def test_the_day_before_is_downloaded_again_behind_everything_the_user_waits_for(self):
+        service = self.service()
+        shadow = attach_shadow(self.bundle(service), autostart=False)
+        self.closers.append(shadow.close)
+        shadow.recorder.ask_again(NORMAL_DAY)
+        service.poll()
+        self.assertEqual(self.history._queue, [])  # not connected: kept until it can be asked
+        self.connect(service)
+        self.history._queue.clear()
+        self.history.request(STOCKS[0], self.clock - timedelta(days=1), self.clock, 2)
+        service.poll()
+        service.poll()
+        users, again = self.history._queue
+        self.assertEqual((again.instrument, again.force), (FUTURE, True))
+        self.assertGreater(again.priority, users.priority)
+        self.assertGreaterEqual(again.priority, market_terminal_service._BACKGROUND_PRIORITY)
+        self.assertEqual((again.start, again.end), (rules.session_open(NORMAL_DAY), rules.session_end(NORMAL_DAY, False)))
+
     def test_a_fault_while_handing_over_stays_out_of_the_market_round(self):
         service = self.service()
         bundle = self.bundle(service)
@@ -703,7 +783,9 @@ def reachable(root) -> list:
 class Exchange:
     """The real broker session on a fake SDK: trades leave at the time of the exchange and arrive by the clock of this computer."""
 
-    def __init__(self, test: unittest.TestCase, *, day=NORMAL_DAY, skew=0.0, observing=True, at=None, settlements=frozenset(), service=MarketTerminalService):
+    def __init__(
+        self, test: unittest.TestCase, *, day=NORMAL_DAY, skew=0.0, observing=True, at=None, settlements=frozenset(), limit=20, service=MarketTerminalService
+    ):
         folder = tempfile.TemporaryDirectory()
         test.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
@@ -722,11 +804,17 @@ class Exchange:
         test.addCleanup(self.history.close)
         self.session.connect()
         self.session.tick_stream.elapsed = lambda: (self.at - self.began).total_seconds()
+        self.session.live_settings = LiveMarketSettings(subscription_limit=limit)
+        bridge = SessionBridge(SimpleNamespace(session=self.session, settings=SimpleNamespace(environment=SimpleNamespace(value=''))))
         self.service = service(
-            self.store, self.history, self.session, lambda: (*FIXED_INDICES, FUTURE, *STOCKS), now=self.now, clock_behind=self.session.tick_stream.lag
+            self.store,
+            self.history,
+            bridge,
+            lambda: (*FIXED_INDICES, FUTURE, *STOCKS),
+            now=self.now,
+            clock_behind=bridge.clock_behind,
+            settings=LiveMarketSettings(subscription_limit=limit),
         )
-        if observing:
-            self.service.held_back = SessionBridge(SimpleNamespace(session=self.session)).held_back
         self.heard = []  # what the alerts and the automatic trading hear, each trade with the row of the quote table then
         self.service.on_tick = lambda tick, bars: self.heard.append((tick, bars, self.quote()))
         self.service.on_bars = lambda key, bars, now, day: self.heard.append((key, bars, now, day))
@@ -868,6 +956,9 @@ class TakenOverTests(unittest.TestCase):
             script(run)
         self.assertEqual(runs[0].heard, runs[1].heard)
         self.assertEqual(runs[0].quote(), runs[1].quote())
+        self.assertEqual(runs[0].service.order_book(FUTURE.instrument_id), runs[1].service.order_book(FUTURE.instrument_id))
+        first, last = runs[0].began - timedelta(days=1), runs[0].at + timedelta(days=1)
+        self.assertEqual(*(run.store.read(FUTURE.instrument_id, first, last) for run in runs))
         return runs[0]
 
     @staticmethod
@@ -948,7 +1039,7 @@ class TakenOverTests(unittest.TestCase):
         self.assertEqual(run.quote().reference_price, Decimal('20010'))
 
     def test_after_a_night_the_delivery_is_renewed_before_the_open_and_a_look_in_the_day_breaks_nothing(self):
-        for refused in (False, True):
+        for refused in (0, 1, 44):  # minutes for which the broker refuses it
             with self.subTest(refused=refused):
 
                 def script(run, refused=refused):
@@ -956,27 +1047,73 @@ class TakenOverTests(unittest.TestCase):
                     self.trades(run, datetime.combine(NORMAL_DAY, time(15), TAIPEI), 3)
                     run.reference = Decimal('20010')
                     eight = datetime.combine(self.NEXT, time(8), TAIPEI)
-                    contract = run.api.contracts.values.pop('TMFR1') if refused else None
-                    run.poll(eight)
-                    if refused:  # by the broker, the first time
-                        run.api.contracts.values['TMFR1'] = contract
-                        run.poll(eight + timedelta(seconds=59))
-                        if run.shadow is not None:
-                            self.assertEqual(run.service.observed_code, 'market_data_subscription_failed')  # not asked again at every round
-                        run.poll(eight + timedelta(seconds=61))
-                    for minutes in (5, 30, 44):
-                        run.poll(eight + timedelta(minutes=minutes))
-                    if run.shadow is not None:
-                        self.assertEqual((len(self.unsubscribed(run)), run.service.observed_code), (1, ''))
+                    asked = []
+
+                    def subscribe(contract, **kwargs):
+                        asked.append(run.at)
+                        if run.at < eight + timedelta(minutes=refused):
+                            raise RuntimeError('refused')
+
+                    run.api.subscribe = subscribe
+                    for seconds in range(0, 45 * 60, 20):
+                        run.poll(eight + timedelta(seconds=seconds))
+                        self.assertEqual(run.service.observed_code, '')  # never without it meanwhile
+                    self.assertEqual(len(asked), refused + 1 if run.shadow is not None else 0)  # once a minute until it is done
                     self.trades(run, rules.session_open(self.NEXT), 3)
                     run.poll(rules.session_open(self.NEXT) + timedelta(seconds=30))
                     run.service.select(FUTURE.instrument_id)
                     self.trades(run, rules.session_open(self.NEXT) + timedelta(minutes=1), 3)
 
                 run = self.both(script)
-                self.assertEqual(len(self.unsubscribed(run)), 1)
+                self.assertEqual(self.unsubscribed(run), [])
                 self.assertEqual(run.quote().reference_price, Decimal('20010'))
                 self.assertNotIn('*', dict(run.shadow.recorder.store.notes(self.NEXT)))
+
+    def test_a_renewal_that_never_succeeds_costs_nothing(self):
+        run = Exchange(self)
+        self.trades(run, rules.session_open(NORMAL_DAY), 3)
+
+        def refuse(contract, **kwargs):
+            raise RuntimeError('refused')
+
+        run.api.subscribe = refuse
+        for minute in range(0, 46):
+            run.poll(datetime.combine(self.NEXT, time(8), TAIPEI) + timedelta(minutes=minute, seconds=0 if minute < 45 else -0.5))
+        for minute in (0, 1, 2):
+            self.trades(run, rules.session_open(self.NEXT) + timedelta(minutes=minute), 3)
+        self.assertEqual(sorted(run.shadow.recorder.store.minutes(self.NEXT)), [0, 1])
+        self.assertNotIn('*', dict(run.shadow.recorder.store.notes(self.NEXT)))
+
+    def test_giving_up_without_a_session_is_no_fault(self):
+        SessionBridge(SimpleNamespace(session=None)).forget(FUTURE.instrument_id)
+
+    def test_a_slot_is_given_up_even_when_the_broker_refuses_to_end_it(self):
+        def refuse(contract, **kwargs):
+            raise RuntimeError('refused')
+
+        def script(run):
+            run.api.unsubscribe = refuse
+            run.service.set_watchlist((STOCKS[0].instrument_id,))
+            self.trades(run, rules.session_open(NORMAL_DAY), 3)  # still sent by the broker
+
+        run = self.both(script, limit=len(FIXED_INDICES) + 1)
+        self.assertIn(STOCKS[0].instrument_id, run.service.subscriptions)
+        self.assertEqual(run.service.observed_code, 'subscription_limit_reached')
+
+    def test_a_clock_too_far_behind_is_named(self):
+        """Every trade is refused then, and nothing else would say why the day is empty."""
+        run = Exchange(self, skew=-5)
+        self.trades(run, rules.session_open(NORMAL_DAY) + timedelta(seconds=30), 3)
+        run.poll()
+        self.assertIn(('*', 'shadow_clock_behind'), run.shadow.recorder.store.notes(NORMAL_DAY))
+        shown = run.shadow.view(ShadowQuery('DS18'))
+        self.assertEqual((shown.state, shown.code), ('UNOBSERVED', 'shadow_clock_behind'))
+
+    def test_a_clock_too_far_behind_at_night_is_not_of_the_day(self):
+        run = Exchange(self, skew=-5)
+        self.trades(run, datetime.combine(NORMAL_DAY, time(16), TAIPEI), 3)
+        run.poll()
+        self.assertEqual(run.shadow.recorder.store.notes(NORMAL_DAY), [])
 
     def test_what_the_user_left_in_the_day_he_opens_again_without_a_break(self):
         def script(run):
@@ -1036,6 +1173,63 @@ class TakenOverTests(unittest.TestCase):
                 run = self.both(script)
                 stored = run.store.read(FUTURE.instrument_id, open_, open_ + timedelta(hours=1))
                 self.assertEqual([bar.start for bar in stored], [open_ + timedelta(minutes=2)])
+
+    def test_a_clock_set_after_the_first_trade_of_the_record(self):
+        """S1: how far the clock is behind dates the subscription of the user, not the one the record made in the morning."""
+        open_ = rules.session_open(NORMAL_DAY)
+        for moved in (-1.5, -0.5, 0.5, 1.5):
+            for clicked in (59.2, 59.8, 60.3):  # by the clock of this computer
+                with self.subTest(moved=moved, clicked=clicked):
+
+                    def script(run, moved=moved, clicked=clicked):
+                        self.trades(run, open_, 3)
+                        run.poll(open_ + timedelta(seconds=30))
+                        run.skew = timedelta(seconds=moved)
+                        for tenth in range(560, 640):  # ten trades a second over the end of the minute
+                            source = open_ + timedelta(seconds=tenth / 10)
+                            if run.service.selected != FUTURE.instrument_id and source + run.skew >= open_ + timedelta(seconds=clicked):
+                                run.service.select(FUTURE.instrument_id)
+                            run.send(Decimal(20000 + tenth % 7), source)
+                            run.poll()
+                        for minute in (2, 3):
+                            self.trades(run, open_ + timedelta(minutes=minute), 3)
+
+                    self.both(script)
+
+    def test_a_clock_set_back_after_the_user_opened_it_hides_none_of_his_trades(self):
+        open_ = rules.session_open(NORMAL_DAY)
+
+        def script(run):
+            self.trades(run, open_, 3)
+            run.poll(open_ + timedelta(seconds=20))
+            run.send(Decimal(20050), open_ + timedelta(seconds=20))  # received by the clock as it was, taken after it was set
+            run.skew = timedelta(seconds=-1.5)
+            run.service.select(FUTURE.instrument_id)
+            self.trades(run, open_ + timedelta(seconds=21), 6)
+            run.skew = timedelta(seconds=-1.9)
+            self.trades(run, open_ + timedelta(seconds=23), 6)
+            run.poll(open_ + timedelta(seconds=40))
+
+        self.assertGreater(len(self.both(script).heard), 6)
+
+    def test_a_trade_lost_before_the_user_opened_it_is_no_loss_of_his(self):
+        """A clock 2.5 s behind refuses them. The record lacks them; the minute the user has whole is his."""
+        open_ = rules.session_open(NORMAL_DAY)
+
+        def script(run):
+            self.trades(run, open_, 3)
+            run.poll(open_ + timedelta(seconds=50))
+            run.skew = timedelta(seconds=-20)
+            run.send(Decimal(20050), open_ + timedelta(seconds=62))
+            run.skew = timedelta(0)
+            run.at = open_ + timedelta(seconds=59)
+            run.service.select(FUTURE.instrument_id)
+            for minute in (1, 2, 3):
+                self.trades(run, open_ + timedelta(minutes=minute), 3)
+
+        run = self.both(script)
+        self.assertTrue(run.store.read(FUTURE.instrument_id, open_, open_ + timedelta(minutes=2)))
+        self.assertIn('*', dict(run.shadow.recorder.store.notes(NORMAL_DAY)))
 
     def test_what_the_user_holds_is_never_renewed(self):
         def script(run):

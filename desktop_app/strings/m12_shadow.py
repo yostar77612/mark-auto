@@ -137,4 +137,5 @@ ENTRIES = (
     (78, 3818, 'shadow.reason_shadow_history_changed', '開盤後歷史資料有變動'),
     (78, 3819, 'shadow.unknown_reason', '原因未知'),
     (78, 3820, 'shadow.simulated_not_chosen', '模擬單：沒有選取期貨帳戶'),
+    (78, 3821, 'shadow.reason_shadow_clock_behind', '這台電腦的時鐘太慢，成交被拒收'),
 )

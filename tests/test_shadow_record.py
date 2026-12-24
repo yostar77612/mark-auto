@@ -73,6 +73,7 @@ class Harness:
             self.kline.before = path_bars(last.trade_date, ((0, 20000), (last.expected - 1, 20000)), last.expected)
         self.previous = None  # the trading day before; None takes the last day of the history to be it
         self.loads: list[date] = []
+        self.asked_again: list[date] = []
         self.live: list[LiveBar] = []
         self.start()
 
@@ -86,6 +87,7 @@ class Harness:
             history_sessions=self.sessions,
             previous_trading_day=self.previous_day,
             history_pending=lambda: self.history_pending,
+            ask_again=self.asked_again.append,
             subscription=lambda: self.code,
             now=lambda: self.clock,
             commit='abc1234',
@@ -214,6 +216,19 @@ class Ds18LiveTests(RecorderTest):
             for tick, forming in ticks_of(row):
                 h.tick(replace(tick, session=row.session), forming)
         self.assertFalse(h.path.exists())
+
+
+class NoTradeAtTheOpenTests(RecorderTest):
+    def test_a_decision_the_model_does_not_take_up_waits_no_longer(self):
+        """The entry of minute 46 was decided at the close of 45, and there was no trade in 46: the model does not enter."""
+        _, bars = ds18_day('normal')
+        h = self.harness()
+        h.feed(bars[:46])
+        self.assertEqual([row.key[0] for row in h.recorder._day.pending], ['ENTER'])
+        with patch.object(rules, 'replay', return_value=rules.Replay()):
+            h.feed(bars[47:49])
+            self.assertEqual(h.recorder._day.pending, [])
+        self.assertEqual(h.made(), [])
 
 
 class EsLiveTests(RecorderTest):
@@ -471,6 +486,55 @@ class HistoryBeforeTheOpenTests(RecorderTest):
                 h.recorder.periodic()
                 h.feed(bars[:3])
                 self.assert_refused(h, 'shadow_previous_day_incomplete')
+
+    def test_a_day_before_without_its_last_minute_is_whole_only_for_who_saw_it_end(self):
+        """No download says whether the last minute had no trade or is missing; a shadow that ran all that day does."""
+        for seen in (False, True):
+            with self.subTest(seen=seen):
+                h, bars = self.day_of()
+                before, h.kline.before = h.kline.before, h.kline.before[:-1]
+                day = before[0].trade_date
+                if seen:
+                    for index, row in enumerate(h.kline.before):
+                        h.store.add_minute(day, index, row, False)
+                    h.store.finalize(day, 'DS18', rules.strategy_version('DS18'), 'OBSERVED', '', (), {})
+                h.feed(bars[:3])
+                if seen:
+                    self.assertTrue(h.made('ES10'))
+                else:
+                    self.assert_refused(h, 'shadow_previous_day_incomplete')
+
+    def test_the_day_before_is_asked_for_once_when_it_is_found_incomplete_before_the_open(self):
+        h, bars = self.day_of()
+        previous, whole = h.history.sessions[-1].trade_date, h.kline.before
+        h.kline.before = whole[:200]
+        for _ in range(5):
+            h.recorder.periodic()
+            h.clock += timedelta(minutes=2)
+        self.assertEqual(h.asked_again, [previous])
+        h.kline.before, h.kline.revision = whole, 1  # it came
+        h.recorder.periodic()
+        h.feed(bars[:3])
+        self.assertTrue(h.made('ES10'))
+
+        for spoil in (lambda h: None, lambda h: setattr(h, 'history_pending', True)):  # nothing is wrong, or it is on its way
+            h, _ = self.day_of()
+            spoil(h)
+            h.recorder.periodic()
+            self.assertEqual(h.asked_again, [])
+
+    def test_a_write_while_the_history_is_read_makes_it_old(self):
+        h, bars = self.day_of()
+        read = h.sessions
+
+        def sessions(day):
+            h.kline.revision += len(h.loads) == 0
+            return read(day)
+
+        h.recorder.history_sessions = sessions
+        h.recorder.periodic()
+        h.feed(bars[:2])
+        self.assertEqual(h.loads, [h.day] * 2)
 
     def test_the_day_before_completed_before_the_open_is_loaded_again(self):
         h, bars = self.day_of()

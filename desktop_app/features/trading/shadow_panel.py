@@ -46,6 +46,7 @@ _REASONS = (
     'shadow_history_incomplete',
     'shadow_previous_day_incomplete',
     'shadow_history_changed',
+    'shadow_clock_behind',
     'shadow_store_damaged',
     'journal_failed',
     'kline_store_unavailable',

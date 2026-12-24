@@ -17,7 +17,7 @@ from quantlab.trading.application.research_strategy_board import ResearchStrateg
 from quantlab.trading.application.shadow_contracts import ShadowQuery, ShadowView
 from quantlab.trading.application.shadow_record import ShadowRecorder
 from quantlab.trading.domain.research_strategies import TAIPEI, SessionSet
-from quantlab.trading.domain.shadow_events import INSTRUMENT_ID
+from quantlab.trading.domain.shadow_events import INSTRUMENT_ID, session_end, session_open
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import watch_future
 
@@ -26,6 +26,7 @@ _IDLE_SECONDS = 0.5
 _CLOSE_SECONDS = 1.5  # the program closes within two seconds
 _CALENDAR_DAYS = 420  # more than the record looks back to judge a day
 _DATES_EVERY = timedelta(minutes=1)
+_LAST = 20_000  # the priority of a download nobody waits for; the screener asks with 10,000
 _NOT_CONNECTED = 'market_data_not_connected'
 
 
@@ -38,6 +39,10 @@ class Facts:
         self.settlements: frozenset[date] | None = None
         self.first_day = date.max  # of the calendar looked up; a day before it counts by its weekday
         self.trading_days: frozenset[date] = frozenset()
+        self.wanted: date | None = None  # the one value the record writes: a day it would like to have downloaded again
+
+    def ask_again(self, day: date) -> None:
+        self.wanted = day
 
     def subscription(self) -> str:
         return self.subscription_code
@@ -80,6 +85,11 @@ class _HandOver:
         progress = self.history.progress(INSTRUMENT_ID)  # without waiting for its lock
         if progress is not None:
             self.facts.backfilling = progress[0]
+        wanted = self.facts.wanted
+        if wanted is not None and self.market.session.connected:
+            self.facts.wanted = None
+            # All of that session once more, although it is marked as downloaded, and after whatever anybody else waits for.
+            self.history.request(watch_future('TMFR1'), session_open(wanted), session_end(wanted, False), _LAST, force=True)
         now = self.market.now()
         if self._dates_at is not None and now < self._dates_at:
             return
@@ -151,6 +161,7 @@ def attach_shadow(bundle, *, autostart: bool = True) -> ShadowRuntime:
         history_sessions=history_sessions,
         previous_trading_day=facts.previous_trading_day,
         history_pending=facts.history_pending,
+        ask_again=facts.ask_again,
         subscription=facts.subscription,
         now=now,
         commit=build_commit(),
@@ -165,6 +176,7 @@ def attach_shadow(bundle, *, autostart: bool = True) -> ShadowRuntime:
 
     market.on_observed_tick, market.on_observed_bars = recorder.offer_tick, recorder.offer_bars
     market.on_observed_late, market.on_observed_round = recorder.offer_late, hand_over
+    market.on_observed_loss = recorder.offer_loss
     connection.on_disconnected = disconnected
     market.observe(watch_future('TMFR1'))
     hand_over()
