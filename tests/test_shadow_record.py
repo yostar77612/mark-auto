@@ -489,17 +489,17 @@ class HistoryBeforeTheOpenTests(RecorderTest):
 
     def test_a_day_before_without_its_last_minute_is_whole_only_for_who_saw_it_end(self):
         """No download says whether the last minute had no trade or is missing; a shadow that ran all that day does."""
-        for seen in (False, True):
-            with self.subTest(seen=seen):
+        for verdict in ('', 'UNOBSERVED', 'OBSERVED'):
+            with self.subTest(verdict):
                 h, bars = self.day_of()
                 before, h.kline.before = h.kline.before, h.kline.before[:-1]
                 day = before[0].trade_date
-                if seen:
+                if verdict:
                     for index, row in enumerate(h.kline.before):
                         h.store.add_minute(day, index, row, False)
-                    h.store.finalize(day, 'DS18', rules.strategy_version('DS18'), 'OBSERVED', '', (), {})
+                    h.store.finalize(day, 'DS18', rules.strategy_version('DS18'), verdict, '', (), {})
                 h.feed(bars[:3])
-                if seen:
+                if verdict == 'OBSERVED':
                     self.assertTrue(h.made('ES10'))
                 else:
                     self.assert_refused(h, 'shadow_previous_day_incomplete')
@@ -731,6 +731,16 @@ class LateAndNotedTests(RecorderTest):
                 h.recorder.offer_late(tick)
                 h.drain()
                 self.assertEqual(h.day_notes(), ['shadow_minute_incomplete'])
+
+    def test_only_trades_refused_for_the_clock_are_said_to_be(self):
+        h = self.harness()
+        at = rules.session_open(NORMAL_DAY) + timedelta(minutes=3)
+        h.recorder.offer_loss('tick_queue_overflow', at, at)
+        h.drain()
+        self.assertFalse(h.path.exists())
+        h.recorder.offer_loss('tick_clock_behind', at - timedelta(hours=2), at)
+        h.drain()
+        self.assertEqual(h.day_notes(), ['shadow_clock_behind'])
 
     def test_a_late_trade_of_the_night_takes_nothing_from_the_day(self):
         _, bars = ds18_day('normal')

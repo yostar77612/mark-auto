@@ -253,6 +253,27 @@ class SubscriptionTests(Terminal):
         service.poll()
         self.assertEqual((FUTURE.instrument_id in self.session.subscribed, service.observed_code), (True, ''))
 
+    def test_a_clock_set_back_by_a_day_does_not_put_the_next_attempt_off_by_a_day(self):
+        service = self.service()
+        self.session.refuse = 'market_data_subscription_failed'
+        service.observe(FUTURE)
+        with self.assertLogs(market_terminal_service.logger, 'WARNING'):
+            self.connect(service)
+            service.poll()
+        self.session.refuse = ''
+        self.clock -= timedelta(days=1)
+        service.poll()
+        self.assertIn(FUTURE.instrument_id, self.session.subscribed)
+
+    def test_a_loss_of_the_record_is_none_of_the_user_even_when_the_round_fails(self):
+        service = self.service()
+        service.observe(FUTURE)
+        self.connect(service)
+        self.session.losses = [TickLoss(FUTURE.instrument_id, self.clock, self.clock, 1)]
+        with patch.object(self.session, 'drain_ticks', side_effect=DomainError('market_data_not_connected')), self.assertRaises(DomainError):
+            service.poll()
+        self.assertEqual(service._lost, {})
+
     def test_a_refused_subscription_names_its_reason(self):
         service = self.service()
         self.session.refuse = 'market_data_subscription_failed'
@@ -654,8 +675,10 @@ class RuntimeTests(Terminal):
         self.history._queue.clear()
         self.history.request(STOCKS[0], self.clock - timedelta(days=1), self.clock, 2)
         service.poll()
-        service.poll()
         users, again = self.history._queue
+        self.history._queue.clear()
+        service.poll()
+        self.assertEqual(self.history._queue, [])  # once
         self.assertEqual((again.instrument, again.force), (FUTURE, True))
         self.assertGreater(again.priority, users.priority)
         self.assertGreaterEqual(again.priority, market_terminal_service._BACKGROUND_PRIORITY)
@@ -1084,6 +1107,29 @@ class TakenOverTests(unittest.TestCase):
         self.assertEqual(sorted(run.shadow.recorder.store.minutes(self.NEXT)), [0, 1])
         self.assertNotIn('*', dict(run.shadow.recorder.store.notes(self.NEXT)))
 
+    def test_what_a_refused_renewal_may_have_lost_is_not_called_complete(self):
+        """The clock is a second behind: the day has begun, and its first trade still waits when the renewal is refused."""
+
+        def refuse(contract, **kwargs):
+            raise RuntimeError('refused')
+
+        run = Exchange(self, skew=-1)
+        self.trades(run, rules.session_open(NORMAL_DAY), 3)
+        run.api.subscribe = refuse
+        open_ = rules.session_open(self.NEXT)
+        run.send(Decimal(20000), open_ + timedelta(seconds=0.1))
+        run.poll(open_ + timedelta(seconds=0.3))
+        self.trades(run, open_ + timedelta(seconds=5), 3)
+        run.poll(open_ + timedelta(seconds=10))
+        self.assertIn(('*', 'shadow_minute_incomplete'), run.shadow.recorder.store.notes(self.NEXT))
+
+    def test_what_was_given_up_is_not_received_any_more(self):
+        run = Exchange(self)
+        run.service.session.forget(FUTURE.instrument_id)
+        run.send(Decimal(20000), rules.session_open(NORMAL_DAY))
+        self.assertEqual(run.session.drain_ticks(9), ())
+        self.assertNotIn(FUTURE.instrument_id, run.session.subscriptions)
+
     def test_giving_up_without_a_session_is_no_fault(self):
         SessionBridge(SimpleNamespace(session=None)).forget(FUTURE.instrument_id)
 
@@ -1094,7 +1140,9 @@ class TakenOverTests(unittest.TestCase):
         def script(run):
             run.api.unsubscribe = refuse
             run.service.set_watchlist((STOCKS[0].instrument_id,))
-            self.trades(run, rules.session_open(NORMAL_DAY), 3)  # still sent by the broker
+            run.send(Decimal(20000), rules.session_open(NORMAL_DAY))  # still sent by the broker
+            self.assertEqual(run.session.drain_ticks(9), ())
+            run.poll()
 
         run = self.both(script, limit=len(FIXED_INDICES) + 1)
         self.assertIn(STOCKS[0].instrument_id, run.service.subscriptions)
