@@ -126,6 +126,28 @@ class FillTests(BrokerCase):
         self.at(38, 30)
         self.assert_flat_after_one_exit()
 
+    def test_an_order_the_broker_cannot_report_on_after_a_lost_cancel_is_not_replaced(self):
+        app = self.app
+        self.hold_until_1335()
+        app.broker.hold, app.broker.cancel_mode = True, 'TIMEOUT'
+        self.at(35, 0)
+        self.at(35, 31)  # the cancel gets no answer
+        working = app.broker.arrived[-1][-1]
+        working.status.status = 'Inactive'  # and the broker cannot say what became of the order either
+        for minute, second in ((36, 10), (37, 0), (38, 0)):
+            self.at(minute, second)
+
+        self.assertEqual(app.broker.requests, 3)
+        self.assertEqual(app.broker.net(), 4)
+        self.assertEqual([order.status for order in app.engine.state.orders if order.plan.exit_lot_id], [OrderStatus.UNKNOWN])
+        self.assertIn('order_result_unknown', app.automatic().reasons)
+
+        working.status.status, app.broker.hold = 'Submitted', False
+        app.broker.fill_working()  # it was working all along
+        self.at(38, 30)
+        self.at(39, 0)
+        self.assert_flat_after_one_exit()
+
 
 class RepeatedReportTests(BrokerCase):
     def test_a_trade_listed_twice_changes_nothing(self):
@@ -184,6 +206,14 @@ class LostConnectionTests(BrokerCase):
         self.assertEqual(app.broker.requests, 2)
         self.assertEqual(app.broker.net(), 4)
 
+        app.restart(rehearsal.minute_start(DAY, 70))  # the owner opens the application again, which logs in again
+        for index in range(70, 76):
+            app.minute(DAY, index, (19900, 19910, 19890, 19900))
+
+        self.assertEqual(logins(), before + 1)
+        self.assertEqual(app.orders(), [ENTRY, (70, 'Sell', 4, 19899)])  # the stop, once, without a resume
+        self.assert_flat_after_one_exit()
+
 
 class NeverReceivedTests(BrokerCase):
     def test_an_entry_the_broker_never_received_still_blocks_the_next_day_with_no_way_to_settle_it(self):
@@ -214,8 +244,37 @@ class NeverReceivedTests(BrokerCase):
         app.run(day, path, 16, 205)
 
         self.assertEqual(app.broker.requests, 2)  # never sent a second time
+        self.assertEqual(app.broker.net(), 0)
+        self.assertEqual([lot.quantity for lot in app.engine.state.positions if lot.quantity], [])
         self.assertIn('outcome_unknown', app.engine.state.issues)
         self.assertIn('order_result_unknown', app.automatic().reasons)
+
+    def test_an_exit_the_broker_never_received_leaves_the_position_and_is_listed_for_the_owner(self):
+        app, path = self.app, self.path
+        self.hold_until_1335()
+        app.broker.lose_request = TimeoutError('rehearsal: no reply')
+        app.run(DAY, path, 290, rehearsal.MINUTES)
+        app.close_of_day(DAY)
+        self.assertEqual(app.broker.requests, 3)
+
+        day = date(2026, 10, 27)
+        app.restart(rehearsal.taipei(day, 8, 30))
+        app.before_open(day)
+        app.run(day, path, 0, 16)
+        app.query()
+        self.assertEqual(app.do(UiAction.AUTO_RECONCILE).code, 'manual_account_observation_required')
+        app.query()
+        view = app.accepted(UiAction.PREPARE_AUTOMATIC).preparation
+        lost = [order for order in app.engine.state.orders if order.plan.exit_lot_id]
+        self.assertEqual([order.status for order in lost], [OrderStatus.UNKNOWN])
+        self.assertEqual([(row.instrument_id, row.trade_date) for row in view.stuck_exits], [('TMF:202611', DAY)])
+        self.assertEqual([row.key for row in view.stuck_exits], [lost[0].key])
+        self.assertFalse(view.ready)
+        app.run(day, path, 16, 205)
+
+        self.assertEqual(app.broker.requests, 3)  # the position is still held and nothing is sent again
+        self.assertEqual(app.broker.net(), 4)
+        self.assertEqual([lot.quantity for lot in app.engine.state.positions if lot.quantity], [4])
 
 
 if __name__ == '__main__':

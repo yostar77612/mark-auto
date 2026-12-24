@@ -8,6 +8,7 @@ import unittest
 
 import full_day_rehearsal as rehearsal
 from quantlab.trading.application.contracts import UiAction
+from quantlab.trading.domain.validation import DomainError
 
 DAY = rehearsal.TODAY
 LOGGER = 'quantlab.trading.runtime.server'
@@ -97,6 +98,28 @@ class UnexpectedExceptionTests(unittest.TestCase):
         self.assertIn('journal heartbeat failed with KeyError', logged.output[0])
         self.assert_every_loop_still_runs()
         self.assert_shown_as_stopped_and_nothing_more_is_sent()
+
+    def test_a_computer_that_stood_still_past_the_ledger_lease_sends_nothing_and_shows_no_state_until_a_restart(self):
+        app = self.app
+        app.lease.seconds += 31  # no heartbeat and no write for longer than the 30 seconds the writers are leased for
+        with self.assertLogs(LOGGER, 'ERROR') as logged:
+            app.beat()
+        self.assertIn('journal heartbeat failed', logged.output[0])
+        for index in range(51, 54):
+            app.minute(DAY, index, (19900, 19910, 19890, 19900))  # below the long's stop
+
+        self.assert_every_loop_still_runs()
+        self.assertTrue(app.engine.storage_failed)
+        with self.assertRaisesRegex(DomainError, 'journal_failed'):  # the screen is refused too
+            app.state()
+        self.assertEqual(app.broker.requests, 2)
+        self.assertEqual(app.broker.net(), 4)
+
+        app.restart(rehearsal.minute_start(DAY, 54))
+        app.minute(DAY, 54, (19900, 19910, 19890, 19900))
+        self.assertEqual(app.orders()[-1], (54, 'Sell', 4, 19899))
+        self.assertEqual(app.broker.requests, 3)
+        self.assertEqual(app.broker.net(), 0)
 
 
 if __name__ == '__main__':

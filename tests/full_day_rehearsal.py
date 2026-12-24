@@ -20,7 +20,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Condition, Thread
-from time import monotonic
+from time import time as epoch_seconds
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -36,6 +36,7 @@ from quantlab.trading.adapters.shioaji.account_discovery import discover_account
 from quantlab.trading.adapters.shioaji.sdk import InstrumentBinding
 from quantlab.trading.adapters.shioaji.sdk_facade import ShioajiSDKFacade
 from quantlab.trading.adapters.shioaji.shared_session import SharedSDKSession
+from quantlab.trading.adapters.storage.ledger import Ledger
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.contracts import StrategyForm, UiAction, UiCommand
@@ -351,7 +352,7 @@ class UnchangedFilesReadOnce:
         held, read, write = {}, SettingsStore.load, SettingsStore.save
         alias_key, expiries = sinopac_settings.workspace_alias_key, stock_maintenance.load_expiries
         keys, table = {}, []
-        self.held = held
+        self.held, self.keys = held, keys
 
         def load(store):
             if store.path not in held:
@@ -359,8 +360,10 @@ class UnchangedFilesReadOnce:
             return json.loads(held[store.path])
 
         def save(store, settings):
-            held.pop(store.path, None)
-            write(store, settings)
+            try:
+                write(store, settings)
+            finally:
+                held.pop(store.path, None)
 
         def key(root):
             if root not in keys:
@@ -382,6 +385,30 @@ class UnchangedFilesReadOnce:
             patcher.start()
             case.addCleanup(patcher.stop)
 
+    def forget(self):
+        """A new process reads its own files again: a key or a setting that changed meanwhile is seen."""
+        self.held.clear()
+        self.keys.clear()
+
+
+class LeaseClock:
+    """The ledgers lease their writer for 30 seconds of the computer's clock, so a run that the machine held up that long
+    failed although nothing was wrong. Here the rehearsal counts the time of the lease itself: every cycle is two seconds of
+    it, and the heartbeat loop gets a round every fifth cycle. The ledger checks expiry as always and the 30 seconds are
+    unchanged; only "now" differs. A writer that nothing renews still runs out (see the threads scenarios)."""
+
+    def __init__(self, case):
+        self.seconds = epoch_seconds()
+        checked = Ledger._epoch
+
+        def epoch(now):
+            checked(now)  # a naive clock is still refused
+            return self.seconds
+
+        patcher = patch.object(Ledger, '_epoch', staticmethod(epoch))
+        patcher.start()
+        case.addCleanup(patcher.stop)
+
 
 class Rehearsal:
     """One data directory and one broker; the application on top of them is started and stopped as often as needed."""
@@ -392,15 +419,16 @@ class Rehearsal:
         self.spec = rehearsal_spec()
         self.broker = RehearsalBroker(self.spec, self.clock)
         self.files = UnchangedFilesReadOnce(case)
+        self.lease = LeaseClock(case)
         self.bundle = self.feed = self.gates = None
         self.seen_price = 20000
-        self.beaten = 0.0
+        self.unbeaten = 0
 
     # -------------------------------------------------- start and stop
 
     def start(self):
         """The application as the owner opens it: ledgers from disk, a fresh login, and the three loops."""
-        self.files.held.clear()
+        self.files.forget()
         module = SimpleNamespace(__version__='1.7.9', Unit=Unit, Order=lambda **fields: SimpleNamespace(**fields), QuoteType=QuoteType)
         module.QuoteVersion = QuoteVersion
         launch = RuntimeLaunch(self.root, SIM, account_ref='sinopac-pending', sinopac=True)
@@ -453,7 +481,7 @@ class Rehearsal:
         }
         self.query()
         self._follow_the_fake_clock()
-        self.trade()  # the first round moves the ledger to today
+        self.trade_and_fill()  # the first round moves the ledger to today
         self.query()
 
     def _follow_the_fake_clock(self):
@@ -492,18 +520,24 @@ class Rehearsal:
     def beat(self):
         self._round('beat')
 
-    def cycle(self):
-        """Fresh broker facts, a decision on them, then the fills and the reports of what was sent."""
-        if monotonic() - self.beaten > 2:  # the ledgers lease their writer for 30 real seconds
-            self.beaten = monotonic()
-            self.beat()
-        self.query()
+    def trade_and_fill(self):
+        """One decision round; what it sent is filled and reported back in a second one."""
         placed = len(self.broker.arrived)
         self.trade()
         if len(self.broker.arrived) != placed:
             self.broker.fill_working()
             self.query()
             self.trade()
+
+    def cycle(self):
+        """Fresh broker facts, a decision on them, then the fills and the reports of what was sent."""
+        self.lease.seconds += 2
+        self.unbeaten += 1
+        if self.unbeaten >= 5:
+            self.unbeaten = 0
+            self.beat()
+        self.query()
+        self.trade_and_fill()
 
     # -------------------------------------------------- the market
 
@@ -564,7 +598,7 @@ class Rehearsal:
         self.clock.value = taipei(day, 8, 30)
         self.tick(20000)
         self.query()
-        self.trade()
+        self.trade_and_fill()
         self.query()
 
     def open_running(self, day: date, path):
