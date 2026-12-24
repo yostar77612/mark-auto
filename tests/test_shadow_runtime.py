@@ -8,18 +8,26 @@ from decimal import Decimal
 from functools import partial
 import logging
 from pathlib import Path
+from random import Random
 import tempfile
 from time import perf_counter
 from types import FunctionType, MethodType, ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from test_shadow_events import NORMAL_DAY, ds18_day
+from test_market_session import FakeApi, FakeSecrets
+from test_shadow_events import NORMAL_DAY, SETTLEMENT_DAY, batch_ds18, ds18_day, short
 from test_shadow_record import ticks_of
+from quantlab.trading.adapters.shioaji.market_session import MarketSession
+from quantlab.trading.adapters.shioaji.sdk import SDK_VERSION
+from quantlab.trading.adapters.shioaji.symbol_directory import SymbolDirectory
 from quantlab.trading.adapters.storage.kline_store import KlineStore
 from quantlab.trading.adapters.storage.shadow_store import history_downloaded
 from quantlab.trading.application.codec import dumps, loads
+from quantlab.trading.application import market_terminal_service
 from quantlab.trading.application.history_sync import HistorySync
 from quantlab.trading.application.contracts import MarketSeriesQuery
+from quantlab.trading.application.market_settings import MarketDataSettings
 from quantlab.trading.application.market_terminal_service import MarketTerminalService
 from quantlab.trading.application.shadow_contracts import ShadowComparison, ShadowMinuteDifference, ShadowQuery, ShadowView
 from quantlab.trading.domain import shadow_events as rules
@@ -509,7 +517,11 @@ class RuntimeTests(Terminal):
         path = self.root / 'market' / 'shadow_record.sqlite3'
         self.assertTrue(path.exists())
         self.assertEqual(sorted(shadow.recorder.store.minutes(NORMAL_DAY)), [0, 1])
-        self.clock = bars[2].end + timedelta(seconds=1)  # no further trade: the round itself closes the minute
+        self.clock = bars[2].end + timedelta(seconds=1)  # a trade of it may still be on its way
+        service.poll()
+        shadow.turn()
+        self.assertEqual(sorted(shadow.recorder.store.minutes(NORMAL_DAY)), [0, 1])
+        self.clock = bars[2].end + timedelta(seconds=2)  # no further trade: the round itself closes the minute
         service.poll()
         shadow.turn()
         self.assertEqual(sorted(shadow.recorder.store.minutes(NORMAL_DAY)), [0, 1, 2])
@@ -661,6 +673,154 @@ def reachable(root) -> list:
             todo += getattr(value, '__dict__', {}).values()
             todo += [getattr(value, name) for cls in type(value).__mro__ for name in getattr(cls, '__slots__', ()) if hasattr(value, name)]
     return list(seen.values())
+
+
+class Exchange:
+    """The real broker session on a fake SDK: trades leave at the time of the exchange and arrive by the clock of this computer."""
+
+    def __init__(self, test: unittest.TestCase, *, day=NORMAL_DAY, skew=0.0, observing=True, at=None, settlements=frozenset(), service=MarketTerminalService):
+        folder = tempfile.TemporaryDirectory()
+        test.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.skew = timedelta(seconds=skew)  # positive: the clock of this computer is fast
+        self.at = self.began = at or rules.session_open(day) - timedelta(minutes=15)
+        self.api, self.reference = FakeApi(), Decimal('20000')
+        self.api.contracts.values['TMFR1'] = SimpleNamespace(code='TMFR1', security_type='FUT', exchange='TAIFEX', target_code='TMFL6')
+        self.api.contracts.info = lambda base: SimpleNamespace(name=base.code, reference=self.reference)
+        sdk = SimpleNamespace(__version__=SDK_VERSION, Shioaji=lambda **named: self.api, QuoteType=lambda value: value, QuoteVersion=lambda value: value)
+        self.session = MarketSession(
+            MarketDataSettings(enabled=True), FakeSecrets(), sdk, SimpleNamespace(now=self.now), SymbolDirectory(self.root / 'directory.json')
+        )
+        self.store = KlineStore(self.root / 'klines.sqlite3')
+        test.addCleanup(self.store.close)
+        self.history = HistorySync(self.store, self.session, now=self.now, autostart=False)
+        test.addCleanup(self.history.close)
+        self.session.connect()
+        self.session.tick_stream.elapsed = lambda: (self.at - self.began).total_seconds()
+        self.service = service(
+            self.store, self.history, self.session, lambda: (*FIXED_INDICES, FUTURE, *STOCKS), now=self.now, clock_behind=self.session.tick_stream.lag
+        )
+        self.shadow = None
+        if observing:
+            bundle = SimpleNamespace(
+                market_terminal=self.service,
+                market_connection=SimpleNamespace(on_disconnected=lambda: None),
+                market_history=self.history,
+                research_strategies=SimpleNamespace(settlement_days=lambda: settlements, is_trading_day=None),
+                kline_store=self.store,
+                launch=SimpleNamespace(root=self.root),
+                shadow=None,
+            )
+            self.shadow = attach_shadow(bundle, autostart=False)
+            test.addCleanup(self.shadow.close)
+        self.service.connected()
+
+    def now(self):
+        return self.at + self.skew
+
+    def poll(self, at=None):
+        self.at = max(self.at, at or self.at)
+        self.service.poll()
+        while self.shadow is not None and not self.shadow.recorder.queue.empty():
+            self.shadow.turn()
+
+    def send(self, price, source, latency=0.02):
+        """A trade stamped by the exchange, handed to the callback when it arrives. Nothing is polled yet."""
+        self.at = max(self.at, source + timedelta(seconds=latency))
+        stamp = source.astimezone(TAIPEI).replace(tzinfo=None)
+        self.api.callbacks['fop'](SimpleNamespace(code='TMFL6', datetime=stamp, close=price, volume=1))
+
+    def trade_day(self, bars, random):
+        """The trades of these minutes, each 10 to 30 ms on its way, the last of a minute some of them after its end."""
+        for row in bars:
+            path = (row.open, row.open, row.low, row.high, row.close) if row.close >= row.open else (row.open, row.open, row.high, row.low, row.close)
+            for seconds, price in zip((0.005, 0.2, 20, 40, 59.985 + random.random() / 100), path):
+                source = row.start + timedelta(seconds=seconds)
+                if self.at < row.end - self.skew <= source + timedelta(seconds=0.01):
+                    self.poll(row.end - self.skew)  # the round in which the clock of this computer ends the minute
+                self.send(price, source, random.uniform(0.01, 0.03))
+                self.poll()
+
+    def verdict(self, bars, day=NORMAL_DAY):
+        """The day after the download of its minutes."""
+        start, end = rules.session_open(day), bars[-1].end
+        self.store.upsert(tuple(replace(bar, final=True) for bar in bars))
+        self.store.mark_coverage(FUTURE.instrument_id, start, end)
+        self.at = end + timedelta(minutes=20)
+        self.shadow.turn()
+        return self.shadow.recorder.store.days('DS18', rules.strategy_version('DS18')).get(day)
+
+
+class DelayTests(unittest.TestCase):
+    """N1: a trade takes 10 to 30 ms, and the clock of this computer is never quite that of the exchange."""
+
+    def test_a_whole_day_under_normal_delays_is_observed(self):
+        _, bars = ds18_day('normal')
+        for skew in (0.0, 0.5, -0.5, 1.5):
+            with self.subTest(skew=skew):
+                exchange = Exchange(self, skew=skew)
+                exchange.trade_day(bars, Random(7))
+                exchange.poll(bars[-1].end + timedelta(seconds=4))
+                self.assertEqual(exchange.verdict(bars), ('OBSERVED', ''))
+                recorder = exchange.shadow.recorder
+                decisions = recorder.store.decisions('DS18', rules.strategy_version('DS18'))
+                self.assertEqual([short(row.event) for row in decisions], batch_ds18(bars))
+                for row in decisions:
+                    # Decided by the first trade of the next minute, not two seconds later; what is seen is a trade after that.
+                    ended = bars[row.decision_minute].end
+                    self.assertGreater(row.source_at, ended)
+                    self.assertLess(row.source_at - ended, timedelta(seconds=0.3))
+                    self.assertEqual(row.delay_seconds, Decimal(str((row.received_at - ended).total_seconds())).quantize(Decimal('0.001')))
+                    self.assertEqual(row.seen_price, bars[row.event.minute].open)
+
+    def test_a_trade_later_than_the_margin_still_gives_up_the_day(self):
+        _, bars = ds18_day('normal')
+        exchange = Exchange(self)
+        exchange.trade_day(bars[:3], Random(7))
+        exchange.poll(bars[2].end + timedelta(seconds=2))
+        self.assertNotIn('*', dict(exchange.shadow.recorder.store.notes(NORMAL_DAY)))
+        exchange.send(Decimal('20001'), bars[2].end - timedelta(seconds=0.01), 2.1)
+        exchange.poll()
+        self.assertIn(('*', 'shadow_minute_incomplete'), exchange.shadow.recorder.store.notes(NORMAL_DAY))
+
+    def test_a_trade_after_one_of_the_next_minute_still_gives_up_the_day(self):
+        _, bars = ds18_day('normal')
+        exchange = Exchange(self)
+        exchange.trade_day(bars[:3], Random(7))
+        exchange.send(Decimal('20001'), bars[2].end + timedelta(seconds=0.01))
+        exchange.poll()
+        exchange.send(Decimal('20001'), bars[2].end - timedelta(seconds=0.01), 0.05)
+        exchange.poll()
+        self.assertIn(('*', 'shadow_minute_incomplete'), exchange.shadow.recorder.store.notes(NORMAL_DAY))
+
+    def test_the_closing_match_ends_the_last_minute_at_once(self):
+        """It is stamped 13:45:00; the program may be closed before the margin is over."""
+        for kind, day in (('normal', NORMAL_DAY), ('settlement', SETTLEMENT_DAY)):
+            with self.subTest(kind):
+                _, bars = ds18_day(kind)
+                exchange = Exchange(self, day=day, settlements=frozenset({SETTLEMENT_DAY}))
+                exchange.trade_day(bars[:2], Random(7))
+                exchange.trade_day(bars[-3:], Random(7))
+                exchange.send(bars[-1].close, bars[-1].end)
+                exchange.poll()
+                self.assertIn(len(bars) - 1, exchange.shadow.recorder.store.minutes(day))
+                self.assertNotIn(len(bars), exchange.shadow.recorder.store.minutes(day))
+                self.assertFalse(exchange.shadow.recorder.store.minutes(day)[len(bars) - 1][1])
+
+    def test_the_margin_changes_nothing_of_what_the_user_watches(self):
+        _, bars = ds18_day('normal')
+        heard = []
+        for margin in (timedelta(0), timedelta(seconds=2)):
+            with patch.object(market_terminal_service, '_OBSERVED_MARGIN', margin):
+                exchange, rows = Exchange(self), []
+                exchange.service.on_bars = lambda key, bars, now, day, rows=rows: rows.append((key, bars, now, day))
+                exchange.service.on_tick = lambda tick, bars, rows=rows: rows.append((tick, bars))
+                exchange.service.select(FUTURE.instrument_id)
+                exchange.trade_day(bars[:5], Random(7))
+                exchange.poll(bars[4].end + timedelta(seconds=3))
+                heard.append(rows)
+        self.assertEqual(*heard)
+        self.assertTrue(heard[0])
 
 
 class DownloadedTests(Terminal):

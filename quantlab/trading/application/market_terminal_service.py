@@ -33,6 +33,10 @@ _CHART_DAY_START = time(8)  # between the night session and the day sessions
 # The chart refuses more than 100,000 bars, and every refresh costs the window some 5 ms per 1,000. This is a whole year of
 # a stock and about 60 trade dates of a future with its night session.
 CHART_BAR_LIMIT = 70_000
+# A trade is stamped by the exchange and takes 10 to 30 ms to arrive, and the clock of this computer may be fast besides.
+# The round closes a minute of the shadow record only this long after its end. A trade of the next minute closes it at once,
+# so a decision never waits for the margin while there are trades to see. The minutes of the user are closed as ever.
+_OBSERVED_MARGIN = timedelta(seconds=2)
 # Daily and weekly charts show every stored trade date this far back; minute charts keep the history lookback.
 DAY_CHART_LOOKBACK_DAYS = 3660
 # The summed days kept for the most recently charted instruments (about a thousand small bars each).
@@ -130,10 +134,10 @@ class _ObservedFeed:
         self.complete = (*self.complete, *(bar for bar in bars if not bar.incomplete))[-2:]
 
     def finalize(self, now: datetime) -> LiveBar | None:
-        """The minute the clock has just closed, if any."""
+        """The minute the clock has just closed, if any: one whose last trades have had the time to arrive."""
         if self.minute is None:
             return None
-        final = finalize_minute(self.minute, now=now)
+        final = finalize_minute(self.minute, now=now - _OBSERVED_MARGIN)
         if not final.bar.final or self.minute.bar.final:
             return None
         self.minute = final

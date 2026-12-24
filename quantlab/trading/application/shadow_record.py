@@ -305,9 +305,12 @@ class ShadowRecorder:
             return
         settlement_days = self._day.settlement_days if self._day is not None and self._day.date == bar.trade_date else self.settlement_days()
         index = rules.minute_index(bar, settlement_days)
-        if index is None:
-            return
         state = self._day
+        if index is None:
+            # The closing match is stamped with the end of the session: it belongs to no minute, but the last one is over.
+            if state is not None and state.forming is not None and state.date == bar.trade_date and state.forming.end <= bar.start:
+                self._finish(state, bars[:-1])
+            return
         if state is None or state.date != bar.trade_date:
             if state is not None and bar.trade_date < state.date:
                 return
