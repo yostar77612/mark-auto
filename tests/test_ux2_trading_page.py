@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox, QGroupBo
 from desktop_app.features.trading.widgets import selected_id
 from desktop_app.shell.theme import _apply_trading_page_theme, apply_theme, style_automatic_controls
 from desktop_app.strings.catalog import ui_text
-from quantlab.trading.application.contracts import AutomaticView, ManualTradingView, OrderView, ReconciliationView, UiAction
+from quantlab.trading.application.contracts import AutomaticView, ManualTradingView, OrderView, ReconciliationView, UiAction, UiReceipt
 from quantlab.trading.domain.models import QuantityUnit, Side
 from tests.test_ux2_trading_commands import FAULT, LIVE, LOCAL, SIM, TradingPageCase
 
@@ -473,6 +473,7 @@ class EverySecondTests(PageCase):
         for name in ('flatten_button', 'manual_cancel', 'manual_amend', 'resume_button', 'manual_preview', 'manual_test'):
             with self.subTest(name):
                 gate = self.held_reading()
+                self.window.feedback_bar.close_button.click()
                 self.window._feedback('')
                 self.window._not_sent = ''
                 with patch.object(self.window, '_confirm') as confirm:
@@ -495,6 +496,59 @@ class EverySecondTests(PageCase):
                 gates[0].set()
                 self.drain()
                 self.assertEqual(self.facade.commands, [])
+
+    def test_a_position_that_was_not_closed_is_said_until_it_is_closed_or_tried_again(self):
+        """Closing in the simulation takes a preview, a question and an order; each of them can fail."""
+        self.enter(SIM)
+        self.pick(self.window.positions)
+        send, bar = self.facade.execute, self.window.feedback_bar
+        refusals = {
+            'preview refused': (UiAction.PREVIEW_MANUAL, UiReceipt(False, 'risk_rejected', 'refused')),
+            'order refused': (UiAction.SUBMIT_MANUAL, UiReceipt(False, 'risk_rejected', 'refused')),
+            'changed while asking': (None, None),
+        }
+        for name, (action, receipt) in refusals.items():
+            with self.subTest(name):
+                self.enter(SIM)
+
+                def answer(_text):
+                    if action is None:
+                        self.apply(daily_pnl=Decimal(7))
+                    return True
+
+                with (
+                    patch.object(self.facade, 'execute', side_effect=lambda command: receipt if command.action is action else send(command)),
+                    patch.object(self.window, '_confirm', side_effect=answer),
+                ):
+                    self.control('flatten_button').click()
+                    self.drain()
+                failure = 'refused' if receipt else ui_text('v2.state_conflict')
+                self.assertEqual(bar.message.text(), failure)
+                self.window.manual_controls.intents.pending.clear()
+                self.window.command(UiAction.RECONCILE)
+                self.drain()
+                first, second = bar.message.text().split('\n')
+                self.assertEqual((first.startswith('「平倉」'), first.endswith(failure), second), (True, True, ui_text('v2.completed')))
+                for self.facade.failure in (True, False):
+                    self.window.refresh()
+                    self.drain()
+                self.assertEqual(bar.message.text(), failure)
+        with patch.object(self.window, '_confirm', return_value=True):
+            self.control('flatten_button').click()
+            self.drain()
+        self.assertEqual(bar.message.text(), ui_text('v2.completed'))
+
+    def test_a_flatten_pressed_during_another_command_stays_refused_in_sight(self):
+        self.enter(SIM)
+        self.pick(self.window.positions)
+        gate = self.held_reading()
+        self.control('flatten_button').click()
+        gate.set()
+        self.drain()
+        self.window.command(UiAction.RECONCILE)
+        self.drain()
+        first, second = self.window.feedback_bar.message.text().split('\n')
+        self.assertEqual((first.startswith('「平倉」'), first.endswith(ui_text('ux2.not_sent')), second), (True, True, ui_text('v2.completed')))
 
     def test_a_refused_change_of_environment_leaves_no_button_on_that_was_off(self):
         self.enter(SIM, positions=(replace(self.facade.state.positions[0], account_ref='sim-stock', strategy_id='strategy-1'),))

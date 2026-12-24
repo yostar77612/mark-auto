@@ -32,4 +32,7 @@ ENTRIES = (
     (78, 4083, 'ux2.trading.order_cancel_hint', '取消選取的人工委託；按下後會先請您確認。'),
     (78, 4084, 'ux2.trading.order_amend_hint', '修改選取人工委託的限價；輸入後會先請您確認。'),
     (78, 4085, 'ux2.trading.auto_running', '自動執行中，不需要恢復。'),
+    (78, 4275, 'ux2.unconfirmed.stop', '「停止新倉」沒有確認完成（帳戶 {0}）：'),
+    (78, 4276, 'ux2.unconfirmed.cancel_entries', '「撤銷進場單」沒有確認完成（帳戶 {0}）：'),
+    (78, 4277, 'ux2.unconfirmed.flatten', '「平倉」沒有確認完成（帳戶 {0}）：'),
 )

@@ -64,10 +64,10 @@ class ManualActions:
             for item in (self.window._operation, self.window._priority_operation)
         )
 
-    def refuse_while_busy(self):
+    def refuse_while_busy(self, stop_title=''):
         """Say that a press during the reading of the state, or during another command, was not sent and never will be on its own."""
         if self.busy():
-            self.window._refuse(ui_text('ux2.not_sent_stop' if self.window._priority_operation is not None else 'ux2.not_sent'))
+            self.window._refuse(ui_text('ux2.not_sent_stop' if self.window._priority_operation is not None else 'ux2.not_sent'), stop_title)
         return self.busy()
 
     def matches(self, state):
@@ -141,9 +141,9 @@ class ManualActions:
             None,
         )
 
-    def _ready(self, capability):
+    def _ready(self, capability, stop_title=''):
         state = self.window.state
-        return self.matches(state) and not self.unresolved(state) and getattr(state.manual, capability) and not self.refuse_while_busy()
+        return self.matches(state) and not self.unresolved(state) and getattr(state.manual, capability) and not self.refuse_while_busy(stop_title)
 
     def _still_ready(self, capability):
         """After the confirmation: what was confirmed and is not sent any more has to be said."""
@@ -152,14 +152,14 @@ class ManualActions:
             self.window._feedback(ui_text('v2.state_conflict'))
         return ready
 
-    def _confirm(self, text):
+    def _confirm(self, text, stop_title=''):
         state = self.window.state
         stamp = (state.version, state.manual.scope)
         if not self.window._confirm(ui_text('m2m.confirm_scope').format(state.account_ref, text)):
             return False
         current = self.window.state
         if stamp != (current.version, current.manual.scope) or not self.matches(current):
-            self.window._feedback(ui_text('v2.state_conflict'))
+            self.window._feedback(ui_text('v2.state_conflict'), stop_title=stop_title)
             return False
         return True
 

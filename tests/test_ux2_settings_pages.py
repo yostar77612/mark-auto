@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal
+from itertools import product
 from threading import Event
 import unittest
 from unittest.mock import patch
@@ -612,6 +613,7 @@ class FeedbackOwnerTests(unittest.TestCase):
         self.facade.connection_release.clear()
         self.publish(**{'phase': 'CONNECTED', 'error_code': '', **values})
         self.refresh()
+        self.window.feedback_bar.close_button.click()
         self.window._feedback('')
         self.window.auto_connect.active = False
 
@@ -832,6 +834,160 @@ class FeedbackOwnerTests(unittest.TestCase):
         self.facade.failure = False
         self.refresh()
         self.assertEqual(self.line(), '')
+
+    STOPPING = {'stop all': '停止新倉', 'stop new': '停止新倉', 'cancel entries': '撤銷進場單', 'flatten': '平倉'}
+
+    def assert_failure_first(self, name, failure, other=''):
+        """Its own words while it is alone; named, and above the rest, as soon as something else is said as well."""
+        self.assertTrue(self.window.feedback_bar.isVisible())
+        first, *rest = self.line().split('\n')
+        if other:
+            self.assertEqual((first.startswith(f'「{self.STOPPING[name]}」'), first.endswith(failure), rest), (True, True, [other]), self.line())
+        else:
+            self.assertEqual((first, rest), (failure, []))
+
+    def test_a_failed_stop_outlives_every_other_outcome_until_it_is_closed_or_repeated(self):
+        done = UiReceipt(True, 'completed', 'the other one is done')
+        lost = self.ANSWERS['unanswered'][1]
+        for name, answer in product(self.STOPPING, ('refused', 'unanswered')):
+            with self.subTest(command=name, answer=answer):
+                self.ready()
+                self.facade.answer, failure = self.ANSWERS[answer]
+                self.press(name)
+                self.drain()
+                self.assert_failure_first(name, failure)
+                self.facade.answer = done
+                self.press('reconcile')
+                self.drain()
+                self.assert_failure_first(name, failure, done.message)
+                self.facade.failure = True
+                for _ in range(2):
+                    self.refresh()
+                    self.assert_failure_first(name, failure, lost)
+                self.facade.failure = False
+                for _ in range(2):
+                    self.refresh()
+                    self.assert_failure_first(name, failure)
+                self.panel.save_connect.click()
+                self.drain()
+                self.settle(self.OUTCOMES['connected'])
+                self.assert_failure_first(name, failure, ui_text('m2.connection.connected') + ' · ' + ui_text('v2.broker_sim'))
+                other = 'flatten' if name != 'flatten' else 'cancel entries'
+                self.press(other)
+                self.drain()
+                self.assert_failure_first(name, failure, done.message)
+                self.press(name)
+                self.drain()
+                self.assertEqual(self.line(), done.message, 'the next one of its kind has its own answer')
+                self.facade.answer = self.ANSWERS[answer][0]
+                self.press(name)
+                self.drain()
+                self.window.feedback_bar.close_button.click()
+                self.refresh()
+                self.assertFalse(self.window.feedback_bar.isVisible())
+                self.facade.answer = done
+                self.press('reconcile')
+                self.drain()
+                self.assertEqual(self.line(), done.message)
+
+    def held(self, *actions):
+        """Commands of these actions wait for their gate; the engine answers each with what `answers` holds then."""
+        gates, answers = {action: Event() for action in actions}, {}
+
+        def execute(command):
+            self.assertTrue(gates[command.action].wait(3))
+            if isinstance(answers[command.action], Exception):
+                raise answers[command.action]
+            return answers[command.action]
+
+        held = patch.object(self.facade, 'execute', side_effect=execute)
+        held.start()
+        self.addCleanup(held.stop)
+        return gates, answers
+
+    def test_a_stop_that_failed_beside_a_running_command_is_not_covered_by_its_answer(self):
+        gates, answers = self.held(UiAction.RECONCILE, UiAction.STOP_NEW)
+        for answer, stop_first in product(('refused', 'unanswered'), (True, False)):
+            with self.subTest(answer=answer, stop_first=stop_first):
+                self.ready()
+                for gate in gates.values():
+                    gate.clear()
+                answers[UiAction.RECONCILE] = UiReceipt(True, 'completed', 'reconciled')
+                answers[UiAction.STOP_NEW], failure = self.ANSWERS[answer]
+                self.press('reconcile')
+                self.press('stop all')
+                self.assertIsNotNone(self.window._priority_operation)
+                if stop_first:
+                    gates[UiAction.STOP_NEW].set()
+                    self.wait(lambda: self.window._priority_operation is None)
+                    self.assert_failure_first('stop all', failure)
+                gates[UiAction.RECONCILE].set()
+                self.wait(lambda: self.window._operation is None)
+                gates[UiAction.STOP_NEW].set()
+                self.drain()
+                self.assert_failure_first('stop all', failure, 'reconciled' if stop_first else '')
+
+    def test_a_refused_stop_is_said_even_when_its_state_is_older_than_the_one_on_screen(self):
+        gates, answers = self.held(UiAction.STOP_NEW)
+        self.ready()
+        answers[UiAction.STOP_NEW], failure = self.ANSWERS['refused']
+        self.window._run(None)
+        self.press('stop all')
+        self.wait(lambda: self.window._operation is None)
+        self.window.apply_state(replace(self.window.state, version=self.window.state.version + 5))
+        gates[UiAction.STOP_NEW].set()
+        self.drain()
+        self.assert_failure_first('stop all', failure)
+
+    def test_a_press_that_was_not_sent_stays_as_well(self):
+        gates, answers = self.held(UiAction.RECONCILE)
+        for name in ('cancel entries', 'flatten'):
+            with self.subTest(command=name):
+                self.ready()
+                gates[UiAction.RECONCILE].clear()
+                answers[UiAction.RECONCILE] = UiReceipt(True, 'completed', 'reconciled')
+                self.press('reconcile')
+                self.press(name)
+                gates[UiAction.RECONCILE].set()
+                self.drain()
+                self.assert_failure_first(name, ui_text('ux2.not_sent'), 'reconciled')
+                self.facade.failure = True
+                self.refresh()
+                self.facade.failure = False
+                self.refresh()
+                self.assert_failure_first(name, ui_text('ux2.not_sent'))
+
+    def test_a_stop_whose_facts_changed_during_its_confirmation_stays_too(self):
+        self.ready()
+
+        def confirm(_text):
+            self.publish()
+            self.facade.state = replace(self.facade.state, version=self.facade.state.version + 1)
+            self.window.apply_state(self.facade.state)
+            return True
+
+        with patch.object(self.window, '_confirm', side_effect=confirm):
+            self.press('stop all')
+        self.assertEqual(self.facade.commands, [])
+        self.press('reconcile')
+        self.drain()
+        self.assert_failure_first('stop all', ui_text('v2.state_conflict'), ui_text('v2.completed'))
+
+    def test_another_account_does_not_take_the_failure_or_answer_for_it(self):
+        self.ready()
+        account = self.window.state.account_ref
+        self.facade.answer, failure = self.ANSWERS['refused']
+        self.press('stop all')
+        self.drain()
+        state = self.facade.state
+        self.facade.state = replace(state, version=state.version + 1, context_epoch=state.context_epoch + 1, account_ref='other-account')
+        self.refresh()
+        self.assert_failure_first('stop all', failure)
+        self.facade.answer = UiReceipt(True, 'completed', 'the other account stopped')
+        self.press('stop all')
+        self.drain()
+        self.assert_failure_first('stop all', failure, 'the other account stopped')
+        self.assertIn(account, self.line())
 
 
 if __name__ == '__main__':

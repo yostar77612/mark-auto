@@ -163,7 +163,7 @@ def confirm_trading_action(window, action):
     if action not in (UiAction.STOP_NEW, UiAction.CANCEL_ENTRIES):
         window.command(action)
         return
-    state = window.state
+    state, title = window.state, window.stop_title(action)
     scope = (state.context_epoch, state.version, state.context_id, state.account_ref, state.environment)
     caption = window.stop_button.text() if action is UiAction.STOP_NEW else window.cancel_entries_button.text()
     detail = stop_hint(state.environment) if action is UiAction.STOP_NEW else ui_text('m2t.cancel_hint')
@@ -171,7 +171,7 @@ def confirm_trading_action(window, action):
         return
     current = window.state
     if scope != (current.context_epoch, current.version, current.context_id, current.account_ref, current.environment):
-        window._feedback(ui_text('v2.state_conflict'))
+        window._feedback(ui_text('v2.state_conflict'), stop_title=title)
         return
     window.command(action)
 

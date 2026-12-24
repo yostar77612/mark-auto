@@ -39,6 +39,11 @@ from desktop_app.features.trading.auto_preflight import AutoPreflight
 from desktop_app.features.trading.sinopac_panel_text import phase_text, reason_text
 from desktop_app.features.trading.sinopac_ui import CONNECTION_ACTIONS, complete_connection, connection_line, render_connection
 
+_STOP_TITLES = {
+    UiAction.STOP_NEW: 'ux2.unconfirmed.stop',
+    UiAction.CANCEL_ENTRIES: 'ux2.unconfirmed.cancel_entries',
+    UiAction.FLATTEN: 'ux2.unconfirmed.flatten',
+}
 _ENGINE_LOST = 'engine_lost'  # owns the feedback line that says the engine does not answer, until it answers again
 
 
@@ -52,6 +57,7 @@ class _Operation(QThread):
         self.command = command
         self.refresh_before = refresh_before
         self.quiet = False
+        self.stop_title = ''  # names a stop, a cancel or a close, whose failure stays on screen
 
     def run(self) -> None:
         try:
@@ -188,14 +194,26 @@ class TradingWindow(QMainWindow):
         if not self._context_rendering:
             self._settings_dirty = True
 
-    def _feedback(self, text: str, owner=None) -> None:
-        self._last_feedback = text
-        self.notice.setText(text)
-        self.feedback_bar.show_message(text, owner)
+    def _feedback(self, text: str, owner=None, stop_title: str = '') -> None:
+        """With a `stop_title` the text says that this stop did not go through; no later line takes it away."""
+        if stop_title:
+            self.feedback_bar.show_failure(stop_title, text, owner)
+        else:
+            self.feedback_bar.show_message(text, owner)
+        self._last_feedback = self.feedback_bar.message.text()
+        self.notice.setText(self._last_feedback)
 
-    def _refuse(self, text: str) -> None:
-        self._not_sent = text
-        self._feedback(text)
+    def _refuse(self, text: str, stop_title: str = '') -> None:
+        if not stop_title:
+            self._not_sent = text
+        self._feedback(text, stop_title=stop_title)
+
+    def stop_title(self, action: UiAction, order=None) -> str:
+        """Names the stops of the account on screen; empty for every other command. The simulation closes a position with an order."""
+        if order is not None and order.exit_lot_id:
+            action = UiAction.FLATTEN
+        key = _STOP_TITLES.get(action)
+        return ui_text(key).format(self.state.account_ref) if key else ''
 
     def show_research_activity(self, active: bool) -> None:
         self.research_job.setVisible(active)
@@ -238,10 +256,10 @@ class TradingWindow(QMainWindow):
             environment = self.state.environment
             account_ref = self.state.account_ref
         if self.state.environment is Environment.LIVE and action in LIVE_ORDER_ACTIONS:
-            self._feedback(ui_text('m2t.orders_disabled'))
+            self._feedback(ui_text('m2t.orders_disabled'), stop_title=self.stop_title(action, manual_order))
             return
         if action in MANUAL_ACTIONS and self.state.environment is not Environment.BROKER_SIMULATION:
-            self._feedback(ui_text('m2m.simulation_only'))
+            self._feedback(ui_text('m2m.simulation_only'), stop_title=self.stop_title(action, manual_order))
             return
         self._run(
             UiCommand(
@@ -273,25 +291,27 @@ class TradingWindow(QMainWindow):
         )
 
     def _run(self, command: UiCommand | None) -> None:
+        title = self.stop_title(command.action, command.manual_order) if command is not None else ''
         if self._priority_operation is not None:
             if command is not None:
                 if command.action == UiAction.STOP_NEW:
                     self._feedback(ui_text('ux2.stop_already_sent'))
                 else:
-                    self._refuse(ui_text('ux2.not_sent_stop'))  # and never later on its own
+                    self._refuse(ui_text('ux2.not_sent_stop'), title)  # and never later on its own
             return
         if self._operation is not None:
             if command is not None:
                 if command.action == UiAction.STOP_NEW:
                     self._priority_stop()
                 else:
-                    self._refuse(ui_text('ux2.not_sent'))
+                    self._refuse(ui_text('ux2.not_sent'), title)
             return
         # Navigation is read-only: refresh its observation stamp while keeping
         # the selected context epoch. Actual book mutations retain the exact
         # version the user reviewed and are never silently refreshed/retried.
         operation = _Operation(self.facade, command, self, refresh_before=command is not None and command.action is UiAction.SWITCH_CONTEXT)
         operation.quiet, self._quiet_next = self._quiet_next, False
+        self._begin_stop(operation, title)
         self._not_sent = ''
         self._operation = operation
         if command is not None and command.action in CONNECTION_ACTIONS:
@@ -308,9 +328,13 @@ class TradingWindow(QMainWindow):
         self.auto_strategies.started(command)
         operation.start()
 
+    def _begin_stop(self, operation: _Operation, title: str) -> None:
+        """The next one of its kind answers for itself: what became of the last one is over."""
+        operation.stop_title = title
+        self.feedback_bar.failures.pop(title, None)
+
     def _completed(self, state: UiState, receipt: UiReceipt | None) -> None:
-        action = self._operation.command.action if self._operation is not None and self._operation.command is not None else None
-        self._result(state, receipt, action)
+        self._result(state, receipt, self._operation)
 
     def _priority_stop(self) -> None:
         operation = _Operation(
@@ -322,6 +346,7 @@ class TradingWindow(QMainWindow):
             refresh_before=True,
         )
         self._priority_operation = operation
+        self._begin_stop(operation, self.stop_title(UiAction.STOP_NEW))
         self._not_sent = ''  # the answer of a stop speaks of the stop only
         operation.completed.connect(self._priority_completed)
         operation.failed.connect(self._priority_failed)
@@ -330,7 +355,7 @@ class TradingWindow(QMainWindow):
         operation.start()
 
     def _priority_completed(self, state: UiState, receipt: UiReceipt | None) -> None:
-        self._result(state, receipt, UiAction.STOP_NEW)
+        self._result(state, receipt, self._priority_operation)
 
     def _priority_finished(self) -> None:
         operation = self._priority_operation
@@ -340,17 +365,22 @@ class TradingWindow(QMainWindow):
             operation.deleteLater()
         self.automatic_controls.operation_finished()
 
-    def _result(self, state: UiState, receipt: UiReceipt | None, action: UiAction | None) -> None:
+    def _result(self, state: UiState, receipt: UiReceipt | None, operation: _Operation | None) -> None:
+        command = operation.command if operation is not None else None
+        action = command.action if command is not None else None
         state = render_connection(self, state)
         if complete_connection(self, state, receipt, action):
-            self._connection_answered(self._operation.command, receipt)
+            self._connection_answered(command, receipt)
             return
-        operation = self._operation if action is not UiAction.STOP_NEW else self._priority_operation
-        self.auto_strategies.received(operation.command if operation is not None else None, receipt)
-        self.manual_controls.received(operation.command if operation is not None else None, state, receipt)
-        self.strategy_controls.received(operation.command if operation is not None else None, state, receipt)
-        self.automatic_controls.received(operation.command if operation is not None else None, state, receipt)
-        self.account_risk_controls.received(operation.command if operation is not None else None, state, receipt)
+        self.auto_strategies.received(command, receipt)
+        self.manual_controls.received(command, state, receipt)
+        self.strategy_controls.received(command, state, receipt)
+        self.automatic_controls.received(command, state, receipt)
+        self.account_risk_controls.received(command, state, receipt)
+        # Said before the age of the state is looked at: a stop that was refused is refused, however old the facts beside it.
+        failed = operation.stop_title if operation is not None and receipt is not None and not receipt.accepted else ''
+        if failed:
+            self._feedback(self._refusal(action, receipt), command, failed)
         if self._stamp(state) < self._stamp(self.state):
             return
         if self.feedback_bar.owner is _ENGINE_LOST:
@@ -363,12 +393,11 @@ class TradingWindow(QMainWindow):
             self._rendered_version = None
         self.apply_state(state)
         if receipt is not None and not (operation is not None and operation.quiet):
-            command = operation.command if operation is not None else None
-            message = receipt.message or ui_text('v2.completed' if receipt.accepted else 'v2.connection_failed')
-            if action in MANUAL_ACTIONS and not receipt.accepted and receipt.code == 'price_deviation':
-                message = ui_text('u2.price_deviation')
+            if receipt.accepted:
+                message = receipt.message or ui_text('v2.completed')
+            else:
+                message = '' if failed else self._refusal(action, receipt)
             if not receipt.accepted and receipt.code == 'state_conflict':
-                message = receipt.message or ui_text('v2.state_conflict')
                 if action in (UiAction.CREATE_STRATEGY, UiAction.CREATE_TYPED_STRATEGY, UiAction.REVISE_STRATEGY) and self._pending_wizard is not None:
                     message += ' ' + ui_text('v2.draft_retained')
             if receipt.accepted and action in (UiAction.CREATE_STRATEGY, UiAction.CREATE_TYPED_STRATEGY, UiAction.REVISE_STRATEGY, UiAction.SWITCH_CONTEXT):
@@ -388,6 +417,12 @@ class TradingWindow(QMainWindow):
                     if self.strategies.item(row, 0).data(Qt.ItemDataRole.UserRole) == receipt.reference:
                         self.strategies.selectRow(row)
                         break
+
+    @staticmethod
+    def _refusal(action: UiAction | None, receipt: UiReceipt) -> str:
+        if action in MANUAL_ACTIONS and receipt.code == 'price_deviation':
+            return ui_text('u2.price_deviation')
+        return receipt.message or ui_text('v2.state_conflict' if receipt.code == 'state_conflict' else 'v2.connection_failed')
 
     def connection_owns_line(self) -> bool:
         """An outcome of the connection may only replace a line of the connection, or none at all."""
@@ -412,7 +447,7 @@ class TradingWindow(QMainWindow):
         if self._operation is not None and self._operation.command is command:
             return  # not answered yet
         words = connection_line(command.action, self.broker_panel.view, self._known_error)
-        if words != self._last_feedback:
+        if words != self.feedback_bar.text:
             self._feedback(words, command)
 
     def _unanswered(self) -> None:
@@ -425,12 +460,12 @@ class TradingWindow(QMainWindow):
         command = operation.command if operation is not None and not operation.quiet else None
         if command is not None and command.action is UiAction.BUILD_AUTO_STRATEGY:
             self.auto_strategies.failed()
-        self._engine_lost(command, reason)
+        self._engine_lost(command, reason, operation.stop_title if operation is not None else '')
 
     def _priority_failed(self, reason: str = '') -> None:
-        self._engine_lost(self._priority_operation.command, reason)
+        self._engine_lost(self._priority_operation.command, reason, self._priority_operation.stop_title)
 
-    def _engine_lost(self, command: UiCommand | None, reason: str) -> None:
+    def _engine_lost(self, command: UiCommand | None, reason: str, stop_title: str = '') -> None:
         """No answer. A command that got none keeps its line when the engine is back; the line of a state read is over then."""
         bar, reported = self.feedback_bar, not self._engine_reachable
         self._engine_reachable = False
@@ -442,7 +477,7 @@ class TradingWindow(QMainWindow):
         else:
             owner, speaks = command, True
         if speaks:
-            self._feedback(ui_text('v2.connection_failed') + (' ' + ui_text('v2.failure_code').format(reason) if reason else ''), owner)
+            self._feedback(ui_text('v2.connection_failed') + (' ' + ui_text('v2.failure_code').format(reason) if reason else ''), owner, stop_title)
         refresh_context_header(self, self.state)  # nothing on screen may stay "ready" while the engine does not answer
 
     def _finished(self) -> None:
@@ -726,8 +761,7 @@ class TradingWindow(QMainWindow):
         changed_context = (state.context_epoch, state.context_id) != (self.state.context_epoch, self.state.context_id)
         if changed_context:
             self._settings_dirty = False
-            self._last_feedback = ''
-            self.feedback_bar.show_message('')
+            self._feedback('')  # but a stop that failed did so in the account it names
             self._rendered_version = None
             self._connecting_request = None
             for table in (self.strategies, self.positions, self.orders, self.reconciliation):

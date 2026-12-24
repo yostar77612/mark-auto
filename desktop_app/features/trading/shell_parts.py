@@ -169,12 +169,15 @@ class FeedbackBar(QFrame):
 
     `owner` names what the line speaks of; every new line sets it. Whoever wants to update a line later, unasked, may
     do so only while the line is still its own, so a late outcome never replaces the answer of another command.
+
+    `failures` holds what became of a stop, a cancel or a close that did not go through, by the title that names it. They
+    stand above `text`, which is all that later lines replace, until they are closed or the same thing is sent again.
     """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('trading_feedback_bar')
-        self.owner = None
+        self.owner, self.text, self.failures = None, '', {}
         self.setAutoFillBackground(True)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 2, 6, 2)
@@ -186,7 +189,7 @@ class FeedbackBar(QFrame):
         self.close_button.setAccessibleName(ui_text('ux2.feedback.close'))
         self.close_button.setToolTip(ui_text('ux2.feedback.close'))
         self.close_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.close_button.clicked.connect(self.hide)
+        self.close_button.clicked.connect(self._close)
         layout.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)
         self.slot = _Strip(self)
         self.hide()
@@ -201,8 +204,21 @@ class FeedbackBar(QFrame):
         self.setGeometry(area.x(), area.y(), area.width(), max(area.height(), self.heightForWidth(area.width())))
         self.raise_()
 
+    def _close(self) -> None:
+        self.failures.clear()
+        self.show_message(self.text, self.owner)
+        self.hide()
+
+    def show_failure(self, title: str, text: str, owner=None) -> None:
+        self.failures[title] = text
+        self.show_message('', owner)
+
     def show_message(self, text: str, owner=None) -> None:
-        self.owner = owner
+        self.owner, self.text = owner, text
+        if len(self.failures) == 1 and not text:
+            text = next(iter(self.failures.values()))
+        else:  # side by side, each failure has to say what failed
+            text = '\n'.join((*(title + failure for title, failure in self.failures.items()), *([text] if text else ())))
         self.message.setText(text)
         self.message.setAccessibleName(text)
         self.setVisible(bool(text))
