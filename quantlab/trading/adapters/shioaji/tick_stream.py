@@ -116,6 +116,19 @@ class ShioajiTickStream:
         """How much too early the clock dated the subscription: what the first trade is ahead of it, and what it was set since."""
         return self._lags.get(instrument_id, timedelta(0))
 
+    def hand_over(self, instrument_id: str) -> tuple[tuple[Tick, ...], TickLoss | None]:
+        """Another reader takes the subscription over, as if it were made now.
+
+        Its lag is measured anew: the clock may have been set since the first reader subscribed. What arrived before and has
+        not been drained is returned; the trades are still delivered, and a loss is taken out, for they are of the first one.
+        """
+        with self._lock:
+            waiting = (row[2] for row in sorted(self._waiting, key=lambda row: row[:2]))
+            before = tuple(tick for tick in (*self._ticks, *waiting) if tick.instrument_id == instrument_id)
+            self._since[instrument_id] = self.clock.now(), self.elapsed()
+            self._lags.pop(instrument_id, None)
+            return before, self._losses.pop(instrument_id, None)
+
     def on_tick(self, *args: object) -> None:
         """The single callback guard; never expose vendor exception text."""
         raw = args[-1]  # bind=False delivers (tick); a bound or legacy call is (context/exchange, tick)

@@ -578,6 +578,17 @@ class KlineStore:
         return tuple(missing)
 
     @_disk_io()
+    def history_downloaded(self, instrument_id: str, start: datetime, end: datetime) -> bool:
+        """Whether every minute stored in the range came with the history download, none from live trades. Reads only."""
+        wanted = _range(instrument_id, start, end)
+        with self._lock:
+            self._require_ready()
+            live = self._db.execute(
+                "SELECT 1 FROM bars_1m WHERE instrument_id=? AND start_utc>=? AND start_utc<? AND source!='SHIOAJI_KBARS' LIMIT 1", wanted
+            ).fetchone()
+        return live is None
+
+    @_disk_io()
     def read(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
         instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:

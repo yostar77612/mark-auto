@@ -6,6 +6,7 @@ ledger of yesterday knows nothing of the orders of today.
 
 from contextlib import closing
 from datetime import date
+import logging
 from pathlib import Path
 import re
 import shutil
@@ -13,10 +14,12 @@ import sqlite3
 
 from quantlab.trading.domain.validation import DomainError
 
+logger = logging.getLogger(__name__)
 FOLDER = 'backups'
 KEEP_DAYS = 30
 _SESSION = 'engine-session-v2.json'  # the address and key of the running engine
-_MARKET = ('shadow_record.sqlite3', 'sector_groups.json', 'alert_rules.json')  # the K lines beside them can be had again
+_SHADOW = 'shadow_record.sqlite3'  # a record beside the ledgers: its fault must not cost them their copy
+_MARKET = (_SHADOW, 'sector_groups.json', 'alert_rules.json')  # the K lines beside them can be had again
 
 
 def _sources(root: Path) -> list[Path]:
@@ -33,17 +36,29 @@ def _checked(source: Path, copy: Path) -> None:
 
 
 def copy_day(root: Path, day: date) -> Path | None:
-    """The folder of the new copy, or None when the day already has one. It gets its name only once it is whole."""
+    """The folder of the new copy, or None when the day already has one. It gets its name only once it is whole.
+
+    A shadow record that cannot be copied is left out; everything else is copied and the failure is raised afterwards,
+    for the caller's log. Anything else that fails leaves no copy.
+    """
     folder = root / FOLDER
     target, partial, removed = folder / day.isoformat(), folder / '.partial', folder / '.removed'
     if target.exists():
         return None
     if partial.exists():
         shutil.rmtree(partial)  # of an attempt that failed
+    left_out: Exception | None = None
     for source in _sources(root):
         copy = partial / source.relative_to(root)
         copy.parent.mkdir(parents=True, exist_ok=True)
-        if source.suffix.startswith('.sqlite'):
+        if source == root / 'market' / _SHADOW:
+            try:
+                _checked(source, copy)
+            except (DomainError, sqlite3.Error, OSError) as error:
+                copy.unlink(missing_ok=True)
+                logger.error('the daily copy is made without the shadow record (%s)', type(error).__name__)
+                left_out = error
+        elif source.suffix.startswith('.sqlite'):
             _checked(source, copy)
         else:
             shutil.copyfile(source, copy)  # not its attributes: Windows removes no read-only file
@@ -53,4 +68,6 @@ def copy_day(root: Path, day: date) -> Path | None:
             shutil.rmtree(removed)  # what could not be removed the last time
         old.replace(removed)  # at once: a folder with the name of a day is whole
         shutil.rmtree(removed)
+    if left_out is not None:
+        raise left_out
     return target

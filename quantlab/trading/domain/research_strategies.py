@@ -106,8 +106,10 @@ class SessionSet:
     settlement_days: frozenset[date] = frozenset()  # every known final settlement date, kept session or not
 
 
-def build_sessions(minutes: Sequence[LiveBar], settlement_days: frozenset[date]) -> SessionSet:
-    """Group stored minutes into day sessions. Night minutes are ignored; settlement sessions end at 13:30."""
+def build_sessions(minutes: Sequence[LiveBar], settlement_days: frozenset[date], *, min_coverage: Decimal = MIN_COVERAGE) -> SessionSet:
+    """Group stored minutes into day sessions. Night minutes are ignored; settlement sessions end at 13:30.
+
+    A day with less than ``min_coverage`` of its minutes is skipped; a day still in progress is replayed with 0."""
     by_date: dict[date, dict[int, Minute]] = {}
     for bar in minutes:
         if bar.session.upper() != 'DAY':
@@ -121,7 +123,7 @@ def build_sessions(minutes: Sequence[LiveBar], settlement_days: frozenset[date])
     kept, skipped = [], []
     for day in sorted(by_date):
         session = Session(day, day in settlement_days, tuple(by_date[day][i] for i in sorted(by_date[day])))
-        if Decimal(len(session.minutes)) >= MIN_COVERAGE * session.expected:
+        if Decimal(len(session.minutes)) >= min_coverage * session.expected:
             kept.append(session)
         else:
             skipped.append(day)

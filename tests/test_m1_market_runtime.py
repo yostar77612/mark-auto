@@ -74,6 +74,11 @@ class MarketRuntimeTests(unittest.TestCase):
             session.return_value.tick_stream.lag.side_effect = lambda key: (key, 'lag')
             self.assertEqual(self.bundle.market_terminal.clock_behind('TWSE:2330'), ('TWSE:2330', 'lag'))
 
+    def test_the_terminal_hands_the_subscription_of_the_record_over_in_the_stream(self):
+        with patch.object(SessionBridge, '_session') as session:
+            session.return_value.tick_stream.hand_over.side_effect = lambda key: ((key,), None)
+            self.assertEqual(self.bundle.market_terminal.session.hand_over('TAIFEX:TMFR1'), (('TAIFEX:TMFR1',), None))
+
     def test_sector_flow_cooldown_marks_use_the_minute_database(self):
         monitor = self.bundle.session_bridge.monitor
         self.assertIs(monitor.marks, self.bundle.sector_minute_store)
