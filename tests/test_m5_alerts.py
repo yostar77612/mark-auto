@@ -594,6 +594,38 @@ class SettingsTests(unittest.TestCase):
             SettingsStore(path).save(body)
             self.assertEqual(SectorAlertSettings(path).get(), SectorAlertParams())
 
+    def test_the_buttons_stay_on_a_small_screen_at_every_text_size(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from PySide6.QtCore import QRect
+        from PySide6.QtGui import QFont
+        from PySide6.QtWidgets import QApplication, QPushButton
+
+        from desktop_app.features.trading.sector_settings_dialog import SectorAlertSettingsDialog
+
+        app = QApplication.instance() or QApplication([])
+        for width, height in ((1366, 768), (1280, 720), (911, 512), (853, 480)):  # the last two: the same screens at 150 %
+            for factor in (1.0, 1.5):
+                with self.subTest(screen=(width, height), factor=factor):
+                    dialog = release(self, SectorAlertSettingsDialog(SimpleNamespace(), SectorAlertParams(), lambda *args: None))
+                    font = QFont(dialog.font())
+                    font.setPointSizeF(font.pointSizeF() * factor)
+                    dialog.setFont(font)
+                    screen = SimpleNamespace(availableGeometry=lambda: QRect(0, 0, width, height - 40))
+                    with patch.object(dialog, 'screen', return_value=screen):
+                        dialog.show()
+                        app.processEvents()
+                    self.assertLessEqual(dialog.height(), height - 40 - 40)
+                    self.assertLessEqual(dialog.width(), width)
+                    for name in ('sector_settings_save', 'sector_settings_cancel'):
+                        button = dialog.findChild(QPushButton, name)
+                        self.assertTrue(button.isVisible() and dialog.rect().contains(button.geometry()))
+                    self.assertGreater(dialog.rule.visibleRegion().boundingRect().height(), 0)  # the reason stands by its field
+                    dialog.scroll.ensureWidgetVisible(dialog.inputs['cooldown_minutes'][0])
+                    self.assertFalse(dialog.inputs['cooldown_minutes'][0].visibleRegion().isEmpty())
+                    dialog.hide()
+
     def test_dialog_collects_scaled_values_and_reports_engine_refusal(self):
         from types import SimpleNamespace
 

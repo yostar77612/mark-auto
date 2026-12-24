@@ -605,9 +605,13 @@ class BoardWidgetTests(unittest.TestCase):
         self.assertIn('資料延遲 45 秒', widget.status.text())
         groups = service.board().groups
         widget.render_board(SectorBoardView('LIVE', OPEN, 5, 120, 1, groups, notice='QUOTA_SLOWED'))
-        self.assertIn('每 120 秒 · 流量吃緊，已放慢', widget.status.text())
+        self.assertIn('每 120 秒 · 流量吃緊，已放慢；爆量警示暫停判斷', widget.status.text())
         self.assertIn('最快每 60 秒更新', widget.status.toolTip())
+        self.assertIn('爆量警示暫停判斷', widget.status.toolTip())
+        self.assertNotIn('才會出現', widget.status.toolTip())  # no alert is on its way
+        widget.render_board(SectorBoardView('LIVE', OPEN, 5, 60, 1, groups))
         self.assertIn('約 40–60 秒才會出現', widget.status.toolTip())
+        self.assertNotIn('暫停判斷', widget.status.text() + widget.status.toolTip())
         paused = SectorBoardView('STALE', OPEN, 900, 60, 1, groups, notice='QUOTA_PAUSED', resume_at=OPEN.replace(hour=8) + timedelta(days=1))
         widget.render_board(paused)
         self.assertIn('資料延遲 900 秒', widget.status.text())

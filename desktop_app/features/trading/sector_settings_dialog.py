@@ -3,7 +3,21 @@
 from dataclasses import replace
 from decimal import Decimal
 
-from PySide6.QtWidgets import QCheckBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
 
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.domain.sector_alerts import RANGES
@@ -27,6 +41,9 @@ FIELDS = (
 )
 
 
+TITLE_BAR = 48  # window frame and a little air
+
+
 class SectorAlertSettingsDialog(QDialog):
     def __init__(self, facade, params, submit, parent=None, on_saved=lambda: None):
         super().__init__(parent)
@@ -35,8 +52,14 @@ class SectorAlertSettingsDialog(QDialog):
         self.setWindowTitle(ui_text('sector.settings_title'))
         self.setAccessibleName(ui_text('sector.settings_title'))
         root = QVBoxLayout(self)
-        form = QFormLayout()
-        root.addLayout(form)
+        content = QWidget()
+        form = QFormLayout(content)
+        self.scroll = QScrollArea()  # the fields scroll; the buttons below stay in sight on a small screen
+        self.scroll.setObjectName('sector_settings_scroll')
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        root.addWidget(self.scroll, 1)
         self.burst = QCheckBox(ui_text('sector.settings_burst'))
         self.burst.setObjectName('sector_settings_burst')
         self.burst.setAccessibleName(ui_text('sector.settings_burst'))
@@ -70,7 +93,8 @@ class SectorAlertSettingsDialog(QDialog):
         self.rule.setObjectName('sector_settings_rule')
         self.rule.setAccessibleName(ui_text('market_quota.rule'))
         self.rule.setWordWrap(True)
-        root.addWidget(self.rule)
+        form.insertRow(form.getWidgetPosition(self.inputs['snapshot_seconds'][0])[0] + 1, self.rule)
+        self.scroll.setWidget(content)
         self.message = QLabel()
         self.message.setObjectName('sector_settings_message')
         self.message.setAccessibleName(ui_text('sector.settings_title'))
@@ -88,6 +112,14 @@ class SectorAlertSettingsDialog(QDialog):
         buttons.addWidget(save)
         buttons.addWidget(cancel)
         root.addLayout(buttons)
+
+    def showEvent(self, event):
+        """Measured here because the application theme and the text size apply only now."""
+        super().showEvent(event)
+        content, space = self.scroll.widget().sizeHint(), self.screen().availableGeometry()
+        self.scroll.setMinimumWidth(content.width() + self.scroll.verticalScrollBar().sizeHint().width())
+        around = self.sizeHint().height() - self.scroll.sizeHint().height()
+        self.resize(self.sizeHint().width(), min(content.height() + around, space.height() - TITLE_BAR))
 
     def collect(self):
         values = {'burst_enabled': self.burst.isChecked(), 'flow_enabled': self.flow.isChecked()}

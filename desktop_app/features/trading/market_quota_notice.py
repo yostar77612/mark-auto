@@ -24,4 +24,5 @@ def board_tip(view):
         'QUOTA_PAUSED': ui_text('market_quota.paused_tip').format(_back_at(view.resume_at)),
         'NO_DATA': ui_text('market_quota.no_data_tip'),
     }.get(view.notice, '')
-    return '\n'.join(line for line in (reason, ui_text('market_quota.rule') + '。', ui_text('market_quota.alert_delay')) if line)
+    alerts = ui_text('market_quota.no_burst' if view.notice else 'market_quota.alert_delay')  # any notice means minutes without quotes
+    return '\n'.join(line for line in (reason, ui_text('market_quota.rule') + '。', alerts) if line)
