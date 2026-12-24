@@ -168,7 +168,7 @@ def attach_sector(bundle):
         lambda: datetime.now(timezone.utc),
         concepts=store.groups,
     )
-    service.usage = bundle.session_bridge.usage
+    service.usage, service.clock = bundle.session_bridge.usage, monotonic
     tally = MarketTrafficStore(tally_path(bundle.launch.root))
     service.traffic = bundle.market_history.budget = TrafficBudget(lambda: service.now(), lambda: len(service.stocks()), tally)
     settings = SectorAlertSettings(bundle.launch.root / 'settings.json', lock=connection.settings_lock)

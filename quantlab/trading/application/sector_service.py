@@ -85,6 +85,9 @@ class SectorService:
         self.usage: Callable[[], HistoryUsage | None] = lambda: None
         self.traffic = TrafficBudget(lambda: self.now(), lambda: len(self.stocks()))
         self._pace: int | None = FASTEST  # None while the rounds are paused
+        # A clock that nobody can set, given by the runtime: putting the wall clock forward must not shorten the minute.
+        self.clock: Callable[[], float] | None = None
+        self._asked_clock = float('-inf')
         self._notice = ''
         self._failures, self._failed_in_session = 0, False
         self._retry_at: datetime | None = None
@@ -132,7 +135,8 @@ class SectorService:
             earliest = self.traffic.last_round() + (self._pace or FASTEST)
             late = (earliest - _ROUND_SECOND) % 60  # a slow timer moves the rounds a little, never closer together
             start = earliest if late < _ROUND_SECOND_LAST - _ROUND_SECOND else earliest + min(60 - late, _SHIFT)
-            return max(0, start - now.timestamp())
+            held = 0 if self.clock is None else self._asked_clock + FASTEST - self.clock()
+            return max(0, start - now.timestamp(), held)
 
     def _budgeted(self, now: datetime) -> bool:
         """Choose the pace that lasts until the close, or put the round off when the allowance is needed elsewhere."""
@@ -146,6 +150,8 @@ class SectorService:
                 self._retry_at = min(now + QUOTA_RECHECK, close) if in_session(now) else _next_opportunity(now)
                 return False
             self.traffic.asked_for_round()
+            if self.clock is not None:
+                self._asked_clock = self.clock()
             return True
 
     def _round_failed(self, now: datetime, notice: str) -> None:

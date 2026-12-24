@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -131,6 +132,7 @@ class MarketRuntimeTests(unittest.TestCase):
         sector.source = SimpleNamespace(connected=True, snapshots=lambda instruments: (row,))
         self.bundle.sector_minutes.on_round = lambda now, stats: minutes.append(now) or ()
         self.assertEqual(self.bundle.sector_poller.round_in, sector.round_in)
+        self.assertIs(sector.clock, monotonic)  # the minute between two rounds does not depend on the wall clock alone
         with patch.object(SessionBridge, 'usage', lambda bridge: HistoryUsage(used[0], 500_000_000)):
             sector.usage = self.bundle.session_bridge.usage
             sector.refresh()

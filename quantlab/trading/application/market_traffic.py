@@ -117,6 +117,8 @@ class TrafficBudget:
 
     def _measure(self, reading: int) -> None:
         now, samples = self.now(), self._samples
+        if samples and reading == samples[-1][1]:
+            return  # a reading that stands still says nothing about the cost
         samples.append((now, reading, self._rows, self._bars))
         while len(samples) > 1 and now - samples[1][0] >= MEASURE_SPAN and self._rows - samples[1][2] >= MEASURED_ROUNDS * self.stocks():
             samples.popleft()

@@ -25,4 +25,4 @@ def board_tip(view):
         'NO_DATA': ui_text('market_quota.no_data_tip'),
     }.get(view.notice, '')
     alerts = ui_text('market_quota.no_burst' if view.notice else 'market_quota.alert_delay')  # any notice means minutes without quotes
-    return '\n'.join(line for line in (reason, ui_text('market_quota.rule') + '。', alerts) if line)
+    return '\n'.join(line for line in (reason, ui_text('market_quota.rule'), alerts) if line)

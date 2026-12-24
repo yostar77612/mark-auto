@@ -89,7 +89,7 @@ class SectorAlertSettingsDialog(QDialog):
             form.addRow(ui_text('sector.settings_' + name), widget)
         # Saved values stay as they are; the engine asks once a minute at most, so there is nothing to choose here.
         self.inputs['snapshot_seconds'][0].setEnabled(False)
-        self.rule = QLabel(ui_text('market_quota.rule') + '。' + ui_text('market_quota.alert_delay'))
+        self.rule = QLabel(ui_text('market_quota.rule') + ui_text('market_quota.alert_delay'))
         self.rule.setObjectName('sector_settings_rule')
         self.rule.setAccessibleName(ui_text('market_quota.rule'))
         self.rule.setWordWrap(True)
