@@ -81,6 +81,7 @@ class AutomaticRuntime:
         self.future_losses = {}
         self.future_since = None
         self.delivered, self.delivered_for = {}, None  # what the display has handed over already, by instrument
+        self.undecided = None  # (receiver, the last bar of each contract) while the facts of the morning are not there yet
         self.prepared = ''  # the token of the last preparation of this process; a confirmation uses it up
 
     def owner_stamp(self):
@@ -161,6 +162,16 @@ class AutomaticRuntime:
     def _deliver_again(self):
         with self.queue_lock:
             self.delivered = {}
+
+    def _still_undecided(self, receiver, trading_day):
+        """The bars earlier rounds could not decide on, for the same engine and connection and for this day only."""
+        waiting, self.undecided = self.undecided, None
+        if waiting is None:
+            return {}
+        former, bars = waiting
+        if former[0] is not receiver[0] or former[1] is not receiver[1] or former[2] != receiver[2]:
+            return {}
+        return {key: bar for key, bar in bars.items() if bar.trade_date == trading_day}
 
     def _enqueue(self, bars):
         completed = tuple(bar for bar in bars if isinstance(bar, LiveBar) and bar.final and not bar.incomplete)
@@ -532,6 +543,7 @@ class AutomaticRuntime:
                 return
             manual = bundle.manual_runtime
             stamp = manual.stamp if manual is not None else None
+            undecided = self._still_undecided((engine, owner, stamp), engine.state.trading_day)  # kept on only below, by a waiting run
             if overflow or any(old_engine is not engine or old_owner is not owner or old_stamp != stamp for old_engine, old_owner, old_stamp, _ in batches):
                 self._deliver_again()  # these batches are gone
                 automatic.pause_automatic(engine, 'automatic_market_gap')
@@ -553,10 +565,15 @@ class AutomaticRuntime:
                 from .daily_automatic import route_daily
 
                 if route_daily(self, engine, batches):
+                    if undecided:
+                        automatic.on_completed_bars(engine, tuple(undecided.values()))
                     for _, _, _, bars in batches:
                         automatic.on_completed_bars(engine, bars)
-                elif batches and not engine.state.automatic.auto_paused:
-                    self._deliver_again()  # nothing was decided on them, so they come with the next trade
+                elif not engine.state.automatic.auto_paused:
+                    # The engine remembers every minute. One bar of a contract is enough to ask it again in the first round that
+                    # is ready; its producer may deliver it only once, and the signal is over when the next bar has ended.
+                    undecided.update((bar.instrument_id, bar) for _, _, _, bars in batches for bar in bars)
+                    self.undecided = ((engine, owner, stamp), undecided) if undecided else None
                 automatic.pump_automatic(engine)
                 return
             try:

@@ -111,12 +111,19 @@ class LongRunTests(unittest.TestCase):
         self.bundle.pump()
         self.assertEqual(self.cached(), self.today[:2])
 
-    def test_a_round_in_which_nothing_could_be_decided_gets_its_minutes_again(self):
-        self.trade(1)
-        with patch('quantlab.trading.application.daily_execution.records', return_value=(1,)), patch.object(daily_automatic, 'route_daily', return_value=False):
-            self.bundle.pump()
-        self.trade(1)
-        self.assertEqual(len(self.runtime.queue), 1)
+    def test_a_round_in_which_nothing_could_be_decided_is_made_up_for_without_another_trade(self):
+        self.trade(5)
+        placed = self.fixture.placed()
+        with patch('quantlab.trading.application.daily_execution.records', return_value=(1,)):
+            with patch.object(daily_automatic, 'route_daily', return_value=False):
+                self.bundle.pump()
+                self.bundle.pump()
+            self.assertEqual((len(self.runtime.queue), self.fixture.placed()), (0, placed))
+            with patch.object(daily_automatic, 'route_daily', return_value=True):
+                self.bundle.pump()
+                self.assertEqual(self.fixture.placed(), placed + 1)
+                self.bundle.pump()
+        self.assertEqual(self.fixture.placed(), placed + 1)
 
 
 if __name__ == '__main__':
