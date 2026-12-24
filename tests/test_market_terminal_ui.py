@@ -622,8 +622,8 @@ class ScreenerTabTests(unittest.TestCase):
     def test_the_list_says_why_quotes_or_downloads_wait_for_traffic(self):
         held = ScreenerView('SURGE', 'ALL', 'STALE', data_at=NOW, notice='QUOTA_PAUSED', resume_at=NOW, downloads_held=True)
         self.panel.render_view(held)
-        self.assertIn('全市場報價先暫停', self.panel.info.text())
-        self.assertIn('選股的 K 線下載先暫停', self.panel.info.text())
+        self.assertIn('流量將滿，暫停更新；預計', self.panel.info.text())
+        self.assertIn('選股的 K 線下載暫停中', self.panel.info.text())
         self.panel.render_view(ScreenerView('SURGE', 'ALL', 'LIVE', data_at=NOW, notice='QUOTA_SLOWED'))
         self.assertNotIn('流量', self.panel.info.text())
 

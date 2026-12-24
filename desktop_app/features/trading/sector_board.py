@@ -7,11 +7,24 @@ from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem, QMenu, QPushButton, QSplitter, QTableWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QTableWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from desktop_app.features.trading.market_terminal_rows import state_label
 from desktop_app.features.trading.market_terminal_widgets import QuoteItem
-from desktop_app.features.trading.market_quota_notice import traffic_text
+from desktop_app.features.trading.market_quota_notice import board_tip, traffic_text
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
 from desktop_app.features.trading.market_watch_rows import series_bars
 from desktop_app.features.trading.order_book_panel import OrderBookPanel
@@ -151,12 +164,14 @@ class SectorBoardWidget(QWidget):
         self.replay_button.setToolTip(ui_text('sector.replay_tip'))
         self.replay_button.clicked.connect(lambda checked=False: self.open_replay())
         top.addWidget(self.replay_button)
-        top.addStretch()
         self.status = QLabel(ui_text('sector.offline'))
         self.status.setObjectName('sector_status')
         self.status.setAccessibleName(ui_text('sector.tab_board'))
         self.status.setTextFormat(Qt.TextFormat.PlainText)
-        top.addWidget(self.status)
+        self.status.setWordWrap(True)  # a long line wraps beside the buttons instead of widening the page
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(self.status, 1)
         root.addLayout(top)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -358,18 +373,21 @@ class SectorBoardWidget(QWidget):
         elif view.state == 'CLOSED':
             text, stale = ui_text('sector.closed'), False
         else:
-            text = ui_text('sector.data_time').format(clock_text(view.data_at) if view.data_at else ui_text('sector.no_value'), view.interval_seconds)
+            shown = clock_text(view.data_at) if view.data_at else ui_text('sector.no_value')
+            key = 'market_quota.data_time' if view.notice == 'QUOTA_PAUSED' else 'sector.data_time'  # a paused board has no pace
+            text = ui_text(key).format(shown, view.interval_seconds)
             stale = view.state == 'STALE'
             if stale:
                 text += ' · ' + ui_text('sector.stale').format(view.age_seconds)
-        if view.failed:
+        if view.failed and not view.notice:  # the notice names the failure
             text = ui_text('sector.error') if view.state in ('OFFLINE', 'EMPTY') else text + ' · ' + ui_text('sector.refresh_failed')
-            stale = True
-        notice = traffic_text(view.notice, view.resume_at, view.interval_seconds)
+        notice = traffic_text(view.notice, view.resume_at)
         if notice:
-            text += ' · ' + notice
+            text = notice if view.state == 'EMPTY' else text + ' · ' + notice
         self.status.setText(text)
-        self._warn(stale)
+        self.status.setToolTip(text + '\n' + board_tip(view))
+        self.status.setAccessibleDescription(self.status.toolTip())
+        self._warn(stale or view.failed)
         if view.state in ('OFFLINE', 'EMPTY'):
             self.rank.setRowCount(0)
             self.members.setRowCount(0)

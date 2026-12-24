@@ -223,7 +223,7 @@ class ScreenerPanel(QWidget):
         if not view.rows and not view.downloaded and view.state in ('LIVE', 'STALE', 'CLOSED') and not view.code:
             notes.append(ui_text('screen.none'))
         if view.list_id != 'DOWNLOADED' and view.notice != 'QUOTA_SLOWED':  # the pace is named on the sector board
-            notes.append(traffic_text(view.notice, view.resume_at, 0))
+            notes.append(traffic_text(view.notice, view.resume_at))
         if view.downloads_held:
             notes.append(ui_text('market_quota.downloads_held'))
         self.info.setText(' · '.join(note for note in notes if note))
