@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractButton, QComboBox, QGroupBox, QLabel, QLineEdit, QSpinBox, QTableWidget, QWidget
+from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox, QGroupBox, QLabel, QLineEdit, QSpinBox, QTableWidget, QWidget
 
 from desktop_app.features.trading.widgets import selected_id
 from desktop_app.shell.theme import _apply_trading_page_theme, apply_theme, style_automatic_controls
@@ -427,6 +427,8 @@ class EverySecondTests(PageCase):
         page, positions, order_table = self.window.pages.widget(3), self.window.positions, self.window.orders
         self.pick(positions, 12)
         self.pick(order_table, 30)
+        # Qt itself scrolls a clicked row fully into view once the time for a double click is over; that is not a reading.
+        QTest.qWait(QApplication.doubleClickInterval() + 200)
         form = self.window.manual_controls.form
         for control in (self.window.flatten_button, self.window.manual_controls.cancel, self.window.resume_button, form.preview_button, form.price, positions):
             control.setFocus()
