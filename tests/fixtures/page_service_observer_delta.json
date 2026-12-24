@@ -794,6 +794,17 @@
             "symbol": "Terminal.setUp"
           },
           "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_market_quota_history.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "HistoryResumeTests.test_an_interrupted_chart_goes_on_where_it_stopped_and_leaves_no_stretch_out"
+          },
+          "count": 1
         }
       ]
     },
