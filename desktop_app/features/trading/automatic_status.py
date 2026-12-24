@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFormLayout, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from desktop_app.features.trading.auto_preflight import REFRESH_SECONDS
-from desktop_app.features.trading.conclusion import automatic_status, engine_text, next_action_text
+from desktop_app.features.trading.conclusion import automatic_status, engine_status, next_action_text, shown_reasons
 from desktop_app.features.trading.flow_layout import FlowLayout
 from desktop_app.features.trading.labels import state_label
 from desktop_app.features.trading.shell_parts import WholeOrNothingLabel
@@ -261,13 +261,13 @@ class AutomaticControls:
         paused = state.automatic.state == 'PAUSED_WAITING_RESUME'
         if state.environment is Environment.LOCAL:
             # The automatic pause state belongs to the broker-simulation engine; its restart pause is stale on the local engine.
-            short = engine_text(state.engine_state)
+            short = engine_status(state)
             status = ui_text('dashboard.status.engine').format(short)
             reasons = '\n'.join(state.issues)
             explanation = state.issues[0] if state.issues else ''
         else:
             status, short = automatic_status(state.automatic)
-            reasons = '\n'.join(error_next(code, self.window) for code in state.automatic.reasons)
+            reasons = '\n'.join(error_next(code, self.window) for code in shown_reasons(state.automatic))
             explanation = self.window.strategy_error_texts.get(state.automatic.reasons[0], (ui_text('watch.unknown'), ''))[0] if state.automatic.reasons else ''
         # One short status in the bar; the sentence that explains it is already in the cards below and in the tooltip.
         first_line = explanation.splitlines()[0] if explanation else ''

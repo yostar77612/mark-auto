@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
 from PySide6.QtWidgets import QLabel, QToolButton
 
@@ -57,7 +58,10 @@ class FaultOnTheWindowTests(unittest.TestCase):
                 self.fault(**extra)
 
                 self.assertEqual(light.property('level'), 'red')
-                self.assertNotIn(ui_text('v2.engine_running'), light.text())
+                self.assertEqual(light.text(), '引擎故障，全部停止')
+                self.assertIn('引擎 故障，全部停止', self.window.context.text())
+                everything = light.text() + self.window.context.text() + self.window.dashboard.red_summary.text()
+                self.assertNotIn(ui_text('v2.engine_stopped'), everything, 'that would mean that the exits go on')
                 self.assertEqual(self.protection(), ['目前沒有保護'])
                 bar = self.window.overview_conclusion
                 self.assertEqual((bar.kind(), bar.sentence.text()), ('emergency', FAULT.explanation))
@@ -66,7 +70,7 @@ class FaultOnTheWindowTests(unittest.TestCase):
                 self.assertFalse([text for text in self.pending() if ui_text('ux2.item.stopped_prepare') in text])
                 self.assertEqual(self.widget('trading_compact_context', QToolButton).text(), ui_text('ux2.badge.pending').format(len(self.pending())))
                 header = self.window.automatic_controls.header.text()
-                self.assertEqual(header, '引擎故障，已停止')
+                self.assertEqual(header, '引擎故障，全部停止')
                 self.assertNotIn(ui_text('u4.paused'), self.widget('trading_automatic_status', QLabel).text())
                 self.assertIn(FAULT.explanation, self.window.notice.text())
                 self.assertIn('STOPPED', self.window.diagnostics.text())
@@ -84,6 +88,35 @@ class FaultOnTheWindowTests(unittest.TestCase):
                     self.assertFalse(seen())
                     self.window.apply_state(replace(state, market_revision=revision, **change))
                     self.assertTrue(seen())
+
+    def test_the_same_reading_again_draws_nothing_again(self):
+        """The state is read every second; drawing all of it each time would take the scroll position and the selection away."""
+        state = self.ready(positions=(facts.position(),), market_revision=1)
+        with patch.object(self.window.dashboard, 'render') as drawn, patch('desktop_app.features.trading.window.render_tables') as tables:
+            for revision in (1, 1, 2, 3):
+                self.window.apply_state(replace(state, market_revision=revision))
+            self.assertEqual((drawn.call_count, tables.call_count), (0, 0))
+            self.window.apply_state(replace(state, market_revision=3, **FAULT_FACTS))
+            self.assertEqual((drawn.call_count, tables.call_count), (1, 1))
+
+    def test_a_protection_of_a_later_version_is_not_shown_as_a_code_in_the_table(self):
+        with self.assertLogs(labels.__name__, 'WARNING'):
+            self.ready(positions=(facts.position(protection='PROTECTION_FROM_LATER'),))
+        self.assertEqual(self.protection(), [ui_text('ux2.unknown_state')])
+
+    def test_the_status_line_drops_the_advice_of_the_older_reasons(self):
+        self.ready()
+        reasons = ('engine_fault', 'research_model_daily_loss_limit', 'daily_baseline_required')
+        self.fault(automatic=AutomaticView('PAUSED_WAITING_RESUME', reasons))
+        for text in (self.window.automatic_controls.header.toolTip(), self.widget('trading_automatic_status', QLabel).text()):
+            self.assertIn(FAULT.action, text)
+            self.assertNotIn('保護', text)
+
+    def test_the_local_light_names_the_fault_too(self):
+        self.ready(environment=Environment.LOCAL)
+        self.fault()
+        self.assertEqual(self.window.dashboard.lights['engine'].text(), '引擎故障，全部停止')
+        self.assertIn('故障', self.window.automatic_controls.header.text())
 
     def test_the_fault_leaves_the_screen_with_a_restarted_engine(self):
         self.ready(positions=(facts.position(),))
@@ -106,9 +139,21 @@ class FaultWordsTests(unittest.TestCase):
         self.assertEqual(result.items[0].impact, FAULT.explanation)
         self.assertIn(ui_text('ux2.item.market'), [item.impact for item in result.items])
 
+    def test_no_other_item_contradicts_the_fault(self):
+        """Whatever else was open: nothing after the first item may promise an exit or ask for a step before the restart."""
+        others = tuple(text.explanation for code, text in ERROR_TABLE.items() if code != 'engine_fault')
+        held = (facts.position(),)
+        result = facts.answer(facts.state(**{**FAULT_FACTS, 'issues': (*others, FAULT.explanation), 'positions': held, 'market_connection': 'DISCONNECTED'}))
+        self.assertEqual((result.items[0].impact, result.items[0].next_step), (FAULT.explanation, FAULT.action))
+        self.assertGreater(len(result.items), 100)
+        self.assertEqual({item.next_step for item in result.items[1:]}, {''})
+        for item in result.items[1:]:
+            for promise in ('獨立核對', '照常', '保護性出場'):
+                self.assertNotIn(promise, item.text)
+
     def test_the_status_line_calls_only_a_fault_a_fault(self):
         self.assertEqual(conclusion.automatic_status(facts.PAUSED), (ui_text('u4.paused'), ui_text('ux2.short.paused')))
-        self.assertEqual(conclusion.automatic_status(FAULT_FACTS['automatic']), ('引擎故障，已停止', '故障'))
+        self.assertEqual(conclusion.automatic_status(FAULT_FACTS['automatic']), ('引擎故障，全部停止', '故障'))
 
     def test_the_manual_page_names_the_fault_and_nothing_that_cannot_help(self):
         self.assertNotEqual(reason_text('engine_fault'), ui_text('m2m.not_ready'))

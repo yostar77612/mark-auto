@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import MarketHealthView, UiState
 from quantlab.trading.domain.models import Environment, Side
-from desktop_app.features.trading.conclusion import connection_text, engine_text
+from desktop_app.features.trading.conclusion import connection_text, engine_text, faulted
 from desktop_app.features.trading.labels import event_label, policy_label, state_label
 from desktop_app.features.trading.market_watch_rows import freshness_text, value_text
 
@@ -57,7 +57,13 @@ def status_lights(state: UiState) -> tuple[StatusLight, ...]:
         StatusLight('broker', connection[0], ui_text('dashboard.status.broker').format(connection[1])),
         StatusLight('market', market_level, ui_text('dashboard.status.market').format(market_label)),
         StatusLight(
-            'engine', engine_level, ui_text('m2t.starting') if starting else ui_text('dashboard.status.engine').format(engine_text(state.engine_state))
+            'engine',
+            engine_level,
+            ui_text('m2t.starting')
+            if starting
+            else ui_text('prepare.fault_status')
+            if faulted(state.automatic)
+            else ui_text('dashboard.status.engine').format(engine_text(state.engine_state)),
         ),
         StatusLight(
             'reconciliation',

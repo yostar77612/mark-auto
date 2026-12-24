@@ -278,10 +278,15 @@ class PreparationTests(unittest.TestCase):
         base = self.fixture.base
         good = base.owner_view
         unsigned = tuple(replace(row, signed=False) for row in good.accounts)
+        unknown = tuple(replace(row, signed=None) for row in good.accounts)
         lot = replace(self.manual_lot(), account_ref='stock-alias')
         for held in ((), (lot,)):
             self.engine.state = replace(self.engine.state, positions=held)
-            for name, view in (('disconnected', replace(good, phase='DISCONNECTED')), ('unsigned', replace(good, accounts=unsigned))):
+            for name, view in (
+                ('disconnected', replace(good, phase='DISCONNECTED')),
+                ('unsigned', replace(good, accounts=unsigned)),
+                ('unknown', replace(good, accounts=unknown)),
+            ):
                 with self.subTest(name, held=bool(held)):
                     base.owner_view = view
                     items = {row.key: row for row in preparation.survey(self.engine, host.bundle.automatic_runtime._owner_facts()).items}

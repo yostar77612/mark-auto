@@ -22,7 +22,7 @@ from quantlab.trading.application.contracts import (
 )
 from quantlab.trading.domain.models import Environment
 
-from desktop_app.features.trading.conclusion import engine_text
+from desktop_app.features.trading.conclusion import engine_status
 from desktop_app.features.trading.labels import policy_label, state_label
 from desktop_app.features.trading.widgets import fit_available_screen, label, selected_id
 from desktop_app.features.trading.rendering import render_tables
@@ -692,7 +692,7 @@ class TradingWindow(QMainWindow):
             ui_text('v2.context_line').format(
                 self._environment_label(state.environment),
                 account_caption,
-                engine_text(state.engine_state),
+                engine_status(state),
                 state.trading_day or ui_text('v2.context_unknown_day'),
                 policy_label(state.policy_label) if state.policy_label else ui_text('v2.context_no_policy'),
             )

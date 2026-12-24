@@ -76,6 +76,20 @@ def engine_text(code: str) -> str:
     return ui_text('dashboard.status.connected') if code == 'CONNECTED' else state_text(code)
 
 
+def engine_status(state) -> str:
+    """The state of the engine. STOPPED otherwise means that new entries are stopped and exits go on; after a fault nothing does."""
+    return ui_text('prepare.fault_engine') if faulted(state.automatic) else engine_text(state.engine_state)
+
+
+def faulted(automatic) -> bool:
+    return ENGINE_FAULT in automatic.reasons
+
+
+def shown_reasons(automatic) -> tuple[str, ...]:
+    """The next steps of older reasons speak of exits and resumes that no longer happen after a fault."""
+    return (ENGINE_FAULT,) if faulted(automatic) else automatic.reasons
+
+
 def automatic_text(code: str) -> str:
     return ui_text(_AUTOMATIC_KEYS[code]) if code in _AUTOMATIC_KEYS else _unknown(code, 'automatic')
 
@@ -87,7 +101,7 @@ def short_automatic_text(code: str) -> str:
 
 def automatic_status(automatic) -> tuple[str, str]:
     """(text, short text). The state after a fault is a pause too, but one that no resume can end."""
-    if ENGINE_FAULT in automatic.reasons:
+    if faulted(automatic):
         return ui_text('prepare.fault_status'), ui_text('prepare.fault_short')
     return automatic_text(automatic.state), short_automatic_text(automatic.state)
 
@@ -138,7 +152,7 @@ def conclude(state, *, reachable: bool, preflight, texts, now: datetime, preview
     there is none. `texts` maps an engine code to its (explanation, next step). `now` tells the session of each
     instrument that trades, and a next session that lies ahead from one that has passed.
     """
-    if ENGINE_FAULT in state.automatic.reasons:
+    if faulted(state.automatic):
         return _faulted(state, reachable, texts, now)
     broker = state.environment is Environment.BROKER_SIMULATION  # the automatic state of another environment is stale
     paused = broker and state.automatic.state == 'PAUSED_WAITING_RESUME'
@@ -176,7 +190,8 @@ def _faulted(state, reachable: bool, texts, now: datetime) -> Conclusion:
     if state.environment is Environment.LOCAL:  # there is no broker to look at
         action = ui_text('prepare.fault_local_next')
     others = _engine_items(state, reachable, texts) + _result_items(state, texts) + _market_items(state, texts, judge_market(state, now, False))
-    items = _distinct((PendingItem(explanation, action), *(item for item in others if item.impact != explanation)))
+    # What else is open is still said, but not its next step: those speak of protective exits and of resuming, and neither happens now.
+    items = _distinct((PendingItem(explanation, action), *(PendingItem(item.impact) for item in others if item.impact != explanation)))
     if any(row.quantity for row in state.positions):
         return Conclusion('emergency', explanation, 'positions', items)
     return Conclusion('pending', explanation, 'pending', items)
