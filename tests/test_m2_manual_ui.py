@@ -511,7 +511,7 @@ class ManualUiTests(unittest.TestCase):
         self.controls._preview()
         self.assertEqual(self.facade.commands, [])
         self.form.positions_button.click()
-        self.assertEqual(self.window.navigation.currentRow(), 2)
+        self.assertEqual(self.window.navigation.currentRow(), 3)
 
     def _owned_exit_position(self):
         manual = replace(self.facade.state.manual, halted=True, can_submit=False, can_mutate=True)

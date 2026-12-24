@@ -42,7 +42,7 @@ class ManualActions:
         self.form.preview_button.clicked.connect(self._preview)
         self.form.submit.clicked.connect(self._submit)
         self.form.test_order.clicked.connect(self._test)
-        self.form.positions_button.clicked.connect(lambda: window.navigation.setCurrentRow(2))
+        self.form.positions_button.clicked.connect(lambda: window.navigation.setCurrentRow(3))
         self.form.connect_button.clicked.connect(lambda: window.settings_tabs.open('connection'))
         self.cancel.clicked.connect(lambda: self._mutate(False))
         self.amend.clicked.connect(lambda: self._mutate(True))
