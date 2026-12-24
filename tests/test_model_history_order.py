@@ -2,6 +2,7 @@
 
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from quantlab.trading.adapters.storage.kline_store import KlineStore
+from quantlab.trading.application import research_strategy_board
 from quantlab.trading.application.history_sync import HistorySync
 from quantlab.trading.application.market_traffic import TrafficBudget
 from quantlab.trading.application.research_strategy_board import DEFAULT_INSTRUMENT, ResearchStrategyBoard
@@ -38,7 +40,8 @@ class ModelHistoryOrderTests(unittest.TestCase):
         self.assertEqual(self.item.instrument_id, DEFAULT_INSTRUMENT)
         self.asked, self.fail_once = [], set()
         # Thirteen bars a day instead of three hundred keep a year of downloads fast; a day still counts as one.
-        self.enterContext(patch.object(research_strategies, 'MIN_COVERAGE', Decimal('0.01')))
+        thin = partial(research_strategies.build_sessions, min_coverage=Decimal('0.01'))
+        self.enterContext(patch.object(research_strategy_board, 'build_sessions', thin))
         random, day, price = Random(3), date(2025, 11, 1), 20000
         self.prices = {}
         while day <= date(2026, 12, 25):
