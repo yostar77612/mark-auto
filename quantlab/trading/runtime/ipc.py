@@ -14,6 +14,7 @@ from quantlab.trading.application.order_book_contracts import OrderBookView
 from quantlab.trading.application.registry import initialize
 from quantlab.trading.application.screener_contracts import ScreenerQuery, ScreenerView
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyQuery, ResearchStrategyView
+from quantlab.trading.application.notice_contracts import NoticeBoard, NoticeQuery
 from quantlab.trading.application.shadow_contracts import ShadowQuery, ShadowView
 from quantlab.trading.domain.screener import ScreenerParams
 from quantlab.trading.domain.sector_alerts import SectorAlertParams
@@ -89,6 +90,7 @@ class IpcFacade:
         screener_params: ScreenerParams | None = None,
         research_strategy: ResearchStrategyQuery | None = None,
         shadow: ShadowQuery | None = None,
+        notices: NoticeQuery | None = None,
     ) -> Response:
         session = read_session(self.root)
         envelope = Request(
@@ -108,6 +110,7 @@ class IpcFacade:
             screener_params=screener_params,
             research_strategy=research_strategy,
             shadow=shadow,
+            notices=notices,
             alert=alert,
         )
         with Client(session.address, family=session.family, authkey=session.key) as connection:
@@ -195,6 +198,12 @@ class IpcFacade:
         if not isinstance(response.shadow, ShadowView):
             raise DomainError('validation_failed', 'missing shadow record')
         return response.shadow
+
+    def notices(self, query: NoticeQuery) -> NoticeBoard:
+        response = self.request(Operation.NOTICES, notices=query)
+        if not isinstance(response.notices, NoticeBoard):
+            raise DomainError('validation_failed', 'missing notices')
+        return response.notices
 
     def market_preferences(self) -> str:
         return self.request(Operation.MARKET_PREFERENCES).market_selected

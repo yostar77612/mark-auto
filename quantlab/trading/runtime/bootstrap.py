@@ -124,6 +124,8 @@ class RuntimeBundle:
     screener_board: object | None = None
     research_strategies: object | None = None
     shadow: object | None = None  # M12-A: view(query) and close(); it never holds a gateway or the engine
+    notices: object | None = None  # M12-B: view(query) and close(); it never holds a gateway or the engine
+    loop_faults: object | None = None  # what the loops of the server met, for the notices
     market_daily_store: object | None = None
     market_daily_backfill: object | None = None
     market_preferences: object | None = None
@@ -793,6 +795,8 @@ class RuntimeBundle:
         self.cancel_owned_workers()
         if self.shadow is not None:
             self.shadow.close()
+        if self.notices is not None:
+            self.notices.close()
         if self.market_terminal is not None:
             history_closed = self.market_history.close()
             if self.minute_research_retiring is not None:

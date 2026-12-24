@@ -18,6 +18,7 @@ from quantlab.runtime_support import WindowsAppMutex
 from quantlab.trading.adapters.storage.daily_backup import copy_day
 from quantlab.trading.application.contracts import UiAction, UiReceipt
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyView
+from quantlab.trading.application.notice_contracts import NoticeBoard
 from quantlab.trading.application.shadow_contracts import ShadowView
 from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
@@ -27,22 +28,26 @@ from .bootstrap import EngineFactory, RuntimeBundle, build_runtime
 from .config import RuntimeLaunch
 from .control_secret import protect
 from .market_daily import start_market_daily
+from .notice_reader import NoticeReader
 from .protocol import Metrics, Operation, Request, Response
 from .unix_socket import UnixEndpoint, unix_endpoint
 
 logger = logging.getLogger(__name__)
 _REPEATED_FAILURE_LOG_SECONDS = 600
 _BACKUP_CHECK_SECONDS = 60
+_NOTICE_SECONDS = 2
 
 
 class _FailureLog:
     """One line per distinct fault: a loop that retries twice a second must not fill the engine log."""
 
-    def __init__(self, stage: str):
-        self.stage = stage
+    def __init__(self, stage: str, faults=None):
+        self.stage, self.faults = stage, faults  # the notices count every one of them
         self.logged: dict[tuple[str, str], float] = {}
 
     def record(self, error: Exception) -> None:
+        if self.faults is not None:
+            self.faults.failed(self.stage, error)
         # Types and places only: a message may carry broker or account details.
         kind = f'{type(error).__name__}({error.code})' if isinstance(error, DomainError) else type(error).__name__
         frames = traceback.extract_tb(error.__traceback__, limit=-4)  # the innermost four
@@ -53,6 +58,10 @@ class _FailureLog:
         self.logged = {key: at for key, at in self.logged.items() if now - at < _REPEATED_FAILURE_LOG_SECONDS}
         self.logged[kind, places] = now
         logger.error('%s failed with %s at %s', self.stage, kind, places)
+
+    def passed(self) -> None:
+        if self.faults is not None:
+            self.faults.passed(self.stage)
 
 
 def _metrics(bundle: RuntimeBundle) -> Metrics:
@@ -133,6 +142,9 @@ def _dispatch(bundle: RuntimeBundle, request: Request, executed: list[UiReceipt]
         shadow = getattr(bundle, 'shadow', None)
         view = ShadowView(request.shadow.strategy_id, 'OFFLINE') if shadow is None else shadow.view(request.shadow)
         return Response(request.request_id, shadow=view)
+    if request.operation is Operation.NOTICES:
+        notices = getattr(bundle, 'notices', None)
+        return Response(request.request_id, notices=NoticeBoard('OFFLINE') if notices is None else notices.view(request.notices))
     if request.operation is Operation.SECTOR_SETTINGS:
         settings = bundle.sector_settings
         params = settings.get() if request.sector_params is None else settings.save(request.sector_params)
@@ -212,7 +224,7 @@ class _Handlers:
         self.bundle, self.key = bundle, key
         self.slots, self.lock = BoundedSemaphore(8), Lock()
         self.threads: set[Thread] = set()
-        self.faults = _FailureLog('request')
+        self.faults = _FailureLog('request', getattr(bundle, 'loop_faults', None))
 
     def start(self, connection) -> None:
         if not self.slots.acquire(blocking=False):
@@ -281,7 +293,7 @@ class _Handlers:
 
 
 def _heartbeat(bundle: RuntimeBundle, stopped: Event) -> None:
-    faults = _FailureLog('journal heartbeat')
+    faults = _FailureLog('journal heartbeat', getattr(bundle, 'loop_faults', None))
     while not stopped.wait(5):
         try:
             bundle.heartbeat(faults.record)
@@ -289,6 +301,8 @@ def _heartbeat(bundle: RuntimeBundle, stopped: Event) -> None:
             faults.record(error)
             target = bundle.engine if bundle.engine is not None else bundle.facade
             target.storage_failed = True
+        else:
+            faults.passed()
 
 
 def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
@@ -297,7 +311,8 @@ def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
     A display or alert fault never skips protective exits and never latches the trade journal; a trading fault does.
     What a failed stage means for trading is applied inside the trading stage, so a fault there stays fail-closed.
     """
-    market, alerts, trading = _FailureLog('market poll'), _FailureLog('alert scan'), _FailureLog('trading cycle')
+    seen = getattr(bundle, 'loop_faults', None)
+    market, alerts, trading = _FailureLog('market poll', seen), _FailureLog('alert scan', seen), _FailureLog('trading cycle', seen)
     while not stopped.wait(0.5):
         market_code, alert_failed = '', False
         try:
@@ -305,11 +320,15 @@ def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
         except Exception as error:
             market.record(error)
             market_code = error.code if isinstance(error, DomainError) else 'operation_failed'
+        else:
+            market.passed()
         try:
             bundle.poll_alerts()
         except Exception as error:
             alerts.record(error)
             alert_failed = True
+        else:
+            alerts.passed()
         try:
             if market_code:
                 bundle.market_failed(market_code)
@@ -324,11 +343,13 @@ def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
             trading.record(error)
             target = bundle.engine if bundle.engine is not None else bundle.facade
             target.storage_failed = True
+        else:
+            trading.passed()
 
 
 def _poll_broker(bundle: RuntimeBundle, stopped: Event) -> None:
     """A dead worker would silently end reconciliation, quotes and protective exits, so any fault is retried."""
-    faults, failed = _FailureLog('broker query'), False
+    faults, failed = _FailureLog('broker query', getattr(bundle, 'loop_faults', None)), False
     while not stopped.wait(0.5):
         try:
             if failed:
@@ -340,16 +361,34 @@ def _poll_broker(bundle: RuntimeBundle, stopped: Event) -> None:
         except Exception as error:
             faults.record(error)
             failed = True
+        else:
+            faults.passed()
 
 
-def _backup_daily(root: Path, stopped: Event) -> None:
-    """In a thread of its own: neither a slow nor a full disk may delay an order or a reconciliation."""
-    faults = _FailureLog('daily backup')
-    while not stopped.wait(_BACKUP_CHECK_SECONDS):
+def _watch_notices(bundle: RuntimeBundle, stopped: Event) -> None:
+    """In a thread of its own: it only reads, takes no trading lock, and whatever it meets stays here. While it fails nothing
+    is published, and the notices say after half a minute that nobody keeps them."""
+    faults, reader = _FailureLog('notice watch', getattr(bundle, 'loop_faults', None)), NoticeReader(bundle)
+    while not stopped.wait(_NOTICE_SECONDS):
         try:
-            copy_day(root, datetime.now(TAIPEI).date())
+            bundle.notices.turn(reader)
         except Exception as error:
             faults.record(error)
+        else:
+            faults.passed()
+
+
+def _backup_daily(root: Path, stopped: Event, seen=None) -> None:
+    """In a thread of its own: neither a slow nor a full disk may delay an order or a reconciliation."""
+    faults = _FailureLog('daily backup', seen)
+    while not stopped.wait(_BACKUP_CHECK_SECONDS):
+        try:
+            copied = copy_day(root, datetime.now(TAIPEI).date())
+        except Exception as error:
+            faults.record(error)
+        else:
+            if copied is not None:  # None: there is a copy of today, which need not be a whole one
+                faults.passed()
 
 
 def serve(
@@ -435,8 +474,13 @@ def _serve(
     query_worker = Thread(target=_poll_broker, args=(bundle, stopped), name='markauto-broker-query', daemon=True)
     query_worker.start()
 
-    backup_worker = Thread(target=_backup_daily, args=(root, stopped), name='markauto-daily-backup', daemon=True)
+    backup_worker = Thread(target=_backup_daily, args=(root, stopped, bundle.loop_faults), name='markauto-daily-backup', daemon=True)
     backup_worker.start()
+
+    notice_worker = Thread(target=_watch_notices, args=(bundle, stopped), name='markauto-notices', daemon=True)
+    notice_worker.start()
+    if bundle.loop_faults is not None:
+        bundle.loop_faults.threads = (('HEARTBEAT', watcher), ('TRADING', coordinator), ('BROKER_QUERY', query_worker), ('BACKUP', backup_worker))
 
     def accept_clients() -> None:
         while not stopped.is_set():
@@ -469,6 +513,7 @@ def _serve(
             handlers.join()
             watcher.join(2)
             backup_worker.join(2)
+            notice_worker.join(2)
             coordinator.join(3)
             # A provider query without a cancellable API may still be waiting.
             # It owns only normalized port/cache state, never a core journal; the

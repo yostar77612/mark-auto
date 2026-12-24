@@ -112,6 +112,10 @@ class ShadowRuntime:
         if self._thread is not None:
             self._thread.start()
 
+    @property
+    def alive(self) -> bool:
+        return self._thread is None or self._thread.is_alive()
+
     def view(self, query: ShadowQuery) -> ShadowView:
         return self.recorder.view(query)
 

@@ -47,7 +47,7 @@ class DailyBackupTests(unittest.TestCase):
             (self.root / name).write_text(name, encoding='utf-8')
         for name in ('sector_groups.json', 'alert_rules.json', 'alert_events.jsonl', 'symbol_directory.json'):
             (self.root / 'market' / name).write_text('{}', encoding='utf-8')
-        for name in ('shadow_record.sqlite3', 'klines.sqlite3', 'market_daily.sqlite3'):
+        for name in ('shadow_record.sqlite3', 'notices.sqlite3', 'klines.sqlite3', 'market_daily.sqlite3'):
             self.record(name)
         folder = copy_day(self.root, DAY)
         self.assertEqual(folder, self.root / 'backups' / '2026-12-23')
@@ -57,6 +57,7 @@ class DailyBackupTests(unittest.TestCase):
                 '.sinopac-account-alias.key',
                 'manual-trading-v2.sqlite',
                 'market/alert_rules.json',
+                'market/notices.sqlite3',
                 'market/sector_groups.json',
                 'market/shadow_record.sqlite3',
                 'settings.json',
@@ -127,6 +128,14 @@ class DailyBackupTests(unittest.TestCase):
                     self.assertEqual([event.payload for event in copy.replay()], ['first'])
                 self.assertEqual(path.read_bytes(), before)  # left as it is
                 self.assertIsNone(copy_day(self.root, day))  # the day has its copy; nothing is made again
+
+    def test_a_damaged_notice_file_costs_neither_the_ledger_nor_the_shadow_record_its_copy(self):
+        self.record('shadow_record.sqlite3')
+        self.damaged(self.root / 'market' / 'notices.sqlite3')
+        with self.assertLogs(daily_backup.logger, 'ERROR') as logs, self.assertRaises((DomainError, sqlite3.DatabaseError)):
+            copy_day(self.root, DAY)
+        self.assertIn('without notices.sqlite3', logs.output[0])
+        self.assertEqual(self.names(self.root / 'backups' / DAY.isoformat()), ['manual-trading-v2.sqlite', 'market/shadow_record.sqlite3'])
 
     def test_old_copies_still_go_when_the_shadow_record_is_left_out(self):
         for n in range(KEEP_DAYS, 0, -1):

@@ -462,4 +462,3 @@ class NoticeCenter:
             if row.level != INFO and row.started_at < start + timedelta(days=1) and (row.ended_at is None or row.ended_at >= start)
         ]
         return replace(summary, faults=tuple(sorted(faults, key=lambda row: row.started_at)[:MAX_HISTORY]))
-

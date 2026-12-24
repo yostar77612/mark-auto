@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import logging
-from time import monotonic
 
 from quantlab.trading.application.manual_book import MANUAL_PREFIX
 from quantlab.trading.application.notice_center import Close, Fill, NoticeCenter, ShadowDay, shadow_day
@@ -27,7 +26,6 @@ from quantlab.trading.domain.models import Environment, OrderStatus, Side
 from quantlab.trading.domain.notices import DOWN, NO, UNKNOWN, UP, YES, Snapshot, Strategy
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.shadow_events import session_end, session_open, strategy_version
-from quantlab.trading.domain.validation import DomainError
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +43,7 @@ _IN_DOUBT = frozenset((OrderStatus.UNKNOWN, OrderStatus.SUBMITTING))
 _ZERO = Decimal('0')
 
 
-@dataclass
+@dataclass(frozen=True)
 class _Worth:
     """The local simulation's own books of the day it is in; that day ends when the owner advances it."""
 
@@ -56,11 +54,12 @@ class _Worth:
 class NoticeReader:
     def __init__(self, bundle) -> None:
         self.bundle = bundle
-        self._started = monotonic()
+        self._started: datetime | None = None  # the first look
+        self._now: datetime | None = None
         self._broker_ready = self._market_ready = False
         self._observed: dict[str, datetime] = {}
         self._counts: dict[str, int] = {}
-        self._due: dict[str, float] = {}
+        self._due: dict[str, datetime] = {}  # when each was last asked
         self._settlements: frozenset[date] | None = None
         self._shadow_fills: tuple[Fill, ...] = ()
         self._local: _Worth | None = None
@@ -75,8 +74,8 @@ class NoticeReader:
             return
         engine = bundle.engine
         state = engine.state if engine is not None else None
-        now = bundle.market_terminal.now()
-        self._unread = False
+        self._now = now = bundle.market_terminal.now()
+        self._started = self._started or now
         if self._is_due('dates', _DATES_EVERY):
             self._settlements = self._part('settlement days', lambda: frozenset(bundle.research_strategies.settlement_days()), self._settlements)
         facts = self._snapshot(center, engine, state, now)
@@ -94,10 +93,10 @@ class NoticeReader:
                     center.add_day(day, rows, now, late=late, simulated=simulated, deployed=self._deployed(state))
 
     def _is_due(self, name: str, seconds: float) -> bool:
-        now = monotonic()
-        if now < self._due.get(name, now):
+        last = self._due.get(name)
+        if last is not None and timedelta(0) <= self._now - last < timedelta(seconds=seconds):
             return False
-        self._due[name] = now + seconds
+        self._due[name] = self._now
         return True
 
     def _part(self, name: str, read: Callable, missing):
@@ -119,7 +118,7 @@ class NoticeReader:
         automatic, automatic_code = self._part('automatic trading', lambda: self._automatic(state, lock), ('', ''))
         shadow, shadow_code = self._part('shadow record', self._shadow_state, ('', ''))
         values = dict(
-            in_session=self._part('session', lambda: self._in_session(now), None),
+            in_session=self._part('session', lambda: self._in_session(now, center.trading_days), None),
             position=position,
             lock=lock,
             exits=self._part('exits', lambda: self._exits(engine, state), None) if state is not None else None,
@@ -139,23 +138,26 @@ class NoticeReader:
         )
         return Snapshot(now, faulted=self._faulted(), **values)  # last: it also tells what could not be read
 
-    def _in_session(self, now: datetime) -> bool | None:
+    def _in_session(self, now: datetime, trading_days: tuple[date, ...]) -> bool | None:
         day = now.astimezone(TAIPEI).date()
-        if self._settlements is None:
+        if self._settlements is None or not trading_days[0] <= day <= trading_days[-1]:
             return None
-        return self.bundle.research_strategies.is_trading_day(day) and session_open(day) <= now < session_end(day, day in self._settlements)
+        return day in trading_days and session_open(day) <= now < session_end(day, day in self._settlements)
 
     def _faulted(self) -> tuple[str, ...]:
         faults = self.bundle.loop_faults
         stages = []
         for stage, count in faults.counts.items():
-            if count != self._counts.get(stage, 0) or count and faults.failing.get(stage) and stage not in ('BACKUP', 'REQUEST'):
+            if stage == 'BACKUP':
+                continue  # a failed copy has its own notice
+            if count != self._counts.get(stage, 0) or count and faults.failing.get(stage) and stage != 'REQUEST':
                 stages.append(stage)
             self._counts[stage] = count
         stages += [stage for stage, thread in faults.threads if not thread.is_alive()]
-        if self._unread:
+        if self._unread:  # also since the last look: some parts are read after this
             stages.append('NOTICES')
-        return tuple(dict.fromkeys(stage for stage in stages if stage != 'BACKUP'))  # that one has its own notice
+        self._unread = False
+        return tuple(dict.fromkeys(stages))
 
     # ---- The engine.
 
@@ -202,7 +204,9 @@ class NoticeReader:
                 if window is not None and position_overdue(window, now, lot.quantity):
                     found.append((instrument, 'EXIT_OVERDUE'))
                 continue
-            missed = intent is not None and (intent.phase in ('EXPIRED', 'INVALIDATED', 'KNOWN_NO_ORDER') or intent.phase == 'READY' and now >= intent.not_before)
+            missed = intent is not None and (
+                intent.phase in ('EXPIRED', 'INVALIDATED', 'KNOWN_NO_ORDER') or intent.phase == 'READY' and now >= intent.not_before
+            )
             if missed or window is not None and now >= window.due_at or self._stop_reached(engine, state, lot, now):
                 found.append((instrument, 'EXIT_UNSENT'))
         return tuple(dict.fromkeys(found))
@@ -256,7 +260,7 @@ class NoticeReader:
             return UP, ''
         if self._broker_ready:
             return DOWN, view.error_code
-        waited = state is None and remembered == YES and monotonic() - self._started >= BOOT_SECONDS
+        waited = state is None and remembered == YES and (self._now - self._started).total_seconds() >= BOOT_SECONDS
         return (DOWN, view.error_code) if waited else ('', '')
 
     def _reconciliation(self, engine, state) -> str:

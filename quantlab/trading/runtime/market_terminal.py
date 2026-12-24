@@ -158,3 +158,7 @@ def attach_terminal(bundle):
     from .shadow import attach_shadow
 
     attach_shadow(bundle)  # after the board, whose settlement dates it shares
+
+    from .notices import attach_notices
+
+    attach_notices(bundle)

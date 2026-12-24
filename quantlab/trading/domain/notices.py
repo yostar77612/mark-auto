@@ -272,7 +272,9 @@ class Episodes:
         return [('REPEAT', notice)] if worse or due else []
 
 
-def unobserved(day: date, settlement: bool, seen: Iterable[int], after: datetime | None = None, until: datetime | None = None) -> tuple[tuple[datetime, datetime], ...]:
+def unobserved(
+    day: date, settlement: bool, seen: Iterable[int], after: datetime | None = None, until: datetime | None = None
+) -> tuple[tuple[datetime, datetime], ...]:
     """The stretches of the day session of ``day`` without a seen minute, from ``after`` to ``until``."""
     opens, closes = session_open(day), session_end(day, settlement)
     first = 0 if after is None else max(0, -((opens - after) // timedelta(minutes=1)))
