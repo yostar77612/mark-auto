@@ -26,6 +26,7 @@ RESET = time(8)
 SMALLEST_LIMIT = 500_000_000
 # Measured 2026-12-24: 612 rounds of 1,998 stocks and no K-line query used up the day's allowance, some 430 bytes a stock.
 SNAPSHOT_ROW_BYTES = 450
+DEAREST_ROW_BYTES = 2 * SNAPSHOT_ROW_BYTES  # growth of the reading beyond this comes from something else than our rounds
 KLINE_BAR_BYTES = 120  # some 65 stock years of 1-minute bars fill 500 MB
 PACES = (60, 120, 180, 300, 600)
 FASTEST = PACES[0]

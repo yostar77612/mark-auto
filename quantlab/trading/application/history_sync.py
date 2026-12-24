@@ -73,7 +73,7 @@ UNEXPECTED_FAILURE_PAUSE = 1.0
 # Requests from this priority on are optional: they wait while the budget says the allowance is needed elsewhere.
 OPTIONAL_PRIORITY = 10_000
 HOLD_RECHECK = 60.0
-TODAY_SPAN = timedelta(days=30)  # what starts later than this belongs to the day's upkeep, not to the years behind a chart
+TODAY_SPAN = timedelta(days=29)  # one query: what starts later belongs to the day's upkeep, not to the years behind a chart
 # A quota pause looks at the usage again this often, and at once when the broker's traffic day turns at 08:00.
 QUOTA_RECHECK = 600.0
 
@@ -117,6 +117,7 @@ class HistorySync:
         self._paused_day: date | None = None  # traffic day of a quota pause; None for any other pause
         self._paused_at = 0.0
         self._held_until = 0.0
+        self._read_at = float('-inf')  # when the usage was last read
         self.budget: TrafficBudget | None = None
         self._offline = False
         self._unproven: list[tuple[datetime, HistoryRequest, datetime, datetime]] = []
@@ -448,6 +449,7 @@ class HistorySync:
         day = self.now().astimezone(_TAIPEI).date()
         if self.store.queried_bars(day) >= self.settings.daily_bar_limit:
             return False
+        self._read_at = self.clock()
         try:
             self._usage = self.session.usage()
         except (OSError, RuntimeError, ValueError):
@@ -491,7 +493,7 @@ class HistorySync:
             return True
 
     def _pause_for_quota(self, item: HistoryRequest, start: datetime) -> None:
-        self.request(item.instrument, start, item.end, item.priority, force=item.force)
+        self.request(item.instrument, item.start if self._split(item) else start, item.end, item.priority, force=item.force)
         with self._condition:
             self._paused, self._paused_day, self._paused_at = True, traffic_day(self.now()), self.clock()
         self._errors[item.instrument.instrument_id] = 'history_quota_low'
@@ -499,9 +501,13 @@ class HistorySync:
     def _held_back(self, item: HistoryRequest, start: datetime) -> bool:
         """Put a request off while its purpose must leave the allowance to a more important one."""
         optional = item.priority >= OPTIONAL_PRIORITY
-        purpose = Purpose.OPTIONAL if optional else Purpose.TODAY if start >= self.now() - TODAY_SPAN else Purpose.OLDER
+        purpose = Purpose.OPTIONAL if optional else Purpose.TODAY if start >= self._recent_since() else Purpose.OLDER
         if self.budget is None or self.budget.allows(purpose):
             return False
+        if self.clock() - self._read_at >= QUOTA_RECHECK:  # the figure that holds it back may be out of date
+            self._available()
+            if self.budget.allows(purpose):
+                return False
         until = self.clock() + HOLD_RECHECK
         if optional:
             with self._condition:
@@ -509,7 +515,7 @@ class HistorySync:
             self.request(item.instrument, start, item.end, item.priority, force=item.force)
             return True
         with self._condition:
-            self._deferred.append((until, replace(item, start=start)))
+            self._deferred.append((until, item if self._split(item) else replace(item, start=start)))
         self._errors[item.instrument.instrument_id] = 'history_quota_low'
         return True
 
@@ -533,8 +539,41 @@ class HistorySync:
             return True
         self.budget.spent(bars=len(bars), answered=bool(bars))
         if not bars:
-            self._unproven.append((asked, item, start, stop))
+            self._note_empty(asked, item, start, stop)
         return bool(bars)
+
+    def _note_empty(self, asked: datetime, item: HistoryRequest, start: datetime, stop: datetime) -> None:
+        """One entry per stretch: ranges that touch are kept as one, as young as its last answer."""
+        with self._condition:
+            apart = []
+            for entry in self._unproven:
+                same = entry[1].instrument.instrument_id == item.instrument.instrument_id and entry[1].generation == item.generation
+                if same and entry[2] <= stop and entry[3] >= start:
+                    start, stop = min(start, entry[2]), max(stop, entry[3])
+                else:
+                    apart.append(entry)
+            self._unproven = [*apart, (asked, item, start, stop)]
+
+    def _recent_since(self) -> datetime:
+        # On a full hour, so the seconds a request waits do not turn its last weeks into older history.
+        return self.now().astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0) - TODAY_SPAN + timedelta(hours=1)
+
+    def _split(self, item: HistoryRequest) -> bool:
+        return self.budget is not None and not item.force and item.priority < OPTIONAL_PRIORITY
+
+    def _wanted(self, item: HistoryRequest, ranges: tuple[tuple[datetime, datetime], ...]) -> tuple[tuple[datetime, datetime], ...]:
+        """What is still to be asked for. A range answered with nothing today is not asked for again before the reset, and
+        the last weeks of a chart come first: they have a share of the allowance of their own."""
+        if self.budget is None or item.force:
+            return ranges
+        for _, other, start, stop in self._unproven:
+            if other.instrument.instrument_id == item.instrument.instrument_id:
+                ranges = tuple(part for first, last in ranges for part in ((first, min(last, start)), (max(first, stop), last)) if part[0] < part[1])
+        if not self._split(item):
+            return ranges
+        cut = self._recent_since()
+        recent = tuple((max(first, cut), last) for first, last in ranges if last > cut)
+        return (*recent, *((first, min(last, cut)) for first, last in ranges if first < cut))
 
     def _sync(self, item: HistoryRequest) -> None:
         if self._store_checking():
@@ -543,7 +582,7 @@ class HistorySync:
         local = self.now().astimezone(_TAIPEI)
         intraday = local.weekday() < 5 and time(9) <= local.time() < time(13, 30)
         ranges = ((item.start, item.end),) if item.force and not intraday else self.store.missing_ranges(item.instrument.instrument_id, item.start, item.end)
-        for start, end in ranges:
+        for start, end in self._wanted(item, ranges):
             while start < end:
                 with self._condition:
                     if self._stopped.is_set() or item.generation != self._generations.get(item.instrument.instrument_id, 0):
@@ -578,8 +617,8 @@ class HistorySync:
                 # Yield between chunks so a newly selected main chart takes priority.
                 with self._condition:
                     higher = any(other.priority < item.priority for other in self._queue)
-                if higher and start < item.end:
-                    self.request(item.instrument, start, item.end, item.priority, force=item.force)
+                if higher and (start < item.end or self._split(item)):
+                    self.request(item.instrument, item.start if self._split(item) else start, item.end, item.priority, force=item.force)
                     return
         self._errors.pop(item.instrument.instrument_id, None)
         self._failed.pop(item.instrument.instrument_id, None)

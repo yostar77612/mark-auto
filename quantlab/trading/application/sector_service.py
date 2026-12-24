@@ -32,6 +32,7 @@ QUOTA_RECHECK = timedelta(minutes=10)
 HOLIDAY_KNOWN, HOLIDAY_RECHECK = time(9, 5), timedelta(minutes=15)
 # Rounds in session start between these seconds of a minute, so every minute has its own and all are about equally long.
 _ROUND_SECOND, _ROUND_SECOND_LAST = 40, 55
+_SHIFT = 25  # at most so many seconds later than the pace asks for, or the board would call its own quotes late
 
 
 def _quotes_are_from_today(rows: dict[str, QuoteRow], fetched: datetime) -> bool:
@@ -82,9 +83,8 @@ class SectorService:
         self._data_is_today = True
         self._generation = 0
         self.usage: Callable[[], HistoryUsage | None] = lambda: None
-        self.traffic: TrafficBudget | None = None
+        self.traffic = TrafficBudget(lambda: self.now(), lambda: len(self.stocks()))
         self._pace: int | None = FASTEST  # None while the rounds are paused
-        self._asked_at: datetime | None = None
         self._notice = ''
         self._failures, self._failed_in_session = 0, False
         self._retry_at: datetime | None = None
@@ -124,22 +124,20 @@ class SectorService:
     def round_in(self) -> float:
         """Seconds until the next round may be asked for in session, at a fixed second of the minute; 0 when nothing forbids it.
 
-        Holds across a reconnect: the broker's rule against polling does not start anew with a connection."""
+        Holds across a reconnect and a restart: the broker's rule against polling does not start anew with either."""
         with self.lock:
             now = self.now()
-            if self._asked_at is None or not in_session(now):
+            if not in_session(now):
                 return 0
-            earliest = self._asked_at.timestamp() + (self._pace or FASTEST)
+            earliest = self.traffic.last_round() + (self._pace or FASTEST)
             late = (earliest - _ROUND_SECOND) % 60  # a slow timer moves the rounds a little, never closer together
-            start = earliest if late < _ROUND_SECOND_LAST - _ROUND_SECOND else earliest + 60 - late
+            start = earliest if late < _ROUND_SECOND_LAST - _ROUND_SECOND else earliest + min(60 - late, _SHIFT)
             return max(0, start - now.timestamp())
 
     def _budgeted(self, now: datetime) -> bool:
         """Choose the pace that lasts until the close, or put the round off when the allowance is needed elsewhere."""
-        pace = FASTEST
-        if self.traffic is not None:
-            self.traffic.observe(self.usage())
-            pace = self.traffic.round_pace()
+        self.traffic.observe(self.usage())
+        pace = self.traffic.round_pace()
         with self.lock:
             self._pace = pace
             if pace is None:
@@ -147,7 +145,7 @@ class SectorService:
                 close = datetime.combine(now.astimezone(_TAIPEI).date(), SESSION_END, _TAIPEI) + timedelta(seconds=1)
                 self._retry_at = min(now + QUOTA_RECHECK, close) if in_session(now) else _next_opportunity(now)
                 return False
-            self._asked_at = now
+            self.traffic.asked_for_round()
             return True
 
     def _round_failed(self, now: datetime, notice: str) -> None:
@@ -200,7 +198,7 @@ class SectorService:
             notice = '' if rows else 'NO_DATA'
         except DomainError as error:
             rows, notice = {}, 'NO_DATA' if error.code == 'market_data_snapshot_empty' else ''
-        if self.traffic is not None and notice != 'NO_DATA':
+        if notice != 'NO_DATA':
             self.traffic.spent(rows=len(stocks), answered=bool(rows))
         with self.lock:
             if not rows:

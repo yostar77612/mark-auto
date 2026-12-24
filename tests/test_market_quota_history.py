@@ -143,7 +143,7 @@ class HistoryResumeTests(unittest.TestCase):
         for code in ('1101', '1102', '1103'):
             self.sync.request(stock(code), start, self.now, SCREENER_PRIORITY)
         self.run_all()
-        self.assertEqual((self.calls, self.usages), ([], 0))
+        self.assertEqual((self.calls, self.usages), ([], 1))  # one look for the whole group
         self.assertTrue(self.sync.state().optional_held)
         self.assertTrue(self.sync.is_backfilling('TWSE:1101'))
         self.sync.request(stock('2330'), start, self.now, 2)
@@ -170,12 +170,78 @@ class HistoryResumeTests(unittest.TestCase):
         self.sync.request(stock('1101'), self.now - timedelta(days=365), self.now, 0)
         self.sync.request(stock('2330'), OPEN, self.now, 5)
         self.run_all()
-        self.assertEqual(self.calls, ['2330'])
+        self.assertEqual(self.calls, ['1101', '2330'])  # of the chart only its last weeks
         self.assertEqual(self.sync.state().history_error, (('TWSE:1101', 'history_quota_low'),))
         self.assertTrue(self.sync.is_backfilling('TWSE:1101'))
         self.now, self.elapsed, self._usage = OPEN.replace(hour=8) + timedelta(days=1), 61.0, HistoryUsage(0, 500_000_000)
         self.sync.run_next()
-        self.assertEqual(self.calls[1], '1101')
+        self.assertEqual(self.calls[2], '1101')
+
+    def test_a_reset_that_comes_late_is_noticed_within_ten_minutes_without_asking_all_the_time(self):
+        self.now, self._usage = OPEN.replace(hour=8), HistoryUsage(500_000_000, 500_000_000)
+        self.attach_budget()
+        self.sync.budget.observe(self._usage)  # read at 08:00:00, the broker resets at 08:00:15
+        self.history = self.bars
+        self.sync.request(stock('2330'), self.now - timedelta(days=1), self.now)
+        self.sync.request(stock('1101'), self.now - timedelta(days=1), self.now, SCREENER_PRIORITY)
+        self.run_all()
+        self._usage = HistoryUsage(0, 500_000_000)
+        for _ in range(11):
+            self.pass_time(60)
+            self.run_all()
+        self.assertEqual(self.calls, ['2330', '1101'])
+        self.assertLessEqual(self.usages, 6)
+
+    def test_a_request_that_stays_held_reads_the_usage_every_ten_minutes_only(self):
+        self.now, self._usage = OPEN.replace(hour=14), HistoryUsage(440_000_000, 500_000_000)
+        self.attach_budget()
+        self.sync.budget.observe(self._usage)
+        self.sync.request(stock('1101'), self.now - timedelta(days=1), self.now, SCREENER_PRIORITY)
+        self.sync.request(stock('1102'), self.now - timedelta(days=300), self.now - timedelta(days=200), 0)
+        for _ in range(60):
+            self.run_all()
+            self.pass_time(60)
+        self.assertEqual(self.calls, [])
+        self.assertLessEqual(self.usages, 7)
+
+    def test_a_long_chart_gets_its_last_weeks_first_and_even_when_the_queries_for_older_years_are_used_up(self):
+        self.now, self._usage = OPEN, HistoryUsage(0, 500_000_000)
+        self.attach_budget()
+        self.sync.wait = self.pass_time
+        for _ in range(230):
+            self.sync.reserve_query()
+        self.now, asked = OPEN, []
+        self.history = lambda instrument, start, end: asked.append((instrument.code, start, end)) or self.bars(instrument, start, end)
+        now = self.now
+        self.sync.request(stock('2330'), now - timedelta(days=60), now, 0)
+        self.sync.request(stock('2454'), now - timedelta(days=365), now, 0)
+        self.run_all()
+        self.assertEqual([code for code, _, _ in asked], ['2330', '2454'])
+        self.assertTrue(all(end == now and now - start <= timedelta(days=29) for _, start, end in asked))
+        self.assertEqual(self.store.missing_ranges('TWSE:2330', now - timedelta(days=60), now), ((now - timedelta(days=60), asked[0][1]),))
+        self.assertTrue(self.sync.is_backfilling('TWSE:2330'))  # the older part follows when queries are free again
+        self.now = OPEN.replace(hour=14)
+        self.elapsed += 61
+        self.run_all()
+        self.assertEqual(self.store.missing_ranges('TWSE:2330', now - timedelta(days=60), now), ())
+        self.assertEqual(self.store.missing_ranges('TWSE:2454', now - timedelta(days=365), now), ())
+
+    def test_a_chart_without_trades_is_asked_for_once_a_day_however_often_it_is_opened(self):
+        self.now, self._usage = OPEN.replace(hour=14), HistoryUsage(0, 500_000_000)
+        self.attach_budget()
+        for _ in range(5):
+            self.sync.request(stock('1101'), self.now - timedelta(days=60), self.now, 0)
+            self.run_all()
+        self.assertEqual(len(self.calls), 3)  # 60 days are three queries
+        self.assertEqual(len(self.sync._unproven), 1)
+        self.pass_time(600)
+        self.sync.request(stock('1101'), self.now - timedelta(days=60), self.now, 0)
+        self.run_all()
+        self.assertEqual((len(self.calls), len(self.sync._unproven)), (4, 1))  # the ten new minutes only
+        self.now = OPEN.replace(hour=8) + timedelta(days=1)
+        self.sync.resume_if_new_day()
+        self.run_all()
+        self.assertGreater(len(self.calls), 4)
 
     def test_queries_of_the_session_are_counted_wherever_they_come_from(self):
         self.now, self._usage = OPEN, HistoryUsage(0, 500_000_000)

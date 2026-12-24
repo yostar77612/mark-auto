@@ -150,6 +150,15 @@ def _logged_screen_triggers(events):
     )
 
 
+def tally_path(root):
+    """The broker counts per person, so the engines of the simulation and the live environment share one tally.
+
+    They never query at the same time: connecting one environment first logs the other out and is refused while that logout
+    is unconfirmed (application/contextnavigation.py). The engine left behind stays alive with an old tally in memory,
+    which is why every connection takes the file over again (TrafficBudget.reload)."""
+    return (root.parent if root.parent.name == 'context-engines' else root / 'market') / 'market_traffic.json'
+
+
 def attach_sector(bundle):
     connection = bundle.market_connection
     store = SectorGroupStore(bundle.launch.root / 'market' / 'sector_groups.json')
@@ -160,7 +169,7 @@ def attach_sector(bundle):
         concepts=store.groups,
     )
     service.usage = bundle.session_bridge.usage
-    tally = MarketTrafficStore(bundle.launch.root / 'market' / 'market_traffic.json')
+    tally = MarketTrafficStore(tally_path(bundle.launch.root))
     service.traffic = bundle.market_history.budget = TrafficBudget(lambda: service.now(), lambda: len(service.stocks()), tally)
     settings = SectorAlertSettings(bundle.launch.root / 'settings.json', lock=connection.settings_lock)
     service.interval_seconds = settings.get().snapshot_seconds
@@ -222,6 +231,7 @@ def attach_sector(bundle):
     old_connected, old_disconnected = connection.on_connected, connection.on_disconnected
 
     def connected(session):
+        service.traffic.reload()  # before the first query of the new connection
         old_connected(session)
         poller.start()
 

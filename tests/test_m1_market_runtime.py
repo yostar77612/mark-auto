@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from quantlab.trading.adapters.shioaji.market_session import MarketSession
 from quantlab.trading.adapters.shioaji.sdk import SDK_VERSION
@@ -146,6 +146,16 @@ class MarketRuntimeTests(unittest.TestCase):
         history._held_until = history.clock() + 60
         history.request(items[0], clock['now'] - timedelta(days=1), clock['now'], 10_000)
         self.assertTrue(self.bundle.screener_board.view(ScreenerQuery('SURGE')).downloads_held)
+
+    def test_every_connection_takes_the_shared_tally_over_before_it_asks_for_anything(self):
+        order = []
+        with (
+            patch.object(self.bundle.sector.traffic, 'reload', lambda: order.append('tally')),
+            patch.object(self.bundle.market_terminal, 'connected', lambda: order.append('history')),
+            patch.object(self.bundle.sector_poller, 'start', lambda: order.append('rounds')),
+        ):
+            self.bundle.market_connection.on_connected(MagicMock())
+        self.assertEqual(order, ['tally', 'history', 'rounds'])
 
     def test_screener_requests_reach_the_real_bundle_and_saved_thresholds_reach_the_running_screener(self):
         from dataclasses import replace as replace_values

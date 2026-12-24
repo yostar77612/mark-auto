@@ -1,12 +1,25 @@
 """The daily market-data tally as a small JSON file beside the K-line store. Losing it costs an estimate, never data."""
 
+from datetime import date
 import json
 import logging
 import os
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
-_FIELDS = {'day': str, 'anchor': int, 'rows': int, 'bars': int, 'session': str, 'queries': int}
+_FIELDS = {'day': str, 'spent': int, 'extra': int, 'reading': int, 'session': str, 'queries': int, 'asked': float}
+
+
+def _valid(body: object) -> bool:
+    if not isinstance(body, dict) or body.keys() != _FIELDS.keys() or any(type(body[name]) is not kind for name, kind in _FIELDS.items()):
+        return False
+    try:
+        for name in ('day', 'session'):
+            if body[name]:
+                date.fromisoformat(body[name])
+    except ValueError:
+        return False
+    return all(0 <= body[name] < float('inf') for name, kind in _FIELDS.items() if kind is not str)
 
 
 class MarketTrafficStore:
@@ -18,11 +31,10 @@ class MarketTrafficStore:
             body = json.loads(self.path.read_text(encoding='utf-8'))
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             logger.warning('market traffic tally unreadable (%s)', type(error).__name__)
             return {}
-        valid = isinstance(body, dict) and body.keys() == _FIELDS.keys() and all(type(body[name]) is kind for name, kind in _FIELDS.items())
-        if not valid or min(body[name] for name, kind in _FIELDS.items() if kind is int) < 0:
+        if not _valid(body):
             logger.warning('market traffic tally ignored')
             return {}
         return body
