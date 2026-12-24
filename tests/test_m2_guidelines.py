@@ -49,7 +49,7 @@ class M2GuidelinesTests(unittest.TestCase):
             page = self.window.pages.widget(index)
             primaries = [item for item in page.findChildren(QPushButton) if item.property('role') == 'primary']
             self.assertLessEqual(len(primaries), 1)
-        self.assertEqual(self.window.reconcile_button.property('role'), 'primary')
+        self.assertEqual(self.window.reconcile_button.property('role'), 'secondary')  # UX-2 section 4: reconcile and resume look ordinary
         for name in ('stop_button', 'cancel_entries_button', 'flatten_button', 'overview_stop', 'overview_cancel_entries'):
             self.assertEqual(getattr(self.window, name).property('role'), 'danger', name)
             self.assertEqual(getattr(self.window, name).palette().color(QPalette.ColorRole.Button).name(), '#9b1c1c')
