@@ -55,6 +55,7 @@ class StrategyWizard(QWizard):
         self.parent_strategy_id = parent_strategy_id
         self.accepted_form = self.accepted_parameters = None
         self.open_settings_requested = False
+        self.settings_tabs = getattr(parent, 'settings_tabs', None)  # the opening window's; none in a bare dialog
         self._screen_hooked = False
         self.setObjectName('trading_strategy_wizard')
         self.setWindowTitle(ui_text('v2.wizard_title'))
@@ -246,6 +247,9 @@ class StrategyWizard(QWizard):
 
     def _open_settings(self) -> None:
         self.open_settings_requested = True
+        # The window shows the settings page after this dialog closes; choose the tab the reason on screen points at.
+        if self.settings_tabs is not None:
+            self.settings_tabs.select('account' if self.state.environment is Environment.LOCAL else 'connection')
         self.reject()
 
     def _candidates(self) -> None:

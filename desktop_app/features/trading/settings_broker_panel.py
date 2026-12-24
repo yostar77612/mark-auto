@@ -1,0 +1,182 @@
+"""The Sinopac panel split over two settings tabs, each with its own save and its own unsaved draft.
+
+Fees and connection are one settings record with one command. A save therefore takes the fields of its own tab and
+the accepted values of the other one, so an unsaved draft on the other tab is neither written nor lost.
+"""
+
+from dataclasses import replace
+from datetime import date
+from decimal import Decimal, InvalidOperation
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import QWidget
+
+from desktop_app.features.trading.broker_panel import BrokerPanel
+from desktop_app.features.trading.sinopac_panel_text import reason_text
+from desktop_app.features.trading.widgets import button
+from desktop_app.strings.catalog import ui_text
+from quantlab.trading.application.contracts import UiAction
+from quantlab.trading.domain.models import Environment
+from quantlab.trading.domain.validation import DomainError
+
+_INVALID = (DomainError, InvalidOperation, ValueError)
+_FEES = ('fee_discount', 'minimum_fee', 'tmf_fee_per_contract', 'mxf_fee_per_contract')
+
+
+def _fees_of(settings):
+    return {name: getattr(settings, name) for name in _FEES}
+
+
+def _differs(draft, saved) -> bool:
+    try:
+        return draft() != saved
+    except _INVALID:
+        return True
+
+
+class SettingsBrokerPanel(BrokerPanel):
+    draft_changed = Signal()
+    _fee_dirty = False
+    _fee_failure = ''
+
+    def _fee_fields(self):
+        super()._fee_fields()
+        self.fee_inputs = (self.fee_discount, self.minimum_fee, self.tmf_fee, self.mxf_fee)
+        for widget in self.fee_inputs:
+            widget.textEdited.disconnect(self._changed)
+            widget.textEdited.connect(self._fee_changed)
+        # A tab of its own: no longer folded away under "advanced", and the first field gets a visible name too.
+        group = self.fee_group
+        group.setCheckable(False)
+        group.setTitle(ui_text('ux2.settings.fees_group'))
+        for child in group.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly):
+            child.show()
+        layout = group.layout()
+        layout.insertWidget(0, self._label(self.fee_discount.accessibleName()))
+        self.fee_status = self._label('')
+        self.fee_status.setObjectName('sinopac_fee_status')
+        layout.addWidget(self.fee_status)
+        self.fee_save = button('ux2.settings.save_fees', 'sinopac_save_fee')
+        self.fee_save.clicked.connect(self._save_fees)
+        layout.addWidget(self.fee_save)
+
+    @property
+    def dirty(self):
+        return super().dirty or self._fee_dirty
+
+    def connection_draft(self):
+        """The fields of the connection tab, with the accepted fees."""
+        text = self.key_expiry.text().strip()
+        expires_on = date.fromisoformat(text) if text else None
+        if expires_on is not None and expires_on.isoformat() != text:
+            raise ValueError('ISO expiry date required')
+        return replace(
+            self.view.settings,
+            environment=Environment(self.environment.currentData()),
+            key_ref=self.key_ref.text().strip(),
+            certificate_path=self.certificate_path.text().strip(),
+            certificate_secret_ref=self.certificate_secret_ref.text().strip(),
+            api_key_expires_on=expires_on,
+        )
+
+    def fee_draft(self):
+        """The fields of the fee tab, with the accepted connection."""
+        texts = (widget.text().strip() for widget in self.fee_inputs)
+        return replace(self.view.settings, **{name: Decimal(text) for name, text in zip(_FEES, texts)})
+
+    def connection_unsaved(self) -> bool:
+        return (self._connection_dirty or self._certificate_dirty) and _differs(self.connection_draft, self.view.settings)
+
+    def fees_unsaved(self) -> bool:
+        return self._fee_dirty and _differs(self.fee_draft, self.view.settings)
+
+    def _settle(self, saved):
+        """A draft that equals what was accepted is no longer a draft."""
+        if not _differs(lambda: replace(self.connection_draft(), **_fees_of(saved)), saved):
+            self._connection_dirty = self._certificate_dirty = False
+        if not _differs(lambda: replace(saved, **_fees_of(self.fee_draft())), saved):
+            self._fee_dirty = False
+
+    def apply(self, view):
+        if view.revision > self.view.revision:
+            self._settle(view.settings)
+        drafts = [(widget.text(), widget.cursorPosition()) for widget in self.fee_inputs] if self._fee_dirty else None
+        super().apply(view)
+        if drafts is None:
+            # The base panel leaves the fees alone while the connection has a draft; here they have their own.
+            drafts = [(str(value), None) for value in _fees_of(self.view.settings).values()]
+        for widget, (text, cursor) in zip(self.fee_inputs, drafts):
+            if widget.text() != text:
+                widget.setText(text)
+                if cursor is not None:
+                    widget.setCursorPosition(cursor)
+
+    def _fee_changed(self):
+        if not self._loading:
+            self._fee_dirty, self._fee_failure = True, ''
+            self._enabled()
+
+    def _emit(self, signal, draft) -> bool:
+        try:
+            settings = draft()
+        except _INVALID:
+            return False
+        signal.emit(settings, self.view.revision, self.view.generation)
+        return True
+
+    def _save(self):
+        if not self._emit(self.save_connect_requested, self.connection_draft):
+            self._failure = ui_text('m2.connection.invalid')
+            self._enabled()
+
+    def _activate_certificate(self):
+        if not self._emit(self.certificate_requested, self.connection_draft):
+            self._failure = ui_text('m2.connection.invalid')
+            self._enabled()
+
+    def _save_fees(self):
+        self._fee_failure = '' if self._emit(self.save_connect_requested, self.fee_draft) else ui_text('m2.connection.invalid')
+        self._enabled()
+
+    def complete(self, command, receipt):
+        if not receipt.accepted:
+            self._failure = reason_text(receipt.code)
+        elif command.sinopac_settings is not None and command.sinopac_settings == self.view.settings:
+            self._settle(command.sinopac_settings)
+        self._update_accounts()
+        self._enabled()
+
+    def _enabled(self):
+        super()._enabled()
+        busy = self._busy or self.view.phase in ('CONNECTING', 'DISCONNECTING')
+        self.fee_save.setEnabled(not busy)
+        self.fee_save.setToolTip(ui_text('m2.connection.busy') if busy else ui_text('ux2.settings.fees_hint'))
+        status = ui_text('m2.connection.busy') if busy else self._fee_failure or (ui_text('ux2.settings.fees_unsaved') if self.fees_unsaved() else '')
+        self.fee_status.setText(status)
+        self.fee_status.setVisible(bool(status))
+        self.draft_notice.setVisible(self._connection_dirty or self._certificate_dirty)
+        self.draft_changed.emit()
+
+
+def install_split_panel(window, layout):
+    """The same wiring as `sinopac_ui.install_panel`, around the split panel."""
+    panel = window.broker_panel = SettingsBrokerPanel(confirm=lambda value: window._confirm(value))
+    panel.save_connect_requested.connect(
+        lambda settings, revision, generation: window.command(
+            UiAction.SAVE_AND_CONNECT_SINOPAC, sinopac_settings=settings, connection_revision=revision, connection_generation=generation
+        )
+    )
+    panel.accounts_requested.connect(
+        lambda accounts, revision, generation: window.command(
+            UiAction.SELECT_SINOPAC_ACCOUNTS, sinopac_accounts=accounts, connection_revision=revision, connection_generation=generation
+        )
+    )
+    panel.certificate_requested.connect(
+        lambda settings, revision, generation: window.command(
+            UiAction.ACTIVATE_SINOPAC_CA, sinopac_settings=settings, connection_revision=revision, connection_generation=generation
+        )
+    )
+    panel.disconnect_requested.connect(
+        lambda revision, generation: window.command(UiAction.DISCONNECT_SINOPAC, connection_revision=revision, connection_generation=generation)
+    )
+    layout.addWidget(panel)

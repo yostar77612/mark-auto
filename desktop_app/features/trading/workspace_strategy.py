@@ -1,9 +1,10 @@
 """Strategy page composition."""
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHeaderView, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
 
 from desktop_app.features.trading.flow_layout import FlowLayout
+from desktop_app.features.trading.strategy_actions import NameColumnFirst, StrategyActions
 from desktop_app.features.trading.strategy_controls import StrategyControls
 from desktop_app.features.trading.trading_page_widgets import EmptyTableState, PositionColumns
 from desktop_app.features.trading.widgets import button, label, table
@@ -13,11 +14,10 @@ from quantlab.trading.application.contracts import UiAction
 
 
 def _strategy_buttons(self, layout, definitions: tuple[tuple[str, str, object], ...]) -> None:
-    """One prominent create button, then the actions that need a selected strategy in a wrapping toolbar.
+    """One prominent create button and the research-model one; the actions on a strategy appear with a selection.
 
-    The labels are long (up to nine characters) and the page can be as narrow as ~390 px, so the toolbar wraps
-    instead of squeezing: every label stays readable at any width. Delete comes last so it is not hit next to the
-    everyday actions.
+    The labels are long (up to nine characters) and the page can be as narrow as ~390 px, so both rows wrap
+    instead of squeezing: every label stays readable at any width.
     """
     widgets = {}
     for key, name, callback in definitions:
@@ -29,18 +29,8 @@ def _strategy_buttons(self, layout, definitions: tuple[tuple[str, str, object], 
     create_bar.addWidget(self.new_strategy_button)
     create_bar.addWidget(self.research_model_create)
     layout.addLayout(create_bar)
-    toolbar = FlowLayout()
-    for name in (
-        'deploy_button',
-        'disable_strategy_button',
-        'version_button',
-        'clone_strategy_button',
-        'go_strategy_research',
-        'strategy_step',
-        'delete_strategy_button',
-    ):
-        toolbar.addWidget(widgets[name])
-    layout.addLayout(toolbar)
+    self.strategy_actions = StrategyActions(widgets)
+    layout.addWidget(self.strategy_actions)
 
 
 def strategy_page(self) -> None:
@@ -84,7 +74,7 @@ def strategy_page(self) -> None:
         ),
         'strategies',
     )
-    self.strategies.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    self.strategy_fit = NameColumnFirst(self.strategies)
     self.strategies.setWordWrap(False)
     self.strategies.setTextElideMode(Qt.TextElideMode.ElideRight)
     self.strategy_columns = PositionColumns(
@@ -96,6 +86,8 @@ def strategy_page(self) -> None:
         defaults=(0, 3, 4, 5, 8, 9),
         name='strategy_columns',
     )
+    for action in self.strategy_columns.actions.values():
+        action.triggered.connect(lambda _checked=False: self.strategy_fit.fit())
     listing_layout.addWidget(self.strategies)
     self.strategies_empty = EmptyTableState(self.strategies, ui_text('m2t.empty_strategy_reason'), self.new_strategy)
     self.strategies_empty.next.setText(ui_text('v2.new_strategy'))
@@ -121,3 +113,6 @@ def strategy_page(self) -> None:
     auto_tab = self.strategy_tabs.addTab(self.auto_strategies, ui_text('m3.overview_card'))
     self.strategy_tabs.setTabVisible(auto_tab, SHOW_AI_STRATEGY)
     layout.addWidget(self.strategy_tabs)
+    chain = (self.new_strategy_button, self.research_model_create, *self.strategy_actions.tab_chain(), self.strategies)
+    for first, second in zip(chain, chain[1:]):
+        QWidget.setTabOrder(first, second)

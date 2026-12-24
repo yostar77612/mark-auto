@@ -1,0 +1,415 @@
+"""UX-2 section 6: five settings tabs, one save and one unsaved draft each, and a question before leaving a draft."""
+
+from contextlib import contextmanager
+from dataclasses import replace
+from decimal import Decimal
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QAbstractButton, QAbstractSpinBox, QComboBox, QLineEdit, QMessageBox, QPushButton, QWidget
+
+from desktop_app.features.trading.settings_tabs import KEYS, open_settings
+from desktop_app.features.trading.wizard import StrategyWizard
+from desktop_app.strings.catalog import ui_text
+from quantlab.trading.application.contracts import (
+    AccountRiskLimits,
+    AccountRiskView,
+    SinopacConnectionSettings,
+    UiAction,
+    UiReceipt,
+)
+from quantlab.trading.domain.models import Environment
+from tests import test_sinopac_window_ui as sinopac
+from tests.test_sinopac_panel_ui import connected_view
+
+ACCEPTED = SinopacConnectionSettings(key_ref='MarkAuto/v2/broker/accepted', fee_discount=Decimal('0.6'), minimum_fee=Decimal('1'))
+DRAFT_KEY = 'MarkAuto/v2/broker/draft'
+RISK = AccountRiskView('local-stock', AccountRiskLimits('local-stock', Decimal('0.1'), Decimal('100000'), 3), None, Decimal('10000'), 0, False)
+
+
+def type_into(field, text):
+    field.setFocus()
+    field.selectAll()
+    QTest.keyClicks(field, text)
+
+
+class SettingsTabTests(unittest.TestCase):
+    setUpClass = classmethod(sinopac.SinopacWindowUiTests.setUpClass.__func__)
+    drain = sinopac.SinopacWindowUiTests.drain
+
+    def setUp(self):
+        sinopac.SinopacWindowUiTests.setUp(self)
+        self.window.resize(1366, 768)
+        self.window.show()
+        self.apply(sinopac_connection=replace(connected_view(), settings=ACCEPTED), account_risks=(RISK,))
+        self.tabs = self.window.settings_tabs
+        self.panel = self.window.broker_panel
+        # No question may ever open a real dialog here; every one is recorded and answered.
+        self.asked, self.leave = [], True
+        self.confirm = patch.object(self.window, '_confirm', side_effect=lambda text: self.asked.append(text) or self.leave)
+        self.confirm.start()
+
+    def tearDown(self):
+        self.leave = True
+        sinopac.SinopacWindowUiTests.tearDown(self)
+
+    def apply(self, **values):
+        state = replace(self.window.state, version=self.window.state.version + 1, **values)
+        self.facade.state = state
+        self.window.apply_state(state)
+        self.app.processEvents()
+
+    @contextmanager
+    def answer(self, leave):
+        previous, self.leave = self.leave, leave
+        try:
+            yield
+        finally:
+            self.leave = previous
+
+    def show_tab(self, key):
+        self.tabs.widget.setCurrentIndex(KEYS.index(key))
+        self.app.processEvents()
+
+    def click_tab(self, key):
+        bar = self.tabs.widget.tabBar()
+        QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=bar.tabRect(KEYS.index(key)).center())
+        self.app.processEvents()
+
+    def click_page(self, row):
+        item = self.window.navigation.item(row)
+        QTest.mouseClick(self.window.navigation.viewport(), Qt.MouseButton.LeftButton, pos=self.window.navigation.visualItemRect(item).center())
+        QTest.qWait(20)  # the question is asked after the click is over
+        self.app.processEvents()
+
+    def click(self, control):
+        self.assertTrue(control.isVisibleTo(self.window) and control.isEnabled(), control.objectName())
+        self.window.pages.widget(5).ensureWidgetVisible(control)
+        self.app.processEvents()
+        QTest.mouseClick(control, Qt.MouseButton.LeftButton)
+        self.drain()
+
+    def dirty_tab(self, key):
+        if key == 'connection':
+            type_into(self.panel.key_ref, DRAFT_KEY)
+        elif key == 'fees':
+            type_into(self.panel.fee_discount, '0.25')
+        else:
+            self.window.advanced.setChecked(True)
+            type_into(self.window.stock_budget, '55000')
+
+    def marked(self):
+        return tuple(key for index, key in enumerate(KEYS) if self.tabs.widget.tabText(index) != ui_text('ux2.settings.tab.' + key))
+
+    def test_five_tabs_in_order_and_each_holds_its_existing_content(self):
+        self.assertEqual([self.tabs.widget.tabText(i) for i in range(self.tabs.widget.count())], ['連線', '帳戶與風控', '費用', '通知', '備份與更新'])
+        window, panel = self.window, self.panel
+        for key, controls in (
+            ('connection', (panel.environment, panel.key_ref, panel.key_expiry, panel.save_connect, panel.certificate_group, window.chatgpt_button)),
+            ('account', (window.environment, window.account, window.advanced, window.stock_budget, window.account_risk_controls.save)),
+            ('fees', (panel.fee_discount, panel.minimum_fee, panel.tmf_fee, panel.mxf_fee, panel.fee_save)),
+            ('backup', (window.legacy_recovery_button, window.shutdown_button, window.close_ui_button)),
+        ):
+            for control in controls:
+                with self.subTest(tab=key, control=control.objectName()):
+                    self.assertTrue(self.tabs.widget.widget(KEYS.index(key)).isAncestorOf(control))
+                    self.show_tab(key)
+                    if control not in (window.stock_budget,):
+                        self.assertTrue(control.isVisibleTo(window))
+        self.assertFalse(panel.fee_group.isCheckable())
+
+    def test_the_notification_tab_states_its_status_and_offers_no_control(self):
+        page = self.tabs.widget.widget(KEYS.index('notifications'))
+        self.assertEqual(page.findChildren(QAbstractButton) + page.findChildren(QLineEdit) + page.findChildren(QComboBox), [])
+        container = page.findChild(QWidget, 'settings_notification_container')
+        self.assertIs(container.layout(), self.window.notification_settings_layout)
+        self.assertEqual(self.window.notification_settings_layout.count(), 0)
+
+    def test_marks_follow_exactly_the_tabs_whose_fields_differ_from_what_is_saved(self):
+        self.assertEqual((self.marked(), self.tabs.unsaved()), ((), ()))
+        for dirtied in (('connection',), ('account',), ('fees',), ('connection', 'fees'), ('connection', 'account', 'fees')):
+            with self.subTest(dirtied=dirtied):
+                for key in dirtied:
+                    self.dirty_tab(key)
+                self.assertEqual((self.marked(), self.tabs.unsaved()), (dirtied, dirtied))
+                # Typing the saved value back is not a change any more.
+                type_into(self.panel.key_ref, ACCEPTED.key_ref)
+                type_into(self.panel.fee_discount, '0.60')
+                type_into(self.window.stock_budget, str(self.window.state.settings.stock_allocation))
+                self.assertEqual((self.marked(), self.tabs.unsaved()), ((), ()))
+
+    def test_the_account_risk_draft_marks_the_account_tab_until_it_is_accepted(self):
+        controls = self.window.account_risk_controls
+        type_into(controls.order, '80000')
+        self.assertEqual(self.marked(), ('account',))
+
+        def accept(command):
+            self.facade.commands.append(command)
+            limits = command.account_risk
+            self.facade.state = replace(self.facade.state, version=self.facade.state.version + 1, account_risks=(replace(RISK, limits=limits),))
+            return UiReceipt(True, 'completed', '')
+
+        with patch.object(self.facade, 'execute', side_effect=accept):
+            self.show_tab('account')
+            self.click(controls.save)
+        self.tabs.refresh()
+        self.assertEqual(self.marked(), ())
+
+    def test_each_save_takes_its_own_tab_and_keeps_the_draft_of_the_other(self):
+        for first, second in (('connection', 'fees'), ('fees', 'connection')):
+            with self.subTest(first=first):
+                self.apply(sinopac_connection=replace(connected_view(self.panel.view.revision + 1), settings=ACCEPTED))
+                self.dirty_tab('connection')
+                self.dirty_tab('fees')
+                self.dirty_tab('account')
+                drafts = {'connection': replace(ACCEPTED, key_ref=DRAFT_KEY), 'fees': replace(ACCEPTED, fee_discount=Decimal('0.25'))}
+                both = replace(ACCEPTED, key_ref=DRAFT_KEY, fee_discount=Decimal('0.25'))
+                buttons = {'connection': self.panel.save_connect, 'fees': self.panel.fee_save}
+                with self.answer(True):
+                    self.show_tab(first)
+                    self.click(buttons[first])
+                    self.assertEqual(self.facade.commands[-1].sinopac_settings, drafts[first])
+                    self.assertEqual(self.marked(), ('account', second) if second == 'fees' else (second, 'account'))
+                    self.assertEqual(self.panel.key_ref.text(), DRAFT_KEY)
+                    self.assertEqual(self.panel.fee_discount.text(), '0.25')
+                    # The first save reconnects; both buttons wait until that is over.
+                    self.assertFalse(buttons[second].isEnabled())
+                    accepted = self.facade.state.sinopac_connection
+                    self.apply(sinopac_connection=replace(accepted, phase='CONNECTED', revision=accepted.revision + 1))
+                    self.show_tab(second)
+                    self.click(buttons[second])
+                self.assertEqual(self.facade.commands[-1].sinopac_settings, both)
+                self.assertEqual(self.marked(), ('account',))
+                self.assertEqual(self.window.stock_budget.text(), '55000')
+
+    def test_a_refused_save_keeps_the_draft_and_its_mark(self):
+        self.facade.reject_connection = True
+        for key, button in (('connection', self.panel.save_connect), ('fees', self.panel.fee_save)):
+            with self.subTest(tab=key):
+                self.dirty_tab(key)
+                self.show_tab(key)
+                with self.answer(True):
+                    self.click(button)
+                self.assertIn(key, self.marked())
+        self.assertEqual((self.panel.key_ref.text(), self.panel.fee_discount.text()), (DRAFT_KEY, '0.25'))
+
+    def test_an_invalid_fee_sends_nothing_and_does_not_block_the_connection_save(self):
+        self.show_tab('fees')
+        type_into(self.panel.fee_discount, 'x')
+        sent = len(self.facade.commands)
+        self.click(self.panel.fee_save)
+        self.assertEqual(len(self.facade.commands), sent)
+        self.assertEqual(self.panel.fee_status.text(), ui_text('m2.connection.invalid'))
+        self.assertTrue(self.panel.fee_status.isVisibleTo(self.window))
+        with self.answer(True):
+            self.show_tab('connection')
+        self.click(self.panel.save_connect)
+        self.assertEqual(self.facade.commands[-1].sinopac_settings, ACCEPTED)
+
+    def test_leaving_a_tab_with_a_draft_asks_and_cancel_stays(self):
+        for key in ('connection', 'account', 'fees'):
+            with self.subTest(tab=key):
+                self.show_tab(key)
+                self.dirty_tab(key)
+                del self.asked[:]
+                with self.answer(False):
+                    self.click_tab('notifications')
+                self.assertEqual(self.tabs.widget.currentIndex(), KEYS.index(key))
+                self.assertEqual(self.asked, [ui_text('ux2.settings.leave').format(ui_text('ux2.settings.tab.' + key))])
+                with self.answer(True):
+                    self.click_tab('notifications')
+                    self.assertEqual(self.tabs.widget.currentIndex(), KEYS.index('notifications'))
+                    del self.asked[:]
+                    self.click_tab(key)
+                    self.assertEqual(self.asked, [])  # the tab being left has no draft
+                self.assertEqual(self.marked()[-1:] or (key,), (self.marked() or (key,))[-1:])
+                self.assertIn(key, self.marked())
+                type_into(self.panel.key_ref, ACCEPTED.key_ref)
+                type_into(self.panel.fee_discount, '0.6')
+                type_into(self.window.stock_budget, str(self.window.state.settings.stock_allocation))
+
+    def test_the_keyboard_asks_the_same_question(self):
+        self.show_tab('connection')
+        self.dirty_tab('connection')
+        bar = self.tabs.widget.tabBar()
+        bar.setFocus()
+        with self.answer(False):
+            QTest.keyClick(bar, Qt.Key.Key_Right)
+        self.assertEqual((self.tabs.widget.currentIndex(), len(self.asked)), (0, 1))
+
+    def test_leaving_the_page_asks_once_and_cancel_returns(self):
+        self.dirty_tab('fees')
+        question = ui_text('ux2.settings.leave').format(ui_text('ux2.settings.tab.fees'))
+        ways = {
+            'navigation': lambda: self.click_page(1),
+            'pnl badge': lambda: (QTest.mouseClick(self.window.pnl_badge, Qt.MouseButton.LeftButton), QTest.qWait(20)),
+            'shortcut': lambda: (self.window.navigation.setCurrentRow(3), QTest.qWait(20)),
+            'research page': lambda: (self.window.legacy_requested.connect(self.show_research), self.window.legacy_recovery_button.click(), QTest.qWait(20)),
+        }
+        self.research = QWidget()
+        self.window.pages.addWidget(self.research)
+        for name, leave in ways.items():
+            with self.subTest(way=name):
+                self.window.navigation.setCurrentRow(5)
+                self.window.pages.setCurrentIndex(5)
+                self.app.processEvents()  # the settings page has been shown
+                del self.asked[:]
+                with self.answer(False):
+                    leave()
+                self.assertEqual(self.asked, [question])
+                self.assertEqual((self.window.pages.currentIndex(), self.window.navigation.currentRow()), (5, 5))
+        del self.asked[:]
+        with self.answer(True):
+            self.click_page(1)
+        self.assertEqual((self.window.pages.currentIndex(), self.asked), (1, [question]))
+        del self.asked[:]
+        with self.answer(True):
+            self.click_page(5)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self.panel.fee_discount.text(), '0.25')  # the draft outlived the visit elsewhere
+
+    def test_a_route_that_only_passes_through_the_settings_page_asks_nothing(self):
+        # The research views move the navigation to "settings" and show their own panel in the same call.
+        self.dirty_tab('fees')
+        research = QWidget()
+        self.window.pages.addWidget(research)
+        self.window.navigation.setCurrentRow(1)
+        QTest.qWait(20)
+        del self.asked[:]
+        self.window.navigation.setCurrentRow(5)
+        self.window.pages.setCurrentWidget(research)
+        QTest.qWait(20)
+        self.assertEqual((self.asked, self.window.pages.currentWidget()), ([], research))
+
+    def show_research(self, _page):
+        self.window.pages.setCurrentWidget(self.research)
+
+    def test_a_clean_page_is_left_without_a_question(self):
+        with self.answer(False):
+            for row in (0, 5, 2, 5):
+                self.click_page(row)
+                self.assertEqual(self.window.pages.currentIndex(), row)
+        self.assertEqual(self.asked, [])
+
+    def test_closing_the_window_with_a_draft_asks_first(self):
+        self.window.show()
+        self.dirty_tab('connection')
+        self.window.setProperty('allow_close_for_tests', False)
+        try:
+            with self.answer(False):
+                self.assertFalse(self.window.close())
+            self.assertEqual(self.asked, [ui_text('ux2.settings.leave_close').format(ui_text('ux2.settings.tab.connection'))])
+            self.assertTrue(self.window.isVisible())
+            del self.asked[:]
+            with self.answer(True):
+                self.assertTrue(self.window.close())
+            self.assertEqual(len(self.asked), 2)  # the draft question, then the usual close summary
+        finally:
+            self.window.setProperty('allow_close_for_tests', True)
+
+    def test_every_tab_can_be_opened_by_name_from_any_page(self):
+        for row in (0, 1, 5):
+            for key in KEYS:
+                with self.subTest(page=row, tab=key):
+                    self.window.navigation.setCurrentRow(row)
+                    open_settings(self.window, key)
+                    self.app.processEvents()
+                    self.assertEqual((self.window.pages.currentIndex(), self.tabs.widget.currentIndex()), (5, KEYS.index(key)))
+
+    def test_the_wizard_button_opens_the_tab_its_reason_points_at(self):
+        for environment, key in ((Environment.LOCAL, 'account'), (Environment.BROKER_SIMULATION, 'connection'), (Environment.LIVE, 'connection')):
+            with self.subTest(environment=environment.value):
+                self.apply(environment=environment, strategy_products=())
+                self.show_tab('backup')
+                self.window.navigation.setCurrentRow(1)
+
+                def press(wizard):
+                    wizard.show()
+                    wizard.next()
+                    self.app.processEvents()
+                    self.assertTrue(wizard.market_settings.isVisible())
+                    QTest.mouseClick(wizard.market_settings, Qt.MouseButton.LeftButton)
+                    return wizard.result()
+
+                with patch.object(StrategyWizard, 'exec', press):
+                    self.window.new_strategy_button.click()
+                self.app.processEvents()
+                self.assertEqual((self.window.pages.currentIndex(), self.tabs.widget.currentIndex()), (5, KEYS.index(key)))
+
+    def test_polling_keeps_the_tab_the_drafts_the_caret_the_focus_and_the_scroll(self):
+        self.show_tab('connection')
+        self.dirty_tab('connection')
+        field = self.panel.key_ref
+        field.setCursorPosition(4)
+        page = self.window.pages.widget(5)
+        page.verticalScrollBar().setValue(40)
+        field.setFocus()
+        scrolled = page.verticalScrollBar().value()
+        with self.answer(False):
+            for revision in (self.panel.view.revision, self.panel.view.revision + 1):
+                self.apply(sinopac_connection=replace(connected_view(revision), settings=ACCEPTED), quote_revision=revision)
+                self.tabs.refresh()
+        self.assertEqual((field.text(), field.cursorPosition(), self.tabs.widget.currentIndex()), (DRAFT_KEY, 4, 0))
+        self.assertIs(self.window.focusWidget(), field)
+        self.assertEqual((page.verticalScrollBar().value(), self.asked), (scrolled, []))
+        self.show_tab('account')  # no question: the answer above was never needed
+        self.show_tab('fees')
+        self.dirty_tab('fees')
+        self.panel.fee_discount.setCursorPosition(2)
+        self.apply(sinopac_connection=replace(connected_view(self.panel.view.revision + 1), settings=ACCEPTED))
+        self.assertEqual((self.panel.fee_discount.text(), self.panel.fee_discount.cursorPosition()), ('0.25', 2))
+
+    def test_fees_follow_newly_accepted_values_while_only_the_connection_has_a_draft(self):
+        self.dirty_tab('connection')
+        newer = replace(ACCEPTED, fee_discount=Decimal('0.9'))
+        self.apply(sinopac_connection=replace(connected_view(self.panel.view.revision + 1), settings=newer))
+        self.assertEqual((self.panel.fee_discount.text(), self.panel.key_ref.text()), ('0.9', DRAFT_KEY))
+        self.assertEqual(self.tabs.unsaved(), ('connection',))
+
+    def test_each_tab_fits_both_sizes_and_every_control_is_named_and_reachable(self):
+        self.window.advanced.setChecked(True)
+        self.panel.certificate_group.setChecked(True)
+        page = self.window.pages.widget(5)
+        for width, height in ((1366, 768), (1920, 1080), (910, 512)):
+            self.window.resize(width, height)
+            for key in KEYS:
+                with self.subTest(size=(width, height), tab=key):
+                    self.show_tab(key)
+                    self.assertEqual(page.horizontalScrollBar().maximum(), 0)
+                    shown = self.tabs.widget.currentWidget()
+                    for control in shown.findChildren(QWidget):
+                        if isinstance(control, (QAbstractButton, QLineEdit, QComboBox, QAbstractSpinBox)) and control.isVisibleTo(shown):
+                            if isinstance(control.parentWidget(), (QAbstractSpinBox, QComboBox)):
+                                continue
+                            self.assertTrue(control.accessibleName() or getattr(control, 'text', str)(), control.objectName())
+                            self.assertNotEqual(control.focusPolicy(), Qt.FocusPolicy.NoFocus, control.objectName())
+                            self.assertLessEqual(control.mapTo(shown, QPoint(control.width(), 0)).x(), shown.width(), control.objectName())
+
+    def test_a_short_tab_does_not_scroll_like_the_longest_one(self):
+        self.window.resize(1366, 768)
+        page = self.window.pages.widget(5)
+        self.show_tab('connection')
+        longest = page.verticalScrollBar().maximum()
+        self.show_tab('notifications')
+        self.assertGreater(longest, 0)
+        self.assertEqual(page.verticalScrollBar().maximum(), 0)
+
+    def test_the_settings_page_still_has_one_primary_button(self):
+        page = self.window.pages.widget(5)
+        primaries = [button.objectName() for button in page.findChildren(QPushButton) if button.property('role') == 'primary']
+        self.assertEqual(primaries, ['sinopac_save_connect'])
+
+    def test_disconnect_still_asks_with_cancel_as_default(self):
+        defaults = []
+        self.confirm.stop()  # the real dialog, answered at the Qt level
+        with patch.object(QMessageBox, 'exec', lambda box: defaults.append(box.defaultButton().text()) or QMessageBox.StandardButton.Cancel):
+            self.show_tab('connection')
+            self.click(self.panel.disconnect_button)
+        self.assertEqual(defaults, [ui_text('v2.cancel')])
+        self.assertEqual([command.action for command in self.facade.commands if command.action is UiAction.DISCONNECT_SINOPAC], [])
+
+
+if __name__ == '__main__':
+    unittest.main()
