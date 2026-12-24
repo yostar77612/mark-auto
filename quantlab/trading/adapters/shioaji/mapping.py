@@ -68,7 +68,7 @@ def order_from_sdk(raw: object, local_order_id: str, plan: OrderPlan, binding: I
     multiplier = 1000 if binding.spec.market is Market.STOCK and lot == 'Common' else 1
     cumulative *= multiplier
     price = sdk_decimal(getattr(raw_order, 'price', plan.limit_price), 'order price')
-    deals = getattr(status, 'deals', ())
+    deals = tuple(getattr(status, 'deals', None) or ())  # read once: the SDK appends to this list from its callback thread
     if deals:
         quantities = tuple(sdk_value(item, 'quantity') for item in deals)
         references = tuple(sdk_text(sdk_value(item, 'seq')) for item in deals)
