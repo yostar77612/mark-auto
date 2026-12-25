@@ -448,7 +448,6 @@ class DecidedExitTests(unittest.TestCase):
             self.assertFalse(self.decided(self.states(paused=False)))  # running, the engine decides on each bar
             self.assertFalse(self.decided())  # and what was missed before is its business
 
-
     def test_an_official_daily_strategy_wanted_out_while_nobody_asked_it(self):
         """Which history it is asked for, and that no bar from after the close of the day before counts."""
         self.now, self.engine.calendar = datetime(2026, 12, 24, 10, tzinfo=TAIPEI), built_in_calendar()

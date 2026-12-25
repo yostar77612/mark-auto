@@ -266,9 +266,7 @@ class SentExitTests(Matrix):
                 self.assertEqual([row for row in self.told().values() if row.level == 'URGENT'], [])  # it was sent a moment ago
                 self.falling(START + 1, START + 4)
                 (row,) = (row for row in self.board().notices if row.level == 'URGENT')
-                self.assertEqual(
-                    (row.code, row.position, row.subject, row.ended_at, row.action_code), ('EXIT_UNFILLED', 'YES', SPEC, None, 'CHECK_EXIT_ORDER')
-                )
+                self.assertEqual((row.code, row.position, row.subject, row.ended_at, row.action_code), ('EXIT_UNFILLED', 'YES', SPEC, None, 'CHECK_EXIT_ORDER'))
                 self.assertIn('一直沒有成交', TEXTS['notice.what.exit_unfilled'])
                 self.assertEqual(app.broker.net(), 4)
                 app.broker.hold = False
@@ -320,7 +318,7 @@ class StockQuoteTests(Day):
     def begin(self):
         app = self.app = rehearsal.installed(self, notices=True)
         app.before_open(DAY)
-        self.engine, self.strategy = app.engine, 'swing'
+        self.engine, self.strategy, self.last = app.engine, 'swing', None
 
     def look(self):
         engine, key, runtime = self.engine, self.STOCK.instrument_id, self.app.bundle.manual_runtime
@@ -338,8 +336,8 @@ class StockQuoteTests(Day):
             fees=engine.fees,
             mxf_fee_per_contract=None,
         )
-        refusals = {key: code for code in getattr(runtime, 'quote_refusals', {}).values()}
-        with patch.object(self.app.bundle, 'engine', shown), patch.object(runtime, 'quote_refusals', refusals, create=True):
+        refusals = {key: runtime.quote_refusals[SPEC]} if SPEC in runtime.quote_refusals else {}
+        with patch.object(self.app.bundle, 'engine', shown), patch.object(runtime, 'quote_refusals', refusals):
             self.app.look()
 
     def watch(self, start, end, traded=None):
@@ -348,7 +346,8 @@ class StockQuoteTests(Day):
         now, until = rehearsal.taipei(DAY, hour, minute), rehearsal.taipei(DAY, last_hour, last_minute)
         while now < until:
             app.clock.value = now
-            app.broker.last_trade = traded(now) if traded is not None else None
+            last = traded(now) if traded is not None else now
+            app.broker.last_trade = self.last = max(last, self.last) if self.last is not None else last  # never an earlier one again
             app.query()
             self.look()
             now += timedelta(seconds=2)

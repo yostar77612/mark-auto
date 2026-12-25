@@ -274,7 +274,10 @@ class RuleTests(Folder):
         now = self.run_from(at(), 0, exits=(('TMF', 'EXIT_UNFILLED'),))
         for left in ('3/4', '1/4'):
             now = self.run_from(now + timedelta(seconds=2), 0, exits=((f'TMF {left}', 'EXIT_PARTLY_FILLED'),))
-        self.assertEqual([(row.subject, row.superseded, row.ended_at is None) for row in self.shown()], [('TMF 1/4', False, True), ('TMF 3/4', True, False), ('TMF', True, False)])
+        self.assertEqual(
+            [(row.subject, row.superseded, row.ended_at is None) for row in self.shown()],
+            [('TMF 1/4', False, True), ('TMF 3/4', True, False), ('TMF', True, False)],
+        )
         self.run_from(now + timedelta(seconds=2), 60)
         self.assertEqual((self.shown()[0].superseded, self.shown()[0].ended_at), (False, now + timedelta(seconds=2)))
 

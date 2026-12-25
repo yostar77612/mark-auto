@@ -267,7 +267,8 @@ class NoticeReader:
                 quote is not None
                 and timedelta(0) <= now - quote.received_at <= QUOTE_VALID_FOR
                 or refusal == 'session_closed'  # a trade of an earlier session
-                or refusal == 'validation_failed' and (first or not trades)  # without the prices of a contract that trades
+                or refusal == 'validation_failed'
+                and (first or not trades)  # without the prices of a contract that trades
             ):
                 interrupted.append((instrument_id, guarded))
             elif not trades:
