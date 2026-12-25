@@ -989,6 +989,63 @@ class FeedbackOwnerTests(unittest.TestCase):
         self.assert_failure_first('stop all', failure, 'the other account stopped')
         self.assertIn(account, self.line())
 
+    def test_a_refused_connection_names_its_reason_once(self):
+        reason = ui_text('m2.connection.permission_denied')
+        self.ready(phase='DISCONNECTED', error_code='permission_denied')
+        self.facade.reject_connection = True
+        self.panel.save_connect.click()
+        self.drain()
+        self.assertTrue(self.line().startswith(reason))
+        self.assertEqual(self.line().count(reason), 1, self.line())
+        self.assertIn(ui_text('m2.connection.disconnected'), self.line())
+
+    def test_silence_of_the_engine_is_said_once_and_never_over_an_unanswered_command(self):
+        self.ready()
+        self.facade.answer, failure = ConnectionError('private'), self.ANSWERS['unanswered'][1]
+        self.press('resume')
+        self.drain()
+        self.assertEqual(self.line(), failure)
+        self.facade.failure = True
+        self.refresh()
+        self.facade.failure = False
+        self.refresh()
+        self.assertEqual(self.line(), failure, 'the reading that failed after it does not own the line')
+        self.facade.failure = True
+        self.refresh()
+        self.window.feedback_bar.close_button.click()
+        self.refresh()
+        self.assertFalse(self.window.feedback_bar.isVisible(), 'closed is closed, however long the engine stays silent')
+
+    def test_the_end_of_an_engine_connection_does_not_replace_a_later_answer(self):
+        for later in (True, False):
+            with self.subTest(another_command=later):
+                self.ready()
+                self.facade.state = replace(self.facade.state, version=self.facade.state.version + 1, engine_state='CONNECTING')
+                self.facade.answer = UiReceipt(True, 'connection_pending', '')
+                self.press('reconcile')
+                self.drain()
+                self.assertEqual(self.line(), ui_text('v2.connection_pending'))
+                if later:
+                    self.facade.answer, expected = self.ANSWERS['accepted']
+                    self.press('stop all')
+                    self.drain()
+                else:
+                    expected = ui_text('v2.connection_request_finished')
+                self.facade.state = replace(self.facade.state, version=self.facade.state.version + 1, engine_state='RUNNING')
+                self.refresh()
+                self.assertEqual(self.line(), expected)
+
+    def test_an_unanswered_connection_command_is_not_described_by_the_old_state(self):
+        self.ready()
+        self.facade.hold_connection = True
+        self.panel.save_connect.click()
+        self.wait(self.facade.connection_entered.is_set)
+        self.window.apply_state(self.window.state)  # what a declined change of the account does
+        self.assertEqual(self.line(), ui_text('v2.working'))
+        self.facade.connection_release.set()
+        self.drain()
+        self.assertNotEqual(self.line(), ui_text('v2.working'))
+
 
 if __name__ == '__main__':
     unittest.main()

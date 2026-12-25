@@ -9,8 +9,9 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox, QGroupBox, QLabel, QLineEdit, QSpinBox, QTableWidget, QWidget
+from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox, QGroupBox, QInputDialog, QLabel, QLineEdit, QSpinBox, QTableWidget, QWidget
 
+from desktop_app.features.trading.manual_presenter import reason_text
 from desktop_app.features.trading.widgets import selected_id
 from desktop_app.shell.theme import _apply_trading_page_theme, apply_theme, style_automatic_controls
 from desktop_app.strings.catalog import ui_text
@@ -538,6 +539,38 @@ class EverySecondTests(PageCase):
             self.drain()
         self.assertEqual(bar.message.text(), ui_text('v2.completed'))
 
+    def test_a_position_that_cannot_be_closed_now_stays_said_as_well(self):
+        send, bar = self.facade.execute, self.window.feedback_bar
+
+        def not_allowed(command):
+            receipt = send(command)
+            manual = self.facade.state.manual
+            if command.action is UiAction.PREVIEW_MANUAL:
+                self.facade.state = replace(
+                    self.facade.state, manual=replace(manual, preview=replace(manual.preview, allowed=False, reasons=('risk_rejected',)))
+                )
+            return receipt
+
+        ready, held = self.facade.state.manual, self.facade.state.positions[0]
+        silent = replace(ready, instruments=tuple(replace(item, bid=None, ask=None) for item in ready.instruments))
+        owned = replace(held, account_ref='sim-stock', strategy_id='manual-1')
+        for name, failure, facts in (
+            ('not allowed', reason_text('risk_rejected'), {}),
+            ('no quote', ui_text('m2m.stale_quote'), {'manual': silent}),
+            ('nothing to sell', ui_text('u2.exit_unavailable'), {'positions': (replace(owned, sellable_quantity=0),)}),
+        ):
+            with self.subTest(name):
+                self.enter(SIM, **{'manual': ready, **facts})
+                self.pick(self.window.positions)
+                with patch.object(self.facade, 'execute', side_effect=not_allowed), patch.object(self.window, '_confirm') as confirm:
+                    self.control('flatten_button').click()
+                    self.drain()
+                confirm.assert_not_called()
+                self.window.command(UiAction.RECONCILE)
+                self.drain()
+                first, second = bar.message.text().split('\n')
+                self.assertEqual((first.startswith('「平倉」'), first.endswith(failure), second), (True, True, ui_text('v2.completed')))
+
     def test_a_flatten_pressed_during_another_command_stays_refused_in_sight(self):
         self.enter(SIM)
         self.pick(self.window.positions)
@@ -610,6 +643,31 @@ class KeyboardTests(PageCase):
             self.drain()
         confirm.assert_called_once()
         self.assertEqual([(command.action, command.target_id) for command in self.facade.commands], [(UiAction.FLATTEN, 'lot-1')])
+
+    def test_the_focus_never_falls_on_a_button_that_sends_without_asking(self):
+        for name, stay in (('manual_cancel', True), ('manual_amend', True), ('manual_cancel', False)):
+            with self.subTest(name, pressed=stay):
+                self.enter(SIM)
+                self.pick(self.window.orders)
+                self.window.activateWindow()
+                control, visited = self.control(name), []
+                control.setFocus()
+                self.assertIs(self.window.focusWidget(), control)
+                self.app.focusChanged.connect(lambda _old, new, seen=visited: seen.append(new))
+                self.addCleanup(self.app.focusChanged.disconnect)
+                with patch.object(self.window, '_confirm', return_value=True), patch.object(QInputDialog, 'getText', return_value=('41', True)):
+                    if stay:
+                        QTest.keyClick(control, Qt.Key.Key_Space)
+                    else:  # the button goes off by itself
+                        self.apply(manual=replace(self.facade.state.manual, can_mutate=False))
+                    self.assertIs(self.window.focusWidget(), self.window.orders)
+                    self.drain()
+                self.app.focusChanged.disconnect()
+                self.doCleanups()
+                self.assertIs(self.window.focusWidget(), self.window.orders)
+                self.assertFalse({self.window.reconcile_button, self.control('trading_auto_reconcile')} & set(visited))
+                self.apply(manual=replace(self.facade.state.manual, can_mutate=True))
+        self.assertEqual([command.action for command in self.facade.commands], [UiAction.CANCEL_MANUAL, UiAction.AMEND_MANUAL])
 
 
 if __name__ == '__main__':

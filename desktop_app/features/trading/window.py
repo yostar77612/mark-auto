@@ -437,7 +437,10 @@ class TradingWindow(QMainWindow):
         if receipt.accepted:
             self._feedback(connection_line(command.action, view, self._known_error), command)
         else:  # final: what the connection does later is not the answer of this command
-            self._feedback(' '.join(dict.fromkeys((reason_text(receipt.code), phase_text(view)))))
+            reason = reason_text(receipt.code)
+            if reason_text(view.error_code) == reason:
+                view = replace(view, error_code='')  # the same thing is not said twice
+            self._feedback(' '.join((reason, phase_text(view))))
 
     def _follow_connection(self) -> None:
         """An accepted connection command goes on in the background; its line follows it as long as it is there."""
@@ -467,13 +470,13 @@ class TradingWindow(QMainWindow):
 
     def _engine_lost(self, command: UiCommand | None, reason: str, stop_title: str = '') -> None:
         """No answer. A command that got none keeps its line when the engine is back; the line of a state read is over then."""
-        bar, reported = self.feedback_bar, not self._engine_reachable
+        reported = not self._engine_reachable
         self._engine_reachable = False
         self.broker_panel.unavailable(reason)
         if command is None:
-            owner, speaks = _ENGINE_LOST, not reported or bar.owner is _ENGINE_LOST
+            owner, speaks = _ENGINE_LOST, not reported  # once: what a command got as its answer meanwhile stays, and so does a closed line
         elif command.action in CONNECTION_ACTIONS:
-            owner, speaks = _ENGINE_LOST, bar.owner is command
+            owner, speaks = _ENGINE_LOST, self.feedback_bar.owner is command
         else:
             owner, speaks = command, True
         if speaks:

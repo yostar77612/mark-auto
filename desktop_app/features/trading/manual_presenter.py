@@ -205,8 +205,12 @@ def render_manual(controller, state):
     can_submit = manual.can_test if preview and preview.purpose is ManualPurpose.DIAGNOSTIC_TMF else manual.can_submit
     form.submit.setEnabled(ready and can_submit and preview is not None and preview.allowed)
     form.preview.setToolTip(ui_text('m2m.source_details').format(preview.funds_source, preview.cost_source) if preview else '')
-    controller.cancel.setEnabled(ready and manual.can_mutate and controller.selected_order() is not None)
-    controller.amend.setEnabled(controller.cancel.isEnabled())
+    can_change = ready and manual.can_mutate and controller.selected_order() is not None
+    if not can_change and controller.window.focusWidget() in (controller.cancel, controller.amend):
+        # Left to itself the focus goes on to the reconciliation, which the next key press would send without a question.
+        controller.window.orders.setFocus()
+    controller.cancel.setEnabled(can_change)
+    controller.amend.setEnabled(can_change)
     if simulation:
         position_id = selected_id(controller.window.positions)
         owned = any(

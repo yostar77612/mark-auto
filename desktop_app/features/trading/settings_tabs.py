@@ -12,7 +12,8 @@ def _reading_order(layout, owner):
     """The Tab stops under a layout of `owner`, in the order the layout places them on screen.
 
     Never through QLayout.itemAt(): PySide keeps the wrapper of every item it returns, and once Qt deletes the item (an
-    account box goes away on disconnect) that wrapper points at freed memory. See desktop_app/components/layout_items.py.
+    account box goes away on disconnect) that wrapper points at freed memory. The same as layout_entries() in
+    desktop_app/components/layout_items.py, which this package may not import (tools/check_trading_architecture.py).
     """
     direct = Qt.FindChildOption.FindDirectChildrenOnly
     entries = [*owner.findChildren(QWidget, options=direct), *layout.findChildren(QLayout, options=direct)]
