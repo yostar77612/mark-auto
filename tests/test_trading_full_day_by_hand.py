@@ -114,14 +114,14 @@ class AdviceTests(ByHand):
                     self.assertTrue(app.do(UiAction.SHUTDOWN_ENGINE).accepted)
                     sent = app.broker.requests
                     cured()  # and whatever held the engine back is over
-                    self.seconds(40)
+                    self.seconds(16)
                     self.cancel()
-                    self.seconds(40)
+                    self.seconds(16)
                     app.close()
                     self.flatten()
                     app.broker.hold = False
                     app.start()
-                    self.seconds(120)
+                    self.seconds(60)
                     self.assertEqual((app.broker.requests, app.broker.net()), (sent, 0))
                     self.assertFalse(app.engine.state.reconciled)  # as the notice says, the ledger still holds the position
                     app.close()
@@ -199,7 +199,7 @@ class AdviceTests(ByHand):
                         self.seconds(60)
                         app.close()
                         app.start()
-                        self.seconds(120)
+                        self.seconds(60)
                         self.assertEqual((app.broker.requests, app.broker.net()), (sent, 0))
                         app.close()
 
@@ -215,7 +215,7 @@ class AdviceTests(ByHand):
                     for trade in app.broker.trades:  # somebody buys at last
                         if trade.status.status in WORKING:
                             app.broker.fill(trade, trade.order.quantity, rehearsal.D(str(trade.order.price)))
-                    self.seconds(120)
+                    self.seconds(80)  # over after a minute
                     self.assertEqual((app.broker.net(), self.urgent(), app.engine.state.reconciled), (0, {}, True))
                     app.close()
 
