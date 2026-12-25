@@ -1,6 +1,7 @@
 """Notices, daily summaries and closing points on disk (M12-B): their own SQLite file, rows are only ever added.
 
-The first row of a key stays, so writing something again after a restart changes nothing. Only what is older than the time
+The first row of a key stays, so writing something again after a restart changes nothing. A closing point that turned out to be
+wrong gets another revision beside the first one. Only what is older than the time
 it is kept goes. A file that cannot be read is left exactly as it is, and nothing is written to it.
 """
 
@@ -23,11 +24,13 @@ _SCHEMA = (
     ' position TEXT NOT NULL, detail TEXT NOT NULL, started_at TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS marks(notice_id TEXT NOT NULL, kind TEXT NOT NULL, at TEXT NOT NULL, level TEXT NOT NULL, position TEXT NOT NULL,'
     ' PRIMARY KEY(notice_id, kind, at))',
-    # The minutes of the day session in which the program ran with the market connected.
+    # The minutes of the day session in which somebody looked at the program, and those with the market connected.
+    'CREATE TABLE IF NOT EXISTS looked(trade_date TEXT NOT NULL, minute INTEGER NOT NULL, PRIMARY KEY(trade_date, minute))',
     'CREATE TABLE IF NOT EXISTS seen(trade_date TEXT NOT NULL, minute INTEGER NOT NULL, PRIMARY KEY(trade_date, minute))',
     'CREATE TABLE IF NOT EXISTS summaries(trade_date TEXT NOT NULL, complete INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(trade_date, complete))',
     f'CREATE TABLE IF NOT EXISTS closes(trade_date TEXT NOT NULL, source TEXT NOT NULL, strategy_id TEXT NOT NULL, version TEXT NOT NULL,'
-    f' realized TEXT NOT NULL, unrealized TEXT NOT NULL, costs TEXT NOT NULL, equity TEXT NOT NULL, PRIMARY KEY({_CLOSE}))',
+    f' realized TEXT NOT NULL, unrealized TEXT NOT NULL, costs TEXT NOT NULL, equity TEXT NOT NULL, model TEXT NOT NULL, began INTEGER NOT NULL,'
+    f' revision INTEGER NOT NULL, written_at TEXT NOT NULL, PRIMARY KEY({_CLOSE},revision))',
     f'CREATE TABLE IF NOT EXISTS revoked(trade_date TEXT NOT NULL, source TEXT NOT NULL, strategy_id TEXT NOT NULL, version TEXT NOT NULL,'
     f' PRIMARY KEY({_CLOSE}))',
     'CREATE TABLE IF NOT EXISTS remembered(id INTEGER PRIMARY KEY, name TEXT NOT NULL, value TEXT NOT NULL)',
@@ -35,9 +38,10 @@ _SCHEMA = (
 _ADD = {
     'notice': 'INSERT OR IGNORE INTO notices VALUES(?,?,?,?,?,?,?)',
     'mark': 'INSERT OR IGNORE INTO marks VALUES(?,?,?,?,?)',
+    'looked': 'INSERT OR IGNORE INTO looked VALUES(?,?)',
     'seen': 'INSERT OR IGNORE INTO seen VALUES(?,?)',
     'summary': 'INSERT OR IGNORE INTO summaries VALUES(?,?,?)',
-    'close': 'INSERT OR IGNORE INTO closes VALUES(?,?,?,?,?,?,?,?)',
+    'close': 'INSERT OR IGNORE INTO closes VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
     'revoked': 'INSERT OR IGNORE INTO revoked VALUES(?,?,?,?)',
     'remembered': 'INSERT INTO remembered(name,value) VALUES(?,?)',
 }
@@ -121,12 +125,12 @@ class NoticeStore:
         day = before.isoformat()
         with self._transaction() as db:
             db.execute(
-                "DELETE FROM notices WHERE substr(started_at,1,10)<? AND (notice_id IN (SELECT notice_id FROM marks WHERE kind IN ('END','REPLACED')"
+                "DELETE FROM notices WHERE substr(started_at,1,10)<? AND (notice_id IN (SELECT notice_id FROM marks WHERE kind IN ('END','REPLACED','CLOSED')"
                 ' AND substr(at,1,10)<?))',
                 (day, day),
             )
             db.execute('DELETE FROM marks WHERE notice_id NOT IN (SELECT notice_id FROM notices)')
-            for table in ('seen', 'summaries'):
+            for table in ('looked', 'seen', 'summaries'):
                 db.execute(f'DELETE FROM {table} WHERE trade_date<?', (day,))
             db.execute('DELETE FROM remembered WHERE id NOT IN (SELECT max(id) FROM remembered GROUP BY name)')
 
@@ -134,7 +138,7 @@ class NoticeStore:
         """The newest of those that began or ended since then or still last, newest first."""
         query = (
             "SELECT n.notice_id,n.code,n.subject,n.level,n.position,n.detail,n.started_at,max(CASE WHEN m.kind='REPEAT' THEN m.at END),"
-            " max(CASE WHEN m.kind IN ('END','REPLACED') THEN m.at END),max(m.kind='REPLACED'),max(m.level='URGENT') FROM notices n"
+            " max(CASE WHEN m.kind IN ('END','REPLACED','CLOSED') THEN m.at END),max(m.kind IN ('REPLACED','CLOSED')),max(m.level='URGENT'),max(m.kind='CLOSED') FROM notices n"
             ' LEFT JOIN marks m ON m.notice_id=n.notice_id GROUP BY n.notice_id'
         )
         rows = []
@@ -146,12 +150,15 @@ class NoticeStore:
                 continue
             repeated = datetime.fromisoformat(row[7]) if row[7] else started
             level = 'URGENT' if row[10] else row[3]
-            rows.append(Notice(row[0], row[1], row[2], level, latest.get(row[0], row[4]), row[5], started, repeated, ended, bool(row[9])))
+            rows.append(Notice(row[0], row[1], row[2], level, latest.get(row[0], row[4]), row[5], started, repeated, ended, bool(row[9]), bool(row[11])))
         rows.sort(key=lambda row: row.started_at, reverse=True)
         return tuple(rows[:limit])
 
     def seen(self, day: date) -> frozenset[int]:
         return frozenset(row[0] for row in self._rows('SELECT minute FROM seen WHERE trade_date=?', (day.isoformat(),)))
+
+    def looked(self, day: date) -> frozenset[int]:
+        return frozenset(row[0] for row in self._rows('SELECT minute FROM looked WHERE trade_date=?', (day.isoformat(),)))
 
     def seen_dates(self) -> tuple[date, ...]:
         return tuple(date.fromisoformat(row[0]) for row in self._rows('SELECT DISTINCT trade_date FROM seen ORDER BY trade_date'))
@@ -170,8 +177,10 @@ class NoticeStore:
         return {date.fromisoformat(row[0]): bool(row[1]) for row in rows}
 
     def closes(self) -> list[tuple]:
+        """The last revision of each point the program still stands by."""
         return self._rows(
-            f'SELECT {_CLOSE},realized,unrealized,costs,equity FROM closes WHERE ({_CLOSE}) NOT IN (SELECT {_CLOSE} FROM revoked) ORDER BY {_CLOSE}'
+            f'SELECT {_CLOSE},realized,unrealized,costs,equity,model,began,max(revision) FROM closes WHERE ({_CLOSE}) NOT IN (SELECT {_CLOSE} FROM revoked)'
+            f' GROUP BY {_CLOSE} ORDER BY {_CLOSE}'
         )
 
     def remembered(self) -> dict[str, str]:

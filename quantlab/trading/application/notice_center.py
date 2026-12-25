@@ -32,7 +32,6 @@ SHOWN = timedelta(hours=24)
 MAX_SHOWN = 200
 MAX_HISTORY = 500
 MAX_WAITING = 5_000
-LOAD_ATTEMPTS = 15  # turns; a file that stays locked for longer must not silence the notices
 SUMMARY_AT = 14, 30
 SUMMARY_DAYS = 14  # how far back a missing or incomplete summary is made up for, in calendar days
 _MINUTE = timedelta(minutes=1)
@@ -43,6 +42,7 @@ class NoticeStorePort(Protocol):
     def prune(self, before: date) -> None: ...
     def notices(self, since: datetime | None = None, limit: int = 500) -> tuple[Notice, ...]: ...
     def seen(self, day: date) -> frozenset[int]: ...
+    def looked(self, day: date) -> frozenset[int]: ...
     def seen_dates(self) -> tuple[date, ...]: ...
     def last_seen(self) -> tuple[date, int] | None: ...
     def summary(self, day: date) -> tuple[bool, str] | None: ...
@@ -74,7 +74,7 @@ class ShadowDay:
     """What the shadow record says of one day of one strategy."""
 
     strategy_id: str
-    judged: bool
+    judged: bool  # with everything known of it; otherwise it is asked again
     model: Decimal | None = None
     shadow: Decimal | None = None
     differences: tuple[str, ...] = ()
@@ -85,6 +85,9 @@ def shadow_day(view: ShadowView, status: tuple[str, str] | None, closing_price: 
     """The results of ``day`` from the comparison of the shadow record, with its classes and its nets (M12-A)."""
     strategy_id = view.strategy_id
     if status is None:
+        return ShadowDay(strategy_id, False)
+    if any(row.trade_date <= day for row in view.today):
+        # A trade that began by then ended on a day not judged yet: neither the result nor the close of this day is known.
         return ShadowDay(strategy_id, False)
     observed, whole = status[0] == 'OBSERVED', status[1] != 'shadow_history_incomplete'
     closed = [row for row in view.comparisons if row.exit_date == day]
@@ -139,6 +142,7 @@ def _view(notice: Notice) -> NoticeView:
         notice.detail,
         entry.explanation if entry is not None else '',
         notice.superseded,
+        notice.unresolved,
     )
 
 
@@ -152,7 +156,7 @@ class _Memory:
 
     running: bool = False
     deployed: frozenset[str] | None = None
-    position: str = UNKNOWN
+    position: str | None = None  # None: there never was a ledger
     values: dict[str, str] = field(default_factory=dict)  # as written
 
 
@@ -165,24 +169,24 @@ class NoticeCenter:
         self._episodes = Episodes()
         self._memory = _Memory()
         self._loaded = False
-        self._attempts = 0
+        self._first_look: datetime | None = None
         self._waiting: list[tuple[str, tuple]] = []  # rows not on disk yet
         self._recent: dict[str, Notice] = {}  # what CURRENT shows
         self._published: tuple[Notice, ...] = ()
         self._missed: tuple[tuple[datetime, datetime], ...] = ()
         self._minutes: set[tuple[date, int]] = set()  # seen by this process
+        self._looked: set[tuple[date, int]] = set()
         self._last_seen: tuple[date, int] | None = None
         self._first_day: date | None = None  # nothing is summed up before the program first ran
         self._summaries: dict[date, bool] = {}
         self._written: dict[date, DailySummaryView] = {}  # by this process: shown also when the disk refuses them
-        self._closed: set[tuple] = set()
-        self._closes: list[ClosingPoint] = []
+        self._closes: dict[tuple[str, str, str, str], Close] = {}
         self._pruned: date | None = None
 
     @property
-    def position(self) -> str:
-        """Of the program's own book when it was last known, perhaps before a restart."""
-        return self._memory.position
+    def position(self) -> str | None:
+        """Of the program's own book when it was last known, perhaps before a restart; None when it never had one."""
+        return self._memory.position or (None if self._loaded and self.fault != 'notice_store_damaged' else UNKNOWN)
 
     # ---- The notice thread.
 
@@ -191,11 +195,11 @@ class NoticeCenter:
         facts = replace(facts, now=now)
         if facts.settlements is not None:
             self.settlements = facts.settlements
+        self._first_look = self._first_look or now
         self._load(facts)
-        if not self._loaded:
-            self.checked_at = now
-            return
-        for change, notice in self._episodes.step(judge(facts, was_running=self._memory.running, deployed=self._memory.deployed), now):
+        resumed = facts.resumed_at is not None and self.checked_at is not None and facts.resumed_at > self.checked_at
+        judgement = judge(facts, was_running=self._memory.running or resumed, deployed=self._memory.deployed)
+        for change, notice in self._episodes.step(judgement, now, self._session_over):
             self._changed(change, notice, now)
         self._disabled(facts, now)
         for fill in fills:
@@ -203,7 +207,7 @@ class NoticeCenter:
             self._event(fill.key, fill.code, fill.subject, fill.at or now, position)
         self._remember(facts)
         self._mark_minute(facts)
-        self._add_closes(closes, revoked)
+        self._add_closes(closes, revoked, now)
         self._write(now)
         self._publish(now)
         self.checked_at = now
@@ -216,22 +220,25 @@ class NoticeCenter:
             values, last, dates = self.store.remembered(), self.store.last_seen(), self.store.seen_dates()
             summaries, closes = self.store.summary_dates(), self.store.closes()
         except DomainError as error:
-            self._failed(error)
-            self._attempts += 1
-            if error.code == 'notice_store_damaged' or self._attempts >= LOAD_ATTEMPTS:
-                self._loaded = True  # what earlier runs wrote is out of reach; from here on in memory
+            self._failed(error)  # meanwhile the notices go on without what earlier runs wrote
+            self._loaded = error.code == 'notice_store_damaged'  # that is out of reach for good
             return
         self._loaded, self.fault = True, ''
-        self._episodes = Episodes.of(known)
-        self._recent = {row.notice_id: row for row in known}
+        former = Episodes.of(known)
+        for key, notice in self._episodes.active.items():  # told again while the file did not answer: the former one goes on in it
+            if key in former.active:
+                self._changed('REPLACED', replace(former.active[key], ended_at=notice.started_at, superseded=True), notice.started_at)
+        self._episodes.active, self._episodes.ended = {**former.active, **self._episodes.active}, {**former.ended, **self._episodes.ended}
+        self._recent = {**{row.notice_id: row for row in known}, **self._recent}
         deployed = json.loads(values['deployed']) if 'deployed' in values else None
-        self._memory = _Memory(values.get('running') == '1', None if deployed is None else frozenset(deployed), values.get('position', UNKNOWN), values)
-        self._summaries, self._last_seen = summaries, last
-        self._first_day = dates[0] if dates else None
+        self._memory = _Memory(values.get('running') == '1', None if deployed is None else frozenset(deployed), values.get('position'), values)
+        self._summaries, self._last_seen = {**summaries, **self._summaries}, last
+        self._first_day = min((day for day in (*dates[:1], self._first_day) if day is not None), default=None)
         for row in closes:
-            self._keep_close(ClosingPoint(date.fromisoformat(row[0]), *row[1:4], *(Decimal(value) for value in row[4:8])))
+            point = ClosingPoint(date.fromisoformat(row[0]), *row[1:4], *(Decimal(value) for value in row[4:8]), row[10])
+            self._closes.setdefault(tuple(row[:4]), Close(point, row[8], bool(row[9])))
         if last is not None:
-            self._missed = self._gaps(last, facts.now)
+            self._missed = self._gaps(last, self._first_look)
             if self._missed:
                 self._event('unobserved:' + _utc(self._missed[0][0]), 'UNOBSERVED_SESSIONS', '', facts.now, UNKNOWN)
 
@@ -240,6 +247,20 @@ class NoticeCenter:
         today = now.astimezone(TAIPEI).date()
         days = [day for day in self.trading_days if last[0] <= day <= today][-KEEP_DAYS:]
         return tuple(gap for day in days for gap in unobserved(day, day in self.settlements, (), after, now))
+
+    def _session_over(self, started: datetime) -> datetime | None:
+        """When the session of that moment closed, or when this program was last open in it."""
+        day = started.astimezone(TAIPEI).date()
+        end = shadow_rules.session_end(day, day in self.settlements)
+        if self.checked_at is not None and self.checked_at >= end or (self._first_look or started) <= started:
+            return end
+        if (self._first_look or started) < end:
+            return end  # opened again in the same session: it goes on
+        try:
+            minutes = self.store.looked(day)
+        except DomainError:
+            return end
+        return min(end, shadow_rules.session_open(day) + (max(minutes) + 1) * _MINUTE) if minutes else end
 
     def _changed(self, change: str, notice: Notice, now: datetime) -> None:
         self._recent[notice.notice_id] = notice
@@ -268,6 +289,8 @@ class NoticeCenter:
                 self._event(f'disabled:{row.key}:{_utc(now)}', 'STRATEGY_DISABLED', row.name, now, facts.position)
 
     def _remember(self, facts: Snapshot) -> None:
+        if not self._loaded:
+            return  # it would hide what an earlier run remembered
         memory = self._memory
         if facts.automatic:
             memory.running = facts.automatic == 'RUNNING'
@@ -275,7 +298,9 @@ class NoticeCenter:
             memory.deployed = self._deployed(facts.strategies, memory.deployed)
         if facts.strategies is not None:  # with the ledger open: not the guess of a program just started
             memory.position = facts.position
-        values = {'running': str(int(memory.running)), 'position': memory.position}
+        values = {'running': str(int(memory.running))}
+        if memory.position is not None:
+            values['position'] = memory.position
         if memory.deployed is not None:
             values['deployed'] = json.dumps(sorted(memory.deployed))
         for name, value in values.items():
@@ -289,33 +314,35 @@ class NoticeCenter:
         return frozenset(row.key for row in strategies if row.state == 'ACTIVE' or row.evidence_expired and (before is None or row.key in before))
 
     def _mark_minute(self, facts: Snapshot) -> None:
-        if not facts.in_session or not facts.market_connected:
+        if not facts.in_session:
             return
         day = facts.now.astimezone(TAIPEI).date()
         seen = day, (facts.now - shadow_rules.session_open(day)) // _MINUTE
-        if seen not in self._minutes:
+        if seen not in self._looked:
+            self._looked.add(seen)
+            self._waiting.append(('looked', (day.isoformat(), seen[1])))
+        if facts.market_connected and seen not in self._minutes:
             self._minutes.add(seen)
             self._first_day = self._first_day or day
             self._waiting.append(('seen', (day.isoformat(), seen[1])))
 
-    def _keep_close(self, point: ClosingPoint) -> bool:
-        key = point.trade_date.isoformat(), point.source, point.strategy_id, point.version
-        if key in self._closed:
-            return False
-        self._closed.add(key)
-        self._closes.append(point)
-        return True
-
-    def _add_closes(self, closes: tuple[Close, ...], revoked: tuple[tuple[str, str, str, str], ...] = ()) -> None:
+    def _add_closes(self, closes: tuple[Close, ...], revoked: tuple[tuple[str, str, str, str], ...], now: datetime) -> None:
         for close in closes:
             point = close.point
-            if self._keep_close(point):
-                key = point.trade_date.isoformat(), point.source, point.strategy_id, point.version
-                self._waiting.append(('close', (*key, *(str(value) for value in (point.realized, point.unrealized, point.costs, point.equity)))))
+            key = point.trade_date.isoformat(), point.source, point.strategy_id, point.version
+            former = self._closes.get(key)
+            if key in revoked or former is not None and replace(former.point, revision=0) == replace(point, revision=0):
+                continue
+            if former is not None:  # more is known of that day now; both values stay on file
+                logger.warning('closing point of %s corrected (%s)', point.trade_date, point.source)
+            revision = 0 if former is None else former.point.revision + 1
+            close = replace(close, point=replace(point, revision=revision))
+            self._closes = {**self._closes, key: close}  # readers of the screen iterate over it
+            values = (str(value) for value in (point.realized, point.unrealized, point.costs, point.equity))
+            self._waiting.append(('close', (*key, *values, close.model, int(close.began), revision, _utc(now))))
         for key in revoked:
-            kept = [row for row in self._closes if (row.trade_date.isoformat(), row.source, row.strategy_id, row.version) != key]
-            if len(kept) != len(self._closes):
-                self._closes = kept
+            if key in self._closes:
+                self._closes = {other: close for other, close in self._closes.items() if other != key}
                 self._waiting.append(('revoked', key))
 
     def _write(self, now: datetime) -> None:
@@ -362,15 +389,15 @@ class NoticeCenter:
             result.append((day, late and day not in self._summaries))
         return tuple(result)
 
-    def add_day(self, day: date, rows: tuple[ShadowDay, ...], now: datetime, *, late: bool, simulated: tuple[Close, ...] = (), deployed: bool = False) -> bool:
-        """Write the summary of a day, or not yet. ``simulated``: the verified closes of that day."""
+    def add_shadow_closes(self, rows: tuple[ShadowDay, ...], now: datetime) -> None:
+        self._add_closes(tuple(Close(row.close, row.strategy_id) for row in rows if row.close is not None), (), now)
+
+    def add_day(self, day: date, rows: tuple[ShadowDay, ...], now: datetime, *, late: bool, deployed: bool = False) -> bool:
+        """Write the summary of a day, or not yet."""
         complete = all(row.judged for row in rows)
         if not complete and not late:
             return False
-        self._add_closes(tuple(Close(row.close, row.strategy_id) for row in rows if row.close is not None))
-        results = self._simulated(day, simulated)
-        strategies = tuple(SummaryStrategy(row.strategy_id, row.model, row.shadow, results.pop(row.strategy_id, None)) for row in rows)
-        strategies += tuple(SummaryStrategy(key, simulated_net_pnl=value) for key, value in sorted(results.items()))
+        self.add_shadow_closes(rows, now)
         try:
             seen = self.store.seen(day)
         except DomainError:
@@ -380,7 +407,7 @@ class NoticeCenter:
             day,
             complete,
             now.astimezone(timezone.utc),
-            strategies,
+            tuple(SummaryStrategy(row.strategy_id, row.model, row.shadow) for row in rows),
             tuple((row.strategy_id, result) for row in rows for result in row.differences),
             (),
             unobserved(day, day in self.settlements, seen),
@@ -394,19 +421,24 @@ class NoticeCenter:
         self._publish(now)
         return True
 
-    def _simulated(self, day: date, closes: tuple[Close, ...]) -> dict[str, Decimal | None]:
-        """Today's close less the one of the trading day before; without that one the result is unknown."""
+    def _simulated(self, day: date) -> dict[str, Decimal | None]:
+        """The closing points of the day less those of the trading day before; without one of them the result is unknown."""
         before = max((other for other in self.trading_days if other < day), default=None)
-        known = {(row.trade_date, row.source, row.strategy_id, row.version): row.equity for row in self._closes}
+        points = {
+            (close.point.trade_date, close.point.strategy_id, close.point.version): close
+            for close in self._closes.values()
+            if close.point.source == 'BROKER_SIMULATION' and close.point.trade_date in (before, day)
+        }
         results: dict[str, Decimal | None] = {}
-        for close in closes:
-            point = close.point
-            if point.trade_date != day:
-                continue
-            start = Decimal('0') if close.began else known.get((before, point.source, point.strategy_id, point.version))
-            name, value = close.model or point.strategy_id, None if start is None else point.equity - start
-            former = results.get(name, Decimal('0'))
-            results[name] = None if value is None or former is None else former + value
+        for (when, *version), close in points.items():
+            today, former = points.get((day, *version)), points.get((before, *version))
+            if when != day and today is not None:
+                continue  # counted with the point of the day
+            start = Decimal('0') if close.began and when == day else former.point.equity if former is not None else None
+            value = None if today is None or start is None else today.point.equity - start
+            name = close.model or close.point.strategy_id
+            total = results.get(name, Decimal('0'))
+            results[name] = None if value is None or total is None else total + value
         return results
 
     def _tomorrow(self, day: date, now: datetime, deployed: bool) -> tuple[str, ...]:
@@ -425,7 +457,12 @@ class NoticeCenter:
         if query.kind == 'CURRENT':
             return replace(board, notices=tuple(_view(row) for row in self._published))
         if query.kind == 'CLOSES':
-            return replace(board, closes=tuple(sorted(tuple(self._closes), key=lambda row: (row.source, row.strategy_id, row.version, row.trade_date))))
+            return replace(
+                board,
+                closes=tuple(
+                    sorted((close.point for close in self._closes.values()), key=lambda row: (row.source, row.strategy_id, row.version, row.trade_date))
+                ),
+            )
         try:
             if query.kind == 'HISTORY':
                 # What is not on disk yet belongs to it as well.
@@ -448,17 +485,37 @@ class NoticeCenter:
             return replace(board, summary=self._with_faults(summary, ()) if summary is not None else None, summary_dates=dates)
 
     def _with_faults(self, summary: DailySummaryView, earlier: tuple[Notice, ...]) -> DailySummaryView:
-        """The faults of that day as they are known now: one that lasted when the summary was written may be over."""
-        start = datetime.combine(summary.trade_date, datetime.min.time(), TAIPEI)
+        """What may still change after the summary was written, as it is known now: the simulated results and the faults."""
+        day = summary.trade_date
+        start = datetime.combine(day, datetime.min.time(), TAIPEI)
         rows = {row.notice_id: row for row in (*earlier, *self._published)}.values()
+        try:
+            looked = self.store.looked(day)
+        except DomainError:
+            looked = frozenset()
+        looked |= {minute for other, minute in tuple(self._looked) if other == day}
         faults = [
-            SummaryFault(
-                row.code,
-                row.started_at,
-                None if row.ended_at is None else int((row.ended_at - row.started_at).total_seconds()),
-                row.subject,
-            )
+            self._fault(row, day, looked)
             for row in rows
             if row.level != INFO and row.started_at < start + timedelta(days=1) and (row.ended_at is None or row.ended_at >= start)
         ]
-        return replace(summary, faults=tuple(sorted(faults, key=lambda row: row.started_at)[:MAX_HISTORY]))
+        results = self._simulated(day)
+        strategies = tuple(replace(row, simulated_net_pnl=results.pop(row.strategy_id, None)) for row in summary.strategies)
+        strategies += tuple(SummaryStrategy(name, simulated_net_pnl=value) for name, value in sorted(results.items()))
+        return replace(summary, strategies=strategies, faults=tuple(sorted(faults, key=lambda row: row.started_at)[:MAX_HISTORY]))
+
+    def _fault(self, row: Notice, day: date, looked: frozenset[int]) -> SummaryFault:
+        """How long it lasted within the session of that day, as far as somebody watched; outside of it, how long it lasted."""
+        opens, closes = shadow_rules.session_open(day), shadow_rules.session_end(day, day in self.settlements)
+        now = self.checked_at or closes
+        end = row.ended_at or now
+        lasting = row.ended_at is None and now < closes
+        if end <= opens or row.started_at >= closes:
+            return SummaryFault(row.code, row.started_at, None if row.ended_at is None else int((end - row.started_at).total_seconds()), row.subject)
+        first, last = max(opens, row.started_at), min(closes, end)
+        watched = timedelta(0)
+        for minute in looked:
+            begins = opens + minute * _MINUTE
+            watched += max(timedelta(0), min(last, begins + _MINUTE) - max(first, begins))
+        unresolved = row.unresolved or row.ended_at is None and not lasting or row.ended_at is not None and row.ended_at > closes
+        return SummaryFault(row.code, row.started_at, None if lasting else int(watched.total_seconds()), row.subject, unresolved)

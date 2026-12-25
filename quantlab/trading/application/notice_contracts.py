@@ -36,7 +36,8 @@ class NoticeView:
     subject: str = ''  # an instrument, the name of a strategy, a background task or a date
     detail_code: str = ''  # why, when the program knows
     detail: str = ''  # the sentence of the error table for it, '' when it has none
-    superseded: bool = False  # it ended because the same trouble got another name: no recovery
+    superseded: bool = False  # it ended without a recovery: the same trouble got another name, or see unresolved
+    unresolved: bool = False  # it still lasted when the session closed; the next session is judged anew
 
 
 @dataclass(frozen=True)
@@ -53,8 +54,9 @@ class SummaryStrategy:
 class SummaryFault:
     code: str
     started_at: datetime
-    seconds: int | None = None  # None while it lasts
+    seconds: int | None = None  # within the sessions somebody watched; None while it lasts
     subject: str = ''
+    unresolved: bool = False  # it still lasted when the session of that day closed
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,7 @@ class ClosingPoint:
     unrealized: Decimal
     costs: Decimal
     equity: Decimal
+    revision: int = 0  # above 0: corrected so many times; every former value stays on file
 
 
 @dataclass(frozen=True)
