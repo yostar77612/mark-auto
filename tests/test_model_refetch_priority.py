@@ -158,6 +158,16 @@ class RefetchTests(unittest.TestCase):
         self.assertEqual(starts, sorted(starts))  # oldest first, as ever
         self.assertEqual([key for key, *_ in self.asked][-1], 'TWSE:2330')
 
+    def test_an_old_missing_day_is_fetched_while_older_charts_already_wait_for_the_next_allowance(self):
+        long_ago = DAY - timedelta(days=40), DAY - timedelta(days=39)
+        self.open(430)  # 86 %: what is older stops at 85, what the day needs at 90
+        self.sync.request(stock('2330'), *long_ago, 2)
+        self.until(8, 5)
+        self.assertEqual(self.asked, [])
+        MarketTerminalService.download_background(self.market, (long_ago,))
+        self.until(8, 10)
+        self.assertEqual([key for key, *_ in self.asked], [SERIES.instrument_id])
+
     def test_the_allowance_limits_it_like_everything_else(self):
         for name, used, queries in (('traffic', 455, 0), ('queries of the session', 100, 260)):
             with self.subTest(name):

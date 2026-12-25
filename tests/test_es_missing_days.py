@@ -112,6 +112,14 @@ class HistoryWholeTests(unittest.TestCase):
         self.assertFalse(self.whole(board, today))
         self.assertEqual([len(ranges) for ranges in self.asked], [2])
 
+    def test_many_separate_holes_have_their_turn_twenty_at_a_time(self):
+        today = date(2026, 12, 24)
+        days, _ = self.series(today)
+        board = self.board(today, Store(self.series(today, without=days[1:51:2])[1]))  # twenty-five of them
+        self.assertFalse(self.whole(board, today))
+        self.assertEqual([len(ranges) for ranges in self.asked], [20])
+        self.assertEqual(self.asked[0][0], (at(days[0], 13, 45), at(days[1], 13, 45)))  # the oldest first
+
     def test_nights_and_weekends_and_holidays_that_were_never_fetched_do_not_count(self):
         today = date(2026, 12, 24)
         days, bars = self.series(today)
