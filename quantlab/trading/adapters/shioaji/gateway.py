@@ -27,7 +27,7 @@ from quantlab.trading.ports.tick_stream import TickLoss
 from quantlab.trading.ports.manual import ManualAccountObservation, UnmappedBrokerOrder
 from . import market_data
 from .sdk_facade import ShioajiSDKFacade
-from .tick_stream import ShioajiTickStream
+from .tick_stream import ShioajiTickStream, watch_tick
 from .stock_grid import validate_stock_grid
 from .mapping import account_from_sdk, order_from_sdk, position_from_sdk, sdk_order_fields, settlement_from_sdk, stock_sdk_quantity
 from .sdk import (
@@ -96,10 +96,13 @@ class ShioajiAdapter:
         self.subscribed_at: dict[str, datetime] = {}
         self.subscription_counter = 0
         self.waiting_quotes: dict[str, Quote] = {}
+        self.quote_times: dict[str, str] = {}
         # Legacy injected account-only clients keep their original surface.
         # The pinned facade is the explicit capability for SDK tick callbacks.
         self.tick_stream = (
-            ShioajiTickStream(client, clock, bindings, session_resolver, lambda: self.connected, market_settings, self._session_down)
+            ShioajiTickStream(
+                client, clock, bindings, session_resolver, lambda: self.connected, market_settings, self._session_down, tick_normalizer=watch_tick
+            )
             if isinstance(client, ShioajiSDKFacade)
             else None
         )

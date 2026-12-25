@@ -43,6 +43,7 @@ from quantlab.trading.runtime.context_client import ContextIpcFacade, RuntimeCon
 from quantlab.trading.runtime.ipc import IpcFacade
 from quantlab.trading.runtime.protocol import Request
 from quantlab.trading.runtime.server import _coordinate, _dispatch
+from tests.market_time_fixtures import wall_clock, wall_ns
 
 SIM = Environment.BROKER_SIMULATION
 
@@ -917,11 +918,11 @@ class NativeAutomaticRuntimeTests(unittest.TestCase):
         stream, began = adapter.tick_stream, adapter.tick_stream.elapsed()
         stream.elapsed = lambda: began + (fixture.clock.now() - start).total_seconds()  # time passes; nobody sets the clock
         fixture.clock.value = start + timedelta(seconds=10)
-        callback('TAIFEX', SimpleNamespace(code='TMFL6', datetime=fixture.clock.now(), close=25000, volume=1))
+        callback('TAIFEX', SimpleNamespace(code='TMFL6', datetime=wall_clock(fixture.clock.now()), close=25000, volume=1))
         runtime.pump_futures(adapter)
         self.assertEqual(len(runtime.queue), 0)
         fixture.clock.value = start + timedelta(seconds=61)
-        callback('TAIFEX', SimpleNamespace(code='TMFL6', datetime=fixture.clock.now(), close=25001, volume=1))
+        callback('TAIFEX', SimpleNamespace(code='TMFL6', datetime=wall_clock(fixture.clock.now()), close=25001, volume=1))
         runtime.pump_futures(adapter)
         self.assertEqual(len(runtime.queue), 1)
         bar = runtime.queue[0][-1][0]
@@ -949,7 +950,7 @@ class HeldSettingsFileTests(unittest.TestCase):
         self.bid = 24999
 
         def snapshots(contracts, timeout=30000, cb=None):
-            stamp = int(self.clock.now().timestamp() * 1_000_000_000)
+            stamp = wall_ns(self.clock.now())
             return [SimpleNamespace(ts=stamp, buy_price=self.bid, sell_price=self.bid + 1, close=self.bid + 1)]
 
         self.native.snapshots = snapshots

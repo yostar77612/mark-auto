@@ -13,6 +13,7 @@ from quantlab.trading.adapters.shioaji.stock_grid import StockGridEvidence, TWD_
 from quantlab.trading.domain.models import AccountSnapshot, CapabilitySnapshot, Environment, InstrumentSpec, Market, OrderPlan, OrderStatus, QuantityUnit, Side
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.contracts import BrokerPosition, OrderEvent
+from tests.market_time_fixtures import wall_ns
 
 D = Decimal
 NOW = datetime(2026, 10, 23, 1, 0, tzinfo=timezone.utc)
@@ -472,7 +473,7 @@ class ShioajiContractTests(unittest.TestCase):
         limits = SimpleNamespace(trading_available=40000)
         result = account_from_sdk(raw, limits, 'test-stock', self.environment, D('50000'), D('1000'), NOW, 1, futures=False)
         self.assertEqual((result.settled_cash, result.broker_limit, result.settlement_reserved), (D('50000'), D('40000'), D('1000')))
-        raw_bars = SimpleNamespace(ts=[int(NOW.timestamp()) * 1_000_000_000], Open=[20.0], High=[21.0], Low=[19.0], Close=[20.5], Volume=[100])
+        raw_bars = SimpleNamespace(ts=[wall_ns(NOW)], Open=[20.0], High=[21.0], Low=[19.0], Close=[20.5], Volume=[100])
         bar = history_from_sdk(raw_bars, InstrumentBinding(self.spec, '0050'))[0]
         self.assertEqual((bar.available_at, bar.start), (NOW, NOW - timedelta(minutes=1)))
         self.assertIsInstance(bar.close, Decimal)
@@ -529,7 +530,7 @@ class ShioajiContractTests(unittest.TestCase):
 
     def test_quote_without_verified_session_mapping_never_guesses_machine_date(self) -> None:
         adapter = self.adapter()
-        self.client.snapshots = lambda contracts: [SimpleNamespace(ts=int(NOW.timestamp()) * 1_000_000_000, buy_price=20, sell_price=20.01, close=20)]
+        self.client.snapshots = lambda contracts: [SimpleNamespace(ts=wall_ns(NOW), buy_price=20, sell_price=20.01, close=20)]
         with self.assertRaises(DomainError) as caught:
             adapter.latest(self.spec.instrument_id)
         self.assertEqual(caught.exception.code, 'calendar_missing')

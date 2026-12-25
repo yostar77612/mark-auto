@@ -7,7 +7,7 @@ from quantlab.trading.domain.arithmetic import decimal_operation
 from quantlab.trading.domain.models import AccountSnapshot, Environment, Market, OrderPlan, OrderStatus, Side
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.contracts import BrokerOrder, BrokerPosition, HistoryBar, SettlementItem
-from .sdk import InstrumentBinding, sdk_decimal, sdk_text, sdk_time, sdk_value
+from .sdk import InstrumentBinding, market_time, sdk_decimal, sdk_text, sdk_value
 
 STATUS_MAP = {
     'Cancelled': OrderStatus.CANCELED,
@@ -158,7 +158,7 @@ def history_from_sdk(raw: object, binding: InstrumentBinding) -> tuple[HistoryBa
     for timestamp, open_, high, low, close, volume in zip(*columns):
         # SDK minute bars are published at their end timestamp. Availability is
         # that timestamp; presentation may display the preceding minute start.
-        available_at = sdk_time(timestamp)
+        available_at = market_time(timestamp)
         bars.append(
             HistoryBar(
                 binding.spec.instrument_id,

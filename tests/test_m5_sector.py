@@ -28,6 +28,7 @@ from desktop_app.features.trading.sector_board import SERIES_TAIL_BARS, _detail_
 from desktop_app.features.trading.market_watch_rows import series_bars
 from desktop_app.features.trading.series_reader import read_series
 from tests import series_read_simulator as simulator
+from tests.market_time_fixtures import wall_ns
 
 TAIPEI = timezone(timedelta(hours=8))
 OPEN = datetime(2026, 11, 9, 10, 0, tzinfo=TAIPEI)  # a Monday, in session
@@ -121,7 +122,7 @@ class DomainTests(unittest.TestCase):
 
 
 def raw_snapshot(code='2330', close=100, rate=1.5, change_type='Up', volume_ratio=1.2, ts=None, amount=123456789, volume=2000, **extra):
-    stamp = ts or int(datetime(2026, 11, 9, 2, 0, tzinfo=timezone.utc).timestamp() * 1e9)
+    stamp = ts or wall_ns(datetime(2026, 11, 9, 2, 0, tzinfo=timezone.utc))
     return SimpleNamespace(
         code=code,
         close=close,

@@ -38,6 +38,7 @@ from quantlab.trading.runtime.protocol import Operation
 from quantlab.trading.runtime.sinopac_resources import ContractPriceLimits
 from quantlab.trading.runtime.sinopac_transition import account_views
 from tools.import_official_daily import import_official_daily
+from tests.market_time_fixtures import wall_ns
 
 D = Decimal
 SIM = Environment.BROKER_SIMULATION
@@ -134,7 +135,7 @@ class ConnectedOfficialFixture:
             case.native._record('snapshots', contracts, timeout=timeout)
             return [
                 SimpleNamespace(
-                    ts=int(self.clock.now().timestamp() * 1_000_000_000),
+                    ts=wall_ns(self.clock.now()),
                     buy_price=float(self.price - D('.05')) if item.code == '6225' else 24999,
                     sell_price=float(self.price) if item.code == '6225' else 25000,
                     close=float(self.price) if item.code == '6225' else 25000,

@@ -14,6 +14,7 @@ from itertools import count
 import logging
 from threading import Lock
 from time import monotonic
+from types import SimpleNamespace
 from typing import Callable
 
 from quantlab.trading.domain.freshness import LiveMarketSettings
@@ -22,7 +23,7 @@ from quantlab.trading.domain.watch import WatchInstrument
 from quantlab.trading.domain.validation import DomainError, integer
 from quantlab.trading.ports.interfaces import Clock
 from quantlab.trading.ports.tick_stream import TickLoss
-from .sdk import InstrumentBinding, TradeDateResolver, sdk_decimal, sdk_text, sdk_time, sdk_value
+from .sdk import InstrumentBinding, TradeDateResolver, market_time, sdk_decimal, sdk_text, sdk_time, sdk_value
 from .sdk_facade import ShioajiSDKFacade
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,17 @@ def normalise_tick(raw: object, instrument_id: str, received_at: datetime, resol
         source='SHIOAJI',
         side=tick_side(raw),
     )
+
+
+def watch_tick(raw: object, instrument_id: str, received_at: datetime, resolver: TradeDateResolver | None) -> Tick:
+    """A callback of the SDK: its datetime is the Taipei wall clock without a timezone, which normalise_tick refuses."""
+    exact = SimpleNamespace(
+        datetime=market_time(sdk_value(raw, 'datetime')),
+        close=sdk_value(raw, 'close'),
+        volume=sdk_value(raw, 'volume'),
+        tick_type=getattr(raw, 'tick_type', 0),
+    )
+    return normalise_tick(exact, instrument_id, received_at, resolver)
 
 
 class ShioajiTickStream:
@@ -166,8 +178,13 @@ class ShioajiTickStream:
                     self._ticks.append(replace(tick, received_at=now))
             if ahead > timedelta(0):
                 self._report(ahead)
-        except Exception:
-            logger.error('Shioaji tick callback rejected; delivery continues')
+        except Exception as error:
+            self._refused(error.code if isinstance(error, DomainError) else type(error).__name__)
+
+    def _refused(self, reason: str) -> None:
+        if 'refused: ' + reason not in self._reported:  # once a connection, not with every trade; never vendor text
+            self._reported.add('refused: ' + reason)
+            logger.error('Shioaji tick callback rejected (%s); delivery continues', reason)
 
     def _lose(self, tick: Tick, code: str) -> None:
         previous = self._losses.get(tick.instrument_id)

@@ -1,7 +1,7 @@
 """Real M1 SQLite/HistorySync integration and fake SDK contract/time mapping."""
 
 from dataclasses import replace
-from datetime import timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -17,6 +17,7 @@ from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.history import HistoryUsage
 from quantlab.trading.runtime.minute_research import MinuteHistoryTarget, MinuteResearchService
 from tests.test_minute_research import fixture
+from tests.market_time_fixtures import wall_ns
 
 
 class InlineRunner:
@@ -131,8 +132,7 @@ class FakeSDK:
     def kbars(self, *, contract, start, end):
         self.calls.append((contract.code, start, end))
         self.on_query()
-        # Existing M1 convention, synthesized here: ns encode Taipei wall time.
-        stamps = [int(row.end.replace(tzinfo=timezone.utc).timestamp()) * 1_000_000_000 for row in self.rows]
+        stamps = [wall_ns(row.end) for row in self.rows]
         return SimpleNamespace(
             ts=stamps,
             Open=[r.open for r in self.rows],
