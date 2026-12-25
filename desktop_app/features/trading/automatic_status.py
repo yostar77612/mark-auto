@@ -165,8 +165,15 @@ class AutomaticControls:
         if self.drawn_reachable != self.window._engine_reachable:
             self.render(self.window.state)  # no new state arrives while the engine does not answer
         asked, self.asked = self.asked, None
-        if asked is not None and asked == self.scope(self.window.state):
+        if asked is None:
+            return
+        if asked == self.scope(self.window.state):
             self.reconcile()  # or it goes on waiting, when the other of the two operations still runs
+        else:  # another account or day by now: the press is over, and what ran before it must not read as its answer
+            before, refusal = self.window.feedback_bar.text, self._refusal('automatic_request_not_sent')
+            self._show_answer(refusal)
+            if before:
+                self.window.feedback_bar.show_message(before + ' ' + refusal)
 
     def _refusal(self, code):
         texts = self.window.strategy_error_texts

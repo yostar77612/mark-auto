@@ -281,6 +281,8 @@ class AutomaticUiTests(unittest.TestCase):
                         self.drain()
                     self.assertNotIn(UiAction.AUTO_RECONCILE, sent)
                     self.assertFalse(any(ui_text('v2.working') in text for text in self.answers()))
+                    self.assertTrue(all(self.NOT_SENT.action in text for text in self.answers()))
+                    self.assertIn(self.NOT_SENT.action, window.feedback_bar.message.text())
                     self.facade.state = window.state
                     self.apply(environment=Environment.BROKER_SIMULATION, account_ref='local-stock', trading_day='2026-10-23')
                     window._run(None)

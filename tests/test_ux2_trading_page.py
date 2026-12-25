@@ -249,7 +249,9 @@ class SelectionTests(PageCase):
             QTest.mouseClick(self.control('flatten_button'), Qt.MouseButton.LeftButton)
             self.drain()
         self.assertEqual(([command.action for command in self.facade.commands], len(asked)), ([UiAction.PREVIEW_MANUAL], 1))
-        self.assertEqual(self.window.notice.text(), not_closed(ui_text('v2.state_conflict')))
+        # The other one looks the same, so the line says which of the two it speaks of.
+        pressed = 'TWSE:2330 · 做多／買進 1 張 · manual-1 v1 · 2026-10-23 進場 · 按下時在第 1 列'
+        self.assertEqual(self.window.notice.text(), not_closed(ui_text('v2.state_conflict'), pressed))
         self.assertEqual(self.caption(), '')
 
 
@@ -674,6 +676,42 @@ class EverySecondTests(PageCase):
             self.apply(positions=(lot,))
             self.close_lot(0, refused=True)
         self.assertEqual(self.lines(), [f'「平倉 {lot}」沒有確認完成（帳戶 local-stock）：refused' for lot in (first, other)])
+
+    def test_a_position_that_was_alone_gets_its_detail_when_another_of_the_instrument_comes(self):
+        for name, second in (('entry day', {'entry_day': '2026-12-02'}), ('alike', {})):
+            with self.subTest(differs=name):
+                first, _ = self.two_lots(LOCAL, 'local-stock', **second)
+                lots = self.facade.state.positions
+                self.apply(positions=lots[:1])
+                self.close_lot(0, refused=True)
+                alone = '「平倉 TWSE:2330」沒有確認完成（帳戶 local-stock）：refused'
+                self.assertEqual(self.lines(), [alone])
+                self.apply(positions=lots)
+                first += '' if second else ' · 按下時在第 1 列'
+                self.assertEqual(self.lines(), [f'「平倉 {first}」沒有確認完成（帳戶 local-stock）：refused'])
+                self.assertIn(first, self.window.notice.text())
+                self.apply(positions=lots[:1])
+                self.assertEqual(self.lines(), [alone])
+
+    def test_a_close_keeps_the_row_it_was_pressed_in_when_the_preview_brings_another_order(self):
+        first, _ = self.two_lots(SIM, 'sim-stock')
+        lots, send, sent = self.facade.state.positions, self.facade.execute, []
+        self.pick(self.window.positions, 0)
+
+        def execute(command):
+            if command.action is not UiAction.PREVIEW_MANUAL:
+                sent.append(command.manual_order.exit_lot_id)
+                return self.REFUSED
+            receipt = send(command)
+            self.facade.state = replace(self.facade.state, version=self.facade.state.version + 1, positions=lots[::-1])
+            return receipt
+
+        with patch.object(self.facade, 'execute', side_effect=execute), patch.object(self.window, '_confirm', return_value=True):
+            self.window.flatten_button.click()
+            self.drain()
+        self.assertEqual([lot.lot_id for lot in self.window.state.positions], ['lot-2', 'lot-1'])
+        self.assertEqual(sent, ['lot-1'])
+        self.assertEqual(self.lines(), [f'「平倉 {first} · 按下時在第 1 列」沒有確認完成（帳戶 sim-stock）：refused'])
 
     def test_a_close_is_named_by_the_account_it_was_pressed_in(self):
         """The account changes, and the position leaves, while the question is open or the preview is answered."""

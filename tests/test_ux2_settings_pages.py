@@ -944,6 +944,79 @@ class FeedbackOwnerTests(unittest.TestCase):
         self.drain()
         self.assert_failure_first('stop all', failure)
 
+    def test_every_command_is_answered_when_its_state_is_older_than_the_one_on_screen(self):
+        """The newer state stays on screen; the line about the work in hand gives way to the answer, or to "no answer"."""
+        actions = (UiAction.RECONCILE, UiAction.STOP_NEW, UiAction.CANCEL_ENTRIES, UiAction.AUTO_RECONCILE, UiAction.AUTO_RESUME, UiAction.SAVE_SETTINGS)
+        for changed in ({'version': 5}, {'version': 5, 'context_epoch': 5}):
+            for action in (*actions, UiAction.FLATTEN, UiAction.CHECK_PREFLIGHT):
+                for name, (answer, words) in self.ANSWERS.items():
+                    with self.subTest(changed=tuple(changed), action=action.value, answer=name):
+                        self.ready()
+                        self.facade.answer, older = answer, self.facade.state
+                        newer = replace(older, **{field: getattr(older, field) + more for field, more in changed.items()})
+                        send = self.facade.execute
+                        with patch.object(self.facade, 'execute', side_effect=lambda command, send=send, newer=newer: (self.become(newer), send(command))[1]):
+                            self.window.command(action, 'lot-1' if action is UiAction.FLATTEN else '')
+                            self.drain()
+                        self.assertEqual(self.window.state.version, newer.version)
+                        self.assertNotIn(ui_text('v2.working'), self.window.notice.text())
+                        self.assertNotIn(ui_text('v2.working'), self.line())
+                        if action not in (UiAction.AUTO_RECONCILE, UiAction.AUTO_RESUME):
+                            self.assertIn(words, self.line())
+                        elif name != 'accepted':
+                            self.assertNotIn(ui_text('v2.completed'), self.line())
+                            self.assertTrue(self.line())
+                        self.facade.state = newer
+
+    def become(self, state):
+        """Another reading was quicker: `state` is on screen before the answer comes, and the line still speaks of the work."""
+        self.window.state = state
+
+    def test_a_change_of_context_is_answered_when_its_state_is_older(self):
+        """Its command is stamped anew before it is sent, so the line belongs to the command that was pressed."""
+        self.ready()
+        self.facade.answer = UiReceipt(False, 'operation_failed', 'not switched')
+        older, snapshot = self.facade.state, self.facade.snapshot
+        newer = replace(older, version=older.version + 5, context_epoch=older.context_epoch + 5)
+        with patch.object(self.facade, 'snapshot', side_effect=lambda: (self.become(newer), snapshot())[1]):
+            self.window.command(UiAction.SWITCH_CONTEXT, environment=older.environment, account_ref='other')
+            self.drain()
+        self.assertIn('not switched', self.line())
+        self.assertNotIn(ui_text('v2.working'), self.line())
+
+    def test_a_late_answer_does_not_speak_in_the_context_that_took_the_line(self):
+        gates, answers = self.held(UiAction.RECONCILE)
+        self.ready()
+        answers[UiAction.RECONCILE] = UiReceipt(True, 'completed', 'reconciled')
+        self.press('reconcile')
+        state = self.window.state
+        self.window.apply_state(replace(state, version=state.version + 5, context_epoch=state.context_epoch + 5, account_ref='other'))
+        self.assertEqual(self.line(), '')
+        gates[UiAction.RECONCILE].set()
+        self.drain()
+        self.assertEqual(self.line(), '')
+
+    def test_a_connection_that_changes_the_context_is_still_answered(self):
+        """As at the start of the program: signing in brings the accounts, and with them another context."""
+        self.ready()
+        send = self.facade.execute
+
+        def execute(command):
+            receipt = send(command)
+            state = self.facade.state
+            self.facade.state = replace(state, version=state.version + 1, context_epoch=state.context_epoch + 1, account_ref='signed-in')
+            return receipt
+
+        view = self.window.state.sinopac_connection
+        with patch.object(self.facade, 'execute', side_effect=execute):
+            self.window.command(
+                UiAction.SAVE_AND_CONNECT_SINOPAC, sinopac_settings=view.settings, connection_revision=view.revision, connection_generation=view.generation
+            )
+            self.drain()
+        self.assertEqual(self.window.state.account_ref, 'signed-in')
+        self.assertNotIn(ui_text('v2.working'), self.line())
+        self.assertTrue(self.line())
+
     def test_a_press_that_was_not_sent_stays_as_well(self):
         gates, answers = self.held(UiAction.RECONCILE)
         for name in ('cancel entries', 'flatten'):
