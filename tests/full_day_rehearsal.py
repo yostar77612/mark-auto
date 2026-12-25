@@ -235,10 +235,12 @@ class DisplayFeed:
         self.trading = False  # charts and alerts cost most of a round; a scenario about them turns the trades on
         self.ticks: deque[Tick] = deque()
         self.subscribed: set[str] = set()
-        self.subscriptions: dict[str, object] = {}  # what the bridge renews before the open
         self.fault: BaseException | None = None
 
     def subscribe(self, instrument):
+        self.subscribed.add(instrument.instrument_id)
+
+    def renew(self, instrument):
         self.subscribed.add(instrument.instrument_id)
 
     def unsubscribe(self, instrument_id):

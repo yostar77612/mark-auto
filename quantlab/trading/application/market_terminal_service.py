@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 import logging
-from threading import RLock
+from threading import Lock, RLock
 from time import monotonic
 from typing import Callable, Iterator, Protocol
 from zoneinfo import ZoneInfo
@@ -22,6 +22,7 @@ from .contracts import MarketSeriesPage, MarketSeriesQuery, MarketWatchView, Ove
 from .history_sync import AFTER_CLOSE, HistorySync, HistorySyncState
 from .market_terminal_views import watch_view
 from .order_book_contracts import OrderBookView, TapeEntry
+from .research_strategy_contracts import REFETCH_PRIORITY
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +202,9 @@ class MarketTerminalService:
         self.save_watchlist, self.save_selected = save_watchlist, save_selected
         self.now, self.settings = now, settings
         self.warning_code, self.clock_behind = warning_code, clock_behind
+        # Never held while the bar store is read. A finished minute is still written under it, before anyone is told of it.
         self.lock = RLock()
+        self._chart_lock = Lock()  # one chart read at a time; taken before the other, and by nobody but them
         self.subscriptions: dict[str, WatchInstrument] = {}
         self.background: tuple[WatchInstrument, ...] = ()
         # One instrument received for the shadow record as well. Its slot is not among ``subscriptions``: whatever the
@@ -229,6 +232,7 @@ class MarketTerminalService:
         self._stored_ids: tuple[str, ...] = ()
         self._subscribed_at: dict[str, datetime] = {}
         self.failure_code = ''
+        self._failures: deque[str] = deque()  # of polls, not applied yet
         self._ticks: dict[str, Tick] = {}
         self._tape: dict[str, deque[TapeEntry]] = {}
         self._tape_totals: dict[str, list[int]] = {}
@@ -252,7 +256,7 @@ class MarketTerminalService:
 
     @contextmanager
     def store_access(self) -> Iterator[None]:
-        """This service and the alerts read the bar store only in here, because they hold locks the trading loop waits for.
+        """This service and the alerts read the bar store only in here, so that one that fails is not asked over and over.
 
         A store that does not answer can keep each try waiting for seconds, so after one it is left alone for a while and
         refused at once. Damaged content concerns only what was read. Writes do not come here: a refused one would lose a
@@ -283,9 +287,9 @@ class MarketTerminalService:
                 raise
         return self._stored_ids
 
-    def _all_instruments(self) -> dict[str, WatchInstrument]:
+    def _all_instruments(self, stored: tuple[str, ...] | None = None) -> dict[str, WatchInstrument]:
         items = {item.instrument_id: item for item in (*FIXED_INDICES, *self.directory())}
-        for key in self._stored_instrument_ids():
+        for key in self._stored_instrument_ids() if stored is None else stored:
             prefix, _, code = key.partition(':')
             exchange = {'TWSE': 'TSE', 'TPEX': 'OTC', 'INDEX': 'INDEX', 'TAIFEX': 'TAIFEX'}.get(prefix)
             if key in items or exchange is None:
@@ -306,8 +310,9 @@ class MarketTerminalService:
         fixed = {item.instrument_id for item in FIXED_INDICES}
         return tuple(item for key, item in items.items() if key in cached | fixed)
 
-    def resolve(self, instrument_id: str) -> WatchInstrument:
-        item = self._all_instruments().get(instrument_id)
+    def resolve(self, instrument_id: str, stored: tuple[str, ...] | None = None) -> WatchInstrument:
+        """Whoever holds the lock passes the names known to be stored; otherwise the store is asked."""
+        item = self._all_instruments(stored).get(instrument_id)
         if item is None:
             raise DomainError('symbol_not_found')
         return item
@@ -411,6 +416,8 @@ class MarketTerminalService:
 
         A program that runs through the night holds a reference price of the day before; without that renewal the first look
         of the user would have to break the record in the middle of the day. Nothing is lost when it is refused."""
+        if not self._last_connected:  # a session is there before connected() gives the user his subscriptions: they come first
+            return
         if self.observed is None or timedelta(0) < self._keep_again_at - now <= _KEEP_EVERY:  # further away: the clock was set back
             return
         if not self._observed_received():
@@ -446,6 +453,7 @@ class MarketTerminalService:
         return self.session.quote_details(instrument_id)
 
     def connected(self) -> None:
+        stored = self._stored_instrument_ids()
         with self.lock:
             self.active = True
             self.subscriptions.clear()
@@ -457,8 +465,8 @@ class MarketTerminalService:
             self._bidask_id = ''
             # One instrument the broker cannot subscribe must not fail the whole connection.
             for key in (*[item.instrument_id for item in FIXED_INDICES], *self.watchlist):
-                self._try(self._subscribe, self.resolve(key))
-            main = self.resolve(self.selected)
+                self._try(self._subscribe, self.resolve(key, stored))
+            main = self.resolve(self.selected, stored)
             if main.instrument_id not in self.subscriptions:
                 self._try(self._temporary, main)
             self._sync_bidask()
@@ -467,7 +475,7 @@ class MarketTerminalService:
                 targets = tuple({item.instrument_id: item for item in (*self.subscriptions.values(), *self.background)}.values())
                 self.history.reconnected(targets)
             else:
-                self.history.connected(FIXED_INDICES, tuple(self.resolve(key) for key in self.watchlist), main)
+                self.history.connected(FIXED_INDICES, tuple(self.resolve(key, stored) for key in self.watchlist), main)
                 if self.background:
                     end = self.now().astimezone(timezone.utc).replace(second=0, microsecond=0)
                     start = end - timedelta(days=_BACKGROUND_LOOKBACK_DAYS)
@@ -512,7 +520,7 @@ class MarketTerminalService:
         if not self.session.connected:
             self._bidask_id = ''
             return
-        item = self._all_instruments().get(self.selected)
+        item = self._all_instruments(self._stored_ids).get(self.selected)  # whoever selected it has asked the store
         wanted = item.instrument_id if item is not None and item.kind is WatchKind.STOCK else ''
         if self._bidask_id != wanted:
             self._release_bidask()
@@ -625,6 +633,8 @@ class MarketTerminalService:
 
     def poll(self) -> None:
         self.on_observed_round()
+        with self.lock:
+            self._take_failures()
         self._poll()
         if self.failure_code:
             self.failure_code = ''
@@ -636,8 +646,19 @@ class MarketTerminalService:
 
     def poll_failed(self, code: str) -> None:
         """The aborted poll may have drained ticks it never applied, so neither the minutes it
-        was building nor the next minute of any subscribed instrument can be called complete."""
-        with self.lock:
+        was building nor the next minute of any subscribed instrument can be called complete.
+
+        The trading loop reports it and must not wait: if the lock is taken, the next poll applies it before it does anything."""
+        self._failures.append(code)
+        if self.lock.acquire(blocking=False):
+            try:
+                self._take_failures()
+            finally:
+                self.lock.release()
+
+    def _take_failures(self) -> None:
+        while self._failures:
+            code = self._failures.popleft()
             if code != self.failure_code:
                 self._revision += 1  # a fault that repeats twice a second must not make every chart read again
             self.failure_code = code
@@ -654,8 +675,8 @@ class MarketTerminalService:
             if self._last_connected:
                 self.disconnected()
             return
+        self.history.resume_if_new_day()
         with self.lock:
-            self.history.resume_if_new_day()
             self._keep_observed(self.now())
             for loss in self.session.drain_tick_losses():
                 if self._is_observed(loss.instrument_id):
@@ -680,19 +701,19 @@ class MarketTerminalService:
             local = now.astimezone(_TAIPEI)
             today = local.date()
             trading_day = any(tick.trade_date == today for tick in self._ticks.values())
-            if not trading_day and local.weekday() < 5 and local.time() >= AFTER_CLOSE:
-                # Only the follow-up of the close asks this. While the store is left alone it waits: no market data is missing.
-                if self._store_left_alone():
-                    return
-                try:
-                    with self.store_access():
-                        trading_day = any((last := self.store.last_bar(item.instrument_id)) is not None and last.trade_date == today for item in instruments)
-                except DomainError as exc:
-                    if exc.code != 'kline_store_checking':
-                        raise
-                    return
-            self.history.after_close(instruments, trading_day=trading_day)
-            self._after_close_background(now, trading_day)
+        if not trading_day and local.weekday() < 5 and local.time() >= AFTER_CLOSE:
+            # Only the follow-up of the close asks this. While the store is left alone it waits: no market data is missing.
+            if self._store_left_alone():
+                return
+            try:
+                with self.store_access():
+                    trading_day = any((last := self.store.last_bar(item.instrument_id)) is not None and last.trade_date == today for item in instruments)
+            except DomainError as exc:
+                if exc.code != 'kline_store_checking':
+                    raise
+                return
+        self.history.after_close(instruments, trading_day=trading_day)
+        self._after_close_background(now, trading_day)
 
     def _after_close_background(self, now: datetime, trading_day: bool) -> None:
         if not self.background or not trading_day:
@@ -705,6 +726,15 @@ class MarketTerminalService:
         end = datetime.combine(local.date(), time(13, 46), _TAIPEI)
         for item in self.background:
             self.history.request(item, start, end, _BACKGROUND_PRIORITY, force=True)
+
+    def download_background(self, ranges: tuple[tuple[datetime, datetime], ...]) -> bool:
+        """Fetch what is not stored yet of the series kept in the background; False while nothing can be asked."""
+        if not self.background or not self.session.connected:
+            return False
+        for item in self.background:
+            for start, end in ranges:
+                self.history.request(item, start, end, REFETCH_PRIORITY)
+        return True
 
     def _remember_loss(self, loss: TickLoss) -> None:
         key, first, last = loss.instrument_id, loss.first_source_at, loss.last_source_at
@@ -793,52 +823,57 @@ class MarketTerminalService:
 
     def series(self, query: MarketSeriesQuery) -> MarketSeriesPage:
         item = self.resolve(query.instrument_id)
-        with self.lock:
-            if query.retry_history and self.session.connected:
-                self.history.refresh(item, query.period, item.instrument_id in self.watchlist)
-            if query.limit > self.settings.series_page_limit:
-                raise DomainError('validation_failed', 'series page limit')
-            key = query.instrument_id, query.period
-            if query.offset:
+        if query.retry_history and self.session.connected:
+            self.history.refresh(item, query.period, item.instrument_id in self.watchlist)
+        if query.limit > self.settings.series_page_limit:
+            raise DomainError('validation_failed', 'series page limit')
+        key = query.instrument_id, query.period
+        if query.offset:
+            with self.lock:
                 cached = self._pages.get(key)
-                if cached is None or query.market_revision != cached[0]:
-                    raise DomainError('state_conflict', 'chart page revision changed')
-                revision, bars = cached
-            else:
-                now = self.now()
-                current = self._minutes.get(query.instrument_id)
-                forming = current.bar if current is not None and not current.bar.final else None
-                if query.period in ('1d', '1w'):
-                    with self.store_access():
-                        bars = self._day_bars(item, now, forming)
-                    if query.period == '1w':
-                        bars = _week_bars(bars, now)
-                else:
-                    # From a morning on: a beginning that moved with the clock would make every reader begin anew each minute.
-                    first_day = now.astimezone(_TAIPEI).date() - timedelta(days=self.history.settings.daily_lookback_days)
-                    start = datetime.combine(first_day, _CHART_DAY_START, _TAIPEI).astimezone(timezone.utc)
-                    with self.store_access():
-                        persisted = self.store.read_cached(query.instrument_id, start, now)
-                    merged = {bar.start: bar for bar in persisted}
-                    if forming is not None and forming.start not in merged:
-                        merged[forming.start] = forming
-                    bars = tuple(sorted(merged.values(), key=lambda bar: bar.start))
-                    if query.period != '1m':
-                        bars = aggregate_bars(bars, query.period, now=now)
-                    bars = _newest(bars)
-                revision = self.market_revision
-                self._pages[key] = revision, bars
-            limit = min(query.limit, self.settings.series_page_limit)
-            stop = query.offset + limit
-            return MarketSeriesPage(
-                query.instrument_id,
-                query.period,
-                bars[query.offset : stop],
-                offset=query.offset,
-                total=len(bars),
-                next_offset=stop if stop < len(bars) else None,
-                market_revision=revision,
-            )
+            if cached is None or query.market_revision != cached[0]:
+                raise DomainError('state_conflict', 'chart page revision changed')
+            revision, bars = cached
+        else:
+            with self._chart_lock:
+                revision, bars = self._chart(item, query.period)
+                with self.lock:
+                    self._pages[key] = revision, bars
+        limit = min(query.limit, self.settings.series_page_limit)
+        stop = query.offset + limit
+        return MarketSeriesPage(
+            query.instrument_id,
+            query.period,
+            bars[query.offset : stop],
+            offset=query.offset,
+            total=len(bars),
+            next_offset=stop if stop < len(bars) else None,
+            market_revision=revision,
+        )
+
+    def _chart(self, item: WatchInstrument, period: str) -> tuple[int, tuple[LiveBar, ...]]:
+        """The caller holds the chart lock. The lock of the service is not held while the store is read."""
+        revision = self.market_revision  # taken first: a change during the read makes the next revision another one
+        with self.lock:
+            now = self.now()
+            current = self._minutes.get(item.instrument_id)
+            forming = current.bar if current is not None and not current.bar.final else None
+        if period in ('1d', '1w'):
+            with self.store_access():
+                bars = self._day_bars(item, now, forming)
+            return revision, _week_bars(bars, now) if period == '1w' else bars
+        # From a morning on: a beginning that moved with the clock would make every reader begin anew each minute.
+        first_day = now.astimezone(_TAIPEI).date() - timedelta(days=self.history.settings.daily_lookback_days)
+        start = datetime.combine(first_day, _CHART_DAY_START, _TAIPEI).astimezone(timezone.utc)
+        with self.store_access():
+            persisted = self.store.read_cached(item.instrument_id, start, now)
+        merged = {bar.start: bar for bar in persisted}
+        if forming is not None and forming.start not in merged:
+            merged[forming.start] = forming
+        bars = tuple(sorted(merged.values(), key=lambda bar: bar.start))
+        if period != '1m':
+            bars = aggregate_bars(bars, period, now=now)
+        return revision, _newest(bars)
 
     def _day_bars(self, item: WatchInstrument, now: datetime, forming: LiveBar | None) -> tuple[LiveBar, ...]:
         """Every stored trade date of the chart window as one bar, the forming minute folded into its trade date.
@@ -898,28 +933,29 @@ class MarketTerminalService:
         return tuple(sorted((*days, forming), key=lambda bar: bar.start))
 
     def views(self) -> tuple[MarketWatchView, ...]:
+        keys = tuple(dict.fromkeys((*[item.instrument_id for item in FIXED_INDICES], *self.watchlist, self.selected)))
+        until = self.now()
+        stored: dict[str, tuple[LiveBar, ...]] = {}
+        faults: dict[str, str] = {}
+        for key in keys:  # without the lock, which the trades wait for
+            try:
+                with self.store_access():
+                    stored[key] = self.store.read_watched(key, until - timedelta(days=30), until, keys)
+            except DomainError as exc:
+                # Snapshots carry these views: a broken bar store may cost the chart, never the book or a receipt.
+                if exc.code not in _UNREADABLE_STORE:
+                    raise
+                faults[key] = exc.code
+        errors = dict(self.history.state().history_error)
         with self.lock:
-            history = self.history.state()
-            errors = dict(history.history_error)
-            keys = tuple(dict.fromkeys((*[item.instrument_id for item in FIXED_INDICES], *self.watchlist, self.selected)))
             result = []
             now = self.now()
-            faults: dict[str, str] = {}
             for key in keys:
-                bars = ()
-                try:
-                    with self.store_access():
-                        bars = self.store.read_watched(key, now - timedelta(days=30), now, keys)
-                except DomainError as exc:
-                    # Snapshots carry these views: a broken bar store may cost the chart, never the book or a receipt.
-                    if exc.code not in _UNREADABLE_STORE:
-                        raise
-                    faults[key] = exc.code
                 details = self._watch_details(key)
                 view = watch_view(
                     key,
                     self._ticks.get(key),
-                    bars,
+                    stored.get(key, ()),
                     now,
                     self.session.connected and key not in self._await_tick,
                     self.settings,
@@ -947,6 +983,17 @@ class MarketTerminalService:
         earlier = now - timedelta(seconds=self.settings.stopped_seconds)
         opened = watch_view(key, tick, (), earlier, True, self.settings, '', {}).health.freshness != 'CLOSED'
         return health.freshness if opened or health.freshness != 'STOPPED' or tick.received_at >= earlier else 'UNKNOWN'
+
+    def as_of_now(self, views: tuple[MarketWatchView, ...]) -> tuple[MarketWatchView, ...]:
+        """Views of an earlier round. They keep their prices and times; whether those are still live is judged by the clock now.
+
+        Waits for no lock."""
+        now, connected = self.now(), self.session.connected
+        judged = (  # a view says of its last trade all that the judgement needs
+            watch_view(key, view if view.received_at else None, (), now, connected and key not in self._await_tick, self.settings, '', {}).health.freshness
+            for key, view in ((view.instrument_id, view) for view in views)
+        )
+        return tuple(replace(view, health=replace(view.health, freshness=freshness)) for view, freshness in zip(views, judged, strict=True))
 
     @property
     def market_revision(self) -> int:

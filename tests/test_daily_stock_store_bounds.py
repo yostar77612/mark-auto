@@ -9,7 +9,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 import unittest
 
 import test_m2_stock_history as fixtures
@@ -419,6 +419,22 @@ class OfficialDailyStoreBoundsTests(unittest.TestCase):
         closed = KlineStore(path)
         closed.close()
         self.reject(lambda: closed.revision)
+
+    def test_revision_metadata_probe_outlasts_a_read_of_another_thread(self):
+        """Only an update of the cache is refused; the quote table and the charts read it all day, a few milliseconds at a time."""
+        self.store.import_daily(self.batch)
+        acquired = Event()
+
+        def read():
+            with self.store._lock:
+                acquired.set()
+                sleep(0.01)
+
+        thread = Thread(target=read)
+        thread.start()
+        self.assertTrue(acquired.wait(1))
+        self.assertEqual(self.store.verification_revision, 1)
+        thread.join(1)
 
     def test_revision_metadata_probe_never_waits_for_external_sqlite_lock(self):
         self.store.import_daily(self.batch)

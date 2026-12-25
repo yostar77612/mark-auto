@@ -1,5 +1,6 @@
 """Read model of the stock screener tab: the lists, their K-line column and the manual download."""
 
+from dataclasses import replace
 from datetime import datetime
 from time import monotonic
 from typing import Callable, Protocol
@@ -46,15 +47,22 @@ class ScreenerBoard:
         lookback_days: int = 365,
         clock: Callable[[], float] = monotonic,
         daily_code: Callable[[], str] = lambda: '',
+        traffic: Callable[[], tuple[str, datetime | None]] = lambda: ('', None),
+        downloads_held: Callable[[], bool] = lambda: False,
     ):
         self.status, self.now, self.directory, self.screener = status, now, directory, screener
         self.store, self.history, self.params = store, history, params
         self.lookback_days, self.clock, self.daily_code = lookback_days, clock, daily_code
+        self.traffic, self.downloads_held = traffic, downloads_held
         self._downloaded: tuple[float, tuple[DownloadedRowView, ...]] | None = None
 
     def view(self, query: ScreenerQuery) -> ScreenerView:
         if query.download_id:
             self.download(query.download_id)
+        notice, resume_at = self.traffic()
+        return replace(self._list_view(query), notice=notice, resume_at=resume_at, downloads_held=self.downloads_held())
+
+    def _list_view(self, query: ScreenerQuery) -> ScreenerView:
         if query.list_id == 'DOWNLOADED':
             return self._downloaded_view()
         if query.list_id == 'BREAKOUT':

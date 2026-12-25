@@ -12,6 +12,7 @@ from pathlib import Path
 from random import Random
 import sqlite3
 import tempfile
+import threading
 from time import perf_counter
 from types import FunctionType, MethodType, ModuleType, SimpleNamespace
 import unittest
@@ -234,6 +235,31 @@ class SubscriptionTests(Terminal):
                 service.connected()
                 self.assertIn(FUTURE.instrument_id, self.session.subscribed)
                 self.assertEqual(service.observed_code, '')
+
+    def test_while_a_connection_is_being_built_the_record_does_not_go_ahead_of_the_user(self):
+        """The new session is connected before the service hears of it; with every slot taken the last watched one lost its quotes."""
+        watched = tuple(item.instrument_id for item in STOCKS[:2])
+        wanted = {*(item.instrument_id for item in FIXED_INDICES), *watched}
+        service = self.service(limit=len(wanted), watchlist=watched, selected=watched[0])
+        accept = self.session.subscribe
+
+        def limited(item):
+            if item.instrument_id not in self.session.subscribed and len(self.session.subscribed) >= len(wanted):
+                raise DomainError('subscription_limit_reached')
+            accept(item)
+
+        self.session.subscribe = limited
+        service.observe(FUTURE)
+        self.connect(service)
+        service.disconnected()
+        self.session.subscribed.clear()  # a session of its own, connected while the accounts are still being read
+        self.clock += timedelta(minutes=2)
+        service.poll()
+        self.assertEqual(self.session.subscribed, {})
+        service.connected()
+        self.assertEqual(set(self.session.subscribed), wanted)
+        self.assertEqual(set(service.subscriptions), wanted)
+        self.assertEqual(service.observed_code, 'subscription_limit_reached')
 
     def test_a_refused_subscription_is_tried_again_while_the_program_runs(self):
         service = self.service()
@@ -605,6 +631,30 @@ class RuntimeTests(Terminal):
         bundle.market_connection.on_disconnected()
         shadow.turn()
         self.assertEqual(shadow.view(ShadowQuery('DS18')).code, 'market_data_not_connected')
+
+    def test_reading_a_year_before_the_open_never_waits_for_the_bar_store_nor_keeps_it(self):
+        """Between 08:00 and 08:45 the record reads its history; the daily strategies ask the store for its state meanwhile."""
+        self.store.upsert(tuple(replace(bar, final=True) for bar in _minutes(3)))
+        service = self.service()
+        shadow = attach_shadow(self.bundle(service), autostart=False)
+        self.closers.append(shadow.close)
+        service.poll()
+        held, release, read = threading.Event(), threading.Event(), []
+
+        def hold():
+            with self.store._lock:
+                held.set()
+                release.wait(10)
+
+        holder = threading.Thread(target=hold, daemon=True)
+        reader = threading.Thread(target=lambda: read.append(shadow.recorder.history_sessions(self.clock.date())), daemon=True)
+        holder.start()
+        self.assertTrue(held.wait(5))
+        reader.start()
+        reader.join(5)
+        self.assertEqual(len(read), 1)
+        release.set()
+        holder.join(5)
 
     def test_the_market_thread_hands_over_the_dates_and_the_states_as_values(self):
         service = self.service()
@@ -1129,6 +1179,19 @@ class TakenOverTests(unittest.TestCase):
         run.send(Decimal(20000), rules.session_open(NORMAL_DAY))
         self.assertEqual(run.session.drain_ticks(9), ())
         self.assertNotIn(FUTURE.instrument_id, run.session.subscriptions)
+
+    def test_a_slot_changes_hands_only_when_no_other_thread_is_subscribing(self):
+        """Sector monitoring subscribes on a thread of its own and names the active ones from what it read before."""
+        for change in (lambda run: run.session.forget(FUTURE.instrument_id), lambda run: run.session.renew(FUTURE)):
+            run = Exchange(self)
+            thread = threading.Thread(target=change, args=(run,), daemon=True)
+            with run.session._subscription_lock:
+                thread.start()
+                thread.join(0.2)
+                self.assertTrue(thread.is_alive())
+                self.assertIn(FUTURE.instrument_id, run.session.subscriptions)
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
 
     def test_giving_up_without_a_session_is_no_fault(self):
         SessionBridge(SimpleNamespace(session=None)).forget(FUTURE.instrument_id)

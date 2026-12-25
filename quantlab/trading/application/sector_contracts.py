@@ -146,6 +146,11 @@ class SectorHistoryView:
             raise DomainError('validation_failed', 'history minute')
 
 
+# Why the market-wide quotes are slower or old: the pace was lowered or stopped to save the daily traffic, or the broker
+# answered with nothing.
+TRAFFIC_NOTICES = ('', 'QUOTA_SLOWED', 'QUOTA_PAUSED', 'NO_DATA')
+
+
 @dataclass(frozen=True)
 class SectorBoardView:
     state: str = 'OFFLINE'
@@ -161,10 +166,14 @@ class SectorBoardView:
     monitored: tuple[str, ...] = ()
     monitor_counts: tuple[MonitorCount, ...] = ()
     baselines: tuple[ShareBaseline, ...] = ()
+    notice: str = ''
+    resume_at: datetime | None = None  # when the traffic allowance returns (QUOTA_PAUSED)
 
     def __post_init__(self) -> None:
-        if self.state not in STATES:
+        if self.state not in STATES or self.notice not in TRAFFIC_NOTICES:
             raise DomainError('validation_failed', 'sector board state')
+        if self.resume_at is not None:
+            aware(self.resume_at)
         integer(self.age_seconds, 'sector data age')
         integer(self.interval_seconds, 'sector interval', 1)
         integer(self.stock_count, 'sector stock count')

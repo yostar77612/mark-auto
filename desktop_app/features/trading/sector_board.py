@@ -7,11 +7,25 @@ from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem, QMenu, QPushButton, QSplitter, QTableWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QTableWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from desktop_app.features.trading.market_terminal_rows import state_label
 from desktop_app.features.trading.market_terminal_widgets import QuoteItem
-from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
+from desktop_app.features.trading.market_quota_notice import board_tip, traffic_text
+from desktop_app.features.trading.market_watch import PendingRequests, _Result, request_error_text, start_request
 from desktop_app.features.trading.market_watch_rows import series_bars
 from desktop_app.features.trading.order_book_panel import OrderBookPanel
 from desktop_app.features.trading.widgets import measured_once
@@ -119,6 +133,7 @@ class SectorBoardWidget(QWidget):
         self.view = None
         self._requests, self._loading, self._detail_loading, self._selecting, self._again = PendingRequests(), False, None, False, False
         self._detail_cache = None  # (key, period, (page, bars), monotonic time of the last whole read)
+        self._detail_conflict = False
         self.destroyed.connect(self._requests.cancel)
         self._wanted = ''
         self._flash, self._seen_alerts, self._alerts_primed = {}, set(), False
@@ -150,12 +165,14 @@ class SectorBoardWidget(QWidget):
         self.replay_button.setToolTip(ui_text('sector.replay_tip'))
         self.replay_button.clicked.connect(lambda checked=False: self.open_replay())
         top.addWidget(self.replay_button)
-        top.addStretch()
         self.status = QLabel(ui_text('sector.offline'))
         self.status.setObjectName('sector_status')
         self.status.setAccessibleName(ui_text('sector.tab_board'))
         self.status.setTextFormat(Qt.TextFormat.PlainText)
-        top.addWidget(self.status)
+        self.status.setWordWrap(True)  # a long line wraps beside the buttons instead of widening the page
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(self.status, 1)
         root.addLayout(top)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -274,7 +291,7 @@ class SectorBoardWidget(QWidget):
         def completed(value, error):
             self._loading = False
             if error is not None:
-                self.render_failure()
+                self.render_failure(request_error_text(error, 'sector.error'))
             elif group == self.group_id:
                 self.render_board(value)
             if self._again:
@@ -302,9 +319,15 @@ class SectorBoardWidget(QWidget):
         def completed(value, error):
             if self._detail_loading == (key, period):
                 self._detail_loading = None
+            conflict = getattr(error, 'code', '') == 'state_conflict' and not self._detail_conflict
+            self._detail_conflict = conflict
+            if conflict:  # its pages belong to an engine or a snapshot left meanwhile: read the whole again, once
+                self._detail_cache = None
+                self._refresh_detail()
+                return
             if error is not None and key == self.stock_id:
                 self._detail_cache = None
-                self.order_book.clear(ui_text('sector.error'))
+                self.order_book.clear(request_error_text(error, 'sector.error'))
                 self._detail_failed = True
                 self._label_chart()
             if error is None and key == self.stock_id and period == self.period:
@@ -336,15 +359,16 @@ class SectorBoardWidget(QWidget):
         palette.setColor(QPalette.ColorRole.WindowText, QColor('#e67e22') if on else self.palette().color(QPalette.ColorRole.WindowText))
         self.status.setPalette(palette)
 
-    def render_failure(self):
+    def render_failure(self, text=''):
         """The engine could not be read: show that, and never keep old numbers on screen as if they were current."""
         self.view = None
         self._label_chart()
-        self.status.setText(ui_text('sector.error'))
+        text = text or ui_text('sector.error')
+        self.status.setText(text)
         self._warn(True)
         self.rank.setRowCount(0)
         self.members.setRowCount(0)
-        self.members_hint.setText(ui_text('sector.error'))
+        self.members_hint.setText(text)
         self.members_hint.show()
 
     def render_board(self, view):
@@ -357,15 +381,21 @@ class SectorBoardWidget(QWidget):
         elif view.state == 'CLOSED':
             text, stale = ui_text('sector.closed'), False
         else:
-            text = ui_text('sector.data_time').format(clock_text(view.data_at) if view.data_at else ui_text('sector.no_value'), view.interval_seconds)
+            shown = clock_text(view.data_at) if view.data_at else ui_text('sector.no_value')
+            key = 'market_quota.data_time' if view.notice == 'QUOTA_PAUSED' else 'sector.data_time'  # a paused board has no pace
+            text = ui_text(key).format(shown, view.interval_seconds)
             stale = view.state == 'STALE'
             if stale:
                 text += ' · ' + ui_text('sector.stale').format(view.age_seconds)
-        if view.failed:
+        if view.failed and not view.notice:  # the notice names the failure
             text = ui_text('sector.error') if view.state in ('OFFLINE', 'EMPTY') else text + ' · ' + ui_text('sector.refresh_failed')
-            stale = True
+        notice = traffic_text(view.notice, view.resume_at)
+        if notice:
+            text = notice if view.state == 'EMPTY' else text + ' · ' + notice
         self.status.setText(text)
-        self._warn(stale)
+        self.status.setToolTip(text + '\n' + board_tip(view))
+        self.status.setAccessibleDescription(self.status.toolTip())
+        self._warn(stale or view.failed)
         if view.state in ('OFFLINE', 'EMPTY'):
             self.rank.setRowCount(0)
             self.members.setRowCount(0)
@@ -603,7 +633,7 @@ class SectorBoardWidget(QWidget):
 
         def opened(value, error):
             if error is not None:
-                self.status.setText(ui_text('sector.error'))
+                self.status.setText(request_error_text(error, 'sector.error'))
             else:
                 editor = SectorEditor(self.facade, value, self._submit, self, on_changed=self.refresh)
                 editor.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -666,9 +696,10 @@ class SectorBoardWidget(QWidget):
             wanted, self._wanted = self._wanted, ''
             if error is not None:
                 self.stock_id = ''
-                self.detail_title.setText(ui_text('sector.error'))
+                text = request_error_text(error, 'sector.error')
+                self.detail_title.setText(text)
                 self.chart.set_series(())
-                self.order_book.clear(ui_text('sector.error'))
+                self.order_book.clear(text)
             if wanted:
                 self.select_stock(wanted)
             elif error is None:

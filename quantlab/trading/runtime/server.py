@@ -1,5 +1,6 @@
 """Independent authenticated local engine; GUI lifetime does not own positions."""
 
+from collections import deque
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -20,11 +21,12 @@ from quantlab.trading.application.contracts import UiAction, UiReceipt
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyView
 from quantlab.trading.application.notice_contracts import NoticeBoard
 from quantlab.trading.application.shadow_contracts import ShadowView
+from quantlab.trading.application.manual_contracts import ManualOrderForm
 from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
 from quantlab.trading.domain.automatic_calendar import TAIPEI
 from quantlab.trading.domain.validation import DomainError
-from .bootstrap import EngineFactory, RuntimeBundle, build_runtime
+from .bootstrap import Beside, EngineFactory, RuntimeBundle, build_runtime
 from .config import RuntimeLaunch
 from .control_secret import protect
 from .market_daily import start_market_daily
@@ -36,6 +38,93 @@ logger = logging.getLogger(__name__)
 _REPEATED_FAILURE_LOG_SECONDS = 600
 _BACKUP_CHECK_SECONDS = 60
 _NOTICE_SECONDS = 2
+# The share of every command. A test fails when an action is not named here.
+_ACTION_SHARES = {
+    **dict.fromkeys(
+        (
+            UiAction.STOP_NEW,
+            UiAction.CANCEL_ENTRIES,
+            UiAction.FLATTEN,
+            UiAction.CANCEL_MANUAL,
+            UiAction.PAUSE_AUTO_STRATEGY,
+            UiAction.RETIRE_AUTO_STRATEGY,
+            UiAction.DISABLE_STRATEGY,
+            UiAction.RECONCILE,
+            UiAction.AUTO_RECONCILE,
+            UiAction.DISCONNECT_MARKET_DATA,
+            UiAction.DISCONNECT_SINOPAC,
+            UiAction.SHUTDOWN_ENGINE,
+        ),
+        'safety',
+    ),
+    # It works, or waits for its turn, for minutes.
+    **dict.fromkeys((UiAction.RESEARCH, UiAction.RESEARCH_MINUTES, UiAction.BUILD_AUTO_STRATEGY), 'research'),
+    **dict.fromkeys(
+        (
+            UiAction.RESUME_AUTO_STRATEGY,
+            UiAction.APPROVE_LIVE_INTENT,
+            UiAction.AUTO_RESUME,
+            UiAction.DECLARE_DAILY_NOT_SENT,
+            UiAction.CHECK_PREFLIGHT,
+            UiAction.PREVIEW_PREFLIGHT,
+            UiAction.PREPARE_AUTOMATIC,
+            UiAction.CONFIRM_AUTOMATIC,
+            UiAction.CLEAR_STATE_CONFLICT,
+            UiAction.SAVE_ACCOUNT_RISK,
+            UiAction.CREATE_TYPED_STRATEGY,
+            UiAction.CLONE_STRATEGY,
+            UiAction.REVISE_STRATEGY,
+            UiAction.DELETE_STRATEGY,
+            UiAction.ENABLE_MANUAL_BOOK,
+            UiAction.PREVIEW_MANUAL,
+            UiAction.SUBMIT_MANUAL,
+            UiAction.AMEND_MANUAL,
+            UiAction.ADOPT_MANUAL_ORDER,
+            UiAction.DECLARE_MANUAL_NOT_SENT,
+            UiAction.TEST_SIM_ORDER,
+            UiAction.CREATE_STRATEGY,
+            UiAction.VALIDATE,
+            UiAction.DEPLOY,
+            UiAction.STEP,
+            UiAction.RESUME,
+            UiAction.TRANSFER,
+            UiAction.SAVE_SETTINGS,
+            UiAction.SWITCH_CONTEXT,
+            UiAction.SAVE_BROKER_SETTINGS,
+            UiAction.CHECK_READINESS,
+            UiAction.CONNECT_READ_ONLY,
+            UiAction.ADD_CONTEXT,
+            UiAction.SAVE_MARKET_DATA_SETTINGS,
+            UiAction.CONNECT_MARKET_DATA,
+            UiAction.SAVE_AND_CONNECT_SINOPAC,
+            UiAction.SELECT_SINOPAC_ACCOUNTS,
+            UiAction.ACTIVATE_SINOPAC_CA,
+        ),
+        'command',
+    ),
+}
+# How many requests of each kind may be worked on at once. No kind can use the share of another, so that
+# whatever hangs, a stop and the snapshot it needs still get a thread. A window whose snapshots are not answered
+# asks for another every ten seconds: they take more than a minute to fill their share.
+# The snapshot of a stop does not say so in its request, so it has a wide share and not one of its own.
+_SHARES = {'safety': 8, 'snapshot': 8, 'command': 4, 'research': 4, 'read': 8}
+_UNREAD = 4  # more connections than all shares together: what a new one asks can always be read, and be answered
+_FULL_SECONDS = 1.0
+_MARKET_POLL_SECONDS = 0.5  # how long a trading round waits for the market poll before it
+
+
+def _share(request: Request) -> str:
+    if request.operation is Operation.SNAPSHOT:
+        return 'snapshot'
+    if request.operation in (Operation.COMMAND, Operation.BUILD_AUTO_STRATEGY, Operation.AUTO_STRATEGY_COMMAND):
+        if not isinstance(request.command.action, UiAction):
+            raise DomainError('validation_failed', 'typed UI action required')
+        order = request.command.manual_order
+        # A broker-simulation position is closed by a manual order that names it. The engine still checks that it only reduces.
+        if request.command.action in (UiAction.PREVIEW_MANUAL, UiAction.SUBMIT_MANUAL) and isinstance(order, ManualOrderForm) and order.exit_lot_id:
+            return 'safety'
+        return _ACTION_SHARES[request.command.action]
+    return 'read'
 
 
 class _FailureLog:
@@ -218,16 +307,21 @@ class _BoundedAuthentication:
 
 
 class _Handlers:
-    """Bounded clients may wait for research without owning the writer lock."""
+    """Bounded clients may wait for research without owning the writer lock.
+
+    A connection takes one of the slots; once its request is read, it also needs a place in the share of its kind, or is
+    answered 'engine_busy' without being executed."""
 
     def __init__(self, bundle: RuntimeBundle, key: bytes):
         self.bundle, self.key = bundle, key
-        self.slots, self.lock = BoundedSemaphore(8), Lock()
+        self.slots, self.lock = BoundedSemaphore(sum(_SHARES.values()) + _UNREAD), Lock()
+        self.shares = {name: BoundedSemaphore(size) for name, size in _SHARES.items()}
         self.threads: set[Thread] = set()
         self.faults = _FailureLog('request', getattr(bundle, 'loop_faults', None))
 
     def start(self, connection) -> None:
-        if not self.slots.acquire(blocking=False):
+        # Shares cannot fill the slots: only a burst of connections not read yet does, and that is over at once.
+        if not self.slots.acquire(timeout=_FULL_SECONDS):
             connection.close()
             return
         thread = Thread(target=self._handle, args=(connection,), name='markauto-local-request', daemon=True)
@@ -261,7 +355,13 @@ class _Handlers:
             if not isinstance(value, Request):
                 raise DomainError('validation_failed', 'typed request required')
             request_id, commanded = value.request_id, value.command is not None
-            response = _dispatch(self.bundle, value, executed)
+            share = self.shares[_share(value)]
+            if not share.acquire(blocking=False):
+                raise DomainError('engine_busy', 'too many requests of this kind are waiting')
+            try:
+                response = _dispatch(self.bundle, value, executed)
+            finally:
+                share.release()
         except Exception as exc:
             # A dropped connection would read as a dead engine, so every fault is answered.
             typed = isinstance(exc, DomainError)
@@ -310,30 +410,36 @@ def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
 
     A display or alert fault never skips protective exits and never latches the trade journal; a trading fault does.
     What a failed stage means for trading is applied inside the trading stage, so a fault there stays fail-closed.
+
+    The market poll and the alerts wait for the K-line store and the broker. They run before the trading of the same round,
+    unless they take long: exits, stops and entries then go on without them, and what they hand over is used when it comes.
     """
     seen = getattr(bundle, 'loop_faults', None)
     market, alerts, trading = _FailureLog('market poll', seen), _FailureLog('alert scan', seen), _FailureLog('trading cycle', seen)
-    while not stopped.wait(0.5):
-        market_code, alert_failed = '', False
+    beside, failures = Beside('markauto-market-poll'), deque()
+
+    def look() -> None:
         try:
             bundle.poll_market()
         except Exception as error:
             market.record(error)
-            market_code = error.code if isinstance(error, DomainError) else 'operation_failed'
+            failures.append(error.code if isinstance(error, DomainError) else 'operation_failed')
         else:
             market.passed()
         try:
             bundle.poll_alerts()
         except Exception as error:
             alerts.record(error)
-            alert_failed = True
+            bundle.alerts.poll_failed()
         else:
             alerts.passed()
+
+    while not stopped.wait(0.5):
         try:
-            if market_code:
-                bundle.market_failed(market_code)
-            if alert_failed:
-                bundle.alerts.poll_failed()
+            if (looked := beside.run(look, _MARKET_POLL_SECONDS)) is not None:
+                looked.result()
+            while failures:
+                bundle.market_failed(failures.popleft())
             bundle.pump()
         except DomainError:
             # The coordinator journals typed issues. Unknown broker state

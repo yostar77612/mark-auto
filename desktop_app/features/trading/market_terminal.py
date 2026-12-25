@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, QEvent
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QWidget, QMenu, QDialog, QVBoxLayout, QLabel
 from desktop_app.strings.catalog import ui_text
-from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
+from desktop_app.features.trading.market_watch import PendingRequests, _Result, request_error_text, save_watchlist, start_request
 from desktop_app.features.trading.market_watch_rows import series_bars
 from desktop_app.features.trading.market_terminal_rows import number, price_number, state_label, diagnostic_text, source_text, _change_direction
 from desktop_app.features.trading.market_terminal_widgets import identify, build_terminal, render_quote_table, render_status, render_chart
@@ -26,9 +26,9 @@ class MarketTerminalWidget(QWidget):
         self.period, self.periods, self._requests = '1m', {}, PendingRequests()
         self.destroyed.connect(self._requests.cancel)
         self._generation, self._series_loading, self._pending, self._busy = 0, False, False, False
-        self._selecting, self._selection_pending, self._ready = False, False, False
+        self._selecting, self._selection_pending, self._ready, self._started = False, False, False, False
         self._pending_retry = False
-        self._book_loading = False
+        self._book_loading, self._directory_loading, self._series_conflict = False, False, False
         self._directory, self._history_only, self._terminal_status = tuple(FIXED_INDICES), False, None
         self._sorts, self._last_series, self._occurred_at = {}, None, None
         # The last page per (instrument, period), so switching back paints at once while the refresh runs.
@@ -41,13 +41,14 @@ class MarketTerminalWidget(QWidget):
         identify(self, 'market_terminal', ui_text('terminal.title'))
         build_terminal(self, layout_store, alerts_panel, panel_factory)
         self.render(state)
+        self._started = True
         self.refresh_directory(initial=True)
 
     def _submit(self, operation, completed, *, quiet=False):
         def finish(value, error):
             self._requests.discard(result)
             if error is not None and not quiet:
-                self.show_message(ui_text('watch.request_error'))
+                self.show_message(request_error_text(error))
             completed(value, error)
 
         result = _Result(finish)
@@ -56,11 +57,13 @@ class MarketTerminalWidget(QWidget):
 
     def refresh_directory(self, *, initial=False):
         generation = self._generation
+        self._directory_loading = True
 
         def fetch():
             return self.facade.symbol_directory(), self.facade.market_preferences(), self.facade.market_status()
 
         def completed(value, error):
+            self._directory_loading = False
             if error is None:
                 items, selected, self._terminal_status = value
                 self._directory = tuple({item.instrument_id: item for item in (*FIXED_INDICES, *items)}.values())
@@ -124,7 +127,9 @@ class MarketTerminalWidget(QWidget):
         if self.style_terminal is not None:
             self.style_terminal(self)
         if state.market_connection == 'CONNECTED' and not was_connected:
-            self.refresh_directory()
+            self.refresh_directory(initial=not self._ready)
+        elif not self._ready and self._started and not self._directory_loading:
+            self.refresh_directory(initial=True)  # without it the page never starts
         if self._ready and not self._series_loading and not self._selecting:
             self.load_series()
         self.load_order_book()
@@ -240,7 +245,12 @@ class MarketTerminalWidget(QWidget):
 
         def completed(value, error):
             self._series_loading = False
-            if error is None and generation == self._generation:
+            conflict = getattr(error, 'code', '') == 'state_conflict' and not self._series_conflict
+            self._series_conflict = conflict
+            if conflict:  # its pages belong to an engine or a snapshot left meanwhile: read the whole again, once
+                self._series_read = None
+                self._pending, self._pending_retry = True, self._pending_retry or retry
+            elif error is None and generation == self._generation:
                 page, index, self._terminal_status, whole = value
                 self._series_read = (key, period, generation, page, monotonic() if whole else previous[4])
                 render_chart(self, page)
@@ -260,8 +270,9 @@ class MarketTerminalWidget(QWidget):
                 self._render_status()
             elif error is not None:
                 self._series_read = None
+                self.show_message(request_error_text(error))
                 self.history_error.setText(
-                    ui_text('terminal.cache_checking') if getattr(error, 'code', '') == 'kline_store_checking' else ui_text('watch.request_error')
+                    ui_text('terminal.cache_checking') if getattr(error, 'code', '') == 'kline_store_checking' else request_error_text(error)
                 )
                 self.retry.show()
             elif generation != self._generation:
@@ -272,7 +283,7 @@ class MarketTerminalWidget(QWidget):
                 pending_retry, self._pending_retry = self._pending_retry, False
                 self.load_series(retry=pending_retry)
 
-        self._submit(fetch, completed)
+        self._submit(fetch, completed, quiet=True)
 
     def _focus_event(self):
         if self._occurred_at is None:
@@ -316,10 +327,6 @@ class MarketTerminalWidget(QWidget):
             UiAction.SAVE_SETTINGS, self.state.version, watchlist=watches, context_id=self.state.context_id, context_epoch=self.state.context_epoch
         )
 
-        def operation():
-            receipt = self.facade.execute(command)
-            return receipt, self.facade.snapshot() if receipt.accepted else None
-
         def completed(value, error):
             self._busy = False
             if error is None:
@@ -330,7 +337,7 @@ class MarketTerminalWidget(QWidget):
                 else:
                     self.show_message(receipt.message)
 
-        self._submit(operation, completed)
+        self._submit(lambda: save_watchlist(self.facade, command), completed)
 
     def _context_menu(self, point):
         item = self.table.itemAt(point)

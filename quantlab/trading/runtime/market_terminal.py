@@ -77,23 +77,11 @@ class SessionBridge:
     def forget(self, instrument_id):
         """Give the slot up although the broker refused to end the delivery. What it still sends is refused by the stream."""
         session = self.connection.session
-        if session is None:
-            return
-        session.subscriptions.pop(instrument_id, None)
-        session.tick_stream.set_active(set(session.subscriptions))
+        if session is not None:
+            session.forget(instrument_id)
 
     def renew(self, instrument):
-        """Subscribe afresh what is subscribed, which reads its reference price again. The broker is not told to end it first:
-        when it refuses the new subscription, the one there is goes on."""
-        session, key = self._session(), instrument.instrument_id
-        contract = session.subscriptions.pop(key, None)  # None in a new session that has not been given its subscriptions yet
-        try:
-            session.subscribe(instrument)
-        except DomainError:
-            if contract is not None:
-                session.subscriptions[key] = contract
-            session.tick_stream.set_active(set(session.subscriptions))
-            raise
+        self._session().renew(instrument)
 
     def drain_tick_losses(self):
         losses = self._session().drain_tick_losses()
