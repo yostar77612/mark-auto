@@ -269,6 +269,13 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
         self.native.snapshots = good
         self.bundle.poll_ports()
         self.assertEqual(engine.quotes[key].source_at, self.clock.now())
+        moment = self.clock.now()
+        self.clock.value += timedelta(seconds=1)
+        self.native.snapshots = lambda contracts, **_: [
+            SimpleNamespace(code=item.code, ts=wall_ns(moment), buy_price=24500, sell_price=24501, close=24500) for item in contracts
+        ]
+        self.bundle.poll_ports()
+        self.assertEqual((engine.quotes[key].source_at, engine.quotes[key].last), (moment, D('24500')))  # the same time is not older
 
     def test_only_the_older_time_is_skipped_any_other_refusal_of_the_engine_still_halts(self):
         self.ready()
