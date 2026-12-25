@@ -172,6 +172,10 @@ class CompositeFacade:
     def shadow_record(self, query):
         return self._read(lambda facade: facade.shadow_record(query))
 
+    def notice_source(self) -> str:
+        """Which engine answers for the notices now. It asks no engine and takes no lock: the window calls it on its own thread."""
+        return (self._connection or self._current).notice_source()
+
     def notices(self, query):
         return self._read(lambda facade: facade.notices(query))
 

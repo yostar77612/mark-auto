@@ -98,3 +98,5 @@ class NoticeBoard:
     closes: tuple[ClosingPoint, ...] = ()
     checked_at: datetime | None = None  # when the program was last looked at
     unobserved: tuple[tuple[datetime, datetime], ...] = ()  # the sessions missed since the program was last open
+    engine: str = ''  # which engine answered, the same for all of its accounts; the facade of the desktop fills it in
+    run: str = ''  # and which start of it. Neither is ever shown

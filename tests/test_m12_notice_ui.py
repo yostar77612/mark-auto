@@ -8,6 +8,8 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from itertools import product
 import os
+from pathlib import Path
+import tempfile
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
@@ -26,6 +28,7 @@ from desktop_app.features.trading.notice_feed import (
     READS_REFUSED,
     EngineWatch,
     Toast,
+    ToastQueue,
     ToastRules,
     action_text,
     entry_text,
@@ -41,12 +44,16 @@ from desktop_app.features.trading.notice_summary import differences_text, faults
 from desktop_app.features.trading.notice_ui import NoticeDesk
 from desktop_app.features.trading.notification_settings import add_notification_settings
 from desktop_app.strings.catalog import ui_text
-from quantlab.trading.application.contracts import UiAction, UiReceipt
+from quantlab.trading.application.contextnavigation import CompositeFacade
+from quantlab.trading.application.contracts import ContextOption, UiAction, UiCommand, UiReceipt
 from quantlab.trading.application.notice_contracts import DailySummaryView, NoticeBoard, NoticeQuery, NoticeView, SummaryFault, SummaryStrategy
+from quantlab.trading.application.sinopac_contracts import SinopacConnectionSettings
 from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.notices import KINDS
 from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.runtime import ipc
 from quantlab.trading.runtime.notices import STAGES
+from quantlab.trading.runtime.protocol import Response
 from tests import test_trading_ui as support
 
 LEVELS = ('URGENT', 'WARNING', 'INFO')
@@ -228,6 +235,8 @@ class EngineWatchTests(unittest.TestCase):
         ('answered in between', ((0, 'ask'), (0, 'fail'), (9, 'ask'), (9, 'answer'), (12, 'ask'), (20, 'check')), False),
         ('a change the owner asked for', ((0, 'ask'), (5, 'pause'), (30, 'check')), False),
         ('the engine closed by the owner', ((0, 'ask'), (5, 'closed'), (30, 'check')), False),
+        ('something else answered, the notices never', ((0, 'ask'), (0, 'fail'), (7, 'alive'), (8, 'ask'), (8, 'fail'), (15, 'check')), True),
+        ('something else refused, the notices never', ((0, 'ask'), (0, 'fail'), (7, 'refuse other'), (8, 'ask'), (8, 'fail'), (15, 'check')), True),
     )
 
     @staticmethod
@@ -244,6 +253,8 @@ class EngineWatchTests(unittest.TestCase):
                 watch.alive(wall)
             elif step == 'refuse':
                 watch.refused(float(second), wall)
+            elif step == 'refuse other':
+                watch.refused(float(second), wall, notices=False)
             elif step == 'pause':
                 watch.pause()
             elif step == 'closed':
@@ -366,13 +377,17 @@ class Facade(support.RecordingFacade):
         self.unobserved = ()
         self.broken_kinds: set[str] = set()
         self.kind_states: dict[str, tuple[str, str]] = {}  # (state, code) of one kind of query alone
+        self.engine, self.run = f'private-engine-{id(self)}', 'private-run-1'  # as the facade tells them
+
+    def notice_source(self):
+        return self.engine
 
     def notices(self, query):
         self.queries.append(query)
         if self.broken or query.kind in self.broken_kinds:
             raise ConnectionError('private detail')
         state, code = self.kind_states.get(query.kind, (self.board_state, self.board_code))
-        board = NoticeBoard(state, code, checked_at=START, unobserved=self.unobserved)
+        board = NoticeBoard(state, code, checked_at=START, unobserved=self.unobserved, engine=self.engine, run=self.run)
         if query.kind == 'CURRENT':
             return replace(board, notices=self.current)
         if query.kind == 'HISTORY':
@@ -449,6 +464,7 @@ def change_book(case, context='other'):
     """The owner looks at another account: what is read from now on is another engine's."""
     state = case.window.state
     case.window.state = replace(state, context_epoch=state.context_epoch + 1, context_id=context)
+    case.facade.engine = context
 
 
 class DeskTests(DeskCase):
@@ -668,7 +684,7 @@ class DeskTests(DeskCase):
         self.facade.summaries = {DAY: summary()}
         self.step()
         self.assertIsNotNone(self.desk.board)
-        self.window.state = replace(self.window.state, context_epoch=self.window.state.context_epoch + 1)
+        change_book(self)
         self.facade.broken = True
         self.step(1)
         self.assertIsNone(self.desk.board)
@@ -877,7 +893,7 @@ class HungEngineTests(DeskCase):
                 self.facade.hang.clear()
                 self.wait_on(3)  # the old book is asked
                 self.facade.current = ()
-                self.change_book()
+                self.change_book(f'other-{ticked}')
                 if ticked:
                     self.wait_on(1)
                 self.facade.hang.set()
@@ -1039,7 +1055,7 @@ class SlowEngineTests(DeskCase):
         while len(self.facade.waiting) > 1:
             self.let_go(1)
         home = self.desk._left and next(iter(self.desk._left))
-        change_book(self, home[0])
+        change_book(self, home)
         self.second()
         self.second()
         self.assertEqual(len(self.facade.waiting), 1, 'its first question is still on the way')
@@ -1376,7 +1392,7 @@ class BookChangeTests(DeskCase):
         self.facade.current = ()
         change_book(self, 'other')
         self.step()
-        self.assert_nothing_left()
+        self.assert_only_left('notice.what.exit_unsent')  # going on again after he had seen it: news
         self.assertEqual(self.facade.commands, [])
 
     def test_the_count_and_what_is_apart_are_never_added(self):
@@ -1408,14 +1424,12 @@ class BookChangeTests(DeskCase):
 
     def test_accounts_of_one_broker_connection_share_their_engine(self):
         state = self.window.state
-        self.window.state = replace(state, sinopac_connection=replace(state.sinopac_connection, generation='login-1'))
         self.facade.current = (notice('EXIT_UNSENT', position='YES'),)
         self.facade.board_state = 'STOPPED'
-        change_book(self, 'first')
         self.step()
         self.step()
         told = len(self.toaster.sent)
-        change_book(self, 'other')
+        self.window.state = replace(state, context_epoch=state.context_epoch + 1, context_id='other')
         self.step(1)
         self.assertEqual(len(self.toaster.sent), told)  # neither again nor as recovered
         self.assertEqual(self.desk.left_notices(), ((), ()))
@@ -1473,6 +1487,7 @@ class BookChangeTests(DeskCase):
         self.assertEqual(len(self.toaster.sent), 1)
         self.facade.broken = False
         self.window.state = replace(self.window.state, environment=Environment.BROKER_SIMULATION, account_ref='other-acct')
+        self.facade.engine = 'other'
         self.step()
         self.assertEqual(len(self.toaster.sent), 1)
         self.assert_only_left('notice.what.engine_silent')
@@ -1494,11 +1509,11 @@ class BookChangeTests(DeskCase):
         self.assertIn(ui_text('notice.recovered').format(ui_text('notice.state.stopped')), self.toaster.sent[-1].body)
         self.assert_nothing_left()
 
-    def test_an_answer_during_a_change_the_owner_asked_for_is_not_taken(self):
+    def test_an_answer_while_the_engine_closes_down_is_not_taken(self):
         self.step(1)
         taken = self.desk.board
         self.facade.current = (notice('ORDER_UNKNOWN'),)
-        self.window._operation = SimpleNamespace(command=SimpleNamespace(action=UiAction.SWITCH_CONTEXT))
+        self.window._operation = SimpleNamespace(command=SimpleNamespace(action=UiAction.SHUTDOWN_ENGINE))
         self.addCleanup(setattr, self.window, '_operation', None)
         self.desk._fetch(NoticeQuery('CURRENT'), self.desk._current_read)  # left just before the change began
         self.pump()
@@ -1603,6 +1618,378 @@ class BookChangeTests(DeskCase):
         self.step()
         self.assertEqual(peak[0], 1)
         self.assertEqual(set(query.kind for query in self.facade.queries), {'CURRENT', 'SUMMARY', 'HISTORY'})
+
+
+class Host(Facade):
+    """One engine with a book, notices and a broker connection of its own, behind the real CompositeFacade."""
+
+    def __init__(self, name, environment=Environment.LOCAL):
+        super().__init__()
+        self.state = replace(support.state_fixture(), environment=environment, account_ref='account-' + name)
+        self.refuses = False
+
+    def execute(self, command):
+        self.commands.append(command)
+        view = self.state.sinopac_connection
+        if command.action is UiAction.DISCONNECT_SINOPAC:
+            self.state = replace(self.state, sinopac_connection=replace(view, phase='DISCONNECTED', revision=view.revision + 1))
+            return UiReceipt(True, 'completed', '')
+        if command.action is not UiAction.SAVE_AND_CONNECT_SINOPAC or self.refuses:
+            return UiReceipt(False, 'validation_failed', '')
+        target = command.sinopac_settings.environment
+        view = replace(view, generation=f'login-{id(self)}', revision=view.revision + 1, environment=target, phase='CONNECTED')
+        self.state = replace(self.state, sinopac_connection=view)
+        return UiReceipt(True, 'connection_pending', '')
+
+    def hold(self):
+        lot = replace(self.state.positions[0], quantity=1000)
+        self.state = replace(self.state, positions=(lot,), financial_facts_verified=True)
+
+
+class Ports:
+    def __init__(self):
+        self.books = {'a': Host('a'), 'b': Host('b')}
+        self.hosts = {environment: Host(environment.value, environment) for environment in (Environment.BROKER_SIMULATION, Environment.LIVE)}
+        self.restored = None
+
+    def list_contexts(self):
+        return tuple(ContextOption(key, key, book.state.environment, (book.state.account_ref,)) for key, book in self.books.items())
+
+    def open_context(self, context_id, account_ref):
+        return self.books[context_id]
+
+    def persist_selection(self, context_id, account_ref):
+        pass
+
+    def open_sinopac(self, environment):
+        return self.hosts[environment]
+
+    def current_sinopac(self):
+        return self.restored
+
+
+class AnsweringEngineTests(DeskCase):
+    """Whose answer it is comes from the facade that asked: with the real CompositeFacade between the window and the engines."""
+
+    left = BookChangeTests.left
+    ports = None
+
+    def world(self, *, restored=False):
+        if self.ports is not None:  # a window of its own for every case
+            self.tearDown()
+            self.setUp()
+        self.ports = Ports()
+        self.a, self.b = self.ports.books['a'], self.ports.books['b']
+        self.simulation, self.live = self.ports.hosts.values()
+        self.ports.restored = self.simulation if restored else None
+        self.selection = self.window.facade = CompositeFacade(self.ports, 'a', self.a)
+        self.show_state()
+        self.step(1)
+        self.desk._left.clear()  # the engine of the window this case began with
+
+    def show_state(self):
+        self.window.apply_state(self.selection.snapshot())
+
+    def connect(self, environment=Environment.BROKER_SIMULATION):
+        state = self.selection.snapshot()
+        view = state.sinopac_connection
+        command = UiCommand(
+            UiAction.SAVE_AND_CONNECT_SINOPAC,
+            state.version,
+            sinopac_settings=SinopacConnectionSettings(environment=environment),
+            connection_revision=view.revision,
+            connection_generation=view.generation,
+            context_id=state.context_id,
+            context_epoch=state.context_epoch,
+        )
+        receipt = self.selection.execute(command)
+        self.show_state()
+        return receipt
+
+    def switch(self, context_id):
+        state, target = self.selection.snapshot(), self.ports.books[context_id].state
+        command = UiCommand(
+            UiAction.SWITCH_CONTEXT,
+            state.version,
+            context_id=context_id,
+            environment=target.environment,
+            account_ref=target.account_ref,
+            context_epoch=state.context_epoch,
+        )
+        self.assertTrue(self.selection.execute(command).accepted)
+        self.show_state()
+
+    def steps(self, count=4):
+        for _ in range(count):
+            self.step(3)
+
+    def assert_apart(self, what, state):
+        self.assertEqual(self.desk.badge.text(), ui_text('noticeui.badge_left').format(1))
+        self.desk.open()
+        (entry,) = self.left()
+        self.assertIn(ui_text(what), entry)
+        self.assertIn(ui_text(state), entry.split('\n')[0])
+        self.assertNotIn(ui_text(what), '\n'.join(self.texts()))
+        self.desk.dialog.close()
+
+    def recoveries(self):
+        return [toast for toast in self.toaster.sent if toast.recovered]
+
+    def test_an_urgent_one_outlives_a_first_connection_that_is_refused_while_another_account_is_shown(self):
+        for refuses, seen in ((True, True), (True, False), (False, True), (False, False)):
+            with self.subTest(refuses=refuses, seen=seen):  # seen: the timer ran between the two changes
+                self.world()
+                self.a.current = (notice('EXIT_UNSENT', position='YES'),)
+                self.steps()
+                self.switch('b')
+                self.steps()
+                self.assert_apart('notice.what.exit_unsent', 'noticeui.left_state')
+                self.simulation.refuses = refuses
+                self.assertEqual(self.connect().accepted, not refuses)
+                if seen:
+                    self.steps()
+                    self.assert_apart('notice.what.exit_unsent', 'noticeui.left_state')
+                self.switch('a')
+                self.steps()  # the host answers now, and has never heard of it
+                self.assert_apart('notice.what.exit_unsent', 'noticeui.gone_state')
+                self.assertEqual(self.recoveries(), [])
+
+    def test_another_engine_that_is_well_is_no_recovery_of_the_one_before(self):
+        def silent(engine):
+            engine.broken = True
+
+        def halted(engine):
+            engine.hold()
+            engine.board_state = 'STOPPED'
+
+        for name, trouble, what in (('silent', silent, 'notice.what.engine_silent'), ('halted', halted, 'notice.state.stopped')):
+            for connected in (False, True):
+                with self.subTest(name, connected=connected):
+                    self.world()
+                    if connected:
+                        self.connect()
+                    self.toaster.sent.clear()
+                    trouble(self.simulation if connected else self.a)
+                    self.show_state()
+                    self.steps(8)
+                    self.assertEqual([toast.urgent for toast in self.toaster.sent], [True])
+                    self.assertTrue(self.connect(Environment.LIVE if connected else Environment.BROKER_SIMULATION).accepted)
+                    self.steps(8)
+                    self.assertEqual(self.recoveries(), [])
+                    self.assert_apart(what, 'noticeui.gone_state')
+                    if connected:  # back to the one it is about: now it can be told
+                        self.simulation.broken, self.simulation.board_state = False, 'RECORDING'
+                        self.connect()
+                        self.steps()
+                        self.assertEqual(len(self.recoveries()), 1)
+                        self.assertFalse(self.desk.badge.isVisible())
+
+    def test_accounts_behind_one_host_share_its_notices_before_any_login(self):
+        self.world(restored=True)
+        self.assertEqual(self.window.state.sinopac_connection.generation, '')
+        self.simulation.hold()
+        self.simulation.current, self.simulation.board_state = (notice('EXIT_UNSENT', position='YES'),), 'STOPPED'
+        self.steps()
+        told = len(self.toaster.sent)
+        self.assertEqual(told, 2)
+        self.switch('b')
+        self.steps()
+        self.assertEqual(len(self.toaster.sent), told)
+        self.assertEqual(self.desk.left_notices(), ((), ()))
+        self.simulation.board_state, self.simulation.current = 'RECORDING', (notice('EXIT_UNSENT', position='YES', ended=START + MINUTE),)
+        self.steps(6)
+        self.assertEqual(len(self.recoveries()), 2)
+        self.assertFalse(self.desk.badge.isVisible())
+
+    def test_a_restarted_engine_that_knows_nothing_of_an_urgent_one_does_not_end_it(self):
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                self.world()
+                self.a.current = (notice('EXIT_UNSENT', position='YES'),)
+                self.steps()
+                self.switch('b')
+                self.steps()
+                self.a.current = ()
+                self.a.run = 'private-run-2' if restarted else self.a.run
+                self.a.board_state = 'WAITING'
+                self.switch('a')
+                self.steps()
+                self.assertEqual(self.desk.badge.text(), ui_text('noticeui.badge_urgent').format(1))
+                self.a.board_state = 'RECORDING'
+                self.steps()
+                if restarted:
+                    self.assert_apart('notice.what.exit_unsent', 'noticeui.gone_state')
+                    self.switch('b')  # and it is not forgotten on the way there and back
+                    self.steps()
+                    self.switch('a')
+                    self.steps()
+                    self.assert_apart('notice.what.exit_unsent', 'noticeui.gone_state')
+                else:  # the same start of it says that it is over
+                    self.assertFalse(self.desk.badge.isVisible())
+
+    def test_what_was_seen_and_goes_on_again_is_told_when_it_vanishes(self):
+        self.world()
+        self.a.current = (notice('EXIT_UNSENT', position='YES'),)
+        self.steps()
+        self.switch('b')
+        self.steps()
+        self.desk.open()
+        self.click(self.desk.dialog.left.button)
+        self.desk.dialog.close()
+        self.assertFalse(self.desk.badge.isVisible())
+        self.switch('a')
+        self.steps()
+        self.a.current = ()
+        self.steps()
+        self.assert_apart('notice.what.exit_unsent', 'noticeui.gone_state')
+
+    def test_an_answer_of_the_engine_between_two_selections_is_not_taken(self):
+        self.world()
+        self.selection.notices = lambda query: self.b.notices(query)  # asked again there, and the selection is back meanwhile
+        self.b.current = (notice('ORDER_UNKNOWN'),)
+        self.steps()
+        self.assertEqual(self.toaster.sent, [])
+        del self.selection.notices
+        self.a.current = (notice('LEDGER_FAILED'),)
+        self.step(1)
+        self.assertEqual(len(self.toaster.sent), 1)
+
+    def test_a_change_of_account_that_never_ends_hides_neither_what_is_urgent_nor_the_silence(self):
+        self.world()
+        self.window._operation = SimpleNamespace(command=SimpleNamespace(action=UiAction.SWITCH_CONTEXT))
+        self.a.current = (notice('EXIT_UNSENT', position='YES'),)
+        self.steps(2)
+        self.assertEqual(len(self.toaster.sent), 1)  # the engine still selected answers as before
+        self.a.broken = True
+        self.steps(97)
+        self.assertEqual(len(self.toaster.sent), 1)  # 297 s: another engine may still be starting
+        self.steps(8)
+        self.assertIn(ui_text('notice.what.engine_silent'), self.toaster.sent[-1].body)
+        self.window._operation = SimpleNamespace(command=SimpleNamespace(action=UiAction.SHUTDOWN_ENGINE))  # another one, with a time of its own
+        self.assertIs(self.desk._changing(), UiAction.SHUTDOWN_ENGINE)
+        self.window._operation = None
+
+    def test_who_answers_is_never_shown_or_told(self):
+        self.world()
+        self.a.current = (notice('EXIT_UNSENT', position='YES'),)
+        self.steps()
+        self.connect()
+        self.steps()
+        self.desk.open()
+        shown = [*self.texts(), *self.left(), self.desk.badge.text(), self.desk.badge.toolTip(), self.desk.badge.accessibleName()]
+        shown += [self.desk.dialog.state.text(), self.desk.dialog.problems.text(), *(toast.title + toast.body for toast in self.toaster.sent)]
+        self.assertNotIn('private-', ''.join(shown))
+        self.assertEqual([command.action for host in (self.a, self.b) for command in host.commands], [])
+
+
+class IpcIdentityTests(unittest.TestCase):
+    """What the client of a real engine tells about it."""
+
+    def ask(self, facade, *sessions, seen=None):
+        response = Response('r', notices=NoticeBoard('RECORDING'))
+        with patch.object(ipc, 'read_session', side_effect=sessions), patch.object(ipc.IpcFacade, 'request', return_value=response):
+            return facade.notices(NoticeQuery())
+
+    def test_the_engine_is_the_same_for_every_facade_of_it_and_the_run_changes_with_every_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'other').mkdir()
+            first, second = ipc.IpcFacade(root), ipc.IpcFacade(root / 'other' / '..', account_ref='local-futures')
+            other = ipc.IpcFacade(root / 'other')
+            started = ipc.Session('pipe-1', 'AF_PIPE', b'', 7)
+            again = replace(started, address='pipe-2')
+            same_address = replace(started, process_id=8)
+            board = self.ask(first, started, started)
+            self.assertEqual(board, self.ask(second, started, started))
+            self.assertEqual((board.engine, first.notice_source()), (first.notice_source(), second.notice_source()))
+            self.assertNotEqual(first.notice_source(), other.notice_source())
+            runs = {self.ask(first, session, session).run for session in (started, again, same_address)}
+            self.assertEqual(len(runs), 3)
+            for private in (folder, root.name, 'pipe', '7'):
+                self.assertNotIn(private, (board.engine, board.run))
+            with self.assertRaises(DomainError) as refused:
+                self.ask(first, started, again)
+            self.assertEqual(refused.exception.code, 'state_conflict')
+
+
+class ToastQueueTests(unittest.TestCase):
+    def fill(self, *rows):
+        queue, rules = ToastQueue(), ToastRules(START)
+        queue.update(rows, rules.take(rows))
+        return queue, rules
+
+    def test_what_recovered_while_it_waited_is_only_told_as_recovered(self):
+        row, other = notice('EXIT_UNSENT', position='YES'), notice('ORDER_UNKNOWN', at=START + MINUTE)
+        queue, rules = self.fill(row, other)
+        over = replace(row, ended_at=START + 2 * MINUTE)
+        queue.update((over, other), rules.take((over, other)))
+        first, second = queue.take(), queue.take()
+        self.assertEqual((first.notice_id, first.urgent), (other.notice_id, True))
+        self.assertEqual((second.notice_id, second.recovered), (row.notice_id, True))
+        self.assertEqual(len(queue), 0)
+
+    def test_what_got_another_name_is_not_told_and_what_the_close_left_open_is(self):
+        for unresolved in (False, True):
+            row = notice('EXIT_UNSENT', position='YES')
+            queue, rules = self.fill(row)
+            over = replace(row, ended_at=START + MINUTE, superseded=True, unresolved=unresolved)
+            queue.update((over,), rules.take((over,)))
+            self.assertEqual(len(queue), int(unresolved))
+
+    def test_a_repeat_takes_the_place_of_the_one_still_waiting(self):
+        row = notice('EXIT_UNSENT', position='YES')
+        queue, rules = self.fill(row)
+        again = replace(row, notified_at=START + 10 * MINUTE)
+        queue.update((again,), rules.take((again,)))
+        self.assertEqual(len(queue), 1)
+
+    def test_more_than_three_become_one_that_names_the_newest_urgent_one_and_counts_the_others(self):
+        rows = [notice('EXIT_UNSENT', identity=f'n{index}', at=START + index * timedelta(seconds=1), position='YES') for index in range(300)]
+        newest = notice('LEDGER_FAILED', at=START + 10 * MINUTE)
+        warning = notice('MARKET_INTERRUPTED', at=START + 11 * MINUTE)
+        over = notice('ORDER_UNKNOWN', ended=START + 12 * MINUTE)
+        silent = notice(ENGINE_SILENT, identity='desktop:x', ended=START + 12 * MINUTE)
+        queue, _ = self.fill(*rows, newest, warning, over, silent)
+        toast = queue.take()
+        self.assertEqual(len(queue), 0)
+        self.assertTrue(toast.urgent)
+        for part in (what_text(newest), action_text(newest.action_code), ui_text('noticeui.toast_more').format(300, 1, 2), ui_text('noticeui.silent_over')):
+            self.assertIn(part, toast.body)
+        only_over = [replace(row, ended_at=START + MINUTE) for row in rows[:4]]
+        queue, _ = self.fill(*only_over)
+        self.assertIn(ui_text('noticeui.toast_more').format(0, 0, 3), queue.take().body)
+        queue, _ = self.fill(*rows[:3])
+        self.assertNotIn(ui_text('noticeui.toast_more')[:4], queue.take().body)
+        self.assertEqual(len(queue), 2)
+
+
+class ManyUrgentTests(DeskCase):
+    def test_a_new_urgent_one_is_told_soon_among_hundreds_and_the_list_keeps_them_all(self):
+        rows = tuple(notice('EXIT_UNSENT', identity=f'n{index}', at=START + timedelta(milliseconds=index), position='YES') for index in range(300))
+        self.facade.current = rows
+        self.step(1)
+        self.facade.current = (*rows, notice('LEDGER_FAILED', at=START + timedelta(seconds=2)))
+        self.step(5)
+        self.assertEqual(len(self.toaster.sent), 2)
+        self.assertIn(ui_text('notice.what.ledger_failed'), self.toaster.sent[-1].body)
+        self.assertEqual(self.desk.badge.text(), ui_text('noticeui.badge_urgent').format(301))
+        self.desk.open()
+        self.assertEqual(len(self.texts()), 301)
+
+    def test_a_summary_that_answers_does_not_end_the_silence_of_the_notices(self):
+        self.step(1)
+        self.facade.broken_kinds = {'CURRENT'}
+        self.desk.open()
+        self.desk.dialog.history.setChecked(True)
+        for _ in range(60):
+            self.step(3)
+        (toast,) = self.toaster.sent
+        self.assertIn(ui_text('notice.what.engine_silent'), toast.body)
+        self.assertIn(ui_text('noticeui.badge_off'), self.desk.badge.text())
+        self.facade.broken_kinds = set()
+        self.step(3)
+        self.step(6)
+        self.assertEqual([row.recovered for row in self.toaster.sent], [False, True])
 
 
 class SmallerFindingTests(DeskCase):

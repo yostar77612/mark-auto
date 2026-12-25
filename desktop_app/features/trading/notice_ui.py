@@ -3,7 +3,7 @@
 Read only. Everything here asks ``facade.notices``; what a notice says to do is words, or the opening of a page.
 """
 
-from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
 from time import monotonic
@@ -28,8 +28,9 @@ from PySide6.QtWidgets import (
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
 from desktop_app.features.trading.notice_feed import (
     ACTION_PAGES,
+    ENGINE_SILENT,
     NOTICES_STOPPED,
-    OWN_CODES,
+    READS_REFUSED,
     TAIPEI,
     URGENT,
     WARNING,
@@ -37,6 +38,7 @@ from desktop_app.features.trading.notice_feed import (
     EngineWatch,
     HaltWatch,
     Toast,
+    ToastQueue,
     ToastRules,
     active_counts,
     entry_text,
@@ -59,6 +61,9 @@ SUMMARY_SECONDS = 30.0
 HISTORY_SECONDS = 30.0
 TOAST_GAP_SECONDS = 5.0  # Windows shows one at a time
 _OFF = 'off'  # the saved preference is a list, as every value of the presentation preferences
+# The longest a change of account can take while it still works: 180 s until an engine has started, and up to about 130 s
+# for the snapshots and the change it waits for, of 10 s each. After that, waiting for it explains no silence.
+CHANGE_SECONDS = 300.0
 _CHANGES_ENGINE = (UiAction.SWITCH_CONTEXT, UiAction.ADD_CONTEXT, UiAction.SHUTDOWN_ENGINE)
 _TRUSTED_STATES = ('RECORDING', 'WAITING')  # any other state may be incomplete: never "there is nothing"
 
@@ -246,6 +251,16 @@ class NoticeDialog(QDialog):
             self.state.style().polish(self.state)
 
 
+@dataclass(frozen=True)
+class _Left:
+    """What was known of an engine when another one took its place."""
+
+    book: tuple  # what was on screen then
+    run: str
+    rows: tuple[NoticeView, ...]  # going on, as far as was known
+    gone: tuple[NoticeView, ...]  # no longer listed then already
+
+
 class NoticeDesk:
     """One per window. A timer asks the engine; the window may be minimized, the notices still go out."""
 
@@ -260,21 +275,22 @@ class NoticeDesk:
         # The badge counts what the watched engine says is going on. The rest is apart, until its engine is read again or the owner has seen it.
         self._lasting: dict[str, NoticeView] = {}  # the urgent and warning ones the watched engine last listed as going on
         self._returned: dict[str, NoticeView] = {}  # of the engine that is watched again, until its first answer
-        self._left: dict[tuple, tuple[NoticeView, ...]] = {}  # what was going on, by the book that was left
+        self._left: dict[str, _Left] = {}  # by engine
         self._gone: dict[str, NoticeView] = {}  # what the watched engine stopped listing without having ended it
         self._acknowledged: set[str] = set()
         self.rules = ToastRules(now())
         self.toaster = WindowsToaster(window, self.open)
-        self._queue: deque[Toast] = deque()
+        self._queue = ToastQueue()
         self._next_toast = 0.0
         self._requests = PendingRequests()
         self._generation = 0
-        self._context = self._context_key()
-        self._book = self._shown_book = self._book_key()  # whose engine is watched, and what is on screen
-        self._login = self._login_key()
+        # Which engine is watched is what the facade says, never a guess from the account or the connection on screen.
+        self._engine, self._run = self._source(), ''  # and the start of it that answered last
+        self._book = self._book_key()  # what was on screen at the last tick
+        self._change: tuple | None = None  # the change of engine under way, and since when
         self._shut_down = False
         self._stopped = False
-        self._busy: dict[tuple, str] = {}  # the kind on its way, by book: never more than one request at a time to an engine
+        self._busy: dict[str, str] = {}  # the kind on its way, by engine: never more than one request at a time to an engine
         self._asked = ''  # the kind asked last
         self._forget()
         self.dialog = NoticeDialog(window)
@@ -299,7 +315,7 @@ class NoticeDesk:
         self.timer.start()
 
     def _forget(self) -> None:
-        """Everything read of one book; another one starts from nothing known."""
+        """Everything read of one engine; another one starts from nothing known."""
         self.board = None
         self.read_at: datetime | None = None
         self.failed = False
@@ -315,39 +331,29 @@ class NoticeDesk:
         self._next = dict.fromkeys(('CURRENT', 'SUMMARY', 'HISTORY'), 0.0)
         self._shown_summary = None
 
-    def _context_key(self) -> tuple:
-        return (self.window.state.context_epoch, *self._book_key())
+    def _source(self) -> str:
+        return self.window.facade.notice_source() if self.supported else ''
 
     def _book_key(self) -> tuple:
         state = self.window.state
         return state.context_id, state.environment, state.account_ref
 
-    def _login_key(self) -> str:
-        """The broker connection of what is on screen. Every account shown through one connection is answered by its one engine."""
-        return self.window.state.sinopac_connection.generation
-
-    def _change_book(self) -> None:
-        """The screen shows something else. What was going on is not over; it goes out of sight only if another engine answers now."""
-        self._context = self._context_key()
-        self._generation += 1
-        self._next, self._asked = dict.fromkeys(self._next, 0.0), ''  # the notices first
-        login, book, before = self._login_key(), self._book_key(), self._shown_book
-        self._shown_book = book
-        if login and login == self._login:
-            return
-        if book != before:
-            self._watch_other(book)
-        self.watch.pause()
-        self._forget()
-
-    def _watch_other(self, book: tuple) -> None:
+    def _watch_other(self, engine: str) -> None:
+        """Another engine answers from now on. What was going on at the one that is left is not over; it is only out of sight."""
         own = (self.watch.release(), self.halt.release())
-        rows = (*self._gone.values(), *self._returned.values(), *self._lasting.values(), *(row for row in own if row is not None))
-        self._left[self._book] = tuple({row.notice_id: row for row in rows}.values())
-        self._book, self._lasting, self._gone, self._returned = book, {}, {}, {}
-        for row in self._left.pop(book, ()):
-            if row.code in OWN_CODES:  # it is over as soon as that engine is well again
-                (self.halt if row.code == NOTICES_STOPPED else self.watch).resume(row)
+        going = {row.notice_id: row for row in (*self._returned.values(), *self._lasting.values(), *own) if row is not None}
+        self._left[self._engine] = _Left(self._book, self._run, tuple(going.values()), tuple(self._gone.values()))
+        self._generation += 1
+        self._asked = ''  # the notices first
+        self._forget()
+        known = self._left.pop(engine, None) or _Left((), '', (), ())
+        self._engine, self._run = engine, known.run
+        self._lasting, self._returned, self._gone = {}, {}, {row.notice_id: row for row in known.gone}
+        for row in known.rows:
+            if row.code == NOTICES_STOPPED:  # one of the desktop is over as soon as that engine is well again
+                self.halt.resume(row)
+            elif row.code in (ENGINE_SILENT, READS_REFUSED):
+                self.watch.resume(row)
             else:
                 self._returned[row.notice_id] = row
 
@@ -370,9 +376,15 @@ class NoticeDesk:
     def engine_closed(self) -> bool:
         return self._shut_down or self.window.state.engine_state == 'CLOSED'
 
-    def _changing_engine(self) -> bool:
+    def _changing(self) -> UiAction | None:
+        """The change of engine the owner asked for, as long as it may still be working on it."""
         operation = self.window._operation
-        return operation is not None and operation.command is not None and operation.command.action in _CHANGES_ENGINE
+        if operation is None or operation.command is None or operation.command.action not in _CHANGES_ENGINE:
+            self._change = None
+            return None
+        if self._change is None or self._change[0] is not operation:
+            self._change = operation, self.clock()
+        return operation.command.action if self.clock() - self._change[1] < CHANGE_SECONDS else None
 
     # ---- Reading.
 
@@ -380,25 +392,30 @@ class NoticeDesk:
         if self._stopped:
             return
         now, wall = self.clock(), self.now()
-        if self._context_key() != self._context:
-            self._change_book()
+        engine = self._source()
+        if engine != self._engine:
+            self._watch_other(engine)
+        self._book = self._book_key()
+        changing = self._changing()
         if self.engine_closed():
             self.watch.closed(wall)
             self.halt.closed(wall)
-        elif self._changing_engine():
+        elif changing is UiAction.SHUTDOWN_ENGINE:
             self.watch.pause()
         elif self.supported:
-            if self._book in self._busy:
+            if changing is not None:  # the engine still selected goes on telling; only its silence means nothing now
+                self.watch.pause()
+            if self._engine in self._busy:
                 self.watch.asked(now)
-            self.watch.check(now, wall)
+            if changing is None:
+                self.watch.check(now, wall)
             self.halt.repeat(wall)
             self._read_due(now)
-        self._login = self._login_key()
         self._announce(now)
         self.render()
 
     def _read_due(self, now: float) -> None:
-        if self._book in self._busy:
+        if self._engine in self._busy:
             return
         others = ['SUMMARY'] + ['HISTORY'] * (self.dialog.isVisible() and self.dialog.history.isChecked())
         waiting = sorted((kind for kind in others if now >= self._next[kind]), key=self._next.get)
@@ -416,20 +433,21 @@ class NoticeDesk:
             self._fetch(NoticeQuery('HISTORY'), self._history_read)
 
     def _fetch(self, query: NoticeQuery, done) -> None:
-        kind, generation, facade, book = query.kind, self._generation, self.window.facade, self._book
-        self._busy[book] = self._asked = kind
+        kind, generation, facade, engine = query.kind, self._generation, self.window.facade, self._engine
+        self._busy[engine] = self._asked = kind
 
         def completed(value, error):
             self._requests.discard(result)
-            del self._busy[book]
-            if generation != self._generation or self._context_key() != self._context:  # of the book that was left
+            del self._busy[engine]
+            if generation != self._generation or self._source() != self._engine:  # of the engine that was left
                 return
-            if self._changing_engine():  # whose answer this is cannot be told
+            another = error is None and value.engine != self._engine  # asked while the selection went there and back
+            if another or self._changing() is UiAction.SHUTDOWN_ENGINE:  # an engine that closes down is not halted
                 self._next[kind] = 0.0
                 return
             if getattr(error, 'code', '') == 'state_conflict':
                 self._next[kind] = self.clock()  # at the next tick, after what has waited longer
-                self.watch.refused(self.clock(), self.now())
+                self.watch.refused(self.clock(), self.now(), notices=kind == 'CURRENT')
                 return
             if error is not None:
                 logger.warning('notices not read (%s, %s)', kind, type(error).__name__)
@@ -437,10 +455,10 @@ class NoticeDesk:
                 if error is None:
                     self.watch.alive(self.now())
                 else:
-                    self.watch.failed()
+                    self.watch.failed(notices=False)
                 self._announce(self.clock())
             done(value, error)
-            if not self._stopped and not self.engine_closed() and not self._changing_engine() and self.supported:
+            if not self._stopped and not self.engine_closed():
                 self._read_due(self.clock())
 
         result = _Result(completed)
@@ -456,22 +474,26 @@ class NoticeDesk:
             self.watch.answered(self.read_at)
             if not self.engine_closed():
                 self.halt.check(board.state, board.code, position_of(self.window.state, self.window._engine_reachable), self.read_at)
-                self._follow(board.notices, board.state in WATCHING_STATES)
+                self._follow(board)
         self._announce(self.clock())
         self.render()
 
-    def _follow(self, listed: tuple[NoticeView, ...], decided: bool) -> None:
-        """What the watched engine says is going on. ``decided``: it keeps the notices now, so what it does not list is not going on."""
-        present = {row.notice_id for row in listed}
+    def _follow(self, board) -> None:
+        """What the watched engine says is going on."""
+        present = {row.notice_id for row in board.notices}
+        going = {row.notice_id: row for row in board.notices if row.ended_at is None and row.level in (URGENT, WARNING)}
+        self._acknowledged -= going.keys()  # what the owner has seen of it is no longer the last word
         for key in present:
             self._gone.pop(key, None)
             self._returned.pop(key, None)
         missing = {key: row for key, row in self._lasting.items() if key not in present}
-        if decided:
-            self._returned = {}
+        if board.state in WATCHING_STATES:  # it keeps the notices now, so what it does not list is not going on
+            if board.run != self._run:  # started again meanwhile: it may just not know of them any more
+                self._gone.update(self._returned)
+            self._returned, self._run = {}, board.run
             self._gone.update(missing)  # it did not say that they recovered
             missing = {}
-        self._lasting = missing | {row.notice_id: row for row in listed if row.ended_at is None and row.level in (URGENT, WARNING)}
+        self._lasting = missing | going
 
     def _history_read(self, board, error) -> None:
         self.history_failed = error is not None
@@ -509,9 +531,14 @@ class NoticeDesk:
         return ordered(tuple(self._returned.values()), tuple(self._lasting.values()), listed, self.halt.notices(), self.watch.notices())
 
     def left_notices(self) -> tuple[tuple[NoticeView, ...], tuple[NoticeView, ...]]:
-        """The urgent ones nobody watches any more and the owner has not seen: of the books that were left, and no longer listed."""
-        left = (row for rows in self._left.values() for row in rows)
-        return tuple(tuple(row for row in rows if row.level == URGENT and row.notice_id not in self._acknowledged) for rows in (left, self._gone.values()))
+        """The urgent ones nobody watches any more and the owner has not seen: of an account that was left, and those of the
+        account on screen whose engine was replaced or no longer lists them."""
+        book, left, gone = self._book_key(), {}, dict(self._gone)
+        for engine in self._left.values():
+            (gone if engine.book == book else left).update((row.notice_id, row) for row in engine.rows)
+            gone.update((row.notice_id, row) for row in engine.gone)
+        rows = ((row for row in left.values() if row.notice_id not in gone), gone.values())
+        return tuple(tuple(row for row in part if row.level == URGENT and row.notice_id not in self._acknowledged) for part in rows)
 
     def acknowledge(self, identities: tuple[str, ...]) -> None:
         self._acknowledged.update(identities)
@@ -537,15 +564,15 @@ class NoticeDesk:
         return ''
 
     def _announce(self, now: float) -> None:
-        toasts = self.rules.take(self.notices())
+        notices = self.notices()
+        toasts = self.rules.take(notices)
         if not self.windows_enabled:
             self._queue.clear()
             return
-        if toasts:
-            self._queue = deque(sorted((*self._queue, *toasts), key=lambda toast: not toast.urgent))
+        self._queue.update(notices, toasts)
         if self._queue and now >= self._next_toast:
             self._next_toast = now + TOAST_GAP_SECONDS
-            self._send(self._queue.popleft())
+            self._send(self._queue.take())
 
     def _send(self, toast: Toast) -> None:
         try:

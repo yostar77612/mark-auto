@@ -20,6 +20,7 @@ URGENT, WARNING, INFO = 'URGENT', 'WARNING', 'INFO'
 _RANK = {URGENT: 0, WARNING: 1, INFO: 2}
 SILENT_SECONDS = 15.0
 REPEAT_EVERY = timedelta(minutes=10)
+MERGE_ABOVE = 3  # more than so many waiting for Windows are told as one
 # Notices told this long before the desktop started still count as new: the engine starts a moment before the window.
 START_GRACE = timedelta(seconds=15)
 ENGINE_SILENT = 'ENGINE_SILENT'
@@ -180,6 +181,8 @@ class Toast:
     title: str
     body: str
     urgent: bool
+    notice_id: str = ''
+    recovered: bool = False
 
 
 def _toast(notice: NoticeView, recovered: bool) -> Toast:
@@ -188,9 +191,9 @@ def _toast(notice: NoticeView, recovered: bool) -> Toast:
         lines = [ui_text('notice.recovered').format(what_text(notice))]
         if notice.notice_id.startswith(_OWN):
             lines.append(ui_text('noticeui.silent_over'))
-        return Toast(ui_text('noticeui.toast_title').format(ui_text('noticeui.ended')), '\n'.join(lines), False)
+        return Toast(ui_text('noticeui.toast_title').format(ui_text('noticeui.ended')), '\n'.join(lines), False, notice.notice_id, True)
     lines = (what_text(notice), position_text(notice), action_text(notice.action_code))
-    return Toast(ui_text('noticeui.toast_title').format(level_text(notice.level)), '\n'.join(lines), notice.level == URGENT)
+    return Toast(ui_text('noticeui.toast_title').format(level_text(notice.level)), '\n'.join(lines), notice.level == URGENT, notice.notice_id)
 
 
 class ToastRules:
@@ -224,6 +227,42 @@ class ToastRules:
             if at >= self._since:
                 due.append((recovered, _RANK.get(notice.level, 1), notice.started_at, _toast(notice, recovered)))
         return tuple(row[-1] for row in sorted(due, key=lambda row: row[:3]))
+
+
+class ToastQueue:
+    """What Windows is still to be told, once for each notice. It shows one at a time, so many at once become one:
+    the newest of the most pressing in full and the number of the others. All of them stay in the list of the program."""
+
+    def __init__(self) -> None:
+        self._waiting: dict[str, Toast] = {}
+
+    def __len__(self) -> int:
+        return len(self._waiting)
+
+    def clear(self) -> None:
+        self._waiting.clear()
+
+    def update(self, notices: tuple[NoticeView, ...], toasts: tuple[Toast, ...]) -> None:
+        for notice in notices:  # what is over is no longer told as going on
+            waiting = self._waiting.get(notice.notice_id)
+            if waiting is not None and not waiting.recovered and notice.ended_at is not None and not notice.unresolved:
+                del self._waiting[notice.notice_id]
+        self._waiting.update((toast.notice_id, toast) for toast in toasts)
+
+    def take(self) -> Toast:
+        waiting = list(self._waiting.values())
+        if len(waiting) <= MERGE_ABOVE:
+            toast = next((row for row in waiting if row.urgent), waiting[0])
+            del self._waiting[toast.notice_id]
+            return toast
+        self.clear()
+        chief = max(enumerate(waiting), key=lambda row: (row[1].urgent, not row[1].recovered, row[0]))[1]
+        others = [row for row in waiting if row is not chief]
+        urgent, recovered = sum(row.urgent for row in others), sum(row.recovered for row in others)
+        lines = [chief.body, ui_text('noticeui.toast_more').format(urgent, len(others) - urgent - recovered, recovered)]
+        if any(row.recovered and row.notice_id.startswith(_OWN) for row in others):
+            lines.append(ui_text('noticeui.silent_over'))
+        return replace(chief, body='\n'.join(lines))
 
 
 def position_of(state, reachable: bool) -> str:
@@ -277,6 +316,7 @@ class EngineWatch(OwnNotice):
         self._since: float | None = None  # when the first request left of those not answered yet
         self._on_the_way = False  # a request has left and is not answered
         self._failures = 0
+        self._unread = False  # the notices themselves could not be read: no other answer makes up for that
         self._refused: tuple[float, float] | None = None  # the first and the last refusal of an unbroken row
 
     @property
@@ -288,9 +328,15 @@ class EngineWatch(OwnNotice):
         if self._since is None:
             self._since = now
 
-    def failed(self) -> None:
+    def failed(self, *, notices: bool = True) -> None:
         self._on_the_way = False
         self._failures += 1
+        self._unread = self._unread or notices
+
+    def release(self) -> NoticeView | None:
+        self.pause()
+        self._unread = False
+        return super().release()
 
     def _heard(self) -> None:
         self._since, self._on_the_way = None, False
@@ -304,16 +350,24 @@ class EngineWatch(OwnNotice):
     def answered(self, wall: datetime) -> None:
         """The notices themselves were read."""
         self.pause()
+        self._unread = False
         self._end(wall, superseded=False)
 
     def alive(self, wall: datetime) -> None:
         """It answered something else: not silent, and the notices are as unread as before."""
+        if self._unread:  # the time since they were last read goes on
+            self._on_the_way = False
+            return
         self._heard()
         if self.notice is not None and self.notice.code == ENGINE_SILENT:
             self._end(wall, superseded=False)
 
-    def refused(self, now: float, wall: datetime) -> None:
+    def refused(self, now: float, wall: datetime, *, notices: bool = True) -> None:
         """``state_conflict``: an answer, but not the notices. Now and then it is ordinary; without end nobody watches."""
+        if self._unread and not notices:
+            self._on_the_way = False
+            return
+        self._unread = False
         self._heard()
         first, last = self._refused or (now, now)
         if now - last > SILENT_SECONDS:  # nothing was asked in between: the computer slept

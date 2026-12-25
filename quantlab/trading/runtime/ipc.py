@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import json
 from multiprocessing.connection import Client
 from pathlib import Path
@@ -100,6 +101,11 @@ class _Desk:
         return place
 
 
+def _token(value: str) -> str:
+    """To tell engines apart by: neither a folder nor an address leaves this module."""
+    return sha256(value.encode('utf-8')).hexdigest()[:16]
+
+
 _DESKS: dict[Path, _Desk] = {}  # one for each engine, whichever facade asks it
 _DESKS_LOCK = Lock()
 
@@ -129,6 +135,7 @@ class IpcFacade:
         self.environment, self.account_ref = environment, account_ref
         self.closed_state: UiState | None = None
         self.desk = _desk(root)
+        self._engine = _token(str(root.resolve()))
 
     def request(
         self,
@@ -262,11 +269,22 @@ class IpcFacade:
             raise DomainError('validation_failed', 'missing shadow record')
         return response.shadow
 
+    def notice_source(self) -> str:
+        """Which engine this facade asks: the same for every account of it, whatever facade asks."""
+        return self._engine
+
+    def _run(self) -> str:
+        session = read_session(self.root)  # written at every start, with an address and a process of its own
+        return _token(f'{session.address} {session.process_id}')
+
     def notices(self, query: NoticeQuery) -> NoticeBoard:
+        run = self._run()
         response = self.request(Operation.NOTICES, notices=query)
         if not isinstance(response.notices, NoticeBoard):
             raise DomainError('validation_failed', 'missing notices')
-        return response.notices
+        if self._run() != run:
+            raise DomainError('state_conflict', 'engine started again during read')
+        return replace(response.notices, engine=self._engine, run=run)
 
     def market_preferences(self) -> str:
         return self.request(Operation.MARKET_PREFERENCES).market_selected
