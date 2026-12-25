@@ -33,6 +33,35 @@ from .unix_socket import UnixEndpoint, unix_endpoint
 logger = logging.getLogger(__name__)
 _REPEATED_FAILURE_LOG_SECONDS = 600
 _BACKUP_CHECK_SECONDS = 60
+_SAFETY_ACTIONS = frozenset(
+    {
+        UiAction.STOP_NEW,
+        UiAction.CANCEL_ENTRIES,
+        UiAction.FLATTEN,
+        UiAction.CANCEL_MANUAL,
+        UiAction.PAUSE_AUTO_STRATEGY,
+        UiAction.RETIRE_AUTO_STRATEGY,
+        UiAction.DISABLE_STRATEGY,
+        UiAction.RECONCILE,
+        UiAction.AUTO_RECONCILE,
+        UiAction.DISCONNECT_MARKET_DATA,
+        UiAction.DISCONNECT_SINOPAC,
+        UiAction.SHUTDOWN_ENGINE,
+    }
+)
+# How many requests of each kind may be worked on at once. No kind can use the share of another, so that
+# whatever hangs, a stop and the snapshot it needs still get a thread.
+_SHARES = {'safety': 8, 'snapshot': 4, 'command': 4, 'read': 8}
+_UNREAD = 4  # more connections than all shares together: what a new one asks can always be read, and be answered
+_FULL_SECONDS = 1.0
+
+
+def _share(request: Request) -> str:
+    if request.operation is Operation.SNAPSHOT:
+        return 'snapshot'
+    if request.operation in (Operation.COMMAND, Operation.BUILD_AUTO_STRATEGY, Operation.AUTO_STRATEGY_COMMAND):
+        return 'safety' if request.command.action in _SAFETY_ACTIONS else 'command'
+    return 'read'
 
 
 class _FailureLog:
@@ -206,16 +235,21 @@ class _BoundedAuthentication:
 
 
 class _Handlers:
-    """Bounded clients may wait for research without owning the writer lock."""
+    """Bounded clients may wait for research without owning the writer lock.
+
+    A connection takes one of the slots; once its request is read, it also needs a place in the share of its kind, or is
+    answered 'engine_busy' without being executed."""
 
     def __init__(self, bundle: RuntimeBundle, key: bytes):
         self.bundle, self.key = bundle, key
-        self.slots, self.lock = BoundedSemaphore(8), Lock()
+        self.slots, self.lock = BoundedSemaphore(sum(_SHARES.values()) + _UNREAD), Lock()
+        self.shares = {name: BoundedSemaphore(size) for name, size in _SHARES.items()}
         self.threads: set[Thread] = set()
         self.faults = _FailureLog('request')
 
     def start(self, connection) -> None:
-        if not self.slots.acquire(blocking=False):
+        # Shares cannot fill the slots: only a burst of connections not read yet does, and that is over at once.
+        if not self.slots.acquire(timeout=_FULL_SECONDS):
             connection.close()
             return
         thread = Thread(target=self._handle, args=(connection,), name='markauto-local-request', daemon=True)
@@ -249,7 +283,13 @@ class _Handlers:
             if not isinstance(value, Request):
                 raise DomainError('validation_failed', 'typed request required')
             request_id, commanded = value.request_id, value.command is not None
-            response = _dispatch(self.bundle, value, executed)
+            share = self.shares[_share(value)]
+            if not share.acquire(blocking=False):
+                raise DomainError('engine_busy', 'too many requests of this kind are waiting')
+            try:
+                response = _dispatch(self.bundle, value, executed)
+            finally:
+                share.release()
         except Exception as exc:
             # A dropped connection would read as a dead engine, so every fault is answered.
             typed = isinstance(exc, DomainError)

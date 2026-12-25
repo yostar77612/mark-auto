@@ -699,12 +699,15 @@ class BoardWidgetTests(unittest.TestCase):
         self.assertEqual([dialog.table.item(row, 0).text() for row in range(2)], ['A', 'B'])  # equal gain, highest first
         self.assertEqual(dialog.table.item(0, 1).text(), '+0.30%')
         self.assertIn('不完整', dialog.table.item(1, 5).text())
-        dialog.step(-1)
-        dialog.step(-1)
-        self.assertEqual(len(pending), 2)
-        stale_operation, stale_completed = pending.pop(0)
+        count = len(sent)
+        for index in (1, 0, 1, 2, 1, 0):  # dragged about while the engine is slow
+            dialog.slider.setValue(index)
+        self.assertEqual(len(pending), 1)
+        operation, completed = pending.pop()
+        completed(operation(), None)
+        self.assertEqual(dialog.table.item(0, 1).text(), '+0.30%')  # 09:01 was passed meanwhile and is not shown
         answer_all()
-        stale_completed(stale_operation(), None)  # an older answer arriving last must not overwrite the newer one
+        self.assertEqual([query.minute for query in sent[count:]], ['09:01', '09:00'])  # one at a time, and only the last one
         self.assertEqual(dialog.table.item(0, 1).text(), '+0.10%')  # 09:00 (A +0.10%), not the stale 09:01 (B +0.20%)
         self.assertEqual(dialog.time.text(), '2026-11-12 09:00')
         header, fill, modes = dialog.table.horizontalHeader(), dialog.table.setItem, set()
@@ -718,8 +721,11 @@ class BoardWidgetTests(unittest.TestCase):
         dialog.toggle_play()
         self.assertTrue(dialog.timer.isActive())
         dialog._advance()
-        dialog._advance()
-        dialog._advance()
+        dialog._advance()  # the engine has not answered yet
+        self.assertEqual((dialog.slider.value(), len(pending)), (1, 1))
+        for _ in range(2):
+            answer_all()
+            dialog._advance()
         self.assertFalse(dialog.timer.isActive())  # stops at the last minute
         self.assertEqual(dialog.slider.value(), 2)
 

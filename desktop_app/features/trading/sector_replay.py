@@ -48,6 +48,7 @@ class SectorReplayDialog(QDialog):
         super().__init__(parent)
         self.facade, self.defer = facade, defer
         self.minutes, self.trade_date, self._generation = (), '', 0
+        self._asking, self._next = False, None
         # Cleared when the C++ dialog is destroyed (close with WA_DeleteOnClose, parent deleted, explicit delete):
         # a plain list so the answer callbacks can read it without touching the dead widget.
         self._alive = [True]
@@ -104,8 +105,12 @@ class SectorReplayDialog(QDialog):
         for widget in (self.previous, self.play, self.next, self.slider):
             widget.setEnabled(enabled)
 
-    # --- requests (latest wins) ------------------------------------------------
+    # --- requests (one at a time, latest wins) ----------------------------------
     def _request(self, query):
+        if self._asking:
+            self._next = query  # dragging passes many minutes: only the last one is asked for
+            return
+        self._asking = True
         self._generation += 1
         generation = self._generation
         facade, alive = self.facade, self._alive
@@ -113,7 +118,13 @@ class SectorReplayDialog(QDialog):
         def completed(view, error):
             # An answer can arrive after the dialog was closed or deleted: closing bumps the generation, and a
             # destroyed dialog is skipped here, so a late result never touches a deleted widget.
-            if alive[0] and generation == self._generation:
+            if not alive[0]:
+                return
+            self._asking = False
+            query, self._next = self._next, None
+            if query is not None:
+                self._request(query)
+            elif generation == self._generation:
                 self.render(view if error is None else None)
 
         self.defer(lambda: facade.sector_history(query), completed)
@@ -147,6 +158,8 @@ class SectorReplayDialog(QDialog):
         self.play.setText(ui_text('sector.replay_play'))
 
     def _advance(self):
+        if self._asking:
+            return  # play as fast as the engine answers, so that every minute is seen
         if self.slider.value() >= self.slider.maximum():
             self.stop()
         else:
@@ -155,6 +168,7 @@ class SectorReplayDialog(QDialog):
     def done(self, result):
         # Close, Esc and reject all end here: stop playback and mark answers still in flight as stale.
         self._generation += 1
+        self._next = None
         self.stop()
         super().done(result)
 

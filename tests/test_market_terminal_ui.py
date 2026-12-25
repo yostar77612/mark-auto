@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import tempfile
+from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
@@ -25,8 +26,20 @@ from desktop_app.features.trading.market_watch_rows import series_bars
 from desktop_app.features.trading.window import TradingWindow
 from desktop_app.strings.catalog import ui_text
 from quantlab.research_core.adapters.market_layout import LayoutStore, FILE_NAME
-from quantlab.trading.application.contracts import MarketHealthView, MarketSeriesPage, MarketWatchView, OverviewMarketSummary, UiReceipt, UiState
+from quantlab.trading.application.contextnavigation import CompositeFacade
+from quantlab.trading.application.contracts import (
+    ContextNavigationRequest,
+    ContextOption,
+    MarketHealthView,
+    MarketSeriesPage,
+    MarketWatchView,
+    OverviewMarketSummary,
+    UiReceipt,
+    UiState,
+)
 from quantlab.trading.application.market_terminal_service import CHART_BAR_LIMIT
+from quantlab.trading.application.research_strategy_contracts import ResearchStrategyView
+from quantlab.trading.application.shadow_contracts import ShadowView
 from quantlab.trading.application.screener_contracts import DownloadedRowView, ScreenerQuery, ScreenerRowView, ScreenerView
 from quantlab.trading.domain.screener import ScreenerParams
 from quantlab.trading.domain.live_bars import LiveBar
@@ -875,6 +888,142 @@ class ScreenerTabTests(unittest.TestCase):
         self.assertEqual((saved.window_long, saved.breakout_volume_multiple, saved.average_days, saved.download_breakout), (300, Decimal(3), 30, False))
         self.assertEqual((saved.window_short, saved.window_mid, saved.breakout_intraday_ratio), (60, 120, Decimal(2)))
         self.assertEqual(saved.near_extreme_pct, ScreenerParams().near_extreme_pct)  # untouched fields keep their value
+
+
+class HangingFacade(ScreenerFacade):
+    """Answers what is named in `hangs` only when it is told to."""
+
+    def __init__(self, environment, account):
+        super().__init__()
+        self.state = replace(self.state, environment=environment, account_ref=account)
+        self.current, self.hangs, self.calls = STOCK.instrument_id, {}, []
+
+    def _ask(self, name, answer):
+        self.calls.append(name)
+        if name in self.hangs:
+            self.hangs[name].wait(5)
+        return answer
+
+    def symbol_directory(self):
+        return self._ask('symbol_directory', super().symbol_directory())
+
+    def research_strategies(self, query):
+        return self._ask('research_strategies', ResearchStrategyView(query.instrument_id, 'OFFLINE'))
+
+    def shadow_record(self, query):
+        return self._ask('shadow_record', ShadowView(query.strategy_id, 'OFFLINE'))
+
+    def order_book(self, instrument_id):
+        return self._ask('order_book', super().order_book(instrument_id))
+
+    def market_series(self, query):
+        return self._ask('market_series', super().market_series(query))
+
+
+class SwitchTests(unittest.TestCase):
+    """The context is changed while the page waits for the engine: the page goes on with the new one, and shows no failure."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    tearDown, wait_for = TerminalTests.tearDown, TerminalTests.wait_for
+
+    def open(self, *hanging):
+        self.engines = {'local': HangingFacade(Environment.LOCAL, 'local-stock'), 'broker': HangingFacade(Environment.BROKER_SIMULATION, 'test-stock')}
+        contexts = SimpleNamespace(
+            list_contexts=lambda: (
+                ContextOption('local', '', Environment.LOCAL, ('local-stock',)),
+                ContextOption('broker', 'x', Environment.BROKER_SIMULATION, ('test-stock',)),
+            ),
+            open_context=lambda context_id, account_ref: self.engines[context_id],
+            persist_selection=lambda context_id, account_ref: None,
+        )
+        self.facade = CompositeFacade(contexts, 'local', self.engines['local'])
+        self.hold(*hanging)
+        self.widget = MarketTerminalWidget(
+            self.facade,
+            CandlestickChart(),
+            self.engines['local'].state,
+            layout_store=LayoutStore(panel_ids=PANEL_IDS, default_layout=terminal_preset()),
+            index_chart=CandlestickChart(show_volume=False),
+            panel_factory=WorkspacePanel,
+        )
+        self.messages, show = [], self.widget.show_message
+        self.widget.show_message = lambda text: (self.messages.append(text), show(text))
+        self.widget.resize(1366, 768)
+        self.widget.show()
+
+    def hold(self, *names):
+        self.engines['local'].hangs = {name: Event() for name in names}
+
+    def switch_and_release(self):
+        old = self.engines['local']
+        self.wait_for(lambda: set(old.hangs) <= set(old.calls))
+        request = ContextNavigationRequest('local', 0, 'broker', Environment.BROKER_SIMULATION, 'test-stock')
+        self.assertTrue(self.facade.navigate_context(request).accepted)
+        for event in old.hangs.values():
+            event.set()
+
+    def test_the_page_starts_although_the_context_changes_during_its_first_read(self):
+        self.open('symbol_directory')
+        self.switch_and_release()
+        self.wait_for(lambda: bool(self.widget.chart.bars) and not self.widget._requests)
+        self.assertEqual((self.widget._ready, self.widget.current_instrument, self.messages), (True, STOCK.instrument_id, []))
+
+    def test_the_page_starts_with_the_next_state_when_its_first_read_failed(self):
+        with patch.object(HangingFacade, 'symbol_directory', side_effect=DomainError('engine_busy')):
+            self.open()
+            self.wait_for(lambda: not self.widget._requests)
+        self.assertFalse(self.widget._ready)
+        self.widget.render(self.facade.snapshot())
+        self.wait_for(lambda: bool(self.widget.chart.bars) and not self.widget._requests)
+        self.assertEqual((self.widget._ready, self.widget.current_instrument), (True, STOCK.instrument_id))
+
+    def test_the_research_and_the_shadow_panel_show_what_the_new_engine_says(self):
+        self.open()
+        self.wait_for(lambda: bool(self.widget.chart.bars) and not self.widget._requests)
+        self.hold('research_strategies', 'shadow_record')
+        panel, new = self.widget.research, self.engines['broker']
+        self.widget.tabs.setCurrentWidget(panel)
+        self.switch_and_release()
+        self.wait_for(lambda: not panel._requests and not panel.shadow._requests)
+        self.assertLessEqual({'research_strategies', 'shadow_record'}, set(new.calls))
+        self.assertEqual(panel._last_view.state, 'OFFLINE')
+        self.assertNotEqual(panel.info.text(), ui_text('research_strat.load_failed'))
+        self.assertNotIn(ui_text('shadow.load_failed'), panel.shadow.state_line.text())
+
+    def test_the_chart_and_the_order_book_go_on_without_a_failure(self):
+        self.open()
+        self.wait_for(lambda: bool(self.widget.chart.bars) and not self.widget._requests)
+        self.engines['local'].calls.clear()
+        self.hold('market_series', 'order_book')
+        texts, label = [], self.widget.history_error
+        write = label.setText
+        label.setText = lambda text: (texts.append(text), write(text))
+        self.widget.render(self.facade.snapshot())
+        self.switch_and_release()
+        self.wait_for(lambda: not self.widget._requests)
+        self.assertNotIn(ui_text('watch.request_error'), texts + self.messages)
+        self.assertTrue(self.widget.chart.bars)
+
+    def test_a_conflict_of_the_chart_is_read_again_once_and_then_shown(self):
+        self.open()
+        self.wait_for(lambda: bool(self.widget.chart.bars) and not self.widget._requests)
+        for failures, shown in ((1, []), (2, [ui_text('watch.request_error')])):
+            answers = [DomainError('state_conflict')] * failures
+            real = self.widget.facade.market_series
+
+            def series(query):
+                if answers:
+                    raise answers.pop()
+                return real(query)
+
+            self.messages.clear()
+            with patch.object(self.facade, 'market_series', series):
+                self.widget.load_series()
+                self.wait_for(lambda: not self.widget._requests)
+            self.assertEqual(self.messages, shown)
 
 
 class SeriesFacade(FakeFacade):
