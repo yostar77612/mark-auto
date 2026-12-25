@@ -199,6 +199,92 @@ class EngineQuoteTests(unittest.TestCase):
             self.latest(wall_ns(at(19, 10)), at(19, 11))  # an hour without a trade is stale, not a wrong clock
 
 
+class QuoteRoundTests(unittest.TestCase):
+    KEYS = ('WATCH:0', 'WATCH:1', 'WATCH:2')
+    NOW = at(19, 10)
+
+    def setUp(self):
+        self.gateway, self.sdk, self.clock, _ = tick_gateway()
+        self.gateway.session_resolver = verified_sessions(SESSIONS)
+        self.clock.value = self.NOW.astimezone(timezone.utc)
+        self.asked = []
+
+    def row(self, code, moment=None, **changes):
+        return raw_quote(wall_ns(moment or self.NOW), code=code, close=100 + int(code), buy_price=99 + int(code), sell_price=101 + int(code), **changes)
+
+    def round(self, *rows, keys=KEYS):
+        def snapshots(contracts, **_):
+            self.asked.append([item.code for item in contracts])
+            return list(rows)
+
+        self.sdk.snapshots = snapshots
+        return self.gateway.latest_many(keys)
+
+    def told(self, answers):
+        return {key: value.detail if isinstance(value, DomainError) else value and value.last for key, value in answers.items()}
+
+    def test_one_query_and_every_row_goes_to_the_contract_it_names(self):
+        answers = self.round(self.row('2'), self.row('0'), self.row('1'))
+        self.assertEqual(self.asked, [['0', '1', '2']])
+        self.assertEqual(self.told(answers), {'WATCH:0': 100, 'WATCH:1': 101, 'WATCH:2': 102})
+        for key, quote in answers.items():
+            self.sdk.snapshots = lambda contracts, **_: [self.row(contracts[0].code)]
+            self.assertEqual(self.gateway.latest(key), quote)  # the same checks and the same quote as one at a time
+
+    def test_a_missing_repeated_foreign_or_nameless_row_refuses_only_its_own_instrument(self):
+        good = {'WATCH:0': 100, 'WATCH:2': 102}
+        nameless = raw_quote(wall_ns(self.NOW))
+        for extra, detail in (
+            ((), 'quote missing'),
+            ((self.row('1'), self.row('1')), 'quote count'),
+            ((self.row('7'),), 'quote missing'),
+            ((nameless,), 'quote missing'),
+            ((raw_quote(wall_ns(self.NOW), code=None),), 'quote missing'),
+        ):
+            with self.subTest(detail=detail, extra=len(extra)):
+                self.assertEqual(self.told(self.round(self.row('0'), *extra, self.row('2'))), {**good, 'WATCH:1': detail})
+        self.assertEqual(self.told(self.round(self.row('0'), self.row('7'), self.row('1'), self.row('2'))), {**good, 'WATCH:1': 101})
+
+    def test_every_check_of_one_row_leaves_the_others_alone(self):
+        soon = self.NOW + timedelta(milliseconds=300)
+        answers = self.round(self.row('0', self.NOW + timedelta(seconds=3)), self.row('1', soon), self.row('2'))
+        self.assertEqual(self.told(answers), {'WATCH:0': 'quote time is ahead of this computer', 'WATCH:1': None, 'WATCH:2': 102})
+        self.clock.value += timedelta(milliseconds=500)
+        closed = self.row('0', at(19, 14))
+        self.gateway.waiting_quotes['WATCH:0'] = answers['WATCH:2']
+        answers = self.round(closed, self.row('1', self.NOW + timedelta(milliseconds=800)), self.row('2'))
+        self.assertEqual(answers['WATCH:0'].code, 'validation_failed')
+        self.assertEqual((answers['WATCH:1'].source_at, answers['WATCH:1'].received_at), (soon, self.clock.now()))
+        self.assertNotIn('WATCH:0', self.gateway.waiting_quotes)
+        self.assertEqual(self.round(self.row('0', at(19, 8)), self.row('1'), self.row('2'))['WATCH:0'].code, 'session_closed')
+
+    def test_an_unknown_contract_is_refused_and_the_others_are_still_asked_for(self):
+        get = self.sdk.contracts.get
+
+        def missing(code):
+            if code == '1':
+                raise KeyError('vendor text')
+            return get(code)
+
+        self.sdk.contracts.get = missing
+        answers = self.round(self.row('0'), self.row('2'))
+        self.assertEqual(self.asked, [['0', '2']])
+        self.assertEqual(self.told(answers), {'WATCH:0': 100, 'WATCH:1': 'broker contract query failed', 'WATCH:2': 102})
+
+    def test_a_failed_query_refuses_all_and_an_empty_answer_is_no_quote(self):
+        self.assertEqual(self.told(self.round()), dict.fromkeys(self.KEYS))
+
+        def broken(contracts, **_):
+            raise TimeoutError('vendor text')
+
+        self.sdk.snapshots = broken
+        answers = self.gateway.latest_many(self.KEYS)
+        self.assertEqual({(value.code, value.detail) for value in answers.values()}, {('reconciliation_required', 'quote query failed')})
+        self.gateway.connected = False
+        with self.assertRaises(DomainError):
+            self.gateway.latest_many(self.KEYS)
+
+
 class EngineTickTests(unittest.TestCase):
     def test_the_engine_accepts_the_naive_wall_clock_of_a_trade(self):
         """It builds the minutes of the automatic strategies. Every real trade was refused as a naive timestamp."""

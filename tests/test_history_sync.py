@@ -388,6 +388,16 @@ class HistorySyncTests(unittest.TestCase):
         self.assertEqual(len(self.session.calls), 45)
         self.assertEqual(self.waits, [10.0])
 
+    def test_the_queries_of_all_workers_leave_room_for_the_quotes_of_the_engine(self):
+        moments, clock = [], [0.0]
+        self.sync.clock = lambda: clock[0]
+        self.sync.wait = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+        for _ in range(100):
+            self.sync.reserve_rate()
+            moments.append(clock[0])
+        engine = 21  # a round every half second, both ends of the ten seconds counted
+        self.assertLessEqual(max(sum(start <= moment < start + 10 for moment in moments) for start in moments) + engine, 50)
+
     def test_successful_sparse_bars_persist_without_synthesizing_minutes(self):
         self.session.empty = False
         self.sync.request(STOCK, NOW - timedelta(minutes=10), NOW)

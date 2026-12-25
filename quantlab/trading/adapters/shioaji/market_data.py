@@ -140,7 +140,57 @@ def latest(context: MarketDataContext, instrument_id: str) -> Quote | None:
         return None
     if len(rows) != 1:
         raise DomainError('reconciliation_required', 'quote count')
-    raw = rows[0]
+    return _quote_from_row(context, instrument_id, rows[0])
+
+
+def latest_many(context: MarketDataContext, instrument_ids: tuple[str, ...]) -> dict[str, Quote | DomainError | None]:
+    """One query for all of them: the broker limits the queries per ten seconds, not the contracts (up to 500) of one.
+
+    An instrument whose contract or row is refused gets the error in place of a quote; the others keep theirs. The broker
+    does not promise the order of the rows, so a row counts only for the contract code it names. No rows at all is no quote.
+    """
+    if not context.connected:
+        raise DomainError('capability_missing', 'disconnected quote')
+    results: dict[str, Quote | DomainError | None] = {}
+    contracts: dict[str, object] = {}
+    for instrument_id in instrument_ids:
+        try:
+            context.resolve(instrument_id)
+            code = context.bindings[instrument_id].sdk_code
+            try:
+                contracts[code] = context.client.contracts.get(code)
+            except Exception as exc:
+                raise query_error(exc, 'quote query failed') from None
+            results[instrument_id] = None
+        except DomainError as error:
+            results[instrument_id] = error
+    asked = tuple(instrument_id for instrument_id in instrument_ids if results[instrument_id] is None)
+    if not asked:
+        return results
+    try:
+        rows = context.client.snapshots(list(contracts.values()))
+    except Exception as exc:
+        failure = query_error(exc, 'quote query failed')
+        return {**results, **dict.fromkeys(asked, failure)}
+    if not rows:
+        return results
+    named: dict[str, list[object]] = {}
+    for raw in rows:
+        code = getattr(raw, 'code', None)
+        if isinstance(code, str):
+            named.setdefault(code, []).append(raw)
+    for instrument_id in asked:
+        found = named.get(context.bindings[instrument_id].sdk_code, [])
+        try:
+            if len(found) != 1:
+                raise DomainError('reconciliation_required', 'quote count' if found else 'quote missing')
+            results[instrument_id] = _quote_from_row(context, instrument_id, found[0])
+        except DomainError as error:
+            results[instrument_id] = error
+    return results
+
+
+def _quote_from_row(context: MarketDataContext, instrument_id: str, raw: object) -> Quote | None:
     source_at = market_time(sdk_value(raw, 'ts'))
     now = context.clock.now()
     _report_quote_time(context, instrument_id, source_at, now)

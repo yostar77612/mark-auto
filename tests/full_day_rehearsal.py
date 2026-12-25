@@ -170,7 +170,7 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
         if self.quotes_down:
             return []
         stamp = wall_ns(self.clock.now())
-        return [SimpleNamespace(ts=stamp, buy_price=self.price - 1, sell_price=self.price + 1, close=self.price) for _ in contracts]
+        return [SimpleNamespace(code=item.code, ts=stamp, buy_price=self.price - 1, sell_price=self.price + 1, close=self.price) for item in contracts]
 
     def place_order(self, contract, order, timeout=30000, cb=None):
         self._reachable()

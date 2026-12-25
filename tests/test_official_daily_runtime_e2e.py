@@ -135,6 +135,7 @@ class ConnectedOfficialFixture:
             case.native._record('snapshots', contracts, timeout=timeout)
             return [
                 SimpleNamespace(
+                    code=item.code,
                     ts=wall_ns(self.clock.now()),
                     buy_price=float(self.price - D('.05')) if item.code == '6225' else 24999,
                     sell_price=float(self.price) if item.code == '6225' else 25000,

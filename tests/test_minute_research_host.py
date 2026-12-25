@@ -488,8 +488,8 @@ class SharedHistoryQuotaTests(unittest.TestCase):
                     thread.join(2)
                     self.assertFalse(thread.is_alive())
                 self.assertEqual(len(calls), 60)
-                self.assertLessEqual(max(Counter(calls).values()), 40)
-                self.assertEqual(elapsed[0], 10)
+                self.assertLessEqual(max(Counter(calls).values()), 28)  # of the broker's 50; the engine takes up to 21
+                self.assertEqual(elapsed[0], 20)
                 self.assertEqual(authority.state().history_error, ())
                 self.assertEqual(minute.state().history_error, ())
             finally:

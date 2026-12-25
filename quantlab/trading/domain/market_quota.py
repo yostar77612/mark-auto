@@ -4,7 +4,8 @@ The broker's published limits (https://sinotrade.github.io/zh/tutor/limit/, read
 - snapshots, ticks and K-line queries share 500 MB, 2 GB or 10 GB a day, returned at 08:00 of a trading day; beyond it
   they answer with empty lists instead of an error;
 - those queries together: at most 50 in ten seconds; K-line queries during the session: at most 270 (the page names neither
-  the hours nor the period; a weekday from 08:30 to 13:45 is assumed);
+  the hours nor the period; a weekday from 08:30 to 13:45 is assumed). The quotes of the trading engine take up to 21 of
+  the 50, one query a round of at least half a second, and never wait; everything else shares QUERIES_PER_TEN_SECONDS;
 - snapshots must not be polled as a live quote source while the market is open. The market-wide round is therefore never
   asked for more often than once a minute, whatever the allowance.
 
@@ -30,6 +31,7 @@ DEAREST_ROW_BYTES = 2 * SNAPSHOT_ROW_BYTES  # growth of the reading beyond this 
 KLINE_BAR_BYTES = 120  # some 65 stock years of 1-minute bars fill 500 MB
 PACES = (60, 120, 180, 300, 600)
 FASTEST = PACES[0]
+QUERIES_PER_TEN_SECONDS = 28
 KBARS_PER_SESSION = 260  # of the broker's 270; the rest is left to the trading connection
 
 
