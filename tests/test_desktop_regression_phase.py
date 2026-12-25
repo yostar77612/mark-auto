@@ -255,6 +255,7 @@ class FullRegressionEvidenceTests(unittest.TestCase):
         expected = {
             'desktop': ['--group', 'core', '--core-shard', 'desktop'],
             'rehearsal': ['--group', 'core', '--core-shard', 'rehearsal'],
+            'full-day': ['--group', 'core', '--core-shard', 'full-day'],
             'research': ['--group', 'research', '--workers', '2'],
         }
         plan = {name: dict(self.entry) for name in MODULE['SHARDS']}
@@ -353,12 +354,12 @@ class ShardedEvidenceFolderTests(unittest.TestCase):
             def test_one(self):
                 pass
 
-        names = {name: 'test_' + name for name in ('a', 'b', 'c', 'd', 'e', 'f', 'r1', 'r2')}
+        names = {name: 'test_' + name for name in ('a', 'b', 'c', 'd', 'e', 'f', 'g', 'r1', 'r2')}
         suite = unittest.TestSuite([type('Case', (Case,), {'__module__': module})('test_one') for module in names.values()])
         ids = [case.id() for case in suite]
-        core = {shard: [ids[index]] for index, shard in enumerate(MODULE['SHARDS'][:5])}
-        core['remaining'] = [ids[2], ids[5]]
-        research = unittest.TestSuite(list(suite)[6:])
+        core = {shard: [ids[index]] for index, shard in enumerate(MODULE['SHARDS'][:6])}
+        core['remaining'] = [ids[2], ids[6]]
+        research = unittest.TestSuite(list(suite)[7:])
         import tools.run_test_group as runner
 
         with tempfile.TemporaryDirectory() as folder:
@@ -370,13 +371,13 @@ class ShardedEvidenceFolderTests(unittest.TestCase):
                 patch.object(unittest.TestLoader, 'discover', return_value=suite),
                 patch.object(runner, 'partition', return_value={'all': suite, 'core': unittest.TestSuite(), 'research': research}),
                 patch.object(runner, 'core_shard_assignments', return_value=core),
-                patch.object(runner, 'worker_assignments', return_value=[[ids[7]], [ids[6]]]),
+                patch.object(runner, 'worker_assignments', return_value=[[ids[8]], [ids[7]]]),
             ):
                 found, skips, plan = MODULE['discover']()
         self.assertEqual(found, ids)
         self.assertEqual(skips, [])
-        self.assertEqual(plan['research'], {'group': 'research', 'selected': ids[6:], 'executed': [ids[7], ids[6]]})
-        self.assertEqual(plan['remaining'], {'group': 'core', 'selected': [ids[2], ids[5]], 'executed': [ids[2], ids[5]]})
+        self.assertEqual(plan['research'], {'group': 'research', 'selected': ids[7:], 'executed': [ids[8], ids[7]]})
+        self.assertEqual(plan['remaining'], {'group': 'core', 'selected': [ids[2], ids[6]], 'executed': [ids[2], ids[6]]})
 
     def test_verification_refuses_a_single_shard_and_producer_requires_one(self):
         with tempfile.TemporaryDirectory() as folder:

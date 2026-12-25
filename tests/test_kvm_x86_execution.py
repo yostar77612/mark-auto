@@ -628,9 +628,17 @@ class KvmExecutionWorkflowContractTests(unittest.TestCase):
         roles = re.findall(r'^          - \{group: ([^,}]+)(?:, core_slice: ([^}]+))?\}$', ui_producers, re.MULTILINE)
         self.assertCountEqual(
             roles,
-            [('core', 'desktop-trading'), ('core', 'paper-remaining'), ('core', 'overflow'), ('core', 'overflow-2'), ('core', 'rehearsal'), ('research', '')],
+            [
+                ('core', 'desktop-trading'),
+                ('core', 'paper-remaining'),
+                ('core', 'overflow'),
+                ('core', 'overflow-2'),
+                ('core', 'rehearsal'),
+                ('core', 'full-day'),
+                ('research', ''),
+            ],
         )
-        self.assertEqual(len(roles), 6)
+        self.assertEqual(len(roles), 7)
         self.assertIn('timeout-minutes: 15', ui_producers)
         self.assertIn(
             "run: python tools/ui_test_gate.py --group ${{ matrix.group }} ${{ matrix.core_slice && format('--core-slice {0}', matrix.core_slice) || '' }} --manifest dist/validation/ui-test-inventory.json",
