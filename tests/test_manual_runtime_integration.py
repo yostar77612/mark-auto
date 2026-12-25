@@ -237,6 +237,7 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
         ]
         with self.assertLogs('quantlab.trading.runtime.manual_trading', 'WARNING') as logs:
             for _ in range(3):
+                self.clock.value += timedelta(seconds=2)  # a contract without a position is asked for every two seconds
                 self.bundle.poll_ports()
         (line,) = (line for line in logs.output if self.spec.instrument_id in line)  # some cases hold a stock as well
         self.assertIn(f'Quote refused: {self.spec.instrument_id} validation_failed (ask)', line)
@@ -267,10 +268,11 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(engine.quotes[key], before)  # source and receipt are 40 seconds old: refused by the 30 second rule
         self.assertEqual(len([line for line in logs.output if f'{key} stale_quote (older than the quote before it)' in line]), 1)
         self.native.snapshots = good
+        self.clock.value += timedelta(seconds=2)
         self.bundle.poll_ports()
         self.assertEqual(engine.quotes[key].source_at, self.clock.now())
         moment = self.clock.now()
-        self.clock.value += timedelta(seconds=1)
+        self.clock.value += timedelta(seconds=2)
         self.native.snapshots = lambda contracts, **_: [
             SimpleNamespace(code=item.code, ts=wall_ns(moment), buy_price=24500, sell_price=24501, close=24500) for item in contracts
         ]
@@ -279,7 +281,7 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
 
     def test_only_the_older_time_is_skipped_any_other_refusal_of_the_engine_still_halts(self):
         self.ready()
-        self.clock.value += timedelta(seconds=1)
+        self.clock.value += timedelta(seconds=2)
         with patch.object(self.bundle.engine, 'quote', side_effect=DomainError('stale_quote', 'another source')):
             self.bundle.poll_ports()
         self.assertEqual(self.bundle.manual_runtime.error, 'stale_quote')
@@ -297,7 +299,7 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
         self.ready()
         self.native._seen.clear()
         for _ in range(3):
-            self.clock.value += timedelta(seconds=1)
+            self.clock.value += timedelta(seconds=2)
             self.bundle.poll_ports()
         asked = [row for row in self.native._seen if row[0] == 'snapshots']
         self.assertEqual(len(asked), 3)
@@ -307,7 +309,7 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
             patch.object(self.native, 'snapshots', side_effect=TimeoutError('private')) as failed,
             self.assertLogs('quantlab.trading.runtime.manual_trading', 'WARNING') as logs,
         ):
-            self.clock.value += timedelta(seconds=1)
+            self.clock.value += timedelta(seconds=2)
             self.bundle.poll_ports()
         self.assertEqual((failed.call_count, len(logs.output), self.bundle.manual_runtime.error), (1, 5, ''))
         self.assertEqual(self.bundle.engine.quotes, before)
@@ -387,6 +389,7 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
         self.ready()
         scope = self.state().manual.scope
         self.native._failure['list_positions'] = RuntimeError('private-native-detail')
+        self.clock.value += timedelta(seconds=15)  # nothing happened, so this is when the positions are read again
         self.bundle.poll_ports()
         self.assertFalse(self.bundle.engine.state.reconciled)
         self.assertEqual(self.bundle.engine.manual_observations, {})
@@ -450,6 +453,7 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
             return original(*args, **kwargs)
 
         self.native.list_positions = positions
+        self.clock.value += timedelta(seconds=15)
         with patch.object(self.bundle.manual_runtime.service, 'adopt', wraps=self.bundle.manual_runtime.service.adopt) as adopt:
             self.bundle.poll_ports()
             adopt.assert_not_called()

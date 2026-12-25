@@ -5,10 +5,11 @@ Snapshots and command scope validation never query the SDK or broker finances.
 """
 
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from functools import cached_property
 import logging
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 import sqlite3
 from zoneinfo import ZoneInfo
@@ -16,12 +17,18 @@ from zoneinfo import ZoneInfo
 from quantlab.trading.adapters.shioaji.gateway import PENDING_PREFIX, ShioajiAdapter
 from quantlab.trading.adapters.shioaji.sdk import SDK_VERSION
 from quantlab.trading.adapters.storage.ledger import Ledger
+from quantlab.trading.adapters.storage.market_traffic_store import AccountQueryStore
+from quantlab.trading.application.account_queries import WANTED, AccountQueries, PositionReads
 from quantlab.trading.application.context import Catalog, ExecutionConfiguration
 from quantlab.trading.application.contracts import UiAction, UiReceipt
 from quantlab.trading.application.engine import TradingEngine
 from quantlab.trading.application.facade import LocalFacade
 from quantlab.trading.application.manual_contracts import ManualScope, ManualTradingView
 from quantlab.trading.application.manual_routing import refusal_command
+from quantlab.trading.application.quote_rounds import QuoteRounds
+from quantlab.trading.application.state import ACTIVE
+from quantlab.trading.domain.account_quota import watched
+from quantlab.trading.domain.market_quota import engine_bytes_ahead
 from quantlab.trading.domain.models import Environment, Market, OrderStatus
 from quantlab.trading.domain.strategy import index_future_product
 from quantlab.trading.domain.validation import DomainError
@@ -41,6 +48,9 @@ MANUAL_ACTIONS = frozenset(
     )
 )
 _REPEATED_REFUSAL_LOG_SECONDS = 600.0
+_AROUND_SESSION = timedelta(minutes=5)
+_USABLE_SECONDS = 29  # every rule downstream takes account facts of at most 30 seconds
+_WAKE_SECONDS = 3.0
 logger = logging.getLogger(__name__)
 ATTEMPT_SOURCE = 'APP_CONFIRMED_SIM_MANUAL_ATTEMPT_KEY_PERMISSION_UNVERIFIED'
 
@@ -123,6 +133,21 @@ class ManualRuntime:
         self.port_lock = Lock()
         self.automatic_subscription = None
         self.resource_store = ManualResourceStore(bundle)
+        self.owner.on_account_query = lambda market: self.queries.count() if market is Market.INDEX_FUTURE else None
+        self.reads = PositionReads(self._now, AccountQueries(self._now))  # every connection starts anew, on the count on disk
+        self.rounds = QuoteRounds()
+        self.quote_load = 0, 0  # contracts of the catalogue, and those with a position or a working order
+        self.facts_awake = Event()  # cleared while the account facts are left to grow old, see domain/account_quota.py
+        self.facts_awake.set()
+
+    def _now(self):
+        return self.owner.clock.now()
+
+    @cached_property
+    def queries(self):
+        from .sector_board import tally_path
+
+        return AccountQueries(self._now, AccountQueryStore(tally_path(self.bundle.launch.root, 'account_queries.json')))
 
     def _check_automatic_maintenance(self, engine):
         # Called under the engine writer lock; same owner lock order as submission.
@@ -282,6 +307,8 @@ class ManualRuntime:
             adapter.disconnect()
             raise
         self.adapter, self.service = adapter, None
+        self.reads, self.rounds = PositionReads(self._now, self.queries), QuoteRounds()
+        adapter.read_positions = self.reads.wanted
         self.automatic_subscription = None
         gateway = ManualExecutionGateway(adapter, self.port_lock)
         catalog = Catalog(tuple(row.spec for row in retained.bindings))
@@ -424,6 +451,11 @@ class ManualRuntime:
     def _failed(self, code, *, validated_stamp=None):
         self.protective_stamp = None
         self.error = code
+        self.facts_awake.set()
+        engine = self.bundle.engine
+        if engine is not None:
+            proven = getattr(engine, 'manual_protective_observations', {}) if validated_stamp is not None else {}
+            self.reads.doubt(ref for ref in tuple(engine.gateways) if ref not in proven)
         with self.bundle.lock:
             if self.service is not None and not self.bundle.closing:
                 engine = self.bundle.engine
@@ -450,6 +482,71 @@ class ManualRuntime:
         if error.code != 'session_closed' and monotonic() - self.logged.get(key, float('-inf')) >= _REPEATED_REFUSAL_LOG_SECONDS:
             self.logged[key] = monotonic()
             logger.warning('Quote refused: %s %s (%s)', instrument_id, error.code, error.detail)  # the detail is never vendor text
+
+    def _warn(self, key, message, *values):
+        if monotonic() - self.logged.get(key, float('-inf')) >= _REPEATED_REFUSAL_LOG_SECONDS:
+            self.logged[key] = monotonic()
+            logger.warning(message, *values)
+
+    def quote_bytes_ahead(self, now):
+        return engine_bytes_ahead(now, *self.quote_load)
+
+    def wake_facts(self):
+        """A command of the user needs account facts of now. Out of the watch they may be resting: ask for them and wait a moment."""
+        if self.adapter is not None:
+            self.reads.wanted_until = self.owner.clock.now() + WANTED
+            self.facts_awake.wait(_WAKE_SECONDS)
+
+    def _begin_round(self, engine, instruments):
+        """Called under the engine lock. What the account queries and the quotes of this round are decided from."""
+        state, local, held = engine.state, {}, set()
+        for ref in engine.gateways:
+            working = tuple((row.order_id, row.status, row.filled) for row in state.orders if row.plan.account_ref == ref and row.status in ACTIVE)
+            lots = tuple((row.lot_id, row.quantity) for row in state.positions if row.account_ref == ref and row.quantity)
+            local[ref] = sum(row.plan.account_ref == ref for row in state.orders), working, lots
+        held.update(row.plan.instrument_id for row in state.orders if row.status in ACTIVE)
+        held.update(row.instrument_id for row in state.positions if row.quantity)
+        futures = frozenset(ref for ref in engine.gateways if engine.manual_markets.get(ref) is not Market.STOCK)
+        self.reads.begin(local, futures, held=bool(held))
+        self.quote_load = len(instruments), len(held)
+        if self.reads.pace is None and watched(self.owner.clock.now()):
+            self._warn('account queries', 'Futures account queries of today are nearly used up (%s left): no new positions', self.reads.queries.left())
+        return frozenset(held)
+
+    def _running(self, adapter, instrument_id):
+        """Its session is running, about to open or just over, by the calendar that decides whether a quote is accepted."""
+        now = self.owner.clock.now()
+        if adapter.session_resolver is None:
+            return True  # the adapter itself refuses the quote and says why
+        for moment in (now, now + _AROUND_SESSION, now - _AROUND_SESSION):
+            try:
+                adapter.session_resolver.session_at(instrument_id, moment)
+                return True
+            except DomainError:
+                continue
+        return False
+
+    def _ask_quotes(self, adapter, instruments, held):
+        """At most one query a round. An answer without any row is no error of the broker, so it is written down here."""
+        asked, alone = self.rounds.choose(instruments, held, lambda key: self._running(adapter, key), self.owner.clock.now())
+        if not asked:
+            return ()
+        try:
+            answers = {asked[0]: adapter.latest(asked[0])} if alone else adapter.latest_many(asked)
+        except DomainError as error:
+            answers = dict.fromkeys(asked, error)
+        else:
+            if adapter.quotes_empty:
+                self._warn('no quotes', 'Quotes: an empty answer for %s contracts; the daily market-data allowance may be used up', len(asked))
+        if not alone:
+            self.rounds.answered(answers)
+        quotes = []
+        for instrument_id, answer in answers.items():
+            if isinstance(answer, DomainError):
+                self._quote_refused(instrument_id, answer)
+            elif answer is not None:
+                quotes.append(answer)
+        return quotes
 
     def query_failed(self):
         """An unexpected fault proves nothing about the account: halt until a later refresh succeeds."""
@@ -481,8 +578,9 @@ class ManualRuntime:
                     if any(row.parameters is not None and row.form.market is Market.INDEX_FUTURE for row in engine.state.strategies)
                     else ()
                 )
+                held = self._begin_round(engine, instruments)
             # Every wait below runs outside the writer and composition locks.
-            observations, quotes = [], []
+            observations = []
             with self.port_lock:
                 if automatic_futures and self.automatic_subscription != automatic_futures:
                     receipt = adapter.subscribe(automatic_futures)
@@ -495,15 +593,7 @@ class ManualRuntime:
                     observations.append(adapter.observe_manual(ref, cursors.get(ref, 0)))
                 if monotonic() >= deadline:
                     raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
-                try:
-                    answers = adapter.latest_many(instruments)
-                except DomainError as error:
-                    answers = dict.fromkeys(instruments, error)
-                for instrument_id, answer in answers.items():
-                    if isinstance(answer, DomainError):
-                        self._quote_refused(instrument_id, answer)
-                    elif answer is not None:
-                        quotes.append(answer)
+                quotes = self._ask_quotes(adapter, instruments, held)
             current, current_selected, current_shared = self._accepted()
             if stamp != (current.generation, current.revision, current_selected, current_shared):
                 raise DomainError('state_conflict', 'observation belongs to an obsolete owner')
@@ -531,6 +621,13 @@ class ManualRuntime:
                         self._quote_refused(quote.instrument_id, DomainError('stale_quote', 'older than the quote before it'))
                     elif prior != quote:
                         engine.quote(quote)
+                now = self.owner.clock.now()
+                if any((now - row.as_of).total_seconds() > _USABLE_SECONDS for row in observations):
+                    # Nothing has changed since and the next read is not due. The engine keeps what it adopted last, and every
+                    # rule that needs facts of now refuses it for its age. An error stays until the next read clears it.
+                    self.facts_awake.clear()
+                    return
+                self.facts_awake.set()
                 try:
                     service.adopt(tuple(observations))
                 except DomainError:
@@ -539,6 +636,7 @@ class ManualRuntime:
                     raise
             self.protective_stamp = None
             self.error = ''
+            self.reads.settled()
         except DomainError as error:
             if monotonic() - self.logged.get(error.code, float('-inf')) >= _REPEATED_REFUSAL_LOG_SECONDS:  # this runs twice a second
                 self.logged[error.code] = monotonic()

@@ -98,6 +98,7 @@ def select_accounts(owner, aliases, ticket):
         if account.alias in aliases:
             if monotonic() >= owner.deadline:
                 raise DomainError('outcome_unknown', 'account query deadline')
+            owner.on_account_query(account.market)
             owner.shared.facade.list_positions(account=account.native, unit='Common')
     with owner.lock:
         if owner.closed or ticket != owner.ticket or monotonic() >= owner.deadline:

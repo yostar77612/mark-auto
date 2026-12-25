@@ -34,6 +34,7 @@ class MarketDataContext(Protocol):
     tick_stream: ShioajiTickStream | None
     waiting_quotes: dict[str, Quote]
     quote_times: dict[str, str]
+    quotes_empty: bool
 
     def resolve(self, instrument_id: str) -> InstrumentSpec: ...
 
@@ -136,6 +137,7 @@ def latest(context: MarketDataContext, instrument_id: str) -> Quote | None:
         rows = context.client.snapshots([context.client.contracts.get(context.bindings[instrument_id].sdk_code)])
     except Exception as exc:
         raise query_error(exc, 'quote query failed') from None
+    context.quotes_empty = not rows
     if not rows:
         return None
     if len(rows) != 1:
@@ -172,6 +174,7 @@ def latest_many(context: MarketDataContext, instrument_ids: tuple[str, ...]) -> 
     except Exception as exc:
         failure = query_error(exc, 'quote query failed')
         return {**results, **dict.fromkeys(asked, failure)}
+    context.quotes_empty = not rows
     if not rows:
         return results
     named: dict[str, list[object]] = {}

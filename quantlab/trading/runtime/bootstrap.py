@@ -402,10 +402,13 @@ class RuntimeBundle:
         if self.automatic_runtime is not None and self.automatic_runtime.handles(command):
             if self.closing or self.closed or self.control_failed:
                 return UiReceipt(False, 'state_conflict', '')
+            if self.manual_runtime is not None:
+                self.manual_runtime.wake_facts()
             return self.automatic_runtime.execute(command)
         if isinstance(command, UiCommand) and self.manual_runtime is not None and self.manual_runtime.handles(command):
             if self.closing or self.closed or self.control_failed:
                 return UiReceipt(False, 'state_conflict', '')
+            self.manual_runtime.wake_facts()
             return self.manual_runtime.execute(command)
         if isinstance(command, UiCommand) and command.action is UiAction.PREVIEW_PREFLIGHT and self.sinopac_connection is not None:
             return preview_preflight_receipt(self, command)
