@@ -1,6 +1,7 @@
 """Whatever hangs, a stop goes out at once: past the facade of the window, the client of the engine and the engine's places."""
 
 from dataclasses import replace
+from decimal import Decimal
 from multiprocessing.connection import Client, Listener
 import os
 from pathlib import Path
@@ -15,11 +16,12 @@ from uuid import uuid4
 import test_context_navigation_v2 as navigation
 from quantlab.trading.application.alert_contracts import AlertCommand, AlertOperation
 from quantlab.trading.application.contracts import ContextNavigationRequest, MarketSeriesQuery, UiAction, UiCommand, UiReceipt
+from quantlab.trading.application.manual_contracts import ManualOrderForm, ManualScope
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyQuery
 from quantlab.trading.application.screener_contracts import ScreenerQuery
 from quantlab.trading.application.sector_contracts import SectorGroupsCommand, SectorHistoryQuery, SectorQuery
 from quantlab.trading.application.shadow_contracts import ShadowQuery, ShadowView
-from quantlab.trading.domain.models import Environment
+from quantlab.trading.domain.models import Environment, Side
 from quantlab.trading.domain.screener import ScreenerParams
 from quantlab.trading.domain.sector_alerts import SectorAlertParams
 from quantlab.trading.domain.validation import DomainError
@@ -203,6 +205,35 @@ class FacadeTests(unittest.TestCase):
                 self.assertEqual(len(order), 1)
                 getattr(self.client, name)(*arguments)
                 self.assertEqual(order[-1], 'new')  # left only then, and never asked again
+
+    def test_a_new_broker_connection_is_not_taken_up_before_a_change_is_answered(self):
+        old = self.client._connection = navigation.ViewStub(Environment.BROKER_SIMULATION, 'test-stock', 1, 'OLD')
+        new = navigation.ViewStub(Environment.LIVE, 'live-stock', 1, 'NEW')
+        opened = Event()
+        self.port.open_sinopac = lambda environment: opened.set() or new
+        hanging = Hanging()
+        writing, _ = self.ask('select_market_instrument', hanging, WRITES['select_market_instrument'])
+        view = self.client.snapshot().sinopac_connection
+        settings = SimpleNamespace(environment=Environment.LIVE)
+        old_execute = old.execute
+
+        def disconnect(command):
+            old.state = replace(old.state, sinopac_connection=replace(old.state.sinopac_connection, phase='DISCONNECTED'))
+            return old_execute(command)
+
+        old.execute = disconnect
+        command = UiCommand(
+            UiAction.SAVE_AND_CONNECT_SINOPAC, 90, sinopac_settings=settings, connection_revision=view.revision, connection_generation=view.generation
+        )
+        connecting = Thread(target=lambda: self.client.execute(command), daemon=True)
+        connecting.start()
+        self.assertTrue(opened.wait(5))
+        connecting.join(0.1)
+        self.assertIs(self.client._connection, old)
+        hanging.release.set()
+        writing.join(5)
+        connecting.join(5)
+        self.assertIs(self.client._connection, new)
 
     def test_a_stop_cancels_a_switch_that_waits_for_a_change(self):
         hanging = Hanging()
@@ -458,22 +489,79 @@ class PlacesTests(unittest.TestCase):
                 self.assertEqual(results, ['engine_busy'] * max(0, count - 8))  # told so, not cut off
                 self.stop()
 
-    def test_hanging_work_and_snapshots_leave_the_places_of_a_stop_alone(self):
+    def refused(self, command):
+        """What the engine says to it: '' when it was let in."""
+        try:
+            self.port.facades['local'].execute(command)
+        except DomainError as error:
+            return error.code
+        return ''
+
+    def test_hanging_research_leaves_every_other_command_its_place(self):
         self.start()
-        research = UiCommand(UiAction.RESEARCH, 1)
         self.local.hangs = lambda request: request.command is not None and request.command.action is UiAction.RESEARCH
-        results = self.ask(20, lambda: self.port.facades['local'].execute(research))
+        results = self.ask(20, lambda: self.port.facades['local'].execute(UiCommand(UiAction.RESEARCH, 1)))
         self.until(lambda: self.local.active == 4 and len(results) == 16)
         self.assertEqual(set(results), {'engine_busy'})
         self.assertEqual(sum(request.command is not None for request in self.local.asked), 4)  # busy is: not executed
+        for action in UiAction:
+            if server._ACTION_SHARES[action] != 'research':
+                self.assertEqual(self.refused(UiCommand(action, 1)), '', action)
         self.stop()
-        self.local.hangs = lambda request: request.command is None
-        self.ask(20)
-        self.ask(20, self.port.facades['local'].snapshot)
-        self.until(lambda: self.local.active == 4 + 4 + 4)
-        began = monotonic()
-        self.assertTrue(self.client.execute(UiCommand(UiAction.STOP_NEW, 90)).accepted)
-        self.assertLess(monotonic() - began, 1)
+
+    def test_closing_a_position_is_let_in_beside_hanging_commands_and_an_entry_is_not(self):
+        """In the broker simulation the window closes a position with a manual order in two steps, not with FLATTEN."""
+        self.start()
+        scope = ManualScope('sinopac-simulation', 0, Environment.BROKER_SIMULATION, 'test-stock', 'g', 1)
+        entry = ManualOrderForm(scope, 'r', 'TMF:202611', Side.SELL, 1, Decimal(1), Decimal(1))
+        self.local.hangs = lambda request: request.command is not None and request.command.action is UiAction.RESUME
+        self.ask(4, lambda: self.port.facades['local'].execute(UiCommand(UiAction.RESUME, 1)))
+        self.until(lambda: self.local.active == 4)
+        for action in (UiAction.PREVIEW_MANUAL, UiAction.SUBMIT_MANUAL):
+            self.assertEqual(self.refused(UiCommand(action, 1, manual_order=replace(entry, exit_lot_id='lot-1'))), '')
+            self.assertEqual(self.refused(UiCommand(action, 1, manual_order=entry)), 'engine_busy')
+            self.assertEqual(self.refused(UiCommand(action, 1)), 'engine_busy')
+        for action in (UiAction.TEST_SIM_ORDER, UiAction.AMEND_MANUAL):  # these close nothing, whatever they name
+            self.assertEqual(self.refused(UiCommand(action, 1, manual_order=replace(entry, exit_lot_id='lot-1'))), 'engine_busy')
+
+    def test_hanging_snapshots_leave_room_for_the_one_of_a_stop(self):
+        self.start()
+        self.local.hangs = lambda request: request.operation is Operation.SNAPSHOT
+        self.ask(7, self.port.facades['local'].snapshot)
+        self.until(lambda: self.local.active == 7)
+        self.local.hangs = lambda request: False
+        self.stop()
+
+    def test_with_every_share_full_a_request_is_still_read_and_answered(self):
+        self.start()
+        self.unlimited()
+        self.local.hangs = lambda request: True
+        execute = self.port.facades['local'].execute
+        for name, size in server._SHARES.items():
+            action = {'safety': UiAction.STOP_NEW, 'command': UiAction.RESUME, 'research': UiAction.RESEARCH}.get(name)
+            before = self.local.active
+            self.ask(size, self.port.facades['local'].snapshot if name == 'snapshot' else None if name == 'read' else lambda a=action: execute(UiCommand(a, 1)))
+            self.until(lambda: self.local.active == before + size)
+        for ask in (self.port.facades['local'].snapshot, lambda: execute(UiCommand(UiAction.STOP_NEW, 1))):
+            with self.assertRaises(DomainError) as raised:  # not an EOFError: that would read as a dead engine
+                ask()
+            self.assertEqual(raised.exception.code, 'engine_busy')
+
+    def test_the_share_of_every_command_is_decided(self):
+        expected = {
+            'safety': 'STOP_NEW CANCEL_ENTRIES FLATTEN CANCEL_MANUAL PAUSE_AUTO_STRATEGY RETIRE_AUTO_STRATEGY DISABLE_STRATEGY RECONCILE '
+            'AUTO_RECONCILE DISCONNECT_MARKET_DATA DISCONNECT_SINOPAC SHUTDOWN_ENGINE',
+            'research': 'RESEARCH RESEARCH_MINUTES BUILD_AUTO_STRATEGY',
+            'command': 'RESUME_AUTO_STRATEGY APPROVE_LIVE_INTENT AUTO_RESUME DECLARE_DAILY_NOT_SENT CHECK_PREFLIGHT PREVIEW_PREFLIGHT '
+            'PREPARE_AUTOMATIC CONFIRM_AUTOMATIC CLEAR_STATE_CONFLICT SAVE_ACCOUNT_RISK CREATE_TYPED_STRATEGY CLONE_STRATEGY REVISE_STRATEGY '
+            'DELETE_STRATEGY ENABLE_MANUAL_BOOK PREVIEW_MANUAL SUBMIT_MANUAL AMEND_MANUAL ADOPT_MANUAL_ORDER DECLARE_MANUAL_NOT_SENT '
+            'TEST_SIM_ORDER CREATE_STRATEGY VALIDATE DEPLOY STEP RESUME TRANSFER SAVE_SETTINGS SWITCH_CONTEXT SAVE_BROKER_SETTINGS '
+            'CHECK_READINESS CONNECT_READ_ONLY ADD_CONTEXT SAVE_MARKET_DATA_SETTINGS CONNECT_MARKET_DATA SAVE_AND_CONNECT_SINOPAC '
+            'SELECT_SINOPAC_ACCOUNTS ACTIVATE_SINOPAC_CA',
+        }
+        named = {UiAction[name]: share for share, names in expected.items() for name in names.split()}
+        self.assertEqual(set(named), set(UiAction), 'decide where a new action belongs')
+        self.assertEqual(server._ACTION_SHARES, named)
 
     def test_a_read_given_up_keeps_its_place_until_the_engine_is_done_with_it(self):
         for handlers in (server._Handlers, OldHandlers):
@@ -531,6 +619,98 @@ class PlacesTests(unittest.TestCase):
         self.local.handlers.join()
         self.assertFalse(self.local.handlers.threads)
         self.assertFalse(any(worker.is_alive() for worker in self.workers))
+
+
+class RealResearchTests(unittest.TestCase):
+    """The real runtime behind the real handlers, with a research child that does not end."""
+
+    def test_stops_and_exits_are_let_in_while_four_researches_wait(self):
+        from quantlab.trading.application.contracts import StrategyForm
+        from quantlab.trading.domain.models import HoldingKind, Market
+        from quantlab.trading.runtime.bootstrap import build_runtime
+        from quantlab.trading.runtime.config import RuntimeLaunch
+        from quantlab.trading.runtime.research_worker import SpawnResearchRunner, WorkerFault
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        bundle = build_runtime(RuntimeLaunch(Path(folder.name)))
+        self.addCleanup(bundle.close)
+        engine = Engine(folder.name, bundle.snapshot())
+        engine.handlers.bundle = bundle
+        self.addCleanup(engine.close)
+        sessions = patch.object(ipc, 'read_session', return_value=engine.session)
+        sessions.start()
+        self.addCleanup(sessions.stop)
+        facade = ipc.IpcFacade(engine.root)
+
+        def execute(action, target='', **values):
+            return facade.execute(UiCommand(action, facade.snapshot().version, target, **values))
+
+        references = []
+        for number in range(4):
+            form = StrategyForm(
+                f's{number}',
+                Market.STOCK,
+                HoldingKind.SWING,
+                3,
+                5,
+                Side.BUY,
+                'TWSE:2330',
+                'local-stock',
+                Environment.LOCAL,
+                Decimal(30000),
+                Decimal('.02'),
+                'BUY_AND_HOLD',
+            )
+            references.append(execute(UiAction.CREATE_STRATEGY, strategy=form).reference)
+            self.assertTrue(execute(UiAction.VALIDATE, references[-1]).accepted)
+        runner = bundle.engine.research_runner = SpawnResearchRunner(max_seconds=60, diagnostic_fault=WorkerFault.STALL_AFTER_DECODE)
+        workers = [Thread(target=lambda r=reference: execute(UiAction.RESEARCH, r), daemon=True) for reference in references]
+        try:
+            for count, worker in enumerate(workers, 1):
+                worker.start()
+                deadline = monotonic() + 10
+                while engine.handlers.shares['research']._value != 4 - count or not runner.last_child_ready:
+                    self.assertLess(monotonic(), deadline)
+                    sleep(0.01)
+            scope = ManualScope('sinopac-simulation', 0, Environment.BROKER_SIMULATION, 'local-stock', 'g', 1)
+            close = ManualOrderForm(scope, 'r', 'TWSE:2330', Side.SELL, 1, Decimal(1), Decimal(1), exit_lot_id='lot-1')
+            began = monotonic()
+            answer = execute(UiAction.PREVIEW_MANUAL, manual_order=close)
+            self.assertEqual(answer.code, 'validation_failed')  # the engine's own answer: a local book has no manual orders
+            self.assertTrue(execute(UiAction.STOP_NEW).accepted)
+            execute(UiAction.FLATTEN)  # there is nothing to flatten; a busy engine would raise
+            self.assertLess(monotonic() - began, 3)
+            self.assertTrue(all(worker.is_alive() for worker in workers))
+        finally:
+            runner.close()
+            for worker in workers:
+                worker.join(10)
+
+    def test_an_entry_that_names_a_position_it_does_not_have_is_refused_by_the_engine(self):
+        """The share is chosen by what the order says of itself; whether that is true is judged where it always was."""
+        import test_manual_runtime_integration as built
+
+        host = built.ManualRuntimeIntegrationTests()
+        self.addCleanup(host.doCleanups)
+        host.setUp()
+        host.ready()
+        order = ManualOrderForm(
+            host.state().manual.scope, 'forged', host.spec.instrument_id, Side.BUY, 1, Decimal(25000), Decimal(24950), exit_lot_id='no-such-lot'
+        )
+        command = host.command(UiAction.PREVIEW_MANUAL, manual_order=order)
+        self.assertEqual(server._share(SimpleNamespace(operation=Operation.COMMAND, command=command)), 'safety')
+        answer = host.request(Operation.COMMAND, command)
+        preview = answer.state.manual.preview
+        self.assertTrue(not answer.receipt.accepted or not preview.allowed, answer.receipt)
+        confirmed = replace(order, confirmed=True, preview_id=preview.preview_id if preview is not None else 'none')
+        self.assertFalse(host.request(Operation.COMMAND, host.command(UiAction.SUBMIT_MANUAL, manual_order=confirmed)).receipt.accepted)
+        self.assertFalse(any(row[0] == 'place_order' for row in host.native._seen))
+
+    def test_an_action_of_another_type_is_refused_as_before(self):
+        with self.assertRaises(DomainError) as raised:
+            server._share(SimpleNamespace(operation=Operation.COMMAND, command=UiCommand('stop_new', 1)))
+        self.assertEqual(raised.exception.code, 'validation_failed')
 
 
 if __name__ == '__main__':

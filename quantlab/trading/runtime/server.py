@@ -20,6 +20,7 @@ from quantlab.trading.adapters.storage.daily_backup import copy_day
 from quantlab.trading.application.contracts import UiAction, UiReceipt
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyView
 from quantlab.trading.application.shadow_contracts import ShadowView
+from quantlab.trading.application.manual_contracts import ManualOrderForm
 from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
 from quantlab.trading.domain.automatic_calendar import TAIPEI
@@ -34,25 +35,76 @@ from .unix_socket import UnixEndpoint, unix_endpoint
 logger = logging.getLogger(__name__)
 _REPEATED_FAILURE_LOG_SECONDS = 600
 _BACKUP_CHECK_SECONDS = 60
-_SAFETY_ACTIONS = frozenset(
-    {
-        UiAction.STOP_NEW,
-        UiAction.CANCEL_ENTRIES,
-        UiAction.FLATTEN,
-        UiAction.CANCEL_MANUAL,
-        UiAction.PAUSE_AUTO_STRATEGY,
-        UiAction.RETIRE_AUTO_STRATEGY,
-        UiAction.DISABLE_STRATEGY,
-        UiAction.RECONCILE,
-        UiAction.AUTO_RECONCILE,
-        UiAction.DISCONNECT_MARKET_DATA,
-        UiAction.DISCONNECT_SINOPAC,
-        UiAction.SHUTDOWN_ENGINE,
-    }
-)
+# The share of every command. A test fails when an action is not named here.
+_ACTION_SHARES = {
+    **dict.fromkeys(
+        (
+            UiAction.STOP_NEW,
+            UiAction.CANCEL_ENTRIES,
+            UiAction.FLATTEN,
+            UiAction.CANCEL_MANUAL,
+            UiAction.PAUSE_AUTO_STRATEGY,
+            UiAction.RETIRE_AUTO_STRATEGY,
+            UiAction.DISABLE_STRATEGY,
+            UiAction.RECONCILE,
+            UiAction.AUTO_RECONCILE,
+            UiAction.DISCONNECT_MARKET_DATA,
+            UiAction.DISCONNECT_SINOPAC,
+            UiAction.SHUTDOWN_ENGINE,
+        ),
+        'safety',
+    ),
+    # It works, or waits for its turn, for minutes.
+    **dict.fromkeys((UiAction.RESEARCH, UiAction.RESEARCH_MINUTES, UiAction.BUILD_AUTO_STRATEGY), 'research'),
+    **dict.fromkeys(
+        (
+            UiAction.RESUME_AUTO_STRATEGY,
+            UiAction.APPROVE_LIVE_INTENT,
+            UiAction.AUTO_RESUME,
+            UiAction.DECLARE_DAILY_NOT_SENT,
+            UiAction.CHECK_PREFLIGHT,
+            UiAction.PREVIEW_PREFLIGHT,
+            UiAction.PREPARE_AUTOMATIC,
+            UiAction.CONFIRM_AUTOMATIC,
+            UiAction.CLEAR_STATE_CONFLICT,
+            UiAction.SAVE_ACCOUNT_RISK,
+            UiAction.CREATE_TYPED_STRATEGY,
+            UiAction.CLONE_STRATEGY,
+            UiAction.REVISE_STRATEGY,
+            UiAction.DELETE_STRATEGY,
+            UiAction.ENABLE_MANUAL_BOOK,
+            UiAction.PREVIEW_MANUAL,
+            UiAction.SUBMIT_MANUAL,
+            UiAction.AMEND_MANUAL,
+            UiAction.ADOPT_MANUAL_ORDER,
+            UiAction.DECLARE_MANUAL_NOT_SENT,
+            UiAction.TEST_SIM_ORDER,
+            UiAction.CREATE_STRATEGY,
+            UiAction.VALIDATE,
+            UiAction.DEPLOY,
+            UiAction.STEP,
+            UiAction.RESUME,
+            UiAction.TRANSFER,
+            UiAction.SAVE_SETTINGS,
+            UiAction.SWITCH_CONTEXT,
+            UiAction.SAVE_BROKER_SETTINGS,
+            UiAction.CHECK_READINESS,
+            UiAction.CONNECT_READ_ONLY,
+            UiAction.ADD_CONTEXT,
+            UiAction.SAVE_MARKET_DATA_SETTINGS,
+            UiAction.CONNECT_MARKET_DATA,
+            UiAction.SAVE_AND_CONNECT_SINOPAC,
+            UiAction.SELECT_SINOPAC_ACCOUNTS,
+            UiAction.ACTIVATE_SINOPAC_CA,
+        ),
+        'command',
+    ),
+}
 # How many requests of each kind may be worked on at once. No kind can use the share of another, so that
-# whatever hangs, a stop and the snapshot it needs still get a thread.
-_SHARES = {'safety': 8, 'snapshot': 4, 'command': 4, 'read': 8}
+# whatever hangs, a stop and the snapshot it needs still get a thread. A window whose snapshots are not answered
+# asks for another every ten seconds: they take more than a minute to fill their share.
+# The snapshot of a stop does not say so in its request, so it has a wide share and not one of its own.
+_SHARES = {'safety': 8, 'snapshot': 8, 'command': 4, 'research': 4, 'read': 8}
 _UNREAD = 4  # more connections than all shares together: what a new one asks can always be read, and be answered
 _FULL_SECONDS = 1.0
 _MARKET_POLL_SECONDS = 0.5  # how long a trading round waits for the market poll before it
@@ -62,7 +114,13 @@ def _share(request: Request) -> str:
     if request.operation is Operation.SNAPSHOT:
         return 'snapshot'
     if request.operation in (Operation.COMMAND, Operation.BUILD_AUTO_STRATEGY, Operation.AUTO_STRATEGY_COMMAND):
-        return 'safety' if request.command.action in _SAFETY_ACTIONS else 'command'
+        if not isinstance(request.command.action, UiAction):
+            raise DomainError('validation_failed', 'typed UI action required')
+        order = request.command.manual_order
+        # A broker-simulation position is closed by a manual order that names it. The engine still checks that it only reduces.
+        if request.command.action in (UiAction.PREVIEW_MANUAL, UiAction.SUBMIT_MANUAL) and isinstance(order, ManualOrderForm) and order.exit_lot_id:
+            return 'safety'
+        return _ACTION_SHARES[request.command.action]
     return 'read'
 
 
