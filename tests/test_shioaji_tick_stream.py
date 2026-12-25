@@ -12,6 +12,7 @@ from quantlab.trading.domain.freshness import LiveMarketSettings
 from quantlab.trading.domain.validation import DomainError
 from shioaji_tick_fakes import tick_gateway
 from test_trading_adapters import D, NOW
+from tests.market_time_fixtures import wall_ns
 
 
 class TickStreamTests(unittest.TestCase):
@@ -298,7 +299,7 @@ class SlowClockTests(unittest.TestCase):
         self.assertEqual([tick.instrument_id for tick in self.gateway.drain_ticks(9)], ['WATCH:1'])
 
     def snapshot(self, **ahead):
-        stamp = (NOW + timedelta(**ahead)).timestamp() * 1_000_000_000
+        stamp = wall_ns(NOW + timedelta(**ahead))
         self.sdk.snapshots = lambda contracts, **_: [SimpleNamespace(ts=stamp, buy_price=99, sell_price=101, close=100)]
         return self.gateway.latest('WATCH:0')
 

@@ -444,6 +444,13 @@ class ManualRuntime:
                 except DomainError:
                     pass  # The service durably latches the unknown observation.
 
+    def _quote_refused(self, instrument_id, error):
+        """Without a quote nothing is entered or stopped, so the reason belongs in the log. A closed session is no fault."""
+        key = f'{instrument_id} {error.code}'
+        if error.code != 'session_closed' and monotonic() - self.logged.get(key, float('-inf')) >= _REPEATED_REFUSAL_LOG_SECONDS:
+            self.logged[key] = monotonic()
+            logger.warning('Quote refused: %s %s (%s)', instrument_id, error.code, error.detail)  # the detail is never vendor text
+
     def query_failed(self):
         """An unexpected fault proves nothing about the account: halt until a later refresh succeeds."""
         self._failed('operation_failed')
@@ -493,8 +500,8 @@ class ManualRuntime:
                         quote = adapter.latest(instrument_id)
                         if quote is not None:
                             quotes.append(quote)
-                    except DomainError:
-                        continue
+                    except DomainError as error:
+                        self._quote_refused(instrument_id, error)
             current, current_selected, current_shared = self._accepted()
             if stamp != (current.generation, current.revision, current_selected, current_shared):
                 raise DomainError('state_conflict', 'observation belongs to an obsolete owner')

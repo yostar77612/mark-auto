@@ -15,6 +15,7 @@ from quantlab.trading.application.market_settings import MarketDataSettings
 from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import FIXED_INDICES, WatchInstrument, WatchKind
+from tests.market_time_fixtures import wall_ns
 
 STOCK = WatchInstrument('TWSE:2330', WatchKind.STOCK, 'TSE', '2330', 'TSMC')
 
@@ -46,8 +47,7 @@ class FakeApi:
         self.contracts = FakeContracts(self.calls)
         self.callbacks = {}
         self.fail_login = False
-        wall = datetime(2026, 10, 30, 9, 1, tzinfo=timezone.utc)
-        self.raw = SimpleNamespace(ts=[int(wall.timestamp() * 1e9)], Open=[100], High=[102], Low=[99], Close=[101], Volume=[4])
+        self.raw = SimpleNamespace(ts=[wall_ns(datetime(2026, 10, 30, 9, 1, tzinfo=TAIPEI))], Open=[100], High=[102], Low=[99], Close=[101], Volume=[4])
 
     def login(self, **kwargs):
         self.calls.append(('login', kwargs['subscribe_trade']))
@@ -157,7 +157,7 @@ class MarketSessionTests(unittest.TestCase):
 
     @staticmethod
     def wall(hour, minute):
-        return int(datetime(2026, 10, 30, hour, minute, tzinfo=timezone.utc).timestamp() * 1e9)
+        return wall_ns(datetime(2026, 10, 30, hour, minute, tzinfo=TAIPEI))
 
     def test_intraday_history_skips_an_invalid_still_forming_minute(self):
         self.session.connect()

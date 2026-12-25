@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import datetime, timedelta
+import logging
 from typing import Protocol
 
 from quantlab.trading.domain.models import InstrumentSpec, Quote
@@ -10,9 +11,12 @@ from quantlab.trading.domain.validation import DomainError, aware
 from quantlab.trading.ports.contracts import DataBatch, SubscriptionReceipt
 from quantlab.trading.ports.interfaces import Clock
 from .mapping import history_from_sdk
-from .sdk import InstrumentBinding, SDKClient, TradeDateResolver, query_error, sdk_decimal, sdk_time, sdk_value
+from .sdk import TAIPEI, InstrumentBinding, SDKClient, TradeDateResolver, market_time, query_error, sdk_decimal, sdk_value
 from .tick_stream import MAX_CLOCK_BEHIND, ShioajiTickStream
 
+logger = logging.getLogger(__name__)
+# Beyond this the encoding of the time or a clock may be wrong; a quote is refused as stale long before.
+_HOURS_BEHIND = timedelta(hours=2)
 _WAITED_QUOTE = timedelta(seconds=10)  # rounds follow each other within a second or two
 
 
@@ -29,6 +33,7 @@ class MarketDataContext(Protocol):
     quote_version: object
     tick_stream: ShioajiTickStream | None
     waiting_quotes: dict[str, Quote]
+    quote_times: dict[str, str]
 
     def resolve(self, instrument_id: str) -> InstrumentSpec: ...
 
@@ -41,7 +46,9 @@ def history(context: MarketDataContext, instrument_id: str, start: datetime, end
     context.resolve(instrument_id)
     try:
         raw = context.client.kbars(
-            contract=context.client.contracts.get(context.bindings[instrument_id].sdk_code), start=start.date().isoformat(), end=end.date().isoformat()
+            contract=context.client.contracts.get(context.bindings[instrument_id].sdk_code),
+            start=start.astimezone(TAIPEI).date().isoformat(),
+            end=end.astimezone(TAIPEI).date().isoformat(),
         )
     except Exception as exc:
         raise query_error(exc, 'history query failed') from None
@@ -100,6 +107,27 @@ def drain_ticks(context: MarketDataContext, max_items: int) -> tuple[Tick, ...]:
     return context.tick_stream.drain_ticks(max_items) if context.connected and context.tick_stream is not None else ()
 
 
+def _report_quote_time(context: MarketDataContext, instrument_id: str, source_at: datetime, now: datetime) -> None:
+    """Say which way a quote time is off, once per change. Every quote was refused for weeks and nothing told the reason.
+
+    It never corrects a time: a wrong guess would make a trade of 8 hours ago look like one of now. Outside the session
+    'behind' is normal, the last trade is an old one.
+    """
+    ahead = source_at - now
+    reason = 'quote_time_ahead' if ahead > MAX_CLOCK_BEHIND else 'quote_time_behind' if -ahead > _HOURS_BEHIND else 'quote_time_current'
+    if reason == context.quote_times.get(instrument_id, 'quote_time_current'):
+        return
+    context.quote_times[instrument_id] = reason
+    logger.warning(
+        'Quote time of %s: %s, %.2f h from now (trade %s, this computer %s)',
+        instrument_id,
+        reason,
+        ahead.total_seconds() / 3600,
+        source_at.astimezone(TAIPEI).isoformat(timespec='seconds'),
+        now.astimezone(TAIPEI).isoformat(timespec='seconds'),
+    )
+
+
 def latest(context: MarketDataContext, instrument_id: str) -> Quote | None:
     if not context.connected:
         raise DomainError('capability_missing', 'disconnected quote')
@@ -113,14 +141,17 @@ def latest(context: MarketDataContext, instrument_id: str) -> Quote | None:
     if len(rows) != 1:
         raise DomainError('reconciliation_required', 'quote count')
     raw = rows[0]
-    source_at = sdk_time(sdk_value(raw, 'ts'))
+    source_at = market_time(sdk_value(raw, 'ts'))
+    now = context.clock.now()
+    _report_quote_time(context, instrument_id, source_at, now)
+    waited = context.waiting_quotes.pop(instrument_id, None)
+    if source_at - now > MAX_CLOCK_BEHIND:  # before the session is looked up, which would call it closed
+        raise DomainError('validation_failed', 'quote time is ahead of this computer')
     if context.session_resolver is None:
         raise DomainError('calendar_missing', 'explicit trade-date/session mapping required')
     trade_date, session = context.session_resolver.session_at(instrument_id, source_at)
-    now = context.clock.now()
-    waited = context.waiting_quotes.pop(instrument_id, None)
     # A snapshot ahead of the clock says that the clock is behind, see MAX_CLOCK_BEHIND. It waits for a later round.
-    ahead = timedelta(0) < source_at - now <= MAX_CLOCK_BEHIND
+    ahead = source_at > now
     quote = Quote(
         instrument_id,
         sdk_decimal(sdk_value(raw, 'buy_price'), 'bid'),

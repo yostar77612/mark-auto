@@ -4,11 +4,9 @@ The caller explicitly loads the pinned SDK only for a connect intent. Native
 exceptions are sanitized at this SDK boundary; credentials are never retained.
 """
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 import logging
-from types import SimpleNamespace
 from threading import Lock, RLock
-from zoneinfo import ZoneInfo
 
 from quantlab.trading.domain.freshness import LiveMarketSettings
 from quantlab.trading.domain.futures_hours import trade_date_at
@@ -19,24 +17,13 @@ from quantlab.trading.domain.watch import WatchInstrument, WatchKind, is_future
 from quantlab.trading.ports.history import HistoryUsage
 from quantlab.trading.ports.market_settings import MarketSessionSettings
 from quantlab.trading.ports.interfaces import Clock
-from .sdk import SecretResolver, sdk_decimal, sdk_text, sdk_time, sdk_value
+from .sdk import TAIPEI, SecretResolver, market_time, sdk_decimal, sdk_text, sdk_value
 from .sdk_facade import ShioajiSDKFacade
 from .symbol_directory import SymbolDirectory
 from .bidask_stream import ShioajiBidAskStream
-from .tick_stream import ShioajiTickStream, normalise_tick
+from .tick_stream import ShioajiTickStream, watch_tick
 
-TAIPEI = ZoneInfo('Asia/Taipei')
 logger = logging.getLogger(__name__)
-
-
-def history_time(value: object) -> datetime:
-    """KBars numeric ns are Taipei wall-clock encoded, not UTC epoch time."""
-    if type(value) in (int, float):
-        wall_time = sdk_time(value).replace(tzinfo=None)
-        return wall_time.replace(tzinfo=TAIPEI).astimezone(timezone.utc)
-    if isinstance(value, datetime) and value.tzinfo is None:
-        return value.replace(tzinfo=TAIPEI).astimezone(timezone.utc)
-    return sdk_time(value)
 
 
 class WatchSessionResolver:
@@ -53,14 +40,6 @@ class WatchSessionResolver:
         if is_future(instrument_id):
             return trade_date_at(timestamp, self.trading_days)
         return timestamp.astimezone(TAIPEI).date(), 'DAY'
-
-
-def watch_tick(raw, instrument_id, received_at, resolver):
-    stamp = sdk_value(raw, 'datetime')
-    if isinstance(stamp, datetime) and stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=TAIPEI)
-    normalized = SimpleNamespace(datetime=stamp, close=sdk_value(raw, 'close'), volume=sdk_value(raw, 'volume'), tick_type=getattr(raw, 'tick_type', 0))
-    return normalise_tick(normalized, instrument_id, received_at, resolver)
 
 
 class IndexTick:
@@ -375,7 +354,7 @@ class MarketSession:
             raise DomainError('validation_failed', 'history column lengths')
         bars = []
         for stamp, opening, high, low, close, volume in zip(*columns):
-            finish = history_time(stamp)
+            finish = market_time(stamp)
             begin = finish - timedelta(minutes=1)
             if not start <= begin < end:
                 continue

@@ -7,7 +7,7 @@ from typing import Callable
 from quantlab.trading.domain.sector import QuoteRow
 from quantlab.trading.domain.validation import DomainError, decimal_value, integer
 from quantlab.trading.domain.watch import WatchInstrument
-from .sdk import sdk_decimal, sdk_text, sdk_time, sdk_value
+from .sdk import market_time, sdk_decimal, sdk_text, sdk_value
 
 logger = logging.getLogger(__name__)
 BATCH = 500
@@ -47,7 +47,7 @@ def normalise_snapshot(raw: object) -> QuoteRow | None:
         int(sdk_value(raw, 'total_volume')),
         int(sdk_value(raw, 'total_amount')),
         sdk_decimal(ratio, 'snapshot volume ratio') if ratio is not None and Decimal(str(ratio)) >= 0 else None,
-        sdk_time(sdk_value(raw, 'ts')),
+        market_time(sdk_value(raw, 'ts')),
         _optional_price(raw, 'open'),
         _optional_price(raw, 'high'),
         _optional_price(raw, 'low'),
