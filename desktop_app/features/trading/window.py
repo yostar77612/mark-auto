@@ -31,7 +31,8 @@ from desktop_app.features.trading.wizard import StrategyWizard, value_index
 from desktop_app.features.trading.research_model_dialog import ResearchModelDialog
 from desktop_app.features.trading.research_model_view import is_research_model_view, research_model_simulation_tooltip
 from desktop_app.features.trading.context_header import install_context_header, refresh_context_header
-from desktop_app.features.trading.trading_page import LIVE_ORDER_ACTIONS, refresh_trading_environment
+from desktop_app.features.trading.trading_page import LIVE_ORDER_ACTIONS, position_quantity, refresh_trading_environment
+from desktop_app.features.trading.shell_parts import STOP_TITLES, StopTitle
 from desktop_app.features.trading.manual_intents import MANUAL_ACTIONS
 from desktop_app.features.trading.minute_research_feedback import minute_capable
 from desktop_app.features.trading.auto_connect import AutoConnect
@@ -39,11 +40,6 @@ from desktop_app.features.trading.auto_preflight import AutoPreflight
 from desktop_app.features.trading.sinopac_panel_text import phase_text, reason_text
 from desktop_app.features.trading.sinopac_ui import CONNECTION_ACTIONS, complete_connection, connection_line, render_connection
 
-_STOP_TITLES = {
-    UiAction.STOP_NEW: 'ux2.unconfirmed.stop',
-    UiAction.CANCEL_ENTRIES: 'ux2.unconfirmed.cancel_entries',
-    UiAction.FLATTEN: 'ux2.unconfirmed.flatten',
-}
 _ENGINE_LOST = 'engine_lost'  # owns the feedback line that says the engine does not answer, until it answers again
 
 
@@ -57,7 +53,7 @@ class _Operation(QThread):
         self.command = command
         self.refresh_before = refresh_before
         self.quiet = False
-        self.stop_title = ''  # names a stop, a cancel or a close, whose failure stays on screen
+        self.stop_title: StopTitle | None = None  # names a stop, a cancel or a close, whose failure stays on screen
 
     def run(self) -> None:
         try:
@@ -194,7 +190,7 @@ class TradingWindow(QMainWindow):
         if not self._context_rendering:
             self._settings_dirty = True
 
-    def _feedback(self, text: str, owner=None, stop_title: str = '') -> None:
+    def _feedback(self, text: str, owner=None, stop_title: StopTitle | None = None) -> None:
         """With a `stop_title` the text says that this stop did not go through; no later line takes it away."""
         if stop_title:
             self.feedback_bar.show_failure(stop_title, text, owner)
@@ -208,22 +204,51 @@ class TradingWindow(QMainWindow):
         issue_line = ui_text('v2.issue_summary').format(len(issues), issues[0]) if issues else ''
         self.notice.setText(' / '.join(part for part in (self.feedback_bar.message.text(), issue_line) if part) or ui_text('v2.no_issues'))
 
-    def _refuse(self, text: str, stop_title: str = '') -> None:
+    def _refuse(self, text: str, stop_title: StopTitle | None = None) -> None:
         if not stop_title:
             self._not_sent = text
         self._feedback(text, stop_title=stop_title)
 
-    def stop_title(self, action: UiAction, instrument_id: str = '') -> str:
-        """Names the stops of the account on screen, a close with what it closes; empty for every other command."""
-        key = _STOP_TITLES.get(action)
-        return ui_text(key).format(self.state.account_ref, instrument_id) if key else ''
+    def stop_title(self, action: UiAction, lot_id: str = '') -> StopTitle | None:
+        """Names the stops of the account on screen, a close with what it closes; None for every other command.
 
-    def _command_title(self, command: UiCommand) -> str:
+        Taken before anything is asked or sent: the account and the position may be gone when the answer comes.
+        """
+        if action not in STOP_TITLES:
+            return None
+        title = StopTitle(action, self.state.environment, self.state.account_ref)
+        if action is not UiAction.FLATTEN:
+            return title
+        position = next((item for item in self.state.positions if item.lot_id == lot_id), None)
+        if position is None:
+            return replace(title, lot_id=lot_id, instrument_id=ui_text('watch.unknown'))
+        same = [
+            (row, self._position_detail(item))
+            for row, item in enumerate(self.state.positions, 1)
+            if (item.instrument_id, item.account_ref) == (position.instrument_id, position.account_ref)
+        ]
+        detail = self._position_detail(position)
+        if sum(other == detail for _, other in same) > 1:
+            detail = ui_text('ux2.unconfirmed.row').format(detail, self.state.positions.index(position) + 1)
+        return replace(title, lot_id=lot_id, instrument_id=position.instrument_id, detail=detail, crowded=len(same) > 1)
+
+    @staticmethod
+    def _position_detail(position) -> str:
+        """The cells of the table of positions that tell two of one instrument apart."""
+        direction = ui_text('v2.long' if position.direction.value == 'BUY' else 'v2.short')
+        return ui_text('ux2.unconfirmed.position').format(
+            position.instrument_id,
+            f'{direction} {position_quantity(position.quantity, position.unit)}',
+            f'{position.strategy_id} v{position.strategy_version}',
+            position.entry_day or ui_text('watch.unknown'),
+        )
+
+    def _command_title(self, command: UiCommand) -> StopTitle | None:
         order = command.manual_order
         if order is not None and order.exit_lot_id:  # the simulation closes a position with an order
-            return self.stop_title(UiAction.FLATTEN, order.instrument_id)
-        closed = next((item.instrument_id for item in self.state.positions if item.lot_id == command.target_id), command.target_id)
-        return self.stop_title(command.action, closed)
+            title = self.stop_title(UiAction.FLATTEN, order.exit_lot_id)
+            return replace(title, environment=order.scope.environment, account_ref=order.scope.account_ref, instrument_id=order.instrument_id)
+        return self.stop_title(command.action, command.target_id)
 
     def show_research_activity(self, active: bool) -> None:
         self.research_job.setVisible(active)
@@ -261,6 +286,7 @@ class TradingWindow(QMainWindow):
         account_risk=None,
         auto_build=None,
         auto_strategy=None,
+        stop_title: StopTitle | None = None,
     ) -> None:
         if auto_build is not None or auto_strategy is not None:
             environment = self.state.environment
@@ -297,11 +323,13 @@ class TradingWindow(QMainWindow):
                 account_risk=account_risk,
                 auto_build=auto_build,
                 auto_strategy=auto_strategy,
-            )
+            ),
+            stop_title,
         )
 
-    def _run(self, command: UiCommand | None) -> None:
-        title = self._command_title(command) if command is not None else ''
+    def _run(self, command: UiCommand | None, title: StopTitle | None = None) -> None:
+        if title is None and command is not None:
+            title = self._command_title(command)
         if self._priority_operation is not None:
             if command is not None:
                 if command.action == UiAction.STOP_NEW:
@@ -338,10 +366,11 @@ class TradingWindow(QMainWindow):
         self.auto_strategies.started(command)
         operation.start()
 
-    def _begin_stop(self, operation: _Operation, title: str) -> None:
-        """The next one of its kind answers for itself: what became of the last one is over."""
+    def _begin_stop(self, operation: _Operation, title: StopTitle | None) -> None:
+        """The same thing sent again answers for itself: what became of the last one is over. A preview sends nothing yet."""
         operation.stop_title = title
-        self.feedback_bar.failures.pop(title, None)
+        if title is not None and operation.command.action is not UiAction.PREVIEW_MANUAL:
+            self.feedback_bar.failures.pop(title.key, None)
 
     def _completed(self, state: UiState, receipt: UiReceipt | None) -> None:
         self._result(state, receipt, self._operation)
@@ -388,7 +417,7 @@ class TradingWindow(QMainWindow):
         self.automatic_controls.received(command, state, receipt)
         self.account_risk_controls.received(command, state, receipt)
         # Said before the age of the state is looked at: a stop that was refused is refused, however old the facts beside it.
-        failed = operation.stop_title if operation is not None and receipt is not None and not receipt.accepted else ''
+        failed = operation.stop_title if operation is not None and receipt is not None and not receipt.accepted else None
         if failed:
             self._feedback(self._refusal(action, receipt), command, failed)
         if self._stamp(state) < self._stamp(self.state):
@@ -473,12 +502,12 @@ class TradingWindow(QMainWindow):
         command = operation.command if operation is not None and not operation.quiet else None
         if command is not None and command.action is UiAction.BUILD_AUTO_STRATEGY:
             self.auto_strategies.failed()
-        self._engine_lost(command, reason, operation.stop_title if operation is not None else '')
+        self._engine_lost(command, reason, operation.stop_title if operation is not None else None)
 
     def _priority_failed(self, reason: str = '') -> None:
         self._engine_lost(self._priority_operation.command, reason, self._priority_operation.stop_title)
 
-    def _engine_lost(self, command: UiCommand | None, reason: str, stop_title: str = '') -> None:
+    def _engine_lost(self, command: UiCommand | None, reason: str, stop_title: StopTitle | None = None) -> None:
         """No answer. A command that got none keeps its line when the engine is back; the line of a state read is over then."""
         reported = not self._engine_reachable
         self._engine_reachable = False
@@ -620,8 +649,9 @@ class TradingWindow(QMainWindow):
         if self.state.environment is Environment.BROKER_SIMULATION:
             self.manual_controls.flatten(position, summary)
             return
+        title = self.stop_title(UiAction.FLATTEN, identity)
         if self._confirm(summary):
-            self.command(UiAction.FLATTEN, identity)
+            self.command(UiAction.FLATTEN, identity, stop_title=title)
 
     def transfer_selected(self) -> None:
         identity = selected_id(self.positions)
@@ -781,6 +811,7 @@ class TradingWindow(QMainWindow):
                 table.clearSelection()
                 table.setCurrentCell(-1, -1)
         self.state = state
+        self.feedback_bar.set_environment(state.environment)
         if self._connecting_request is not None and state.engine_state != 'CONNECTING':
             if self.feedback_bar.owner is self._connecting_request:
                 self._feedback(ui_text('v2.connection_request_finished'))

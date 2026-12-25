@@ -16,10 +16,11 @@ class ManualExitPreview:
         self.controller = controller
         self.request = None
         self.review = None
+        self.title = None  # of the position as it was when the close was pressed
 
     def start(self, position):
         controller, state = self.controller, self.controller.window.state
-        manual, title = state.manual, controller.window.stop_title(UiAction.FLATTEN, position.instrument_id)
+        manual, title = state.manual, controller.window.stop_title(UiAction.FLATTEN, position.lot_id)
         if (
             not controller._ready('can_mutate', title)
             or not manual.confirmed
@@ -39,8 +40,8 @@ class ManualExitPreview:
             return
         order = ManualOrderForm(manual.scope, str(uuid4()), position.instrument_id, side, quantity, price, price, exit_lot_id=position.lot_id)
         controller.invalidate()
-        self.request, self.review = order, None
-        controller._send(UiAction.PREVIEW_MANUAL, order=order)
+        self.request, self.review, self.title = order, None, title
+        controller._send(UiAction.PREVIEW_MANUAL, order=order, stop_title=title)
 
     def received(self, command, state, receipt):
         if command is None or command.action is not UiAction.PREVIEW_MANUAL or command.manual_order is None or not command.manual_order.exit_lot_id:
@@ -65,8 +66,7 @@ class ManualExitPreview:
         if self.review is None or controller.busy():
             return
         preview, version, capital = self.review
-        order = self.request
-        title = controller.window.stop_title(UiAction.FLATTEN, order.instrument_id)
+        order, title = self.request, self.title
         # Consume the review before entering the nested confirmation event loop.
         self.request, self.review = None, None
         if (
@@ -111,4 +111,4 @@ class ManualExitPreview:
         confirmed = replace(
             order, quantity=preview.quantity, limit_price=preview.limit_price, stop_price=preview.stop_price, confirmed=True, preview_id=preview.preview_id
         )
-        controller._send(UiAction.SUBMIT_MANUAL, order=confirmed)
+        controller._send(UiAction.SUBMIT_MANUAL, order=confirmed, stop_title=title)
