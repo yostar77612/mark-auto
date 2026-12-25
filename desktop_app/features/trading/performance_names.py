@@ -3,6 +3,7 @@
 A version keeps the name it was given. When two strategies carry the same name, both get their code behind it.
 """
 
+from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.shadow_contracts import SHADOW_STRATEGIES
 
 _CODE = 8  # of a generated code this much is shown, or more when that is not enough to tell two apart
@@ -28,7 +29,7 @@ class StrategyNames:
     def _label(self, strategy_id: str, version: str) -> str:
         name = self._names.get((strategy_id, version), strategy_id)
         sharing = self._sharing.get(name, {strategy_id}) | {strategy_id}
-        return name if len(sharing) == 1 else f'{name}（{self._code(strategy_id, sharing)}）'
+        return name if len(sharing) == 1 else ui_text('ux2.performance.name_with_code').format(name, self._code(strategy_id, sharing))
 
     @staticmethod
     def _code(strategy_id: str, sharing: set[str]) -> str:

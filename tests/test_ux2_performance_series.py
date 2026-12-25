@@ -138,6 +138,8 @@ class SeriesTests(unittest.TestCase):
     def test_a_replaced_version_is_not_late_but_the_one_that_replaced_it_can_be(self):
         view = curves((close('12-08', '1'), close('12-09', '2'), close('12-10', '3', version='2'), close('12-09', '3', strategy_id='B')))
         self.assertEqual([(line.strategy_id, line.version, len(line.after)) for line in view.lines], [('A', '1', 0), ('A', '2', 10), ('B', '1', 11)])
+        same_day = curves((close('12-08', '1'), close('12-09', '2'), close('12-09', '3', version='2')))
+        self.assertEqual([(line.strategy_id, line.version, len(line.after)) for line in same_day.lines], [('A', '1', 0), ('A', '2', 11)])
 
     def test_the_days_of_the_local_simulation_after_its_last_close(self):
         closes = (close('12-08', '1', source='LOCAL'), close('12-09', '2', source='LOCAL'))

@@ -65,4 +65,5 @@ ENTRIES = (
     (78, 4302, 'ux2.performance.read_at', '資料讀取時間 {}'),
     (78, 4303, 'ux2.performance.reading', '讀取中…'),
     (78, 4304, 'ux2.performance.reading_kept', '讀取中…（目前資料 {}）'),
+    (78, 4305, 'ux2.performance.name_with_code', '{}（{}）'),
 )

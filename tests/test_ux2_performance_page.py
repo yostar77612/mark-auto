@@ -240,6 +240,9 @@ class PerformancePageTests(unittest.TestCase):
         self.assertEqual(panel._day_text(date(2026, 12, 22)).splitlines()[1], ui_text('ux2.performance.day_missing').format('A v1'))
         self.assertIn('-2,500', panel._day_text(date(2026, 12, 23)))
         self.assertTrue(panel.chart.accessibleName())
+        for key in ('ux2.performance.curve_short', 'ux2.performance.curve_help'):
+            self.assertIn('有收盤紀錄以來', ui_text(key))
+            self.assertNotIn('從版本啟用後', ui_text(key))
 
     def test_days_after_the_last_close_are_told_and_marked_and_never_called_no_gap(self):
         panel = self.open((close('12-09', '100'), close('12-10', '500')))
@@ -337,12 +340,22 @@ class PerformancePageTests(unittest.TestCase):
         self.assertEqual(combo.toolTip(), long)
 
     def test_another_account_never_shows_the_records_of_the_former(self):
-        panel = self.open(GAPPED)
+        panel = self.open((*GAPPED, close('12-23', '1', source='SHADOW'), close('12-24', '2', source='SHADOW')))
+        panel.source.setCurrentIndex(panel.source.findData('SHADOW'))
+        panel.source.activated.emit(panel.source.currentIndex())
+        self.settle()
+        self.facade.error = ConnectionError('private')
+        with self.assertLogs('desktop_app.features.trading.performance_panel'):
+            panel.reload.click()
+            self.settle()
+        self.facade.error = None
         panel.chart.setFocus()
         QTest.keyClick(panel.chart, Qt.Key.Key_End)
+        self.assertTrue(panel.chart.accessibleDescription())
         self.facade.held, self.facade.board = Event(), NoticeBoard('RECORDING')
-        self.window.apply_state(replace(self.window.state, version=9, context_id='other', context_epoch=3))
+        self.window.apply_state(replace(self.window.state, version=9, context_id='other', context_epoch=3, environment=Environment.LOCAL))
         self.assertEqual((panel.board, self.words(), panel.curves.lines), (None, [], ()))
+        self.assertEqual((panel.status.text(), panel.source.currentData(), panel.reading.text()), ('', 'LOCAL', ui_text('ux2.performance.reading')))
         self.assertEqual(panel.chart.message, ui_text('ux2.performance.loading'))
         self.assertEqual((panel.chart.cursor_day, panel.chart.accessibleDescription()), (None, ''))
         self.facade.held.set()
@@ -363,6 +376,8 @@ class PerformancePageTests(unittest.TestCase):
                 panel.refresh()
                 self.settle()
                 self.assertEqual(chart.accessibleDescription(), '2026/12/24\n' + words)
+        self.named(('A', 1, '改名'))
+        self.assertEqual(chart.accessibleDescription(), '2026/12/24\n改名 v1：最新收盤之後沒有紀錄')
         panel.now = lambda: NOW.replace(day=24)  # the day itself leaves the axis
         panel.refresh()
         self.settle()
@@ -394,13 +409,18 @@ class PerformancePageTests(unittest.TestCase):
         panel = self.open(GAPPED)
         self.assertEqual(panel.reading.text(), '資料讀取時間 12/25 10:00')
         place = panel.chart.y()
-        self.facade.held = Event()
+        self.facade.held, self.facade.error = Event(), ConnectionError('private')
         panel.reload.click()
         self.assertEqual(panel.reading.text(), '讀取中…（目前資料 12/25 10:00）')
         self.app.processEvents()
         self.assertEqual((panel.chart.y(), panel.chart.message), (place, ''))
         self.facade.held.set()
+        with self.assertLogs('desktop_app.features.trading.performance_panel'):
+            self.settle()
+        self.assertEqual(panel.reading.text(), '資料讀取時間 12/25 10:00')
+        self.facade.error, self.facade.held = None, None
         panel.now = lambda: NOW.replace(hour=11)
+        panel.reload.click()
         self.settle()
         self.assertEqual(panel.reading.text(), '資料讀取時間 12/25 11:00')
 

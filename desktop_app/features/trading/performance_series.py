@@ -89,8 +89,12 @@ def _segments(points: tuple[Point, ...], missing: tuple[date, ...]) -> tuple[tup
 
 
 def _replaced(key: tuple[str, str], histories: dict) -> bool:
-    """Another version of the strategy has the newer closes."""
-    return any(other[0] == key[0] and points[-1].day > histories[key][-1].day for other, points in histories.items())
+    """Another version of the strategy has the newer closes, or a higher version closed on the same last day."""
+    last = histories[key][-1].day
+    return any(
+        other[0] == key[0] and (points[-1].day > last or points[-1].day == last and key[1].isdigit() and other[1].isdigit() and int(other[1]) > int(key[1]))
+        for other, points in histories.items()
+    )
 
 
 def build_curves(

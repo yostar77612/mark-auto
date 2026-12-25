@@ -87,7 +87,7 @@ class PerformanceChart(QWidget):
         if self.accessibleDescription() != words and QToolTip.isVisible():
             if self.cursor_day is None:
                 QToolTip.hideText()
-            else:
+            elif self._told_at is not None:
                 QToolTip.showText(self._told_at, self.accessibleDescription(), self)
 
     def pen(self, line: Line) -> QPen:
