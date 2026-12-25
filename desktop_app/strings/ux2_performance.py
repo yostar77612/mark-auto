@@ -18,14 +18,14 @@ ENTRIES = (
     (78, 4204, 'ux2.performance.strategy_all', '全部策略'),
     (78, 4205, 'ux2.performance.reload', '重新讀取'),
     (78, 4206, 'ux2.performance.reload_hint', '重新讀取每日收盤紀錄；只讀資料，不會送出任何指令。'),
-    (78, 4207, 'ux2.performance.curve_short', '回撤以每日收盤計算，從版本啟用後的最高點起算；切換期間不會重算。'),
+    (78, 4207, 'ux2.performance.curve_short', '回撤以每日收盤計算，從有收盤紀錄以來的最高點起算；切換期間不會重算。'),
     (
         78,
         4208,
         'ux2.performance.curve_help',
         '累積淨損益：每個版本從啟用起累計，已扣費稅並含未實現損益。換版本會重新累計，不接續前一版。\n\n'
-        '回撤：啟用後最高的收盤累積淨損益（最低以 0 計）減去當日收盤。切換期間只改變顯示範圍，「期間最大回撤」是這段期間內最大的一天。\n\n'
-        '缺日：交易日沒有收盤紀錄時留空並斷開線，不補值；缺日的高低點不在回撤內。週末與休市日不算缺日。\n\n'
+        '回撤：有收盤紀錄以來最高的收盤累積淨損益（最低以 0 計）減去當日收盤。切換期間只改變顯示範圍，「期間最大回撤」是這段期間內最大的一天。\n\n'
+        '缺日：交易日沒有收盤紀錄時留空並斷開線，不補值；最新收盤之後沒有紀錄的交易日另外計算，已被新版本取代的舊版本不計。缺日的高低點不在回撤內。週末與休市日不算缺日。\n\n'
         '下方表格的「最大回落紀錄」由引擎依盤中每次估值計算，不只看收盤，所以可能比圖上的回撤大。',
     ),
     (78, 4209, 'ux2.performance.chart_name', '累積淨損益與回撤圖'),
@@ -45,10 +45,10 @@ ENTRIES = (
     (78, 4223, 'ux2.performance.state_unknown', '收盤紀錄的狀態未知。'),
     (78, 4224, 'ux2.performance.unknown', '未知'),
     (78, 4225, 'ux2.performance.range', '期間 {} – {}，共 {} 個交易日。'),
-    (78, 4226, 'ux2.performance.gap_note', '斜線處是有策略缺收盤紀錄的交易日，該策略的線會斷開。'),
+    (78, 4226, 'ux2.performance.gap_note', '斜線處是有策略沒有收盤紀錄的交易日，該策略的線會斷開或停止。'),
     (78, 4227, 'ux2.performance.no_calendar', '部分日期沒有交易日曆可查，休市日可能也標成缺日。'),
     (78, 4228, 'ux2.performance.hidden', '版本太多，另有 {} 個沒有畫出；請用策略篩選。'),
-    (78, 4229, 'ux2.performance.line', '{}｜最新 {}：{} 元｜期間最大回撤 {} 元｜{} 個收盤點，缺 {} 日'),
+    (78, 4229, 'ux2.performance.line', '{}｜最新 {}：{} 元｜期間最大回撤 {} 元｜{} 個收盤點'),
     (78, 4230, 'ux2.performance.line_accumulating', '{}｜最新 {}：{} 元｜累積中，已累積 {} 個交易日'),
     (78, 4231, 'ux2.performance.line_outside', '{}｜這段期間沒有收盤紀錄'),
     (78, 4232, 'ux2.performance.day_value', '{}：累積 {} 元，回撤 {} 元'),
@@ -59,4 +59,10 @@ ENTRIES = (
     (78, 4237, 'ux2.performance.trades_hint', '引擎目前沒有提供各版本的交易筆數，所以顯示未知。'),
     (78, 4238, 'ux2.performance.table_filtered', '所選策略在目前環境沒有績效紀錄。'),
     (78, 4239, 'ux2.performance.drawdown_hint', '這是引擎的盤中估值紀錄，從版本建立起算，不受上方期間影響，也與圖上的收盤回撤不同。'),
+    (78, 4240, 'ux2.performance.line_gaps', '，缺 {} 日'),
+    (78, 4300, 'ux2.performance.line_late', '｜最新收盤之後 {} 個交易日沒有紀錄'),
+    (78, 4301, 'ux2.performance.day_late', '{}：最新收盤之後沒有紀錄'),
+    (78, 4302, 'ux2.performance.read_at', '資料讀取時間 {}'),
+    (78, 4303, 'ux2.performance.reading', '讀取中…'),
+    (78, 4304, 'ux2.performance.reading_kept', '讀取中…（目前資料 {}）'),
 )

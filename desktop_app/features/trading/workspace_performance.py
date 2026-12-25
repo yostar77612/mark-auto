@@ -2,6 +2,7 @@
 
 from decimal import Decimal, InvalidOperation
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QStyledItemDelegate
 
 from desktop_app.features.trading.page_help import HelpText
@@ -87,6 +88,7 @@ def performance_page(self) -> None:
     header.setStretchLastSection(False)
     header.setMinimumSectionSize(90)
     header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)  # the names get the room the figures leave
+    self.performance.setTextElideMode(Qt.TextElideMode.ElideMiddle)  # the end of a name tells two of them apart
     self.performance.setTabKeyNavigation(False)  # Tab leaves the table; the arrows move in it
     money = _MoneyDelegate(self.performance)
     for column in _MONEY:

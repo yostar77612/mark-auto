@@ -6,6 +6,7 @@ from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import UiState
 from desktop_app.features.trading.labels import policy_label, protection_label, state_label
 from desktop_app.features.trading.widgets import rows
+from desktop_app.features.trading.performance_names import StrategyNames
 from desktop_app.features.trading.workspace_performance import PERFORMANCE_NUMBERS, filter_performance_rows
 from desktop_app.features.trading.reconciliation_rows import reconciliation_cells
 from desktop_app.features.trading.trading_page import refresh_position_details, position_quantity, position_time
@@ -154,7 +155,7 @@ def _render_markets(self, state: UiState) -> None:
 
 
 def _render_performance(self, state: UiState) -> None:
-    names = {(item.strategy_id, item.version): item.name for item in state.strategies}
+    names = StrategyNames(state.strategies, [item.strategy_id for item in state.performance])
     unknown = ui_text('ux2.performance.unknown')
     self.performance.horizontalHeaderItem(5).setToolTip(ui_text('v2.performance_freshness_hint'))
     self.performance.horizontalHeaderItem(11).setToolTip(ui_text('v2.performance_freshness_hint'))
@@ -164,7 +165,7 @@ def _render_performance(self, state: UiState) -> None:
             (
                 f'{item.strategy_id}:{item.version}',
                 (
-                    f'{names.get((item.strategy_id, item.version)) or item.strategy_id} · v{item.version}',
+                    names.title(item.strategy_id, str(item.version)),
                     self._market_label(item.market),
                     policy_label(item.policy_label),
                     self._environment_label(item.environment),

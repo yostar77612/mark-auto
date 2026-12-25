@@ -63,6 +63,7 @@ class PerformanceChart(QWidget):
         self.curves, self.message = Curves(), ''
         self.describe: Callable[[date], str] = lambda day: ''
         self.cursor_day: date | None = None
+        self._told_at = None  # where the words of that day are shown
         self.setObjectName('performance_chart')
         self.setAccessibleName(ui_text('ux2.performance.chart_name'))
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -77,12 +78,17 @@ class PerformanceChart(QWidget):
 
     def show_curves(self, curves: Curves, message: str) -> None:
         """With a message there is no line to draw: it says why."""
-        if (curves, message) == (self.curves, self.message):
-            return
-        self.curves, self.message = curves, message
-        if message or self.cursor_day not in curves.slots:
-            self.cursor_day = None
-        self.update()
+        if (curves, message) != (self.curves, self.message):
+            self.curves, self.message = curves, message
+            self.update()
+        # The figures of the chosen day may have been corrected, and its strategies may have other names now.
+        words = self.accessibleDescription()
+        self._choose(None if message or self.cursor_day not in curves.slots else self.cursor_day)
+        if self.accessibleDescription() != words and QToolTip.isVisible():
+            if self.cursor_day is None:
+                QToolTip.hideText()
+            else:
+                QToolTip.showText(self._told_at, self.accessibleDescription(), self)
 
     def pen(self, line: Line) -> QPen:
         """Colour and dash together: neither carries the difference alone."""
@@ -119,16 +125,22 @@ class PerformanceChart(QWidget):
 
     # ---- The day under the pointer or the arrow keys.
 
-    def _point_at(self, day: date | None, position=None) -> None:
+    def _choose(self, day: date | None) -> None:
+        words = self.describe(day) if day is not None else ''
+        if self.accessibleDescription() != words:
+            self.setAccessibleDescription(words)
         if day != self.cursor_day:
             self.cursor_day = day
-            self.setAccessibleDescription(self.describe(day) if day is not None else '')
             self.update()
+
+    def _point_at(self, day: date | None, position=None) -> None:
+        self._choose(day)
         if day is not None:
             if position is None:
                 area = self.areas()[0]
                 position = self.mapToGlobal(QPointF(self.x_of(area, self.curves.slots.index(day)), area.top())).toPoint()
-            QToolTip.showText(position, self.describe(day), self)
+            self._told_at = position
+            QToolTip.showText(position, self.accessibleDescription(), self)
 
     def mouseMoveEvent(self, event):
         self._point_at(self.day_at(event.position().x()), event.globalPosition().toPoint())
@@ -176,7 +188,7 @@ class PerformanceChart(QWidget):
             painter.drawLine(QPointF(x, upper.top()), QPointF(x, lower.bottom()))
 
     def _paint_gaps(self, painter: QPainter, areas: tuple[QRectF, QRectF]) -> None:
-        missing = {day for line in self.curves.lines for day in line.missing}
+        missing = {day for line in self.curves.lines for day in (*line.missing, *line.after)}
         brush = QBrush(self._colours['muted'], Qt.BrushStyle.BDiagPattern)
         for index, day in enumerate(self.curves.slots):
             if day in missing:

@@ -9,6 +9,7 @@ from quantlab.trading.application.notice_contracts import ClosingPoint
 from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
 
 CALENDAR = tuple(built_in_calendar().days)
+OPEN = Decimal('13')  # an open position, so that the realized part is never the whole
 TODAY = date(2026, 12, 25)  # a holiday; the last trading day before it is the 24th
 
 
@@ -18,11 +19,11 @@ def day(text: str) -> date:
 
 def close(when, equity, *, source='BROKER_SIMULATION', strategy_id='A', version='1') -> ClosingPoint:
     value = Decimal(equity)
-    return ClosingPoint(when if isinstance(when, date) else day(when), source, strategy_id, version, value, Decimal('0'), Decimal('0'), value)
+    return ClosingPoint(when if isinstance(when, date) else day(when), source, strategy_id, version, value - OPEN, OPEN, Decimal('3'), value)
 
 
-def curves(closes, period='all', *, source='BROKER_SIMULATION', strategy_id='', today=TODAY, calendar=CALENDAR):
-    return build_curves(tuple(closes), source, strategy_id, period, today, calendar)
+def curves(closes, period='all', *, source='BROKER_SIMULATION', strategy_id='', today=TODAY, calendar=CALENDAR, **options):
+    return build_curves(tuple(closes), source, strategy_id, period, today, calendar, **options)
 
 
 def runs(line) -> list[list[str]]:
@@ -115,9 +116,36 @@ class SeriesTests(unittest.TestCase):
     def test_the_axis_starts_with_the_record_and_ends_with_the_last_finished_trading_day(self):
         view = curves((close('12-15', '1'), close('12-16', '2')), 'year')
         self.assertEqual((view.slots[0], view.slots[-1]), (day('12-15'), day('12-24')))
-        self.assertEqual(view.lines[0].missing, ())  # after the last close nobody knows whether one was due
+        self.assertEqual((view.lines[0].missing, len(view.lines[0].after)), ((), 6))
         view = curves((close('12-22', '1'), close('12-23', '2')), today=day('12-24'))
         self.assertEqual(view.slots[-1], day('12-23'), 'the close of today is not late yet')
+
+    def test_trading_days_after_the_last_close_are_counted_apart_from_the_gaps(self):
+        both = ('12-09', '12-10')
+        for name, closes, period, today, closed, after, slots in (
+            ('two weeks', both, 'all', day('12-25'), False, 10, 12),
+            ('a period shows a part and counts all', both, '7d', day('12-25'), False, 10, 0),
+            ('up to date', ('12-23', '12-24'), 'all', day('12-25'), True, 0, 2),
+            ('today before the close', ('12-22', '12-23'), 'all', day('12-24'), False, 0, 2),
+            ('today after the close', ('12-22', '12-23'), 'all', day('12-24'), True, 1, 3),
+            ('over a weekend', ('12-17', '12-18'), 'all', day('12-20'), True, 0, 2),
+        ):
+            with self.subTest(name):
+                view = curves((close(when, '1') for when in closes), period, today=today, today_closed=closed)
+                (line,) = view.lines
+                self.assertEqual((len(line.after), line.missing, len(view.slots)), (after, (), slots))
+
+    def test_a_replaced_version_is_not_late_but_the_one_that_replaced_it_can_be(self):
+        view = curves((close('12-08', '1'), close('12-09', '2'), close('12-10', '3', version='2'), close('12-09', '3', strategy_id='B')))
+        self.assertEqual([(line.strategy_id, line.version, len(line.after)) for line in view.lines], [('A', '1', 0), ('A', '2', 10), ('B', '1', 11)])
+
+    def test_the_days_of_the_local_simulation_after_its_last_close(self):
+        closes = (close('12-08', '1', source='LOCAL'), close('12-09', '2', source='LOCAL'))
+        for name, local_day, after in (('unknown', None, ()), ('the next day runs', day('12-10'), ()), ('two days on', day('12-11'), (day('12-10'),))):
+            with self.subTest(name):
+                view = curves(closes, source='LOCAL', local_day=local_day)
+                self.assertEqual(view.lines[0].after, after)
+                self.assertEqual(view.slots, (day('12-08'), day('12-09'), *after))
 
     def test_without_records_in_the_period_the_versions_are_still_known(self):
         view = curves((close('11-02', '1'), close('11-03', '2')), '7d')

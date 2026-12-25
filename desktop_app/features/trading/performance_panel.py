@@ -3,7 +3,7 @@
 The records are asked for when the page opens and when a choice changes, never by the clock of the window.
 """
 
-from datetime import datetime
+from datetime import date, datetime, time
 import logging
 from zoneinfo import ZoneInfo
 
@@ -15,6 +15,7 @@ from desktop_app.features.trading.flow_layout import FlowLayout
 from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
 from desktop_app.features.trading.page_help import HelpText
 from desktop_app.features.trading.performance_chart import PerformanceChart, money
+from desktop_app.features.trading.performance_names import StrategyNames
 from desktop_app.features.trading.performance_series import PERIODS, Curves, Line, build_curves
 from desktop_app.features.trading.widgets import button
 from desktop_app.strings.catalog import ui_text
@@ -24,12 +25,9 @@ from quantlab.trading.domain.models import Environment
 logger = logging.getLogger(__name__)
 _TAIPEI = ZoneInfo('Asia/Taipei')
 _TIMEOUT_MS = 15_000  # the connection itself gives up after ten seconds
+DAY_CLOSE = time(13, 45)  # of the futures day session, the later one; a test compares it with the engine's
 _STATES = ('WAITING', 'UNSAVED', 'STOPPED', 'OFFLINE')
 _ANSWERING = ('RECORDING', 'UNSAVED', 'STOPPED')  # their records are what there is; of the others nothing is known
-
-
-def _version(version: str) -> str:
-    return 'v' + (version if version.isdigit() else version.rsplit('.', 1)[-1])
 
 
 def _date(day) -> str:
@@ -44,6 +42,20 @@ def _sentence(name: str) -> QLabel:
     widget.setWordWrap(True)
     widget.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     return widget
+
+
+class _Choice(QComboBox):
+    """The wheel scrolls the page unless the list has the focus, which it does not get from the wheel."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event):
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
 
 
 class _Swatch(QWidget):
@@ -84,7 +96,8 @@ class PerformancePanel(QWidget):
         self.board = None  # the last answer
         self._read_at = None
         self._problem = ''  # why the newest query gave nothing
-        self._names: dict[str, str] = {}
+        self.names = StrategyNames()
+        self._local_day: date | None = None
         self._known: tuple[str, ...] = ()  # strategies of the table
         self._scope = None
         self._source_chosen = False
@@ -118,8 +131,13 @@ class PerformancePanel(QWidget):
         self.reload.clicked.connect(lambda: self.refresh())
         controls.addWidget(self.reload)
         layout.addLayout(controls)
+        notes = QHBoxLayout()
         self.source_note = _sentence('performance_source_note')
-        layout.addWidget(self.source_note)
+        notes.addWidget(self.source_note, 1)
+        self.reading = _sentence('performance_reading')  # beside a line that is always there, so that it moves nothing
+        self.reading.setWordWrap(False)
+        notes.addWidget(self.reading, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(notes)
         self.status = _sentence('performance_status')
         layout.addWidget(self.status)
         self.chart = PerformanceChart()
@@ -154,7 +172,7 @@ class PerformancePanel(QWidget):
         return box
 
     def _choice(self, controls: FlowLayout, name: str, picked) -> QComboBox:
-        box, combo, caption = QWidget(), QComboBox(), QLabel(ui_text('ux2.performance.' + name))
+        box, combo, caption = QWidget(), _Choice(), QLabel(ui_text('ux2.performance.' + name))
         layout = QHBoxLayout(box)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(caption)
@@ -193,13 +211,14 @@ class PerformancePanel(QWidget):
 
     def render_state(self, state) -> None:
         """Names and strategies of the engine; nothing here asks for records unless another account is shown."""
-        names = {row.strategy_id: row.name for row in state.strategies}
         known = tuple(dict.fromkeys(row.strategy_id for row in state.performance))
+        names = StrategyNames(state.strategies, known)
         scope = state.context_epoch, state.context_id, state.environment
-        if (names, known, scope) == (self._names, self._known, self._scope):
+        local_day = date.fromisoformat(state.trading_day) if state.environment is Environment.LOCAL and state.trading_day else None
+        if (names, known, scope, local_day) == (self.names, self._known, self._scope, self._local_day):
             return
         moved = self._scope is not None and scope != self._scope
-        self._names, self._known, self._scope = names, known, scope
+        self.names, self._known, self._scope, self._local_day = names, known, scope, local_day
         if moved:
             self._abandon()
             self.board, self._problem, self._source_chosen = None, '', False
@@ -235,6 +254,7 @@ class PerformancePanel(QWidget):
         if self.board is None:
             self._problem = ''
             self._render()
+        self._render_reading()
 
     def _abandon(self) -> None:
         self.limit.stop()
@@ -264,7 +284,11 @@ class PerformancePanel(QWidget):
         closes = self.board.closes if self.board is not None else ()
         self._render_choices(closes)
         source = self.source.currentData()
-        self.curves = build_curves(closes, source, self.strategy_id(), self.period, self.now().date(), self.trading_days)
+        now = self.now()
+        self.curves = build_curves(
+            closes, source, self.strategy_id(), self.period, now.date(), self.trading_days, today_closed=now.time() >= DAY_CLOSE, local_day=self._local_day
+        )
+        self._render_reading()
         self.source_note.setText(ui_text('ux2.performance.note_' + source.lower()))
         self.status.setText(self._status_text())
         self.status.setVisible(bool(self.status.text()))
@@ -273,6 +297,14 @@ class PerformancePanel(QWidget):
         self._render_legend()
         self.range.setText('' if message else self._range_text(self.curves))
         self.range.setVisible(bool(self.range.text()))
+
+    def _render_reading(self) -> None:
+        read_at = self._read_at.strftime('%m/%d %H:%M') if self.board is not None else ''
+        if self._inflight:
+            text = ui_text('ux2.performance.reading_kept').format(read_at) if read_at else ui_text('ux2.performance.reading')
+        else:
+            text = ui_text('ux2.performance.read_at').format(read_at) if read_at else ''
+        self.reading.setText(text)
 
     def _render_choices(self, closes) -> None:
         recorded = {row.source for row in closes}
@@ -286,23 +318,25 @@ class PerformancePanel(QWidget):
                 caption = ui_text('ux2.performance.source_empty').format(caption)
             if self.source.itemText(index) != caption:
                 self.source.setItemText(index, caption)
+        self._render_strategies(closes)
+        self.strategy.setToolTip(self.strategy.currentText() if self.strategy_id() else '')  # the closed list may cut a long name
+
+    def _render_strategies(self, closes) -> None:
         items = [('', ui_text('ux2.performance.strategy_all'))]
-        items += sorted(((key, self._name(key)) for key in {*self._known, *(row.strategy_id for row in closes)}), key=lambda item: (item[1], item[0]))
+        items += sorted(((key, self.names.strategy(key)) for key in {*self._known, *(row.strategy_id for row in closes)}), key=lambda item: (item[1], item[0]))
         if items != [(self.strategy.itemData(index), self.strategy.itemText(index)) for index in range(self.strategy.count())]:
             chosen = self.strategy_id()
             with QSignalBlocker(self.strategy):
                 self.strategy.clear()
                 for key, caption in items:
                     self.strategy.addItem(caption, key)
+                    self.strategy.setItemData(self.strategy.count() - 1, caption, Qt.ItemDataRole.ToolTipRole)
                 self.strategy.setCurrentIndex(max(self.strategy.findData(chosen), 0))
             if self.strategy_id() != chosen and self.filtered is not None:
                 self.filtered()
 
-    def _name(self, strategy_id: str) -> str:
-        return self._names.get(strategy_id) or strategy_id
-
     def _title(self, line: Line) -> str:
-        return f'{self._name(line.strategy_id)} {_version(line.version)}'
+        return self.names.title(line.strategy_id, line.version)
 
     def _status_text(self) -> str:
         if self._problem:
@@ -342,18 +376,21 @@ class PerformancePanel(QWidget):
             row.setVisible(index < len(lines))
 
     def _line_text(self, line: Line) -> str:
+        late = ui_text('ux2.performance.line_late').format(len(line.after)) if line.after else ''
         if not line.points:
-            return ui_text('ux2.performance.line_outside').format(self._title(line))
+            return ui_text('ux2.performance.line_outside').format(self._title(line)) + late
         last = line.points[-1]
         words = self._title(line), _date(last.day), money(last.equity)
         if line.recorded < 2:
-            return ui_text('ux2.performance.line_accumulating').format(*words, line.recorded)
-        return ui_text('ux2.performance.line').format(*words, f'{line.max_drawdown:,.0f}', len(line.points), len(line.missing))
+            return ui_text('ux2.performance.line_accumulating').format(*words, line.recorded) + late
+        # Without a gap between the closes but with days after them, 'none missing' would be untrue.
+        gaps = ui_text('ux2.performance.line_gaps').format(len(line.missing)) if line.missing or not late else ''
+        return ui_text('ux2.performance.line').format(*words, f'{line.max_drawdown:,.0f}', len(line.points)) + gaps + late
 
     @staticmethod
     def _range_text(curves: Curves) -> str:
         parts = [ui_text('ux2.performance.range').format(_date(curves.slots[0]), _date(curves.slots[-1]), len(curves.slots))]
-        if any(line.missing for line in curves.lines):
+        if any(day in curves.slots for line in curves.lines for day in (*line.missing, *line.after)):
             parts.append(ui_text('ux2.performance.gap_note'))
         if not curves.verified:
             parts.append(ui_text('ux2.performance.no_calendar'))
@@ -369,4 +406,6 @@ class PerformancePanel(QWidget):
                 rows.append(ui_text('ux2.performance.day_value').format(self._title(line), money(point.equity), f'{point.drawdown:,.0f}'))
             elif day in line.missing:
                 rows.append(ui_text('ux2.performance.day_missing').format(self._title(line)))
+            elif day in line.after:
+                rows.append(ui_text('ux2.performance.day_late').format(self._title(line)))
         return '\n'.join(rows)

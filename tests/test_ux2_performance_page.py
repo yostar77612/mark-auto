@@ -13,17 +13,19 @@ import unittest
 from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QColor, QMouseEvent
+from PySide6.QtGui import QColor, QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QStyleOptionViewItem
 import shiboken6
 
 from desktop_app.features.trading.performance_chart import ticks
+from desktop_app.features.trading.performance_panel import DAY_CLOSE
 from desktop_app.features.trading.window import TradingWindow
 from desktop_app.shell.theme import CHART_COLORS, _apply_trading_page_theme, apply_theme
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import PerformanceView
 from quantlab.trading.application.notice_contracts import ClosingPoint, NoticeBoard, NoticeQuery
+from quantlab.trading.domain.automatic_calendar import TMF_CLOSE
 from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
@@ -31,11 +33,12 @@ from tests import test_m2_manual_ui as support
 
 NOW = datetime(2026, 12, 25, 10, 0, tzinfo=ZoneInfo('Asia/Taipei'))
 PAGE = 4
+OPEN = Decimal('13')  # an open position, so that the realized part is never the whole
 
 
 def close(when, equity, *, source='BROKER_SIMULATION', strategy_id='A', version='1'):
     value = Decimal(equity)
-    return ClosingPoint(date.fromisoformat('2026-' + when), source, strategy_id, version, value, Decimal('0'), Decimal('0'), value)
+    return ClosingPoint(date.fromisoformat('2026-' + when), source, strategy_id, version, value - OPEN, OPEN, Decimal('3'), value)
 
 
 def result(strategy_id, version=1, **values):
@@ -230,13 +233,176 @@ class PerformancePageTests(unittest.TestCase):
 
     def test_the_figures_are_also_words(self):
         panel = self.open(GAPPED)
-        self.assertEqual(self.words(), [ui_text('ux2.performance.line').format('A v1', '2026/12/24', '-1,500', '3,500', 3, 1)])
+        self.assertEqual(self.words(), ['A v1｜最新 2026/12/24：-1,500 元｜期間最大回撤 3,500 元｜3 個收盤點，缺 1 日'])
         self.assertIn('2026/12/21 – 2026/12/24', panel.range.text())
         self.assertIn(ui_text('ux2.performance.gap_note'), panel.range.text())
         self.assertNotIn(ui_text('ux2.performance.no_calendar'), panel.range.text())
         self.assertEqual(panel._day_text(date(2026, 12, 22)).splitlines()[1], ui_text('ux2.performance.day_missing').format('A v1'))
         self.assertIn('-2,500', panel._day_text(date(2026, 12, 23)))
         self.assertTrue(panel.chart.accessibleName())
+
+    def test_days_after_the_last_close_are_told_and_marked_and_never_called_no_gap(self):
+        panel = self.open((close('12-09', '100'), close('12-10', '500')))
+        (words,) = self.words()
+        self.assertTrue(words.endswith('2 個收盤點｜最新收盤之後 10 個交易日沒有紀錄'), words)
+        self.assertNotIn('缺 0', words)
+        self.assertIn(ui_text('ux2.performance.gap_note'), panel.range.text())
+        chart = panel.chart
+        chart.setFocus()
+        QTest.keyClick(chart, Qt.Key.Key_End)
+        self.assertEqual(chart.accessibleDescription(), '2026/12/24\nA v1：最新收盤之後沒有紀錄')
+        chart.setStyleSheet('qproperty-mutedColour:#00ff00;')
+        chart.style().unpolish(chart)
+        chart.style().polish(chart)
+        image, area = chart.grab().toImage(), chart.areas()[0]
+        for index in range(12):
+            middle = int(chart.x_of(area, index))
+            found = {image.pixelColor(x, y).name() for x in range(middle - 8, middle + 8) for y in range(int(area.top()), int(area.bottom()))}
+            self.assertEqual('#00ff00' in found, index >= 2, index)
+        panel.period_buttons['7d'].click()
+        self.settle()
+        self.assertIn('最新收盤之後 10 個交易日沒有紀錄', self.words()[0])
+
+    def test_one_close_long_ago_is_still_told_as_late(self):
+        self.open((close('12-10', '500'),))
+        self.assertIn('最新收盤之後 10 個交易日沒有紀錄', self.words()[0])
+
+    def test_the_day_of_today_is_late_only_after_the_close(self):
+        self.assertEqual(DAY_CLOSE, TMF_CLOSE)
+        for hour, minute, late in ((9, 0, False), (13, 44, False), (13, 45, True)):
+            with self.subTest(hour=hour, minute=minute):
+                panel = self.open((close('12-22', '1'), close('12-23', '2')), page=0)
+                panel.now = lambda: NOW.replace(day=24, hour=hour, minute=minute)
+                self.window.navigation.setCurrentRow(PAGE)
+                self.settle()
+                self.assertEqual('最新收盤之後 1 個交易日沒有紀錄' in self.words()[0], late)
+
+    def test_the_local_day_of_the_engine_tells_which_local_days_are_over(self):
+        panel = self.open((close('12-08', '1', source='LOCAL'), close('12-09', '2', source='LOCAL')), page=0)
+        self.window.apply_state(replace(self.window.state, version=9, environment=Environment.LOCAL, trading_day='2026-12-14'))
+        self.window.navigation.setCurrentRow(PAGE)
+        self.settle()
+        self.assertEqual(panel.source.currentData(), 'LOCAL')
+        self.assertIn('最新收盤之後 2 個交易日沒有紀錄', self.words()[0])
+
+    def named(self, *rows):
+        """(strategy, version, name): what the engine calls each version."""
+        first = self.window.state.strategies[0]
+        strategies = tuple(replace(first, strategy_id=key, version=version, name=name) for key, version, name in rows)
+        self.window.apply_state(replace(self.window.state, version=self.window.state.version + 1, strategies=strategies))
+        table, combo = self.window.performance, self.panel.strategy
+        cells = [table.item(row, 0).text() for row in range(table.rowCount())]
+        return self.words(), cells, [combo.itemText(index) for index in range(1, combo.count())]
+
+    def test_each_version_has_its_own_name_and_the_same_name_gets_its_code_everywhere(self):
+        days = ('12-21', '12-22')
+        closes = [close(when, '1', strategy_id=key, version=version) for key, version in (('A', '1'), ('A', '2'), ('B', '1')) for when in days]
+        for name, rows, titles, choices in (
+            ('own names', (('A', 1, '舊名'), ('A', 2, '新名'), ('B', 1, '另一個')), ['舊名 v1', '新名 v2', '另一個 v1'], {'新名', '另一個'}),
+            ('one shared', (('A', 1, '舊名'), ('A', 2, '新名'), ('B', 1, '新名')), ['舊名 v1', '新名（A） v2', '新名（B） v1'], {'新名（A）', '新名（B）'}),
+            (
+                'shared but for blanks',
+                (('A', 1, '新 名'), ('A', 2, '新 名'), ('B', 1, '新  名 ')),
+                ['新 名（A） v1', '新 名（A） v2', '新 名（B） v1'],
+                {'新 名（A）', '新 名（B）'},
+            ),
+            ('a name that is a code', (('A', 1, 'B'), ('A', 2, 'x'), ('B', 1, '')), ['B（A） v1', 'x v2', 'B（B） v1'], {'x', 'B（B）'}),
+            ('unknown version', (('A', 2, '新名'), ('B', 1, '乙')), ['A v1', '新名 v2', '乙 v1'], {'新名', '乙'}),
+        ):
+            with self.subTest(name):
+                self.open(closes)
+                words, cells, items = self.named(*rows)
+                self.assertEqual([text.split('｜')[0] for text in words], titles)
+                self.assertEqual(cells, titles)
+                self.assertEqual(set(items), choices)
+                self.assertEqual([self.window.performance.item(row, 0).toolTip().splitlines()[-1] for row in range(3)], ['A', 'A', 'B'])
+
+    def test_a_strategy_named_like_a_shadow_one_and_long_codes_stay_apart(self):
+        first, second = 'a1b2c3d4e5f60718293a4b5c6d7e8f90', 'a1b2c3d4ffff0718293a4b5c6d7e8f90'
+        self.open()
+        self.window.apply_state(replace(self.window.state, version=9, performance=(result(first), result(second), result('A'))))
+        _words, cells, _items = self.named((first, 1, '同名'), (second, 1, '同名'), ('A', 1, 'DS18'))
+        self.assertEqual(cells, ['同名（a1b2c3d4e） v1', '同名（a1b2c3d4f） v1', 'DS18（A） v1'])
+
+    def test_a_long_name_is_told_in_full(self):
+        self.open(GAPPED)
+        long = '超長策略名稱' * 20
+        self.named(('A', 1, long), ('A', 2, long), ('B', 1, '乙'))
+        combo = self.panel.strategy
+        index = combo.findData('A')
+        self.assertEqual(combo.itemData(index, Qt.ItemDataRole.ToolTipRole), long)
+        combo.setCurrentIndex(index)
+        combo.activated.emit(index)
+        self.settle()
+        self.assertEqual(combo.toolTip(), long)
+
+    def test_another_account_never_shows_the_records_of_the_former(self):
+        panel = self.open(GAPPED)
+        panel.chart.setFocus()
+        QTest.keyClick(panel.chart, Qt.Key.Key_End)
+        self.facade.held, self.facade.board = Event(), NoticeBoard('RECORDING')
+        self.window.apply_state(replace(self.window.state, version=9, context_id='other', context_epoch=3))
+        self.assertEqual((panel.board, self.words(), panel.curves.lines), (None, [], ()))
+        self.assertEqual(panel.chart.message, ui_text('ux2.performance.loading'))
+        self.assertEqual((panel.chart.cursor_day, panel.chart.accessibleDescription()), (None, ''))
+        self.facade.held.set()
+        self.settle()
+        self.assertEqual(panel.chart.message, ui_text('ux2.performance.accumulating').format(0))
+
+    def test_the_words_of_the_chosen_day_follow_a_corrected_or_withdrawn_close(self):
+        panel = self.open((close('12-22', '7'), close('12-23', '100'), close('12-24', '500')))
+        chart = panel.chart
+        chart.setFocus()
+        QTest.keyClick(chart, Qt.Key.Key_End)
+        for name, closes, words in (
+            ('corrected', (close('12-22', '7'), close('12-23', '100'), close('12-24', '-900')), 'A v1：累積 -900 元，回撤 1,000 元'),
+            ('withdrawn', (close('12-22', '7'), close('12-23', '100')), 'A v1：最新收盤之後沒有紀錄'),
+        ):
+            with self.subTest(name):
+                self.facade.board = NoticeBoard('RECORDING', closes=closes)
+                panel.refresh()
+                self.settle()
+                self.assertEqual(chart.accessibleDescription(), '2026/12/24\n' + words)
+        panel.now = lambda: NOW.replace(day=24)  # the day itself leaves the axis
+        panel.refresh()
+        self.settle()
+        self.assertEqual((chart.cursor_day, chart.accessibleDescription()), (None, ''))
+
+    def test_the_wheel_over_a_choice_without_focus_only_scrolls_the_page(self):
+        panel = self.open((*GAPPED, close('12-23', '1', source='SHADOW')))
+        panel.reload.setFocus()
+        for combo in (panel.source, panel.strategy):
+            self.assertEqual(combo.focusPolicy(), Qt.FocusPolicy.StrongFocus)  # the wheel does not take the focus either
+            before, asked = combo.currentIndex(), len(self.facade.asked)
+            for delta in (120, -120):
+                place = QPointF(5, 5)
+                event = QWheelEvent(
+                    place,
+                    combo.mapToGlobal(place),
+                    QPoint(),
+                    QPoint(0, delta),
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier,
+                    Qt.ScrollPhase.NoScrollPhase,
+                    False,
+                )
+                QApplication.sendEvent(combo, event)
+                self.assertFalse(event.isAccepted())
+            self.assertEqual((combo.currentIndex(), len(self.facade.asked)), (before, asked))
+
+    def test_the_time_of_the_data_and_a_running_query_are_told_without_moving_the_page(self):
+        panel = self.open(GAPPED)
+        self.assertEqual(panel.reading.text(), '資料讀取時間 12/25 10:00')
+        place = panel.chart.y()
+        self.facade.held = Event()
+        panel.reload.click()
+        self.assertEqual(panel.reading.text(), '讀取中…（目前資料 12/25 10:00）')
+        self.app.processEvents()
+        self.assertEqual((panel.chart.y(), panel.chart.message), (place, ''))
+        self.facade.held.set()
+        panel.now = lambda: NOW.replace(hour=11)
+        self.settle()
+        self.assertEqual(panel.reading.text(), '資料讀取時間 12/25 11:00')
 
     def test_sources_are_shown_one_at_a_time_and_named(self):
         closes = (*GAPPED, close('12-23', '9', source='SHADOW', strategy_id='DS18'), close('12-24', '-9', source='SHADOW', strategy_id='DS18'))

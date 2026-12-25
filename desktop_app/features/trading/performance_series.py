@@ -1,10 +1,10 @@
 """The recorded closes as curves (UX-2 section 5); no Qt.
 
 A curve belongs to one source and one version. Nothing is added up, joined, interpolated or carried back: a trading day
-without a recorded close stays empty and breaks the line.
+without a recorded close stays empty and breaks the line, also after the last close.
 
-The drawdown of a close is its distance from the highest close of the version so far, which is never below the zero the
-version began with. A period only crops what is shown, so changing it never changes a figure of a day.
+The drawdown of a close is its distance from the highest recorded close of the version so far, which is never below the
+zero the version began with. A period only crops what is shown, so changing it never changes a figure of a day.
 """
 
 from dataclasses import dataclass
@@ -33,6 +33,7 @@ class Line:
     points: tuple[Point, ...]  # inside the period
     missing: tuple[date, ...]  # trading days inside the period and between two recorded closes that have none
     segments: tuple[tuple[Point, ...], ...]  # the points without a missing day between them
+    after: tuple[date, ...] = ()  # all finished trading days since the last close, also outside the period; none for a replaced version
 
     @property
     def max_drawdown(self) -> Decimal | None:
@@ -87,8 +88,17 @@ def _segments(points: tuple[Point, ...], missing: tuple[date, ...]) -> tuple[tup
     return tuple(map(tuple, parts))
 
 
-def build_curves(closes, source: str, strategy_id: str, period: str, today: date, calendar: tuple[date, ...]) -> Curves:
-    """``strategy_id`` '' takes every strategy. The local simulation has days of its own: every weekday, up to its last close."""
+def _replaced(key: tuple[str, str], histories: dict) -> bool:
+    """Another version of the strategy has the newer closes."""
+    return any(other[0] == key[0] and points[-1].day > histories[key][-1].day for other, points in histories.items())
+
+
+def build_curves(
+    closes, source: str, strategy_id: str, period: str, today: date, calendar: tuple[date, ...], *, today_closed: bool = False, local_day: date | None = None
+) -> Curves:
+    """``strategy_id`` '' takes every strategy; ``today_closed``: the day session of today is over.
+
+    The local simulation has days of its own: every weekday, and ``local_day`` is the one it is in, when that is known."""
     recorded: dict[tuple[str, str], list] = {}
     for row in closes:
         if row.source == source:
@@ -102,19 +112,21 @@ def build_curves(closes, source: str, strategy_id: str, period: str, today: date
 
     local = source == 'LOCAL'
     newest = max(row.trade_date for rows in recorded.values() for row in rows)
-    end = newest if local else max(today, newest)
+    end = max(newest, local_day or newest) if local else max(today, newest)
+    running = local_day if local else None if today_closed else today  # it has no close yet, and that is no gap
     start = _start(period, end)
     first = min(max(start, histories[key][0].day) for key in shown)
-    days, verified = _trading_days(first, end, () if local else calendar)
+    days, verified = _trading_days(min(first, *(histories[key][-1].day for key in shown)), end, () if local else calendar)
+    finished = tuple(day for day in days if day != running)
 
     lines = []
     for key in shown:
         history = histories[key]
         points = tuple(point for point in history if point.day >= start)
         closed = {point.day for point in history}
-        missing = tuple(day for day in days if history[0].day < day < history[-1].day and day not in closed)
-        lines.append(Line(*key, looks[key], len(history), points, missing, _segments(points, missing)))
+        missing = tuple(day for day in days if first <= day and history[0].day < day < history[-1].day and day not in closed)
+        after = () if _replaced(key, histories) else tuple(day for day in finished if day > history[-1].day)
+        lines.append(Line(*key, looks[key], len(history), points, missing, _segments(points, missing), after))
     drawn = {point.day for line in lines for point in line.points}
-    # The close of today is not late yet, so the axis reaches it only once it is there.
-    slots = tuple(sorted(drawn | {day for day in days if day < end or local})) if drawn else ()
+    slots = tuple(sorted(drawn | {day for day in finished if day >= first})) if drawn else ()
     return Curves(tuple(lines), slots, len(wanted) - len(shown), verified or local)
