@@ -60,10 +60,12 @@ jobs:
           - {os: windows-latest, python: '3.11', group: core, shard: paper}
           - {os: windows-latest, python: '3.11', group: core, shard: remaining}
           - {os: windows-latest, python: '3.11', group: core, shard: trading}
+          - {os: windows-latest, python: '3.11', group: core, shard: rehearsal}
           - {os: windows-latest, python: '3.12', group: core, shard: desktop}
           - {os: windows-latest, python: '3.12', group: core, shard: paper}
           - {os: windows-latest, python: '3.12', group: core, shard: remaining}
           - {os: windows-latest, python: '3.12', group: core, shard: trading}
+          - {os: windows-latest, python: '3.12', group: core, shard: rehearsal}
           - {os: windows-latest, python: '3.11', group: research}
           - {os: windows-latest, python: '3.12', group: research}
     steps:
@@ -222,11 +224,13 @@ jobs:
           - {python: '3.11', group: core, core_slice: paper-remaining}
           - {python: '3.11', group: core, core_slice: overflow}
           - {python: '3.11', group: core, core_slice: overflow-2}
+          - {python: '3.11', group: core, core_slice: rehearsal}
           - {python: '3.11', group: research}
           - {python: '3.12', group: core, core_slice: desktop-trading}
           - {python: '3.12', group: core, core_slice: paper-remaining}
           - {python: '3.12', group: core, core_slice: overflow}
           - {python: '3.12', group: core, core_slice: overflow-2}
+          - {python: '3.12', group: core, core_slice: rehearsal}
           - {python: '3.12', group: research}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -386,6 +390,7 @@ jobs:
           - {group: core, core_slice: paper-remaining}
           - {group: core, core_slice: overflow}
           - {group: core, core_slice: overflow-2}
+          - {group: core, core_slice: rehearsal}
           - {group: research}
     env:
       QT_QPA_PLATFORM: offscreen

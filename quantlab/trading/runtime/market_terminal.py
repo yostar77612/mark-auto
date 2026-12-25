@@ -71,6 +71,18 @@ class SessionBridge:
         stream = self._session().tick_stream if self.connected else None
         return stream.lag(instrument_id) if stream is not None else timedelta(0)
 
+    def hand_over(self, instrument_id):
+        return self._session().tick_stream.hand_over(instrument_id)
+
+    def forget(self, instrument_id):
+        """Give the slot up although the broker refused to end the delivery. What it still sends is refused by the stream."""
+        session = self.connection.session
+        if session is not None:
+            session.forget(instrument_id)
+
+    def renew(self, instrument):
+        self._session().renew(instrument)
+
     def drain_tick_losses(self):
         losses = self._session().drain_tick_losses()
         if any(loss.code == CLOCK_BEHIND for loss in losses):
@@ -130,3 +142,7 @@ def attach_terminal(bundle):
     from .research_strategies import attach_research_strategies
 
     attach_research_strategies(bundle)
+
+    from .shadow import attach_shadow
+
+    attach_shadow(bundle)  # after the board, whose settlement dates it shares

@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from quantlab.trading.domain.screener import LISTS, PATTERN_FILTERS
 from quantlab.trading.domain.validation import DomainError, aware, identity
+from .sector_contracts import TRAFFIC_NOTICES
 
 KLINE_STATES = ('', 'YEAR', 'DOWNLOADING', 'FAILED')
 # OFFLINE/EMPTY: nothing to show; WARMUP: the open is still settling; LIVE/STALE: in session; CLOSED: last close;
@@ -76,7 +77,12 @@ class ScreenerView:
     progress_days: int = 0
     progress_needed: int = 0
     code: str = ''  # reason code when the K-line store or the daily K-lines cannot be read
+    notice: str = ''  # as on the sector board, whose rounds feed these lists
+    resume_at: datetime | None = None
+    downloads_held: bool = False  # queued downloads wait for traffic
 
     def __post_init__(self) -> None:
-        if self.list_id not in LISTS or self.pattern not in PATTERN_FILTERS or self.state not in STATES:
+        if self.list_id not in LISTS or self.pattern not in PATTERN_FILTERS or self.state not in STATES or self.notice not in TRAFFIC_NOTICES:
             raise DomainError('validation_failed', 'screener view')
+        if self.resume_at is not None:
+            aware(self.resume_at)

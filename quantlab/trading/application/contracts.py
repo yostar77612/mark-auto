@@ -17,6 +17,7 @@ from .auto_strategy_views import AutoStrategyView, CandidateSummaryView
 from quantlab.trading.domain.signal_strategy import SizingRule as SizingRule, SizingKind as SizingKind
 from .candidate_intake import AutoBuildRequest as AutoBuildRequest
 from .preflight import PreflightView
+from .preparation_contracts import PreparationConfirm, PreparationView
 from .automatic_state import EvaluationStatus
 from .broker_settings import BrokerReadiness, BrokerSettings
 from .market_settings import MarketDataSettings
@@ -121,6 +122,9 @@ class UiAction(str, Enum):
     DECLARE_DAILY_NOT_SENT = 'declare_daily_not_sent'
     CHECK_PREFLIGHT = 'check_preflight'
     PREVIEW_PREFLIGHT = 'preview_preflight'
+    PREPARE_AUTOMATIC = 'prepare_automatic'
+    CONFIRM_AUTOMATIC = 'confirm_automatic'
+    CLEAR_STATE_CONFLICT = 'clear_state_conflict'
     SAVE_ACCOUNT_RISK = 'save_account_risk'
     CREATE_TYPED_STRATEGY = 'create_typed_strategy'
     DISABLE_STRATEGY = 'disable_strategy'
@@ -246,6 +250,7 @@ class UiCommand:
     daily_not_sent: DailyNotSentForm | None = None
     auto_build: AutoBuildRequest | None = None
     auto_strategy: AutoStrategyCommand | None = None
+    preparation: PreparationConfirm | None = None  # CONFIRM_AUTOMATIC and CLEAR_STATE_CONFLICT
 
 
 @dataclass(frozen=True)
@@ -255,6 +260,7 @@ class UiReceipt:
     message: str
     reference: str = ''
     preflight: PreflightView | None = None  # only PREVIEW_PREFLIGHT fills it: a read-only checklist, never recorded
+    preparation: PreparationView | None = None  # only PREPARE_AUTOMATIC fills it
 
 
 @dataclass(frozen=True)

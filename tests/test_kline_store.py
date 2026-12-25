@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import sqlite3
 import tempfile
+from threading import Event, Thread
+from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
 import unittest.mock
@@ -296,6 +298,92 @@ class KlineStoreTests(unittest.TestCase):
         self.assertEqual((day.open, day.close, day.volume), (Decimal('10.123456789123456789'), Decimal('10.123456789123456781'), 24))
         self.assertTrue(day.low <= min(day.open, day.close) <= max(day.open, day.close) <= day.high)
         self.assertLess(day.high - day.low, Decimal('1e-14'))
+
+
+class ReaderTests(unittest.TestCase):
+    """Long reads go through a connection of their own: nobody waits for them, and they can change nothing."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / 'a folder # with 100% odd % names' / 'klines.sqlite3'
+        self.store = KlineStore(self.path)
+        self.addCleanup(self.store.close)
+        self.store.upsert(tuple(minute(index) for index in range(5)))
+
+    def test_it_reads_what_the_store_reads_also_what_was_written_meanwhile(self):
+        span = 'TWSE:2330', minute(0).start, minute(10).start
+        with self.store.reader() as reader:
+            self.assertEqual((reader.read(*span), reader.last_bar('TWSE:2330')), (self.store.read(*span), minute(4)))
+            self.assertIsNone(reader.last_bar('TWSE:2317'))
+            self.store.upsert((minute(5),))
+            self.assertEqual((reader.read(*span), reader.last_bar('TWSE:2330')), (self.store.read(*span), minute(5)))
+
+    def test_it_can_write_nothing_and_is_closed_afterwards(self):
+        with self.store.reader() as reader:
+            with self.assertRaises(sqlite3.OperationalError):
+                reader._db.execute('DELETE FROM bars_1m')
+        with self.assertRaises(sqlite3.ProgrammingError):
+            reader._db.execute('SELECT 1')
+        self.assertEqual(len(self.store.read('TWSE:2330', minute(0).start, minute(10).start)), 5)
+
+    def test_closing_the_store_ends_a_long_read_first_so_the_next_start_checks_nothing(self):
+        """The write-ahead log is only emptied by the last connection, and a log that is left means a full check of the file."""
+        reading, ended = Event(), []
+
+        def read_on():
+            try:
+                with self.store.reader() as reader:
+                    while True:
+                        reader.read('TWSE:2330', minute(0).start, minute(10).start)
+                        reading.set()
+                        sleep(0.005)
+            except OSError as error:
+                ended.append(type(error))
+
+        thread = Thread(target=read_on, daemon=True)
+        thread.start()
+        self.assertTrue(reading.wait(5))
+        self.store.upsert((minute(6),))
+        began = monotonic()
+        self.store.close()
+        self.assertLess(monotonic() - began, 1)
+        thread.join(5)
+        self.assertEqual(ended, [StoreUnavailable])
+        self.assertIn(kline_store_module._wal_bytes(self.path), (0, None))
+        with self.assertRaises(StoreUnavailable), self.store.reader():
+            pass
+        with patch.object(KlineStore, '_full_check', autospec=True) as check:
+            KlineStore(self.path).close()
+        check.assert_not_called()
+
+    def test_a_query_that_is_running_is_broken_off(self):
+        endless = 'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT COUNT(*) FROM n'
+        running, ended = Event(), []
+
+        def query():
+            with self.store.reader() as reader:
+                running.set()
+                try:
+                    reader._db.execute(endless).fetchone()
+                except sqlite3.OperationalError as error:
+                    ended.append(str(error))
+
+        thread = Thread(target=query, daemon=True)
+        thread.start()
+        self.assertTrue(running.wait(5))
+        sleep(0.05)
+        self.store.close()
+        thread.join(5)
+        self.assertEqual(ended, ['interrupted'])
+
+    def test_a_store_that_is_not_ready_or_gone_is_told_apart(self):
+        with patch.object(self.store, '_checking', True), self.assertRaises(DomainError) as raised, self.store.reader():
+            pass
+        self.assertEqual(raised.exception.code, 'kline_store_checking')
+        with patch.object(self.store, 'path', self.path.with_name('missing.sqlite3')), self.assertRaises(OSError), self.store.reader():
+            pass
+        self.assertFalse(self.path.with_name('missing.sqlite3').exists())
 
 
 def _corrupt_middle(path):

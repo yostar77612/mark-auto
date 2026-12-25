@@ -20,7 +20,7 @@ SECOND_OVERFLOW_FIXTURE = 'test_ds18_engine'
 
 
 class LinuxOverflowSliceTests(unittest.TestCase):
-    """Both overflow slices are explicit lists of whole modules; every other module keeps the side it had."""
+    """The rehearsal families have their own slice, both overflow slices are explicit lists, the rest keep their side."""
 
     EXPECTED = frozenset(
         {
@@ -67,8 +67,8 @@ class LinuxOverflowSliceTests(unittest.TestCase):
     )
 
     def test_the_overflow_modules_are_pinned_and_real(self):
-        self.assertEqual(group.LINUX_CORE_SLICES, ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2'))
-        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v3')
+        self.assertEqual(group.LINUX_CORE_SLICES, ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal'))
+        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v5')
         self.assertEqual(group.LINUX_OVERFLOW_MODULES, self.EXPECTED)
         self.assertEqual(group.LINUX_SECOND_OVERFLOW_MODULES, self.EXPECTED_SECOND)
         self.assertFalse(self.EXPECTED & self.EXPECTED_SECOND)
@@ -85,8 +85,14 @@ class LinuxOverflowSliceTests(unittest.TestCase):
             module = path.stem
             if module in group.RESEARCH_MODULES or module in self.EXPECTED | self.EXPECTED_SECOND:
                 continue
+            if module.startswith(core_fixture.EXPECTED_REHEARSAL_PREFIXES):
+                self.assertEqual(group.linux_core_slice_for_module(module), 'rehearsal', module)
+                continue
             shard = group.core_shard_for_module(module)
             self.assertEqual(group.linux_core_slice_for_module(module), 'desktop-trading' if shard in ('desktop', 'trading') else 'paper-remaining', module)
+        # a module of a rehearsal family needs no list, today's or a later one
+        for module in ('test_m12_future', 'test_trading_full_day_future', 'test_shadow_record', 'test_ux2_future'):
+            self.assertEqual(group.linux_core_slice_for_module(module), 'rehearsal', module)
         # the Windows side of a moved module is whatever it always was
         self.assertEqual(group.core_shard_for_module('test_e1_minute'), 'paper')  # Windows balance, no effect on Linux
         self.assertEqual(group.core_shard_for_module('test_trading_e1_host_tool'), 'trading')
@@ -135,6 +141,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
                 ('paper-remaining', ('test_future_synthetic', 'test_paper')),
                 ('overflow', (OVERFLOW_FIXTURE,)),
                 ('overflow-2', (SECOND_OVERFLOW_FIXTURE,)),
+                ('rehearsal', ('test_m12_synthetic',)),
             ):
                 result, report = self.run_slice(root, name)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -143,7 +150,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
                     self.assertEqual(report[key], expected)
                 self.assertEqual(report['tests_run'], len(expected))
                 self.assertTrue(report['run_completed'])
-                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v3')
+                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v5')
                 self.assertEqual(report['local_identity_before'], report['local_identity_after'])
                 self.assertEqual(report['source_sha256_after'], report['core_slice_context']['source_sha256'])
                 self.assertEqual(report['core_slice_context']['run_attempt'], '2')

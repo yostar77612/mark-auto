@@ -22,6 +22,7 @@ from quantlab.trading.application.contracts import (
 )
 from quantlab.trading.domain.models import Environment
 
+from desktop_app.features.trading.conclusion import engine_status
 from desktop_app.features.trading.labels import policy_label, state_label
 from desktop_app.features.trading.widgets import fit_available_screen, label, selected_id
 from desktop_app.features.trading.rendering import render_tables
@@ -144,6 +145,7 @@ class TradingWindow(QMainWindow):
         self._last_feedback = ''
         self._quiet_next = False  # the next command is the checklist previewing itself: no 'working' or result line
         self._engine_reachable = True
+        self._not_sent = ''  # a press refused while the running command was unanswered; repeated after that answer
         self._connecting_request = False
         self._screen_hooked = False
         self._pending_wizard = None
@@ -185,6 +187,18 @@ class TradingWindow(QMainWindow):
     def _feedback(self, text: str) -> None:
         self._last_feedback = text
         self.notice.setText(text)
+        self.feedback_bar.show_message(text)
+
+    def _refuse(self, text: str) -> None:
+        self._not_sent = text
+        self._feedback(text)
+
+    def show_research_activity(self, active: bool) -> None:
+        self.research_job.setVisible(active)
+        self.research_job.setToolTip(self.research_job.text())
+        # The narrowest bar has no room for the line, but always for the button beside it.
+        self.cancel_research_button.setToolTip(self.research_job.text() + '\n' + ui_text('unified.cancel_research_hint'))
+        self.cancel_research_button.setVisible(active)
 
     def refresh(self) -> None:
         if not (self.auto_connect.step(self) or (self.auto_preflight is not None and self.auto_preflight.step(self))):
@@ -257,20 +271,24 @@ class TradingWindow(QMainWindow):
     def _run(self, command: UiCommand | None) -> None:
         if self._priority_operation is not None:
             if command is not None:
-                self._feedback(ui_text('v2.stop_in_progress'))
+                if command.action == UiAction.STOP_NEW:
+                    self._feedback(ui_text('ux2.stop_already_sent'))
+                else:
+                    self._refuse(ui_text('ux2.not_sent_stop'))  # and never later on its own
             return
         if self._operation is not None:
             if command is not None:
                 if command.action == UiAction.STOP_NEW:
                     self._priority_stop()
                 else:
-                    self._feedback(ui_text('v2.busy'))
+                    self._refuse(ui_text('ux2.not_sent'))
             return
         # Navigation is read-only: refresh its observation stamp while keeping
         # the selected context epoch. Actual book mutations retain the exact
         # version the user reviewed and are never silently refreshed/retried.
         operation = _Operation(self.facade, command, self, refresh_before=command is not None and command.action is UiAction.SWITCH_CONTEXT)
         operation.quiet, self._quiet_next = self._quiet_next, False
+        self._not_sent = ''
         self._operation = operation
         if command is not None and command.action in CONNECTION_ACTIONS:
             self.broker_panel.set_busy(True)
@@ -299,6 +317,7 @@ class TradingWindow(QMainWindow):
             refresh_before=True,
         )
         self._priority_operation = operation
+        self._not_sent = ''  # the answer of a stop speaks of the stop only
         operation.completed.connect(self._priority_completed)
         operation.failed.connect(self._failed)
         operation.finished.connect(self._priority_finished)
@@ -311,6 +330,7 @@ class TradingWindow(QMainWindow):
     def _priority_finished(self) -> None:
         operation = self._priority_operation
         self._priority_operation = None
+        self._not_sent = ''  # what was refused because of this stop; it is over, answered or not
         if operation is not None:
             operation.deleteLater()
         self.automatic_controls.operation_finished()
@@ -327,6 +347,8 @@ class TradingWindow(QMainWindow):
         self.account_risk_controls.received(operation.command if operation is not None else None, state, receipt)
         if self._stamp(state) < self._stamp(self.state):
             return
+        if not self._engine_reachable:
+            self.feedback_bar.show_message('')  # the line about the lost connection is over
         self._engine_reachable = True
         if receipt is not None and receipt.accepted:
             if action == UiAction.SAVE_SETTINGS:
@@ -351,6 +373,9 @@ class TradingWindow(QMainWindow):
                 message = ui_text('v2.context_switch_failed').format(self._environment_label(state.environment), state.account_ref, message)
             self._feedback(message)
             self.notice.setAccessibleName(receipt.code)
+            automatic = action in (UiAction.AUTO_RECONCILE, UiAction.AUTO_RESUME) and self.automatic_controls.answer
+            refused = '' if action is UiAction.STOP_NEW else self._not_sent  # a stop answers for itself alone
+            self.feedback_bar.show_message(' '.join(part for part in (automatic or message, refused) if part))
             if receipt.accepted and receipt.reference:
                 for row in range(self.strategies.rowCount()):
                     if self.strategies.item(row, 0).data(Qt.ItemDataRole.UserRole) == receipt.reference:
@@ -368,6 +393,7 @@ class TradingWindow(QMainWindow):
         self._engine_reachable = False
         self.broker_panel.unavailable(reason)
         self._feedback(ui_text('v2.connection_failed') + (' ' + ui_text('v2.failure_code').format(reason) if reason else ''))
+        refresh_context_header(self, self.state)  # nothing on screen may stay "ready" while the engine does not answer
 
     def _finished(self) -> None:
         operation = self._operation
@@ -636,7 +662,9 @@ class TradingWindow(QMainWindow):
             or tuple((item.strategy_id, item.version, item.net_pnl is None, item.unrealized_pnl is None) for item in state.performance)
             != tuple((item.strategy_id, item.version, item.net_pnl is None, item.unrealized_pnl is None) for item in self.state.performance)
         )
-        if market_only and not freshness_changed:
+        # An engine that stops after a fault cannot write that into its ledger, so its version and its quotes stay the same.
+        facts_changed = self._engine_facts(state) != self._engine_facts(self.state)
+        if market_only and not freshness_changed and not facts_changed:
             self.dashboard.render_market(state)
             self.state = state
             refresh_context_header(self, state)
@@ -645,6 +673,7 @@ class TradingWindow(QMainWindow):
         if changed_context:
             self._settings_dirty = False
             self._last_feedback = ''
+            self.feedback_bar.show_message('')
             self._rendered_version = None
             self._connecting_request = False
             for table in (self.strategies, self.positions, self.orders, self.reconciliation):
@@ -654,6 +683,7 @@ class TradingWindow(QMainWindow):
         if self._connecting_request and state.engine_state != 'CONNECTING':
             self._connecting_request = False
             self._last_feedback = ui_text('v2.connection_request_finished')
+            self.feedback_bar.show_message(self._last_feedback)
         account_caption = state.account_ref
         option = next((item for item in state.contexts if item.context_id == state.context_id), None)
         if option and option.label:
@@ -662,7 +692,7 @@ class TradingWindow(QMainWindow):
             ui_text('v2.context_line').format(
                 self._environment_label(state.environment),
                 account_caption,
-                state_label(state.engine_state),
+                engine_status(state),
                 state.trading_day or ui_text('v2.context_unknown_day'),
                 policy_label(state.policy_label) if state.policy_label else ui_text('v2.context_no_policy'),
             )
@@ -684,10 +714,10 @@ class TradingWindow(QMainWindow):
         self.strategy_step.setVisible(state.environment == Environment.LOCAL)
         self.add_context_button.setVisible(bool(state.contexts))
         render_version = self._stamp(state)
-        if self._rendered_version == render_version and not freshness_changed:
+        if self._rendered_version == render_version and not freshness_changed and not facts_changed:
             self.strategy_controls.render(state)
             return
-        state_changed = self._rendered_version is None or self._rendered_version[:2] != render_version[:2]
+        state_changed = facts_changed or self._rendered_version is None or self._rendered_version[:2] != render_version[:2]
         self._rendered_version = render_version
         self.auto_strategies.render(state)
         render_tables(self, state, state_changed=state_changed)
@@ -718,6 +748,12 @@ class TradingWindow(QMainWindow):
     @staticmethod
     def _stamp(state: UiState) -> tuple[int, int, int]:
         return state.context_epoch, state.version, state.quote_revision
+
+    @staticmethod
+    def _engine_facts(state: UiState) -> tuple:
+        """What the engine derives for the screen without an event of its own. It only decides whether to draw again."""
+        protection = tuple((item.lot_id, item.protection) for item in state.positions)
+        return state.engine_state, state.reconciliation_verified, state.automatic.state, state.automatic.reasons, state.issues, protection
 
     def closeEvent(self, event) -> None:
         if self.auto_strategies.worker is not None:

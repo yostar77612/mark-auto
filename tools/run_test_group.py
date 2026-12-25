@@ -98,8 +98,13 @@ BALANCE_MODULES = frozenset(
 # costliest whole modules (234 s of tests on 3.12, 197 s on 3.11 in that run) go to those two: three to 'desktop' (146 s),
 # two to 'trading' (88 s). At the same runner speeds no shard then needs more than about 675 s. All five were in the
 # Linux slice 'overflow-2' and stay there. No test limit or timeout changes.
-CORE_SHARDS = ('desktop', 'paper', 'remaining', 'trading')
-CORE_SHARD_PLAN = 'core-modules-v7'
+# core-modules-v8: the M12, full-day rehearsal, shadow record and UX-2 modules add about 550 s of tests (local timings)
+# and the four shards already needed up to about 675 s on a slow runner, so these families get a fifth runner of their
+# own, whole modules by name prefix; a new module of a family lands there without another edit. No module that existed
+# before matches a prefix. No test limit or timeout changes.
+REHEARSAL_PREFIXES = ('test_m12_', 'test_trading_full_day_', 'test_shadow_', 'test_ux2_')
+CORE_SHARDS = ('desktop', 'paper', 'remaining', 'trading', 'rehearsal')
+CORE_SHARD_PLAN = 'core-modules-v8'
 # c054 Windows remaining log: these two additional UI modules account for
 # approximately 118 seconds. Keep them whole and retain the fifteen-minute cap.
 LEGACY_DESKTOP_MODULES = frozenset(
@@ -115,8 +120,8 @@ LEGACY_DESKTOP_MODULES = frozenset(
     }
 )
 OTHER_TRADING_MODULES = frozenset({'test_quality_gate_v2_boundaries', 'test_research_model_strategies', 'test_research_strategy_board'})
-LINUX_CORE_SLICES = ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2')
-LINUX_CORE_PLAN = 'linux-core-whole-modules-v3'
+LINUX_CORE_SLICES = ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal')
+LINUX_CORE_PLAN = 'linux-core-whole-modules-v5'
 # With two Linux slices each job needed 8-10 minutes on a fast runner and more than 15 on a slow one (the same job
 # ranged from 8.8 to over 15 minutes across runs of identical code, and per-module times scaled together, so it is
 # the runner, not a test): paper-remaining and UI paper-remaining were cancelled by the unchanged 900 s job cap in most
@@ -129,6 +134,10 @@ LINUX_CORE_PLAN = 'linux-core-whole-modules-v3'
 # 47240313183) also spent 317 s in apt-get, which normally takes about 10 s: its 523 s of tests had all passed. A fourth
 # slice takes 23 whole modules (18 from paper-remaining, four from overflow, one from desktop-trading) and leaves
 # 333-370 s of tests in each. The Windows shards are untouched. No test limit or timeout changes.
+# linux-core-whole-modules-v5: every module of the Windows 'rehearsal' families, new ones included, runs in a fifth slice
+# of the same name; every other module keeps its v3 slice. Spread over four slices, the first CI run of those families
+# took paper-remaining to 663-766 s and overflow-2 to 550-753 s of the 900 s cap. Together they need about 440-460 s
+# of tests on Linux. No test limit or timeout changes.
 LINUX_OVERFLOW_MODULES = frozenset(
     {
         'test_analysis_recovery_ui',
@@ -177,6 +186,9 @@ LINUX_SECOND_OVERFLOW_MODULES = frozenset(
 def core_shard_for_module(module):
     if module in RESEARCH_MODULES:
         raise ValueError('Research modules cannot enter a core shard')
+    # Ahead of the trading prefixes: the full-day rehearsal modules start with 'test_trading_' too.
+    if module.startswith(REHEARSAL_PREFIXES):
+        return 'rehearsal'
     # Keep every module intact; the new platform has its own unchanged-budget
     # runner rather than consuming the legacy remaining runner's fifteen minutes.
     if module.startswith(('test_trading_', 'test_broker_', 'test_runtime_context_')) or module in OTHER_TRADING_MODULES:
@@ -188,6 +200,8 @@ def core_shard_for_module(module):
 
 def linux_core_slice_for_module(module):
     shard = core_shard_for_module(module)
+    if shard == 'rehearsal':
+        return 'rehearsal'
     if module in LINUX_OVERFLOW_MODULES:
         return 'overflow'
     if module in LINUX_SECOND_OVERFLOW_MODULES:

@@ -5,7 +5,7 @@ The hosting workspace provides scrolling and the existing command boundary.
 """
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QHeaderView, QLabel, QListWidget, QTableWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QHeaderView, QLabel, QListWidget, QSizePolicy, QTableWidget, QVBoxLayout, QWidget
 
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import UiAction, UiState
@@ -20,18 +20,22 @@ class DashboardWidget(QWidget):
         self._identify(self, 'overview_dashboard', ui_text('v2.overview'))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.red_summary = self._label('dashboard_red_summary', '')
-        self.red_summary.setWordWrap(False)
-        layout.addWidget(self.red_summary)
+        # The open items sit above the checklist; the hosting page places this section.
+        self.pending_section = QWidget()
+        self.pending_section.setObjectName('overview_pending_section')
+        pending = QVBoxLayout(self.pending_section)
+        pending.setContentsMargins(0, 0, 0, 0)
         title = self._label('dashboard_issues_title', ui_text('v2.pending_issues'))
         title.setText(ui_text('v2.pending_issues'))
         self.issues_title = title
-        layout.addWidget(title)
+        pending.addWidget(title)
         self.issue_details = QListWidget()
         self._identify(self.issue_details, 'pending_issue_details', ui_text('v2.pending_issues'))
         self.issue_details.setWordWrap(True)
         self.issue_details.setMinimumHeight(100)
-        layout.addWidget(self.issue_details)
+        self.issue_details.setSizeAdjustPolicy(QListWidget.SizeAdjustPolicy.AdjustToContents)  # the page scrolls, not the list
+        self.issue_details.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        pending.addWidget(self.issue_details)
         operations = QGridLayout()
         self.operation_buttons = {}
         for index, (action, key, name) in enumerate(
@@ -46,6 +50,9 @@ class DashboardWidget(QWidget):
             operations.addWidget(control, index // 2, index % 2)
             self.operation_buttons[action] = control
         layout.addLayout(operations)
+        self.red_summary = self._label('dashboard_red_summary', '')  # names the red ones of the lights below it
+        self.red_summary.setWordWrap(False)
+        layout.addWidget(self.red_summary)
         lights = QHBoxLayout()
         self.lights = {}
         for name, caption in (
@@ -175,6 +182,19 @@ class DashboardWidget(QWidget):
                         if item.text() != cells[column]:
                             item.setText(cells[column])
 
+    def show_pending(self, items) -> None:
+        """What is open, each with its next step; nothing open shows nothing."""
+        texts = [item.text for item in items]
+        if texts != [self.issue_details.item(index).text() for index in range(self.issue_details.count())]:
+            chosen = {entry.text().partition('\n')[0] for entry in self.issue_details.selectedItems()}
+            self.issue_details.clear()
+            self.issue_details.addItems(texts)
+            for index, text in enumerate(texts):
+                if text.partition('\n')[0] in chosen:  # the same item, perhaps with another next step
+                    self.issue_details.setCurrentRow(index)
+        self.issues_title.setVisible(bool(texts))
+        self.issue_details.setVisible(bool(texts))
+
     def render(self, state: UiState, *, state_changed: bool) -> None:
         from desktop_app.features.trading.auto_strategy_rows import summary_text
 
@@ -186,7 +206,5 @@ class DashboardWidget(QWidget):
         self.strategy_summary.setText(display.strategy_summary_text(state) if state.strategies else ui_text('m2t.empty_strategy_reason'))
         self.strategy_setup.setVisible(not state.strategies)
         rows(self.strategies, display.strategy_rows(state))
-        self.issue_details.clear()
-        self.issue_details.addItems(display.pending_issue_rows(state))
         self.events.clear()
         self.events.addItems(tuple(reversed(display.event_rows(state)[:100])))

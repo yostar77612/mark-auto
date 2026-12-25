@@ -3,9 +3,13 @@
 from time import monotonic
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFormLayout, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout
+from PySide6.QtWidgets import QFormLayout, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
+from desktop_app.features.trading.auto_preflight import REFRESH_SECONDS
+from desktop_app.features.trading.conclusion import automatic_status, engine_status, next_action_text, shown_reasons
+from desktop_app.features.trading.flow_layout import FlowLayout
 from desktop_app.features.trading.labels import state_label
+from desktop_app.features.trading.shell_parts import WholeOrNothingLabel
 from desktop_app.features.trading.trading_page import confirm_trading_action, position_time
 from desktop_app.features.trading.widgets import button
 from desktop_app.features.trading.daily_execution import DailyExecution
@@ -14,6 +18,7 @@ from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.domain.models import Environment
 
 _PASSING_ANSWER_SECONDS = 10.0
+_PREVIEW_SECONDS = 3 * REFRESH_SECONDS  # two renewals may be missed (typing pauses them) before a preview expires
 
 
 def error_next(code, window):
@@ -35,25 +40,31 @@ class AutomaticControls:
         self.summary, self.answer, self.answer_scope = '', '', None  # the general notice is in a dialog that is usually closed
         self.asked, self.answered_at = None, 0.0  # the scope a reconciliation waits for, while the window is busy
         self.preview = None  # (scope, view): the read-only checklist, shown only while the day has no recorded one
-        self.header = plain_label('automatic_header_status')
-        self.header.setWordWrap(False)
+        self.preview_at = None  # when it arrived; one that nobody renewed stops counting
+        self.header = WholeOrNothingLabel(keep_short=True)  # the narrowest bar shortens this line before it cuts a badge
+        self.header.setObjectName('automatic_header_status')
+        self.header.setTextFormat(Qt.TextFormat.PlainText)
         self.header.setMaximumWidth(300)
         self.header.setMaximumHeight(48)
         header.addWidget(self.header)
+        self.header_resume = button('u4.auto_resume', 'header_auto_resume')
+        self.header_resume.clicked.connect(self.resume)
+        header.addWidget(self.header_resume)
         self.stop = button('u4.stop_all', 'persistent_stop_all')
         self.stop.setProperty('role', 'danger')
         self.stop.setToolTip(ui_text('u4.stop_semantics'))
         self.stop.clicked.connect(lambda: confirm_trading_action(window, UiAction.STOP_NEW))
-        header.addWidget(self.stop)
-        self.header_resume = button('u4.auto_resume', 'header_auto_resume')
-        self.header_resume.clicked.connect(self.resume)
-        header.addWidget(self.header_resume)
-        cards = QGroupBox(ui_text('dashboard.today'))
-        card_layout = QHBoxLayout(cards)
-        self.cards = [plain_label('overview_key_' + key) for key in ('pnl', 'strategies', 'positions', 'pending', 'connection')]
-        for card in self.cards:
-            card_layout.addWidget(card)
-        window.pages.widget(0).widget().layout().insertWidget(1, cards)
+        header.addWidget(self.stop)  # last: the right-most control of the top bar
+        overview = window.pages.widget(0).widget().layout()
+        cards = QGroupBox(ui_text('ux2.figures'))
+        cards.setObjectName('overview_figures')
+        card_layout = FlowLayout(spacing=36)
+        cards.setLayout(card_layout)
+        self.cards = [plain_label('overview_key_' + key) for key in ('pnl', 'strategies', 'positions', 'next_action')]
+        for index in (0, 2, 1, 3):  # read as: profit, positions, strategies, next action
+            self.cards[index].setWordWrap(False)
+            card_layout.addWidget(self.cards[index])
+        overview.insertWidget(overview.indexOf(window.overview_conclusion) + 1, cards)
         self.panels = []
         self.daily_panels = []
         for index, name in ((0, 'overview'), (3, 'trading')):
@@ -73,7 +84,12 @@ class AutomaticControls:
             daily = DailyExecution(window, name)
             layout.addWidget(daily)
             self.daily_panels.append(daily)
-            window.pages.widget(index).widget().layout().insertWidget(2 if index == 0 else 1, group)
+            if index == 0:
+                # The full table belongs to the trading page; the overview says it in the conclusion line.
+                overview.insertWidget(overview.count() - 1, group)
+                group.hide()
+            else:
+                window.pages.widget(index).widget().layout().insertWidget(1, group)
             self.panels.append((status, evaluations, reconcile, resume))
         self._preflight()
 
@@ -83,7 +99,12 @@ class AutomaticControls:
 
     def _preflight(self):
         group = QGroupBox(ui_text('u4.preflight'))
-        layout = QFormLayout(group)
+        group.setObjectName('overview_preflight')
+        layout = self.preflight_layout = QFormLayout(group)
+        head = QHBoxLayout()
+        self.preflight_summary = plain_label('preflight_summary')
+        head.addWidget(self.preflight_summary, 1)
+        layout.addRow(head)
         self.checks = {}
         for key, caption in (
             ('connection', ui_text('u4.check_connection')),
@@ -96,18 +117,21 @@ class AutomaticControls:
         ):
             self.checks[key] = plain_label('preflight_' + key)
             layout.addRow(caption, self.checks[key])
-        reminder = plain_label('keep_computer_on_reminder')
-        reminder.setText(ui_text('u4.keep_on'))
-        layout.addRow(reminder)
+        self.reminder = plain_label('keep_computer_on_reminder')
+        self.reminder.setText(ui_text('u4.keep_on'))
+        layout.addRow(self.reminder)
         self.preview_note = plain_label('preflight_preview_note')
         self.preview_note.setText(ui_text('preflight.preview_note'))
         self.preview_note.hide()
         layout.addRow(self.preview_note)
         check = button('u4.check_now', 'check_preflight')
         check.clicked.connect(self.check)
-        layout.addRow(check)
+        head.addWidget(check)
         self.check_button = check
-        self.window.pages.widget(0).widget().layout().insertWidget(3, group)
+        overview = self.window.pages.widget(0).widget().layout()
+        overview.insertWidget(overview.indexOf(self.window.dashboard.pending_section) + 1, group)
+        QWidget.setTabOrder(self.window.issue_details, check)
+        QWidget.setTabOrder(check, self.window.overview_stop)
 
     def check(self):
         self.window.command(UiAction.CHECK_PREFLIGHT, account_ref=self.window.state.account_ref)
@@ -137,8 +161,18 @@ class AutomaticControls:
         return ' '.join(texts.get(code) or texts.get('operation_failed', (ui_text('watch.unknown'),)))
 
     def _show_answer(self, text, state=None):
-        self.answer, self.answer_scope, self.answered_at = text, self.scope(state or self.window.state), monotonic()
+        self._set_answer(text)
+        self.answer_scope, self.answered_at = self.scope(state or self.window.state), monotonic()
         self._show_summary()
+
+    def _set_answer(self, text):
+        """The answer is also shown on the open page; its panel may be on another one."""
+        previous, self.answer = self.answer, text
+        bar = self.window.feedback_bar
+        if text:
+            bar.show_message(text)
+        elif previous and bar.message.text() == previous:
+            bar.show_message('')
 
     def _show_summary(self):
         for label, _, _, _ in self.panels:
@@ -165,6 +199,7 @@ class AutomaticControls:
                 if fresh
                 else None
             )
+            self.preview_at = monotonic() if fresh else None
         if command is not None and command.action is UiAction.AUTO_RECONCILE:
             self.reconciled_scope = self.scope(state) if receipt is not None and receipt.accepted and state.reconciliation_verified else None
         if command is not None and command.action in (UiAction.AUTO_RECONCILE, UiAction.AUTO_RESUME) and receipt is not None:
@@ -196,6 +231,17 @@ class AutomaticControls:
         self.reconciled_scope = None
         window.command(UiAction.AUTO_RESUME)
 
+    def checklist(self, state):
+        """(view, previewing): today's recorded checklist, or else the current read-only preview of this situation."""
+        recorded = next((item for item in state.preflight if item.account_ref == state.account_ref and item.trade_date.isoformat() == state.trading_day), None)
+        if recorded is not None:
+            return recorded, False
+        if self.preview_at is not None and monotonic() - self.preview_at > _PREVIEW_SECONDS:
+            self.preview, self.preview_at = None, None
+        if self.preview is not None and self.preview[0] == self.preview_scope(state):
+            return self.preview[1], True
+        return None, False
+
     def render(self, state):
         values = (
             (
@@ -207,28 +253,27 @@ class AutomaticControls:
                 ui_text('u4.position_count'),
                 str(sum(bool(item.quantity) for item in state.positions)) if state.financial_facts_verified else ui_text('watch.unknown'),
             ),
-            (ui_text('u4.pending_count'), str(len(state.issues) + len(state.reconciliation))),
-            (
-                ui_text('dashboard.status.broker').format(''),
-                ui_text('dashboard.status.local') if state.environment is Environment.LOCAL else state_label(state.sinopac_connection.phase),
-            ),
+            (ui_text('ux2.figure.next_action'), next_action_text(state)),
         )
         for card, (caption, value) in zip(self.cards, values):
             card.setText(caption + '\n' + value)
+            card.setAccessibleName(card.text())
         paused = state.automatic.state == 'PAUSED_WAITING_RESUME'
         if state.environment is Environment.LOCAL:
             # The automatic pause state belongs to the broker-simulation engine; its restart pause is stale on the local engine.
-            status = ui_text('dashboard.status.engine').format(state_label(state.engine_state))
+            short = engine_status(state)
+            status = ui_text('dashboard.status.engine').format(short)
             reasons = '\n'.join(state.issues)
             explanation = state.issues[0] if state.issues else ''
         else:
-            status = ui_text('u4.paused') if paused else ui_text('u4.waiting_session') if state.automatic.state == 'WAITING_SESSION' else ui_text('u4.running')
-            reasons = '\n'.join(error_next(code, self.window) for code in state.automatic.reasons)
+            status, short = automatic_status(state.automatic)
+            reasons = '\n'.join(error_next(code, self.window) for code in shown_reasons(state.automatic))
             explanation = self.window.strategy_error_texts.get(state.automatic.reasons[0], (ui_text('watch.unknown'), ''))[0] if state.automatic.reasons else ''
         # One short status in the bar; the sentence that explains it is already in the cards below and in the tooltip.
         first_line = explanation.splitlines()[0] if explanation else ''
         self.header.setText(status)
-        self.header.setToolTip('\n'.join(part for part in (first_line, reasons) if part))
+        self.header.set_short(short)
+        self.header.setToolTip('\n'.join(part for part in (status, first_line, reasons) if part))
         self.header.setAccessibleName(status + ' ' + first_line + ' ' + reasons)
         self.stop.setText(ui_text('m2t.live_stop') if state.environment is Environment.LIVE else ui_text('u4.stop_all'))
         self.stop.setToolTip(ui_text('m2t.live_stop_hint') if state.environment is Environment.LIVE else ui_text('u4.stop_semantics'))
@@ -268,14 +313,14 @@ class AutomaticControls:
         self.header_resume.setToolTip(resume_hint)
         self.summary = '\n'.join(part for part in (status, reasons) if part)
         if self.answer_scope != self.scope(state):
-            self.answer = ''
+            self._set_answer('')
         elif (
             self.answer in (ui_text('v2.connection_failed'), self._refusal('automatic_request_not_sent'))
             and monotonic() - self.answered_at >= _PASSING_ANSWER_SECONDS
         ):
-            self.answer = ''  # the engine is back
+            self._set_answer('')  # the engine is back
         elif self.answer == ui_text('v2.event_reconciled') and not state.reconciliation_verified:
-            self.answer = ''
+            self._set_answer('')
         self._show_summary()
         for _, evaluation, reconcile, resume in self.panels:
             evaluation.setText(details)
@@ -283,12 +328,10 @@ class AutomaticControls:
             resume.setVisible(broker)
             resume.setEnabled(can_resume)
             resume.setToolTip(resume_hint)
-        view = next((item for item in state.preflight if item.account_ref == state.account_ref and item.trade_date.isoformat() == state.trading_day), None)
-        previewing = view is None and self.preview is not None and self.preview[0] == self.preview_scope(state)
-        if previewing:
-            view = self.preview[1]
+        view, previewing = self.checklist(state)
         self.preview_note.setVisible(previewing)
         rows = {item.key: item for item in view.checks} if view is not None else {}
+        failed = 0
         for key, label in self.checks.items():
             row = rows.get(key)
             text = (
@@ -301,8 +344,25 @@ class AutomaticControls:
                 else error_next(row.code, self.window)
             )
             label.setText(text)
+            failing = row is not None and row.state not in ('PASS', 'NOT_REQUIRED')
+            self.preflight_layout.setRowVisible(label, failing)  # only what did not pass is opened up
+            failed += failing
+        self._summarize_checklist(view if rows else None, failed)
         self.check_button.setEnabled(bool(state.account_ref))
         for daily in self.daily_panels:
             daily.render(state)
         if self.window.style_automatic_controls is not None:
             self.window.style_automatic_controls(self.window, state)
+
+    def _summarize_checklist(self, view, failed):
+        passed = view is not None and not failed and not view.blocked_today
+        if view is None:
+            text = ui_text('ux2.preflight.missing')
+        elif failed:
+            text = ui_text('ux2.preflight.failed').format(failed)
+        else:
+            text = ui_text('ux2.preflight.passed') if passed else ui_text('ux2.item.blocked_today')
+        self.preflight_summary.setText(text)
+        self.preflight_summary.setAccessibleName(text)
+        self.preflight_summary.setToolTip(ui_text('u4.keep_on') if passed else '')
+        self.reminder.setVisible(not passed)

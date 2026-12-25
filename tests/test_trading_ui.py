@@ -248,7 +248,11 @@ class TradingUiTests(unittest.TestCase):
         self.assertEqual(self.window.notice.text(), feedback)
         issues = tuple(f'Issue {index}' for index in range(12))
         self.window.apply_state(replace(self.window.state, version=3, issues=issues))
-        self.assertEqual(self.window.issue_details.count(), 12)
+        listed = [self.window.issue_details.item(row).text() for row in range(self.window.issue_details.count())]
+        self.assertEqual(listed[:12], list(issues))
+        # The one list also counts what else keeps this state from trading: reconciliation, the stop, quotes and the checklist.
+        readiness = ('ux2.item.unreconciled', 'ux2.item.stopped', 'ux2.item.quote_stale', 'ux2.item.preflight_missing')
+        self.assertEqual([text.partition('\n')[0] for text in listed[12:]], [ui_text(key) for key in readiness])
         self.assertIn('12', self.window.notice.text())
 
     def test_failed_engine_query_retains_prior_positions_and_no_private_error(self):

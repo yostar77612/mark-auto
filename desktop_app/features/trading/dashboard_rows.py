@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import MarketHealthView, UiState
 from quantlab.trading.domain.models import Environment, Side
+from desktop_app.features.trading.conclusion import connection_text, engine_text, faulted
 from desktop_app.features.trading.labels import event_label, policy_label, state_label
-from desktop_app.features.trading.reconciliation_rows import reconciliation_cells
 from desktop_app.features.trading.market_watch_rows import freshness_text, value_text
 
 
@@ -34,12 +34,13 @@ def initial_local_reconciliation(state: UiState) -> bool:
 
 def status_lights(state: UiState) -> tuple[StatusLight, ...]:
     starting = initial_local_reconciliation(state)
-    connection = {
+    known = {
         'CONNECTED': ('live', ui_text('dashboard.status.connected')),
         'DISCONNECTED': ('red', ui_text('dashboard.status.disconnected')),
         'CONNECTING': ('warning', ui_text('dashboard.status.connecting')),
         'UNKNOWN': ('muted', ui_text('watch.unknown')),
-    }[state.market_connection]
+    }
+    connection = known.get(state.market_connection) or ('muted', connection_text(state.market_connection))
     if state.environment is Environment.LOCAL:
         connection = ('muted', ui_text('dashboard.status.local'))
     priority = {'STOPPED': 0, 'DELAYED': 1, 'UNKNOWN': 2, 'CLOSED': 3, 'LIVE': 4}
@@ -56,7 +57,13 @@ def status_lights(state: UiState) -> tuple[StatusLight, ...]:
         StatusLight('broker', connection[0], ui_text('dashboard.status.broker').format(connection[1])),
         StatusLight('market', market_level, ui_text('dashboard.status.market').format(market_label)),
         StatusLight(
-            'engine', engine_level, ui_text('m2t.starting') if starting else ui_text('dashboard.status.engine').format(state_label(state.engine_state))
+            'engine',
+            engine_level,
+            ui_text('m2t.starting')
+            if starting
+            else ui_text('prepare.fault_status')
+            if faulted(state.automatic)
+            else ui_text('dashboard.status.engine').format(engine_text(state.engine_state)),
         ),
         StatusLight(
             'reconciliation',
@@ -147,9 +154,3 @@ def strategy_summary_text(state: UiState) -> str:
         ui_text('dashboard.strategy.summary').format(item.name, item.version, policy_label(item.policy_label), state_label(item.state))
         for item in state.strategies[-10:]
     ) or ui_text('v2.no_strategies')
-
-
-def pending_issue_rows(state: UiState) -> tuple[str, ...]:
-    return issue_rows(state) + tuple(
-        ui_text('v2.reconciliation_overview').format(*reconciliation_cells(item)[:2], *reconciliation_cells(item)[3:6]) for item in state.reconciliation
-    )

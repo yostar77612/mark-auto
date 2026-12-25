@@ -7,9 +7,10 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import sqlite3
-from threading import Event, Lock, RLock, Thread
+from threading import Condition, Event, Lock, RLock, Thread
 from time import monotonic
 from typing import Callable
+from urllib.parse import quote
 from uuid import uuid4
 
 from .daily_stock_store import DailyStockStorage
@@ -87,6 +88,7 @@ def _decode_day(instrument_id: str, row: tuple) -> LiveBar:
 
 
 _READ = 'SELECT * FROM bars_1m WHERE instrument_id=? AND start_utc>=? AND start_utc<? ORDER BY start_utc'
+_LAST = 'SELECT * FROM bars_1m WHERE instrument_id=? ORDER BY start_utc DESC LIMIT 1'
 # A daily or weekly chart of several years would decode about 65,000 minutes per year; SQLite sums them per trade date
 # instead (five years of one stock, 2026-11-26: 0.2 s, where fetching the plain rows alone took 1.9 s). The extremes come
 # back as REAL and are compared as numbers: for the SDK's K-bar rows, stored as the text of a float, repr gives back the
@@ -116,7 +118,11 @@ _FULL_CHECK_INTERVAL = timedelta(days=30)
 _OPEN_TOKEN = 'open:'
 
 
-# Bound how long close() waits after interrupting an in-flight background quick_check.
+# How long a question about the state of the cache waits for a read of another thread, which holds the lock for a few
+# milliseconds. An update holds it longer and is still refused.
+_READ_WAIT_SECONDS = 0.05
+
+# Bound how long close() waits after interrupting an in-flight background quick_check, and then the readers.
 _CLOSE_INTERRUPT_WAIT_SECONDS = 1.0
 
 # The primary SQLite codes of a database that did not answer. Every other one is about the content that was read.
@@ -156,6 +162,32 @@ def _wal_bytes(path: Path) -> int | None:
         return None
 
 
+class KlineReader:
+    """The bars through a read-only connection of its own; for the one thread that opened it."""
+
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self._db = db
+        self._ended = False
+
+    def read(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
+        return tuple(_decode(row) for row in self._rows(_READ, _range(instrument_id, start, end)))
+
+    def last_bar(self, instrument_id: str) -> LiveBar | None:
+        rows = self._rows(_LAST, (identity(instrument_id),))
+        return _decode(rows[0]) if rows else None
+
+    @_disk_io()
+    def _rows(self, query: str, values: tuple[str, ...]) -> list[tuple]:
+        if self._ended:
+            raise StoreUnavailable('K-line store is closing')
+        return self._db.execute(query, values).fetchall()
+
+    def end(self) -> None:
+        """From another thread: break off the query that is running and refuse the next one."""
+        self._ended = True
+        self._db.interrupt()
+
+
 class KlineStore:
     """Thread-safe SQLite cache with official-history precedence and preserved recovery."""
 
@@ -168,6 +200,8 @@ class KlineStore:
         self.path = path
         self._lock = RLock()
         self._state_lock = Lock()
+        self._readers: set[KlineReader] = set()
+        self._reader_gone = Condition(self._state_lock)
         self.warning_code = ''
         self._arrival_clock = arrival_clock
         self.recovered_path: Path | None = None
@@ -481,7 +515,7 @@ class KlineStore:
     @property
     def verification_revision(self) -> int:
         self._require_ready()
-        if not self._lock.acquire(blocking=False):
+        if not self._lock.acquire(timeout=_READ_WAIT_SECONDS):
             raise DomainError('official_stock_invalid', 'official cache is being updated')
         try:
             self._require_ready()
@@ -578,12 +612,46 @@ class KlineStore:
         return tuple(missing)
 
     @_disk_io()
+    def history_downloaded(self, instrument_id: str, start: datetime, end: datetime) -> bool:
+        """Whether every minute stored in the range came with the history download, none from live trades. Reads only."""
+        wanted = _range(instrument_id, start, end)
+        with self._lock:
+            self._require_ready()
+            live = self._db.execute(
+                "SELECT 1 FROM bars_1m WHERE instrument_id=? AND start_utc>=? AND start_utc<? AND source!='SHIOAJI_KBARS' LIMIT 1", wanted
+            ).fetchone()
+        return live is None
+
+    @_disk_io()
     def read(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
         instrument_id, first, last = _range(instrument_id, start, end)
         with self._lock:
             self._require_ready()
             rows = self._db.execute(_READ, (instrument_id, first, last)).fetchall()
         return tuple(_decode(row) for row in rows)
+
+    @contextmanager
+    def reader(self) -> Iterator[KlineReader]:
+        """For a long read in the background: it neither waits for the lock of this store nor keeps others waiting for it."""
+        self._require_ready()
+        name = quote(self.path.as_posix(), safe='/:')  # Path.as_uri gives a network folder as a host, which SQLite refuses
+        with _disk_io():
+            db = sqlite3.connect(f"file://{'' if name.startswith('/') else '/'}{name}?mode=ro", timeout=2, uri=True)
+        reader = KlineReader(db)
+        with self._state_lock:
+            closing = self._closing
+            if not closing:
+                self._readers.add(reader)
+        if closing:
+            db.close()
+            raise StoreUnavailable('K-line store is closing')
+        try:
+            yield reader
+        finally:
+            with self._reader_gone:
+                db.close()
+                self._readers.discard(reader)
+                self._reader_gone.notify_all()
 
     @_disk_io()
     def read_cached(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
@@ -681,7 +749,7 @@ class KlineStore:
         identity(instrument_id)
         with self._lock:
             self._require_ready()
-            row = self._db.execute('SELECT * FROM bars_1m WHERE instrument_id=? ORDER BY start_utc DESC LIMIT 1', (instrument_id,)).fetchone()
+            row = self._db.execute(_LAST, (instrument_id,)).fetchone()
         return _decode(row) if row is not None else None
 
     @_disk_io()
@@ -747,6 +815,10 @@ class KlineStore:
                 except sqlite3.Error:
                     pass
                 thread.join(timeout=min(0.1, max(0.0, deadline - monotonic())))
+        with self._reader_gone:  # the last connection to close empties the write-ahead log, and a read-only one cannot
+            for reader in self._readers:
+                reader.end()
+            self._reader_gone.wait_for(lambda: not self._readers, _CLOSE_INTERRUPT_WAIT_SECONDS)
         with self._lock:
             with self._state_lock:
                 if self._closed:

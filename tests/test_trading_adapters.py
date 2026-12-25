@@ -547,6 +547,21 @@ class ShioajiContractTests(unittest.TestCase):
         with self.assertRaises(DomainError):
             adapter.refresh('test-stock')
 
+    def test_a_deal_that_arrives_while_the_list_is_read_does_not_change_the_average_price(self) -> None:
+        class GrowingDeals(list):
+            """The SDK appends to this list from its callback thread, here after every pass over it."""
+
+            def __iter__(self):
+                yield from tuple(super().__iter__())
+                self.append(SimpleNamespace(seq=f'late-{len(self)}', quantity=1, price=30))
+
+        adapter = self.adapter(enabled=True)
+        adapter.submit(plan(self.spec, quantity=2000, environment=self.environment), 'growing')
+        status = self.client.placed[0].status
+        status.status, status.deal_quantity = 'PartFilled', 1
+        status.deals = GrowingDeals([SimpleNamespace(seq='first', quantity=1, price=20)])
+        self.assertEqual([(row.cumulative_quantity, row.average_price) for row in adapter.refresh('test-stock').orders], [(1000, D('20'))])
+
     def test_query_rate_limit_auth_and_transport_are_distinct_sanitized_failures(self) -> None:
         from quantlab.trading.adapters.shioaji.sdk import query_error
 

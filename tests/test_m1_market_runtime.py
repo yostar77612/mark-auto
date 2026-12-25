@@ -3,9 +3,10 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
+from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from quantlab.trading.adapters.shioaji.market_session import MarketSession
 from quantlab.trading.adapters.shioaji.sdk import SDK_VERSION
@@ -74,6 +75,11 @@ class MarketRuntimeTests(unittest.TestCase):
             session.return_value.tick_stream.lag.side_effect = lambda key: (key, 'lag')
             self.assertEqual(self.bundle.market_terminal.clock_behind('TWSE:2330'), ('TWSE:2330', 'lag'))
 
+    def test_the_terminal_hands_the_subscription_of_the_record_over_in_the_stream(self):
+        with patch.object(SessionBridge, '_session') as session:
+            session.return_value.tick_stream.hand_over.side_effect = lambda key: ((key,), None)
+            self.assertEqual(self.bundle.market_terminal.session.hand_over('TAIFEX:TMFR1'), (('TAIFEX:TMFR1',), None))
+
     def test_sector_flow_cooldown_marks_use_the_minute_database(self):
         monitor = self.bundle.session_bridge.monitor
         self.assertIs(monitor.marks, self.bundle.sector_minute_store)
@@ -110,6 +116,53 @@ class MarketRuntimeTests(unittest.TestCase):
         self.assertEqual(calls, ['minutes', 'monitor'])  # the extra after-close round skips the sector hooks
         self.assertEqual(len(requests), 2)  # the screener extended today's download to now
         self.assertEqual(requests[1][2], clock['now'])
+
+    def test_the_runtime_shares_the_daily_traffic_between_rounds_and_downloads(self):
+        from quantlab.trading.application.screener_contracts import ScreenerQuery
+        from quantlab.trading.domain.sector import QuoteRow
+        from quantlab.trading.domain.watch import WatchInstrument, WatchKind
+        from quantlab.trading.ports.history import HistoryUsage
+
+        clock = {'now': datetime(2026, 11, 9, 20, 0, tzinfo=timezone(timedelta(hours=8)))}
+        items = tuple(WatchInstrument(f'TWSE:{1000 + index}', WatchKind.STOCK, 'TSE', str(1000 + index), 'N', '24') for index in range(2000))
+        row = QuoteRow('1000', Decimal('110'), Decimal(1), '', 2000, 40_000_000, Decimal(1), clock['now'])
+        sector, minutes, used = self.bundle.sector, [], [0]
+        snapshots = sector.source
+        sector.directory, sector.now = lambda: items, lambda: clock['now']
+        sector.source = SimpleNamespace(connected=True, snapshots=lambda instruments: (row,))
+        self.bundle.sector_minutes.on_round = lambda now, stats: minutes.append(now) or ()
+        self.assertEqual(self.bundle.sector_poller.round_in, sector.round_in)
+        self.assertIs(sector.clock, monotonic)  # the minute between two rounds does not depend on the wall clock alone
+        with patch.object(SessionBridge, 'usage', lambda bridge: HistoryUsage(used[0], 500_000_000)):
+            sector.usage = self.bundle.session_bridge.usage
+            sector.refresh()
+            self.assertEqual(minutes, [])  # a first load at night carries the last close, not a minute of today
+            clock['now'] = datetime(2026, 11, 10, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+            used[0] = 450_000_000
+            sector.refresh()
+        view = self.bundle.screener_board.view(ScreenerQuery('SURGE'))
+        self.assertEqual((view.notice, view.resume_at), ('QUOTA_PAUSED', datetime(2026, 11, 11, 8, tzinfo=timezone(timedelta(hours=8)))))
+        # The runtime's own download worker shares the tally of the rounds, and the tally is a file of the market folder.
+        self.assertIs(self.bundle.screener.history.budget, sector.traffic)
+        self.assertTrue((Path(self.temp.name) / 'market' / 'market_traffic.json').exists())
+        asked = []
+        self.bundle.market_history.reserve_rate = lambda: asked.append(1)
+        snapshots.before_query()
+        self.assertEqual(asked, [1])  # snapshots share the limit of queries per ten seconds
+        history = self.bundle.market_history
+        history._held_until = history.clock() + 60
+        history.request(items[0], clock['now'] - timedelta(days=1), clock['now'], 10_000)
+        self.assertTrue(self.bundle.screener_board.view(ScreenerQuery('SURGE')).downloads_held)
+
+    def test_every_connection_takes_the_shared_tally_over_before_it_asks_for_anything(self):
+        order = []
+        with (
+            patch.object(self.bundle.sector.traffic, 'reload', lambda: order.append('tally')),
+            patch.object(self.bundle.market_terminal, 'connected', lambda: order.append('history')),
+            patch.object(self.bundle.sector_poller, 'start', lambda: order.append('rounds')),
+        ):
+            self.bundle.market_connection.on_connected(MagicMock())
+        self.assertEqual(order, ['tally', 'history', 'rounds'])
 
     def test_screener_requests_reach_the_real_bundle_and_saved_thresholds_reach_the_running_screener(self):
         from dataclasses import replace as replace_values

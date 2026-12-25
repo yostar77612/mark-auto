@@ -296,6 +296,25 @@ class MarketSession:
         self.subscriptions.pop(instrument_id, None)
         self.tick_stream.set_active(set(self.subscriptions))
 
+    def forget(self, instrument_id: str) -> None:
+        """Give the slot up although the broker refused to end the delivery. What it still sends is refused by the stream."""
+        with self._subscription_lock:
+            self.subscriptions.pop(instrument_id, None)
+            self.tick_stream.set_active(set(self.subscriptions))
+
+    def renew(self, instrument: WatchInstrument) -> None:
+        """Subscribe afresh what is subscribed, which reads its reference price again. The broker is not told to end it first:
+        when it refuses the new subscription, the one there is goes on."""
+        with self._subscription_lock:
+            contract = self.subscriptions.pop(instrument.instrument_id, None)  # None in a new session without subscriptions yet
+            try:
+                self._subscribe(instrument)
+            except DomainError:
+                if contract is not None:
+                    self.subscriptions[instrument.instrument_id] = contract
+                self.tick_stream.set_active(set(self.subscriptions))
+                raise
+
     def disconnect(self) -> None:
         self.connected = False
         facade, self.facade = self.facade, None

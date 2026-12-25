@@ -1054,6 +1054,27 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `tools/check_pillow_exception.py` | 42 | tooling | `tools/check_pillow_exception.py` | temporary audit exception check, remove with the Pillow upgrade |
 | `quantlab/trading/adapters/storage/daily_backup.py` | 56 | infrastructure | `quantlab/trading/adapters/storage/daily_backup.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 | `tools/review_m12e_calculations.py` | 1008 | tooling | `tools/review_m12e_calculations.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/features/trading/preparation_dialog.py` | 5 | presentation | `desktop_app/features/trading/preparation_dialog.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/strings/m12_recovery.py` | 3 | shared | `desktop_app/strings/m12_recovery.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/strings/m12_shadow.py` | 3 | shared | `desktop_app/strings/m12_shadow.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/strings/ux2_pages.py` | 3 | shared | `desktop_app/strings/ux2_pages.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/strings/ux2_shell.py` | 3 | shared | `desktop_app/strings/ux2_shell.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/preparation_contracts.py` | 50 | application | `quantlab/trading/application/preparation_contracts.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/shadow_contracts.py` | 67 | application | `quantlab/trading/application/shadow_contracts.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/features/trading/conclusion.py` | 354 | presentation | `desktop_app/features/trading/conclusion.py` | M12 batch 1 |
+| `desktop_app/features/trading/market_judgement.py` | 174 | presentation | `desktop_app/features/trading/market_judgement.py` | M12 batch 1 |
+| `desktop_app/features/trading/market_quota_notice.py` | 28 | presentation | `desktop_app/features/trading/market_quota_notice.py` | M12 batch 1 |
+| `desktop_app/features/trading/shadow_panel.py` | 599 | presentation | `desktop_app/features/trading/shadow_panel.py` | M12 batch 1 |
+| `desktop_app/features/trading/shell_parts.py` | 217 | presentation | `desktop_app/features/trading/shell_parts.py` | M12 batch 1 |
+| `desktop_app/strings/market_quota.py` | 15 | shared | `desktop_app/strings/market_quota.py` | M12 batch 1 |
+| `quantlab/trading/adapters/storage/market_traffic_store.py` | 49 | infrastructure | `quantlab/trading/adapters/storage/market_traffic_store.py` | M12 batch 1 |
+| `quantlab/trading/adapters/storage/shadow_store.py` | 266 | infrastructure | `quantlab/trading/adapters/storage/shadow_store.py` | M12 batch 1 |
+| `quantlab/trading/application/market_traffic.py` | 175 | application | `quantlab/trading/application/market_traffic.py` | M12 batch 1 |
+| `quantlab/trading/application/preparation.py` | 424 | application | `quantlab/trading/application/preparation.py` | M12 batch 1 |
+| `quantlab/trading/application/shadow_record.py` | 775 | application | `quantlab/trading/application/shadow_record.py` | M12 batch 1 |
+| `quantlab/trading/domain/market_quota.py` | 113 | domain | `quantlab/trading/domain/market_quota.py` | M12 batch 1 |
+| `quantlab/trading/domain/shadow_events.py` | 328 | domain | `quantlab/trading/domain/shadow_events.py` | M12 batch 1 |
+| `quantlab/trading/runtime/shadow.py` | 184 | composition | `quantlab/trading/runtime/shadow.py` | M12 batch 1 |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 

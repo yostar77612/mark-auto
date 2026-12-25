@@ -14,6 +14,7 @@ from quantlab.trading.application.order_book_contracts import OrderBookView
 from quantlab.trading.application.registry import initialize
 from quantlab.trading.application.screener_contracts import ScreenerQuery, ScreenerView
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyQuery, ResearchStrategyView
+from quantlab.trading.application.shadow_contracts import ShadowQuery, ShadowView
 from quantlab.trading.domain.screener import ScreenerParams
 from quantlab.trading.domain.sector_alerts import SectorAlertParams
 from quantlab.trading.application.sector_contracts import (
@@ -87,6 +88,7 @@ class IpcFacade:
         screener: ScreenerQuery | None = None,
         screener_params: ScreenerParams | None = None,
         research_strategy: ResearchStrategyQuery | None = None,
+        shadow: ShadowQuery | None = None,
     ) -> Response:
         session = read_session(self.root)
         envelope = Request(
@@ -105,6 +107,7 @@ class IpcFacade:
             screener=screener,
             screener_params=screener_params,
             research_strategy=research_strategy,
+            shadow=shadow,
             alert=alert,
         )
         with Client(session.address, family=session.family, authkey=session.key) as connection:
@@ -186,6 +189,12 @@ class IpcFacade:
         if not isinstance(response.research_strategy, ResearchStrategyView):
             raise DomainError('validation_failed', 'missing research strategy view')
         return response.research_strategy
+
+    def shadow_record(self, query: ShadowQuery) -> ShadowView:
+        response = self.request(Operation.SHADOW_RECORD, shadow=query)
+        if not isinstance(response.shadow, ShadowView):
+            raise DomainError('validation_failed', 'missing shadow record')
+        return response.shadow
 
     def market_preferences(self) -> str:
         return self.request(Operation.MARKET_PREFERENCES).market_selected

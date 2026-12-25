@@ -242,15 +242,33 @@ def _seal_account(engine, reference, day, calendar):
     engine._persist('daily_account_close_sealed', replace(engine.state, daily_account_closes=(*engine.state.daily_account_closes, close)))
 
 
+def _compact(engine):
+    """Prove the sealed closes against the ledger, but only when something they are proven from has changed.
+
+    The proof hashes every order for every retained close, and this runs twice a second from the close until the next opening.
+    The records are immutable and replaced on change, so the same objects give the same answer.
+    """
+    from .daily_retention import compact_daily_state
+
+    def facts():
+        state = engine.state
+        ledger = state.orders, state.positions, state.strategies, state.daily_account_closes, state.daily_close_archives, state.daily_closing_quotes
+        return (*ledger, state.automatic.daily.intents, state.trading_day, engine.fees, engine.catalog, engine.calendar)
+
+    proven = getattr(engine, 'closes_proven_from', ())
+    if len(proven) == len(facts()) and all(old is new for old, new in zip(proven, facts())):
+        return
+    compact_daily_state(engine)
+    engine.closes_proven_from = facts()
+
+
 def observe_daily_closes(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> None:
     """Capture trusted quotes and app ledger closes; never query, resume or send."""
     from .automatic_capacity import assert_automatic_observation
 
     with engine.lock:
         _assert_provider(engine)
-        from .daily_retention import compact_daily_state
-
-        compact_daily_state(engine)
+        _compact(engine)
         guard = getattr(engine, 'automatic_submission_guard', None)
         if not callable(guard):
             raise DomainError('capability_missing', 'current owner read guard required')

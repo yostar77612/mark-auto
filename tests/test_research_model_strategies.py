@@ -147,12 +147,16 @@ class _ScriptedModelSource:
         for i in range(self.kept_count):
             day = last - timedelta(days=self.kept_count - 1 - i)
             is_settle = day in self.settlement_days
-            final_idx = (SETTLEMENT_MINUTES if is_settle else NORMAL_MINUTES) - 1
-            dummy_sessions.append(Session(day, is_settle, (Minute(final_idx, D('25000'), D('25010'), D('24990'), D('25000'), 10),)))
+            count = SETTLEMENT_MINUTES if is_settle else NORMAL_MINUTES
+            minutes = tuple(Minute(index, D('25000'), D('25010'), D('24990'), D('25000'), 10) for index in range(count if day == last else 1))
+            dummy_sessions.append(Session(day, is_settle, minutes))
         snap = ModelSessionSnapshot(
             SessionSet(tuple(dummy_sessions), (), self.settlement_days), self.settlement_days, last, True, ('scripted', last, self.calls)
         )
         return self.result, snap
+
+    def history_whole(self, snapshot, today):
+        return True  # one minute stands for each earlier day of the script; ResearchStrategyBoard judges real ones
 
 
 class _ModelFixture:
