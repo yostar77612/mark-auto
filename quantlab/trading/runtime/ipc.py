@@ -1,11 +1,13 @@
 """Authenticated local IPC; bytes only, no pickle, no network listener."""
 
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 from multiprocessing.connection import Client
 from pathlib import Path
 import os
+from threading import BoundedSemaphore, Lock, Thread
 from uuid import uuid4
 
 from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
@@ -29,7 +31,7 @@ from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError
 from .control_secret import unprotect
 from .protocol import Operation, Request, Response
-from quantlab.trading.application.alert_contracts import AlertCommand, AlertSnapshot
+from quantlab.trading.application.alert_contracts import AlertCommand, AlertOperation, AlertSnapshot
 from .unix_socket import validate_unix_address
 
 
@@ -61,6 +63,59 @@ def read_session(root: Path) -> Session:
     return Session(body['address'], body['family'], key, body['process_id'])
 
 
+_COMMANDS = (Operation.SNAPSHOT, Operation.COMMAND, Operation.BUILD_AUTO_STRATEGY, Operation.AUTO_STRATEGY_COMMAND)
+_ANSWER_SECONDS = 10
+
+
+def _writes(request: Request) -> bool:
+    return (
+        request.operation in (Operation.MARKET_SELECT, Operation.QUOTES)
+        or request.sector_groups is not None
+        and request.sector_groups.action != 'LIST'
+        or request.alert is not None
+        and request.alert.operation is not AlertOperation.SNAPSHOT
+        or request.screener is not None
+        and bool(request.screener.download_id)
+        or request.sector_params is not None
+        or request.screener_params is not None
+    )
+
+
+class _Desk:
+    """What this process may have waiting at one engine beside commands and snapshots, which never wait here.
+
+    An engine of an earlier version has 8 places for all requests: 4 reads and 1 write leave it room for a stop. The engine
+    goes on with a request whose client has given up, so that one keeps its place until the engine is done with it."""
+
+    def __init__(self):
+        self.reads, self.writes = BoundedSemaphore(4), BoundedSemaphore(1)
+
+    def enter(self, request: Request) -> BoundedSemaphore | None:
+        if request.operation in _COMMANDS:
+            return None
+        place = self.writes if _writes(request) else self.reads
+        if not place.acquire(timeout=_ANSWER_SECONDS):
+            raise DomainError('engine_busy', 'earlier requests are still waiting for the engine')
+        return place
+
+
+_DESKS: dict[Path, _Desk] = {}  # one for each engine, whichever facade asks it
+_DESKS_LOCK = Lock()
+
+
+def _desk(root: Path) -> _Desk:
+    with _DESKS_LOCK:
+        return _DESKS.setdefault(root.resolve(), _Desk())
+
+
+def _leave_when_answered(connection, held: ExitStack) -> None:
+    with held:  # the connection and its place
+        try:
+            connection.poll(None)
+        except (OSError, EOFError):
+            pass  # the engine is gone, and its places with it
+
+
 class IpcFacade:
     def __init__(self, root: Path, *, environment: Environment = Environment.LOCAL, account_ref: str = 'local-stock'):
         initialize()
@@ -72,6 +127,7 @@ class IpcFacade:
         self.root = root
         self.environment, self.account_ref = environment, account_ref
         self.closed_state: UiState | None = None
+        self.desk = _desk(root)
 
     def request(
         self,
@@ -90,12 +146,11 @@ class IpcFacade:
         research_strategy: ResearchStrategyQuery | None = None,
         shadow: ShadowQuery | None = None,
     ) -> Response:
-        session = read_session(self.root)
         envelope = Request(
             uuid4().hex,
             self.environment,
             self.account_ref,
-            datetime.now(timezone.utc) + timedelta(seconds=10),
+            datetime.now(timezone.utc) + timedelta(seconds=_ANSWER_SECONDS),
             operation,
             command,
             quotes,
@@ -110,9 +165,17 @@ class IpcFacade:
             shadow=shadow,
             alert=alert,
         )
-        with Client(session.address, family=session.family, authkey=session.key) as connection:
+        with ExitStack() as held:
+            place = self.desk.enter(envelope)
+            if place is not None:
+                held.callback(place.release)
+            session = read_session(self.root)
+            envelope = replace(envelope, deadline=datetime.now(timezone.utc) + timedelta(seconds=_ANSWER_SECONDS))  # it may have waited for its place
+            connection = held.enter_context(Client(session.address, family=session.family, authkey=session.key))
             connection.send_bytes(dumps(envelope).encode('utf-8'))
-            if not connection.poll(10):
+            if not connection.poll(_ANSWER_SECONDS):
+                if place is not None:
+                    Thread(target=_leave_when_answered, args=(connection, held.pop_all()), name='markauto-late-answer', daemon=True).start()
                 raise DomainError('outcome_unknown', 'local response timed out; refresh before retry')
             response = loads(connection.recv_bytes(MAX_BYTES).decode('utf-8'))
         if not isinstance(response, Response) or response.request_id != envelope.request_id:

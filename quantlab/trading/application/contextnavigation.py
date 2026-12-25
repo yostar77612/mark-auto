@@ -1,8 +1,9 @@
 """Explicit UI context changes without combining independent engine books."""
 
 from dataclasses import replace
-from threading import RLock
+from threading import Lock, RLock
 
+from .alert_contracts import AlertOperation
 from .contracts import ContextNavigationRequest, ContextPort, TradingFacade, UiAction, UiCommand, UiReceipt, UiState
 from .errors import ERROR_TABLE
 from .manual_contracts import ManualBookForm, ManualOrderForm, ManualMutationForm
@@ -12,6 +13,8 @@ from quantlab.trading.domain.models import Environment
 
 
 def _failure(code: str) -> UiReceipt:
+    if code == 'engine_busy':  # refused before it began, so it may be pressed again
+        return UiReceipt(False, code, '引擎忙碌，這次沒有執行；請稍後再按一次。')
     error = ERROR_TABLE.get(code, ERROR_TABLE['operation_failed'])
     return UiReceipt(False, code, error.explanation + ' ' + error.action)
 
@@ -27,7 +30,9 @@ class CompositeFacade:
         identity(context_id)
         self.contexts, self._context_id, self._current = contexts, context_id, current
         self._epoch, self._mutations, self._switching = 0, 0, False
-        self._lock = RLock()
+        # _lock guards the fields below and is never held while an engine is asked, for every stop needs it.
+        # _writes is held by a change until it is answered, and taken, always before _lock, to leave an engine.
+        self._lock, self._writes = RLock(), Lock()
         self._verify(current.snapshot(), context_id)
         restore = getattr(contexts, 'current_sinopac', None)
         self._connection = restore() if callable(restore) else None
@@ -41,6 +46,14 @@ class CompositeFacade:
             raise DomainError('state_conflict', 'target runtime did not select the explicit account')
 
     def snapshot(self) -> UiState:
+        try:
+            return self._snapshot()
+        except DomainError as error:
+            if error.code != 'state_conflict':
+                raise
+        return self._snapshot()  # the context or the connection was changed meanwhile: a stop must not fail over that
+
+    def _snapshot(self) -> UiState:
         with self._lock:
             facade, context_id, epoch = self._current, self._context_id, self._epoch
             connection, offset = self._connection, self._connection_offset
@@ -85,70 +98,86 @@ class CompositeFacade:
             manual = replace(manual, scope=replace(manual.scope, context_id=context_id, context_epoch=epoch))
         return replace(state, manual=manual, context_id=context_id, context_epoch=epoch, contexts=self.contexts.list_contexts())
 
+    def _read(self, ask, *, again=True):
+        """Ask the engine without a lock: one that is slow to answer must not hold back a stop.
+
+        What comes after the context, the account or the connection was changed is of the engine that was left, be it an
+        answer or a failure: the one selected now is asked instead, once."""
+        for _ in range(2 if again else 1):
+            with self._lock:
+                facade, epoch = self._connection or self._current, self._epoch
+            answer = failure = None
+            try:
+                answer = ask(facade)
+            except (OSError, EOFError, DomainError) as error:
+                failure = error
+            with self._lock:
+                left = facade is not (self._connection or self._current) or epoch != self._epoch
+            if not left:
+                if failure is not None:
+                    raise failure
+                return answer
+        raise DomainError('state_conflict', 'context changed during read')
+
+    def _write(self, ask):
+        """One change after another, each at the engine selected when its turn comes: that engine is not left before it answers.
+
+        Only another change and the moment of leaving an engine wait for it; a snapshot and a command never do."""
+        with self._writes:
+            with self._lock:
+                facade = self._connection or self._current
+            return ask(facade)
+
     def market_series(self, query):
-        with self._lock:
-            facade, epoch = self._connection or self._current, self._epoch
-        page = facade.market_series(query)
-        with self._lock:
-            if facade is not (self._connection or self._current) or epoch != self._epoch:
-                raise DomainError('state_conflict', 'context changed during series read')
-        return page
+        # A page of an earlier read belongs to that read: its revision says nothing about another engine.
+        return self._read(lambda facade: facade.market_series(query), again=query.market_revision is None)
 
     def symbol_directory(self):
-        with self._lock:
-            return (self._connection or self._current).symbol_directory()
+        return self._read(lambda facade: facade.symbol_directory())
 
     def select_market_instrument(self, instrument_id: str, period: str = '1m') -> bool:
-        with self._lock:
-            return (self._connection or self._current).select_market_instrument(instrument_id, period)
+        return self._write(lambda facade: facade.select_market_instrument(instrument_id, period))
 
     def market_status(self):
-        with self._lock:
-            return (self._connection or self._current).market_status()
+        return self._read(lambda facade: facade.market_status())
 
     def order_book(self, instrument_id: str):
-        with self._lock:
-            return (self._connection or self._current).order_book(instrument_id)
+        return self._read(lambda facade: facade.order_book(instrument_id))
 
     def sector_board(self, query):
-        with self._lock:
-            return (self._connection or self._current).sector_board(query)
+        return self._read(lambda facade: facade.sector_board(query))
 
     def sector_groups(self, command):
-        with self._lock:
-            return (self._connection or self._current).sector_groups(command)
+        ask = self._read if command.action == 'LIST' else self._write
+        return ask(lambda facade: facade.sector_groups(command))
 
     def sector_history(self, query):
-        with self._lock:
-            return (self._connection or self._current).sector_history(query)
+        return self._read(lambda facade: facade.sector_history(query))
 
     def sector_settings(self, params=None):
-        with self._lock:
-            return (self._connection or self._current).sector_settings(params)
+        ask = self._read if params is None else self._write
+        return ask(lambda facade: facade.sector_settings(params))
 
     def screener(self, query):
-        with self._lock:
-            return (self._connection or self._current).screener(query)
+        ask = self._write if query.download_id else self._read
+        return ask(lambda facade: facade.screener(query))
 
     def screener_settings(self, params=None):
-        with self._lock:
-            return (self._connection or self._current).screener_settings(params)
+        ask = self._read if params is None else self._write
+        return ask(lambda facade: facade.screener_settings(params))
 
     def research_strategies(self, query):
-        with self._lock:
-            return (self._connection or self._current).research_strategies(query)
+        return self._read(lambda facade: facade.research_strategies(query))
 
     def shadow_record(self, query):
-        with self._lock:
-            return (self._connection or self._current).shadow_record(query)
+        return self._read(lambda facade: facade.shadow_record(query))
 
     def market_preferences(self) -> str:
-        with self._lock:
-            return (self._connection or self._current).market_preferences()
+        return self._read(lambda facade: facade.market_preferences())
 
     def alerts(self, command):
-        with self._lock:
-            return (self._connection or self._current).alerts(command)
+        ask = self._read if command.operation is AlertOperation.SNAPSHOT else self._write
+        return ask(lambda facade: facade.alerts(command))
 
     def execute(self, command: UiCommand) -> UiReceipt:
         if not isinstance(command, UiCommand):
@@ -282,7 +311,7 @@ class CompositeFacade:
                 connection = opener(target)
                 native = connection.snapshot().sinopac_connection
                 expected_revision, expected_generation = native.revision, native.generation
-                with self._lock:
+                with self._writes, self._lock:
                     self._connection = connection
                     self._connection_offset = max(0, self._connection_high + 1 - native.revision)
         if connection is None:
@@ -322,16 +351,16 @@ class CompositeFacade:
                 if expected_context_id and expected_context_id != self._context_id:
                     raise DomainError('state_conflict', 'navigation belongs to another source context')
                 previous, epoch = self._current, self._epoch
+                self._switching = True  # from here on only a stop is admitted, and it changes the epoch
+            try:
                 if not read_only and previous.snapshot().version != expected_version:
                     raise DomainError('state_conflict', 'refresh before changing context')
                 option = next((item for item in self.contexts.list_contexts() if item.context_id == context_id), None)
                 if option is None or option.environment is not environment or account_ref not in option.account_refs:
                     raise DomainError('capability_missing', 'explicit configured context/account required')
-                self._switching = True
-            try:
                 candidate = self.contexts.open_context(option.context_id, account_ref)
                 self._verify(candidate.snapshot(), option.context_id, account_ref)
-                with self._lock:
+                with self._writes, self._lock:
                     if self._epoch != epoch or self._current is not previous:
                         raise DomainError('state_conflict', 'current navigation changed while target opened')
                     self.contexts.persist_selection(option.context_id, account_ref)

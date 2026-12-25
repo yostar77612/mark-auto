@@ -1,6 +1,7 @@
 """M12-C: the K-line store is locked, or the market is out of reach for ten minutes, while the day runs."""
 
 import sqlite3
+from threading import enumerate as enumerate_threads
 import unittest
 
 import full_day_rehearsal as rehearsal
@@ -29,16 +30,24 @@ class LockedStoreTests(unittest.TestCase):
             bars = app.bundle.kline_store.read(INDEX, rehearsal.minute_start(DAY, first), rehearsal.minute_start(DAY, last))
             return [rehearsal.minute_index(bar.start) for bar in bars]
 
+        def poll_ends():
+            for thread in enumerate_threads():
+                if thread.name == 'markauto-market-poll':
+                    thread.join(10)
+
         self.assertTrue(stored(50, 55))
         other = sqlite3.connect(app.root / 'market' / 'klines.sqlite3', isolation_level=None)
         self.addCleanup(other.close)
-        other.execute('BEGIN IMMEDIATE')  # another writer; each blocked round waits out the two second busy timeout
+        other.execute('BEGIN IMMEDIATE')  # another writer; the blocked poll waits out the two second busy timeout, and no round waits for it
         with self.assertLogs('quantlab.trading.runtime.server', 'ERROR') as logged:
             app.run(DAY, path, 55, 58)
+            poll_ends()
+            app.trade()  # the first round after the poll has failed hears of it
         other.execute('ROLLBACK')
+        poll_ends()  # these minutes pass in no time; the waiting poll would find them all over
 
         self.assertIn('market poll failed', logged.output[0])
-        self.assertEqual(app.orders(), [ENTRY, (55, 'Sell', 4, 19899)])  # in the very round the charts failed
+        self.assertEqual(app.orders(), [ENTRY, (55, 'Sell', 4, 19899)])  # while the charts still waited
         self.assertEqual(app.broker.net(), 0)
         self.assertEqual(app.broker.requests, 3)  # the test order, the entry, the stop
         self.assertIn('automatic_market_gap', app.automatic().reasons)  # new entries wait for the owner
