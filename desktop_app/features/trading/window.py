@@ -151,7 +151,6 @@ class TradingWindow(QMainWindow):
         self._rendered_version: tuple[int, int, int] | None = None
         self._context_rendering = False
         self._settings_dirty = False
-        self._last_feedback = ''
         self._quiet_next = False  # the next command is the checklist previewing itself: no 'working' or result line
         self._engine_reachable = True
         self._not_sent = ''  # a press refused while the running command was unanswered; repeated after that answer
@@ -169,6 +168,7 @@ class TradingWindow(QMainWindow):
         self.setMinimumSize(600, 300)
         build(self)
         install_context_header(self)
+        self.feedback_bar.close_button.clicked.connect(self._show_notice)
         self.apply_state(initial_state)
         self.auto_connect = AutoConnect(startup_preferences)
         self.auto_connect.attach(self)
@@ -200,20 +200,30 @@ class TradingWindow(QMainWindow):
             self.feedback_bar.show_failure(stop_title, text, owner)
         else:
             self.feedback_bar.show_message(text, owner)
-        self._last_feedback = self.feedback_bar.message.text()
-        self.notice.setText(self._last_feedback)
+        self.notice.setText(self.feedback_bar.message.text())
+
+    def _show_notice(self) -> None:
+        """The details repeat the feedback line; the answer of a command stays visible next to the open issues."""
+        issues = self.state.issues
+        issue_line = ui_text('v2.issue_summary').format(len(issues), issues[0]) if issues else ''
+        self.notice.setText(' / '.join(part for part in (self.feedback_bar.message.text(), issue_line) if part) or ui_text('v2.no_issues'))
 
     def _refuse(self, text: str, stop_title: str = '') -> None:
         if not stop_title:
             self._not_sent = text
         self._feedback(text, stop_title=stop_title)
 
-    def stop_title(self, action: UiAction, order=None) -> str:
-        """Names the stops of the account on screen; empty for every other command. The simulation closes a position with an order."""
-        if order is not None and order.exit_lot_id:
-            action = UiAction.FLATTEN
+    def stop_title(self, action: UiAction, instrument_id: str = '') -> str:
+        """Names the stops of the account on screen, a close with what it closes; empty for every other command."""
         key = _STOP_TITLES.get(action)
-        return ui_text(key).format(self.state.account_ref) if key else ''
+        return ui_text(key).format(self.state.account_ref, instrument_id) if key else ''
+
+    def _command_title(self, command: UiCommand) -> str:
+        order = command.manual_order
+        if order is not None and order.exit_lot_id:  # the simulation closes a position with an order
+            return self.stop_title(UiAction.FLATTEN, order.instrument_id)
+        closed = next((item.instrument_id for item in self.state.positions if item.lot_id == command.target_id), command.target_id)
+        return self.stop_title(command.action, closed)
 
     def show_research_activity(self, active: bool) -> None:
         self.research_job.setVisible(active)
@@ -291,7 +301,7 @@ class TradingWindow(QMainWindow):
         )
 
     def _run(self, command: UiCommand | None) -> None:
-        title = self.stop_title(command.action, command.manual_order) if command is not None else ''
+        title = self._command_title(command) if command is not None else ''
         if self._priority_operation is not None:
             if command is not None:
                 if command.action == UiAction.STOP_NEW:
@@ -794,9 +804,7 @@ class TradingWindow(QMainWindow):
             )
         else:
             self.summary.setText(ui_text('v2.summary_unknown_line').format(state.allocated_cash, state_label(state.quote_status)))
-        # A command's answer must stay visible next to the open issues instead of being replaced by them.
-        issue_line = ui_text('v2.issue_summary').format(len(state.issues), state.issues[0]) if state.issues else ''
-        self.notice.setText(' / '.join(part for part in (self._last_feedback, issue_line) if part) or ui_text('v2.no_issues'))
+        self._show_notice()
         refresh_context_header(self, state)
         refresh_trading_environment(self, state)
         self.manual_controls.render(state)

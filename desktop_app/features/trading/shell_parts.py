@@ -215,10 +215,8 @@ class FeedbackBar(QFrame):
 
     def show_message(self, text: str, owner=None) -> None:
         self.owner, self.text = owner, text
-        if len(self.failures) == 1 and not text:
-            text = next(iter(self.failures.values()))
-        else:  # side by side, each failure has to say what failed
-            text = '\n'.join((*(title + failure for title, failure in self.failures.items()), *([text] if text else ())))
+        # A failure stays while the account or the state of the engine changes, so it always says what failed and where.
+        text = '\n'.join((*(title + failure for title, failure in self.failures.items()), *([text] if text else ())))
         self.message.setText(text)
         self.message.setAccessibleName(text)
         self.setVisible(bool(text))

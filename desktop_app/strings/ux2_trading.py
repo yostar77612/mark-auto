@@ -34,5 +34,5 @@ ENTRIES = (
     (78, 4085, 'ux2.trading.auto_running', '自動執行中，不需要恢復。'),
     (78, 4275, 'ux2.unconfirmed.stop', '「停止新倉」沒有確認完成（帳戶 {0}）：'),
     (78, 4276, 'ux2.unconfirmed.cancel_entries', '「撤銷進場單」沒有確認完成（帳戶 {0}）：'),
-    (78, 4277, 'ux2.unconfirmed.flatten', '「平倉」沒有確認完成（帳戶 {0}）：'),
+    (78, 4277, 'ux2.unconfirmed.flatten', '「平倉 {1}」沒有確認完成（帳戶 {0}）：'),
 )

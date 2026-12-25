@@ -39,6 +39,11 @@ def difference(**changes):
     return replace(row, **changes)
 
 
+def not_closed(reason, instrument='TWSE:2330'):
+    """The whole line of a position that was not closed."""
+    return f'「平倉 {instrument}」沒有確認完成（帳戶 sim-stock）：{reason}'
+
+
 class PageCase(TradingPageCase):
     def widget(self, name, kind=QWidget):
         found = self.window.findChild(kind, name)
@@ -244,7 +249,7 @@ class SelectionTests(PageCase):
             QTest.mouseClick(self.control('flatten_button'), Qt.MouseButton.LeftButton)
             self.drain()
         self.assertEqual(([command.action for command in self.facade.commands], len(asked)), ([UiAction.PREVIEW_MANUAL], 1))
-        self.assertEqual(self.window.notice.text(), ui_text('v2.state_conflict'))
+        self.assertEqual(self.window.notice.text(), not_closed(ui_text('v2.state_conflict')))
         self.assertEqual(self.caption(), '')
 
 
@@ -480,7 +485,8 @@ class EverySecondTests(PageCase):
                 with patch.object(self.window, '_confirm') as confirm:
                     QTest.mouseClick(self.control(name), Qt.MouseButton.LeftButton)
                 confirm.assert_not_called()
-                self.assertEqual(self.window.feedback_bar.message.text(), ui_text('ux2.not_sent'))
+                refused = ui_text('ux2.not_sent')
+                self.assertEqual(self.window.feedback_bar.message.text(), not_closed(refused) if name == 'flatten_button' else refused)
                 gate.set()
                 self.drain()
                 self.assertEqual(self.facade.commands, [])
@@ -523,13 +529,12 @@ class EverySecondTests(PageCase):
                 ):
                     self.control('flatten_button').click()
                     self.drain()
-                failure = 'refused' if receipt else ui_text('v2.state_conflict')
+                failure = not_closed('refused' if receipt else ui_text('v2.state_conflict'))
                 self.assertEqual(bar.message.text(), failure)
                 self.window.manual_controls.intents.pending.clear()
                 self.window.command(UiAction.RECONCILE)
                 self.drain()
-                first, second = bar.message.text().split('\n')
-                self.assertEqual((first.startswith('「平倉」'), first.endswith(failure), second), (True, True, ui_text('v2.completed')))
+                self.assertEqual(bar.message.text().split('\n'), [failure, ui_text('v2.completed')])
                 for self.facade.failure in (True, False):
                     self.window.refresh()
                     self.drain()
@@ -568,8 +573,7 @@ class EverySecondTests(PageCase):
                 confirm.assert_not_called()
                 self.window.command(UiAction.RECONCILE)
                 self.drain()
-                first, second = bar.message.text().split('\n')
-                self.assertEqual((first.startswith('「平倉」'), first.endswith(failure), second), (True, True, ui_text('v2.completed')))
+                self.assertEqual(bar.message.text().split('\n'), [not_closed(failure), ui_text('v2.completed')])
 
     def test_a_flatten_pressed_during_another_command_stays_refused_in_sight(self):
         self.enter(SIM)
@@ -580,8 +584,34 @@ class EverySecondTests(PageCase):
         self.drain()
         self.window.command(UiAction.RECONCILE)
         self.drain()
-        first, second = self.window.feedback_bar.message.text().split('\n')
-        self.assertEqual((first.startswith('「平倉」'), first.endswith(ui_text('ux2.not_sent')), second), (True, True, ui_text('v2.completed')))
+        self.assertEqual(self.window.feedback_bar.message.text().split('\n'), [not_closed(ui_text('ux2.not_sent')), ui_text('v2.completed')])
+
+    def test_closing_another_position_does_not_hide_the_one_that_was_not_closed(self):
+        bar = self.window.feedback_bar
+        for environment, account in ((SIM, 'sim-stock'), (LOCAL, 'local-stock')):
+            with self.subTest(environment.value):
+                held = replace(self.facade.state.positions[0], account_ref=account, strategy_id='manual-1', sellable_quantity=1000)
+                manual = self.facade.state.manual
+                quoted = (manual.instruments[0], replace(manual.instruments[0], instrument_id='TWSE:2317'))
+                self.enter(
+                    environment,
+                    positions=(replace(held, lot_id='lot-1', instrument_id='TWSE:2330'), replace(held, lot_id='lot-2', instrument_id='TWSE:2317')),
+                    manual=replace(manual, instruments=quoted, preview=None),
+                )
+                bar.close_button.click()
+                refusal = patch.object(self.facade, 'execute', side_effect=lambda command: UiReceipt(False, 'risk_rejected', 'refused'))
+                failure = f'「平倉 TWSE:2330」沒有確認完成（帳戶 {account}）：refused'
+                self.pick(self.window.positions, 0)
+                with refusal:
+                    self.click('flatten_button')
+                self.assertEqual(bar.message.text(), failure)
+                self.pick(self.window.positions, 1)
+                sent, _ = self.click('flatten_button')
+                self.assertEqual(sent[-1].manual_order.exit_lot_id if environment is SIM else sent[-1].target_id, 'lot-2')
+                self.assertEqual(bar.message.text().split('\n'), [failure, ui_text('v2.completed')])
+                self.pick(self.window.positions, 0)
+                self.click('flatten_button')
+                self.assertEqual(bar.message.text(), ui_text('v2.completed'))
 
     def test_a_refused_change_of_environment_leaves_no_button_on_that_was_off(self):
         self.enter(SIM, positions=(replace(self.facade.state.positions[0], account_ref='sim-stock', strategy_id='strategy-1'),))

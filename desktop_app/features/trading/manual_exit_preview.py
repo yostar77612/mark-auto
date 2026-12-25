@@ -19,7 +19,7 @@ class ManualExitPreview:
 
     def start(self, position):
         controller, state = self.controller, self.controller.window.state
-        manual, title = state.manual, controller.window.stop_title(UiAction.FLATTEN)
+        manual, title = state.manual, controller.window.stop_title(UiAction.FLATTEN, position.instrument_id)
         if (
             not controller._ready('can_mutate', title)
             or not manual.confirmed
@@ -65,7 +65,8 @@ class ManualExitPreview:
         if self.review is None or controller.busy():
             return
         preview, version, capital = self.review
-        order, title = self.request, controller.window.stop_title(UiAction.FLATTEN)
+        order = self.request
+        title = controller.window.stop_title(UiAction.FLATTEN, order.instrument_id)
         # Consume the review before entering the nested confirmation event loop.
         self.request, self.review = None, None
         if (

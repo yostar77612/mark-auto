@@ -598,6 +598,22 @@ class FeedbackOwnerTests(unittest.TestCase):
     def line(self):
         return self.window.feedback_bar.message.text()
 
+    STOPPING = {'stop all': '停止新倉', 'stop new': '停止新倉', 'cancel entries': '撤銷進場單', 'flatten': '平倉 TWSE:2330'}
+
+    def failed(self, name, failure, account='local-stock'):
+        """The whole line of a failure: what failed, in which account, and why. Only a stop, a cancel or a close is named."""
+        return f'「{self.STOPPING[name]}」沒有確認完成（帳戶 {account}）：{failure}' if name in self.STOPPING else failure
+
+    def answered(self, name, answer):
+        """What the engine answers next, and the line that has to come of it."""
+        self.facade.answer, text = self.ANSWERS[answer]
+        return text if answer == 'accepted' else self.failed(name, text)
+
+    def assert_failure_first(self, name, failure, other='', account='local-stock'):
+        """The failure in full, alone or above the one other thing that is said."""
+        self.assertTrue(self.window.feedback_bar.isVisible())
+        self.assertEqual(self.line().split('\n'), [self.failed(name, failure, account), *([other] if other else [])])
+
     def refresh(self):
         self.window.refresh()
         self.drain()
@@ -648,7 +664,7 @@ class FeedbackOwnerTests(unittest.TestCase):
                 self.ready()
                 self.panel.save_connect.click()
                 self.drain()
-                self.facade.answer, expected = self.ANSWERS[answer]
+                expected = self.answered(name, answer)
                 self.press(name)
                 self.drain()
                 self.assertEqual(self.line(), expected)
@@ -661,8 +677,8 @@ class FeedbackOwnerTests(unittest.TestCase):
                 self.ready()
                 self.panel.save_connect.click()
                 self.drain()
-                self.facade.answer, expected = self.ANSWERS[answer]
-                expected = expected if stop else ui_text('ux2.not_sent')
+                expected = self.answered(name, answer)
+                expected = expected if stop else self.failed(name, ui_text('ux2.not_sent'))
                 gate = self.facade.gate = Event()
                 sent = len(self.facade.commands)
                 self.window._run(None)
@@ -687,8 +703,8 @@ class FeedbackOwnerTests(unittest.TestCase):
                     self.facade.hold_connection, self.facade.reject_connection = True, connection == 'refused'
                     self.panel.save_connect.click()
                     self.wait(self.facade.connection_entered.is_set)
-                    self.facade.answer, expected = self.ANSWERS[answer]
-                    expected = expected if stop else ui_text('ux2.not_sent')
+                    expected = self.answered(name, answer)
+                    expected = expected if stop else self.failed(name, ui_text('ux2.not_sent'))
                     self.press(name)
                     if stop:
                         self.wait(lambda: self.window._priority_operation is None)
@@ -705,7 +721,7 @@ class FeedbackOwnerTests(unittest.TestCase):
         self.ready()
         self.panel.save_connect.click()
         self.drain()
-        self.facade.answer, expected = self.ANSWERS['refused']
+        expected = self.answered('stop all', 'refused')
         gate = self.facade.gate = Event()
         self.window._run(None)
         self.wait(lambda: self.facade.gate is None)
@@ -835,17 +851,6 @@ class FeedbackOwnerTests(unittest.TestCase):
         self.refresh()
         self.assertEqual(self.line(), '')
 
-    STOPPING = {'stop all': '停止新倉', 'stop new': '停止新倉', 'cancel entries': '撤銷進場單', 'flatten': '平倉'}
-
-    def assert_failure_first(self, name, failure, other=''):
-        """Its own words while it is alone; named, and above the rest, as soon as something else is said as well."""
-        self.assertTrue(self.window.feedback_bar.isVisible())
-        first, *rest = self.line().split('\n')
-        if other:
-            self.assertEqual((first.startswith(f'「{self.STOPPING[name]}」'), first.endswith(failure), rest), (True, True, [other]), self.line())
-        else:
-            self.assertEqual((first, rest), (failure, []))
-
     def test_a_failed_stop_outlives_every_other_outcome_until_it_is_closed_or_repeated(self):
         done = UiReceipt(True, 'completed', 'the other one is done')
         lost = self.ANSWERS['unanswered'][1]
@@ -973,21 +978,59 @@ class FeedbackOwnerTests(unittest.TestCase):
         self.drain()
         self.assert_failure_first('stop all', ui_text('v2.state_conflict'), ui_text('v2.completed'))
 
+    def switch(self, account):
+        """Another account comes on screen, as after a change of the context."""
+        state = self.facade.state
+        self.facade.state = replace(state, version=state.version + 1, context_epoch=state.context_epoch + 1, account_ref=account)
+        self.refresh()
+        self.assertEqual(self.window.state.account_ref, account)
+
     def test_another_account_does_not_take_the_failure_or_answer_for_it(self):
         self.ready()
-        account = self.window.state.account_ref
         self.facade.answer, failure = self.ANSWERS['refused']
         self.press('stop all')
         self.drain()
-        state = self.facade.state
-        self.facade.state = replace(state, version=state.version + 1, context_epoch=state.context_epoch + 1, account_ref='other-account')
-        self.refresh()
-        self.assert_failure_first('stop all', failure)
+        self.switch('other-account')
+        self.assert_failure_first('stop all', failure, account='local-stock')
         self.facade.answer = UiReceipt(True, 'completed', 'the other account stopped')
         self.press('stop all')
         self.drain()
-        self.assert_failure_first('stop all', failure, 'the other account stopped')
-        self.assertIn(account, self.line())
+        self.assert_failure_first('stop all', failure, 'the other account stopped', account='local-stock')
+
+    def test_an_unanswered_stop_names_its_account_through_a_change_of_account_and_a_silent_engine(self):
+        self.ready()
+        self.facade.answer, failure = self.ANSWERS['unanswered']
+        self.press('stop all')
+        self.drain()
+        self.assert_failure_first('stop all', failure, account='local-stock')
+        self.switch('other-account')
+        self.assert_failure_first('stop all', failure, account='local-stock')
+        self.facade.failure = True
+        self.refresh()
+        self.assert_failure_first('stop all', failure, failure, account='local-stock')
+        self.facade.failure = False
+        for _ in range(2):
+            self.refresh()
+            self.assert_failure_first('stop all', failure, account='local-stock')
+
+    def test_a_closed_failure_leaves_the_details_as_well(self):
+        issue = '一項待處理'
+        for issues, rest in ((), ui_text('v2.no_issues')), ((issue,), ui_text('v2.issue_summary').format(1, issue)):
+            with self.subTest(issues=issues):
+                self.ready()
+                self.facade.state = replace(self.facade.state, version=self.facade.state.version + 1, issues=issues)
+                self.facade.answer, failure = self.ANSWERS['unanswered']
+                self.press('stop all')
+                self.drain()
+                self.refresh()
+                self.assertIn(self.failed('stop all', failure), self.window.notice.text())
+                self.facade.failure = True  # no further state comes that would draw the details again
+                self.refresh()
+                self.window.feedback_bar.close_button.click()
+                self.assertNotIn(self.failed('stop all', failure), self.window.notice.text())
+                self.facade.failure = False
+                self.refresh()
+                self.assertEqual(self.window.notice.text(), rest)
 
     def test_a_refused_connection_names_its_reason_once(self):
         reason = ui_text('m2.connection.permission_denied')

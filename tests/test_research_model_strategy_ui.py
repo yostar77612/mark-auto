@@ -426,7 +426,7 @@ class ResearchModelWindowUiTests(unittest.TestCase):
                     self.window.new_research_model_strategy()
                     self.window.new_version()
                 self.assertEqual(len(self.facade.commands), before)
-                self.assertIn('永豐模擬', self.window._last_feedback)
+                self.assertIn('永豐模擬', self.window.feedback_bar.message.text())
                 # Switching to a non-research-model strategy in LOCAL/LIVE restores version_button.
                 normal = replace(support.state_fixture().strategies[0], environment=env)
                 self._apply(_sim_state(environment=env, strategies=(normal,)))
