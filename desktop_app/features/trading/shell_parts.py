@@ -176,8 +176,9 @@ class SelectionActionBar(QWidget):
 class StopTitle:
     """Names a stop, a cancel or a close by the facts that were on screen when it was pressed.
 
-    `lot_id` tells two positions of one instrument apart and is never shown; `detail` is what the user knows them by.
-    `crowded` says that the instrument alone did not name the position.
+    `lot_id` tells two positions of one instrument apart and is never shown; `detail` is what the user knows them by,
+    and `row` where it stood in the table. `crowded` says that the instrument alone did not name the position, and
+    `twin` that not even the detail did.
     """
 
     action: UiAction
@@ -186,21 +187,28 @@ class StopTitle:
     lot_id: str = ''
     instrument_id: str = ''
     detail: str = ''
+    row: int = 0
     crowded: bool = False
+    twin: bool = False
 
     @property
     def key(self) -> tuple:
         return self.action, self.environment, self.account_ref, self.lot_id
 
     def alike(self, other: 'StopTitle') -> bool:
-        """Both would read the same without the detail."""
-        return (*self.key[:3], self.instrument_id) == (*other.key[:3], other.instrument_id)
+        """Two different things that would read the same without the detail."""
+        return self.key != other.key and (*self.key[:3], self.instrument_id) == (*other.key[:3], other.instrument_id)
 
-    def text(self, *, with_environment: bool, with_detail: bool) -> str:
+    def text(self, *, with_environment: bool, others: list['StopTitle']) -> str:
+        """`others` are the names in sight; one that reads like this one calls for the detail, also when it came later."""
+        rivals = [other for other in others if self.alike(other)]
+        name = self.detail if self.detail and (self.crowded or rivals) else self.instrument_id
+        if self.row and (self.twin or any(other.detail == self.detail for other in rivals)):
+            name = ui_text('ux2.unconfirmed.row').format(name, self.row)
         account = self.account_ref
         if with_environment:
             account = ui_text('ux2.unconfirmed.environment').format(account, ui_text(_ENVIRONMENTS[self.environment]))
-        return ui_text(STOP_TITLES[self.action]).format(account, self.detail if with_detail and self.detail else self.instrument_id)
+        return ui_text(STOP_TITLES[self.action]).format(account, name)
 
 
 class FeedbackBar(QFrame):
@@ -220,7 +228,7 @@ class FeedbackBar(QFrame):
         super().__init__(parent)
         self.setObjectName('trading_feedback_bar')
         self.owner, self.text, self.failures = None, '', {}
-        self.environment = None  # the one on screen
+        self.environment, self.positions = None, ()  # on screen: the environment, and the positions by the names they would have
         self.setAutoFillBackground(True)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 2, 6, 2)
@@ -252,9 +260,9 @@ class FeedbackBar(QFrame):
         self.show_message(self.text, self.owner)
         self.hide()
 
-    def set_environment(self, environment: Environment) -> None:
-        if environment is not self.environment:
-            self.environment = environment
+    def follow(self, environment: Environment, positions: tuple[StopTitle, ...]) -> None:
+        if (environment, positions) != (self.environment, self.positions):
+            self.environment, self.positions = environment, positions
             if self.failures:
                 self.show_message(self.text, self.owner)
 
@@ -265,10 +273,8 @@ class FeedbackBar(QFrame):
     def _failure_lines(self) -> list[str]:
         titles = [title for title, _ in self.failures.values()]
         elsewhere = any(title.environment is not self.environment for title in titles)
-        return [
-            title.text(with_environment=elsewhere, with_detail=title.crowded or sum(title.alike(other) for other in titles) > 1) + failure
-            for title, failure in self.failures.values()
-        ]
+        others = [*titles, *self.positions]
+        return [title.text(with_environment=elsewhere, others=others) + failure for title, failure in self.failures.values()]
 
     def show_message(self, text: str, owner=None) -> None:
         self.owner, self.text = owner, text
