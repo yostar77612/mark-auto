@@ -42,6 +42,7 @@ def well(now, **values):
         exits=(),
         unknown_orders=(),
         quotes=(),
+        mismatched=(),
         broker=UP,
         reconciliation=UP,
         market=UP,
@@ -70,6 +71,8 @@ WRONG = {
     'BROKER_DISCONNECTED': (dict(broker=DOWN), ''),
     'RECONCILE_INTERRUPTED': (dict(reconciliation=DOWN), ''),
     'QUOTE_INTERRUPTED': (dict(quotes=(('TMF', True),)), 'TMF'),
+    'QUOTE_LIMIT_LOCKED': (dict(locked=(('TMF', True),)), 'TMF'),
+    'POSITION_MISMATCH': (dict(mismatched=('TMF',)), 'TMF'),
     'QUOTE_UNTRADED': (dict(untraded=('TMF',)), 'TMF'),
     'MARKET_INTERRUPTED': (dict(market=DOWN), ''),
     'AUTOMATIC_PAUSED': (dict(automatic='HALTED', automatic_code='automatic_market_gap'), ''),
@@ -667,6 +670,17 @@ class CloseTests(Folder):
             self.assertEqual([row.source for row in self.closes()], ['SHADOW'])
             self.restart()
 
+    def test_taking_a_correction_back_brings_the_former_value_not_back(self):
+        self.center.turn(well(at()), (), (Close(close(DAY, 5)),))
+        with self.assertLogs('quantlab.trading.application.notice_center', 'WARNING'):
+            self.center.turn(well(at(second=2)), (), (Close(close(DAY, 6)),))
+        self.center.turn(well(at(second=4)), (), (), ((DAY.isoformat(), 'BROKER_SIMULATION', 's1', '1'),))
+        for _ in range(2):
+            self.assertEqual(self.closes(), ())
+            self.restart()
+            self.center.turn(well(at(second=6)))  # what is on disk alone
+        self.assertEqual(self.center.store._rows('SELECT revision FROM revoked'), [(1,)])
+
     def test_a_new_value_after_one_was_taken_back_is_there_after_a_restart_as_well(self):
         key = (DAY.isoformat(), 'BROKER_SIMULATION', 's1', '1')
         for restarted in (False, True):
@@ -747,8 +761,9 @@ class ContractTests(Folder):
         for position in (YES, NO, UNKNOWN):
             self.assertIn('notice.position.' + position.lower(), texts)
         numbers = [order for _phase, order, _key, _value in ENTRIES]
-        self.assertEqual(numbers, list(range(3830, 3830 + len(numbers))))
-        self.assertLessEqual(numbers[-1], 3899)
+        self.assertEqual(numbers, [*range(3830, 3898), 4341, 4342])
+        self.assertNotIn('行情查詢正常', ''.join(texts.values()))  # nobody checked that
+        self.assertNotIn('網路', texts['notice.what.quote_limit_locked'] + texts['notice.action.watch_price'])
 
     def test_no_field_is_meant_for_an_account_or_a_message_of_the_broker(self):
         names = {part for cls in (Snapshot, *(type(row) for row in self.shown())) for field in fields(cls) for part in field.name.split('_')}

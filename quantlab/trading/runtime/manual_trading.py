@@ -14,6 +14,7 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from quantlab.trading.adapters.shioaji.gateway import PENDING_PREFIX, ShioajiAdapter
+from quantlab.trading.adapters.shioaji.market_data import ONE_SIDED
 from quantlab.trading.adapters.shioaji.sdk import SDK_VERSION
 from quantlab.trading.adapters.storage.ledger import Ledger
 from quantlab.trading.application.context import Catalog, ExecutionConfiguration
@@ -23,9 +24,11 @@ from quantlab.trading.application.facade import LocalFacade
 from quantlab.trading.application.manual_contracts import ManualScope, ManualTradingView
 from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.domain.models import Environment, Market, OrderStatus
+from quantlab.trading.domain.notices import LIMIT_LOCKED
 from quantlab.trading.domain.strategy import index_future_product
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.contracts import BrokerOrder
+from quantlab.trading.ports.manual import ManualAccountObservation
 from .manual_resources import ManualResourceStore
 
 MANUAL_ACTIONS = frozenset(
@@ -119,6 +122,7 @@ class ManualRuntime:
         self.logged: dict[str, float] = {}  # when each code was last written to the log
         self.protective_stamp = None
         self.quote_refusals: dict[str, str] = {}  # why the last round took no quote of an instrument, for the notices
+        self.observed: tuple[ManualAccountObservation, ...] = ()  # what the broker answered last, adopted or not, for the notices
         self.last_scopes = {}
         self.refresh_lock = Lock()
         self.port_lock = Lock()
@@ -495,9 +499,9 @@ class ManualRuntime:
                         if quote is not None:
                             quotes.append(quote)
                     except DomainError as error:
-                        refusals[instrument_id] = error.code
+                        refusals[instrument_id] = LIMIT_LOCKED if error.detail == ONE_SIDED else error.code
                         continue
-            self.quote_refusals = refusals
+            self.quote_refusals, self.observed = refusals, tuple(observations)
             current, current_selected, current_shared = self._accepted()
             if stamp != (current.generation, current.revision, current_selected, current_shared):
                 raise DomainError('state_conflict', 'observation belongs to an obsolete owner')

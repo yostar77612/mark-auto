@@ -395,7 +395,7 @@ class StockQuoteTests(Day):
                 (row,) = self.quotes()
                 self.assertEqual((row.code, row.level, row.position, row.action_code), ('QUOTE_UNTRADED', 'WARNING', 'YES', 'WATCH_PRICE'))
                 self.assertEqual((row.notified_at, row.ended_at), (row.started_at, None))
-                self.assertIn('最近沒有成交', TEXTS['notice.what.quote_untraded'])
+                self.assertIn('最近沒有新的成交價', TEXTS['notice.what.quote_untraded'])
                 self.watch((10, 20), (10, 31))
                 self.assertIsNotNone(self.quotes()[0].ended_at)
                 self.watch((10, 31), (10, 36), self.every(seconds))
@@ -404,12 +404,65 @@ class StockQuoteTests(Day):
                 self.app.close()
 
     def test_the_first_trade_that_never_comes_is_told_after_the_opening(self):
+        """The broker answers with the last trade, which may lie outside of any session, as the closing match of a stock does."""
+        before = rehearsal.taipei(rehearsal.YESTERDAY, 13, 30)
+        for last in (before, before + timedelta(hours=1)):
+            with self.subTest(last=last):
+                self.begin()
+                self.engine.quotes.clear()
+                self.watch((8, 58), (9, 17), lambda now, last=last: last)
+                (row,) = self.quotes()
+                self.assertEqual((row.code, row.level), ('QUOTE_UNTRADED', 'WARNING'))
+                self.assertTrue(rehearsal.taipei(DAY, 9, 5) <= row.started_at <= rehearsal.taipei(DAY, 9, 6))
+                self.app.close()
+
+    def answers(self, bid, ask, last, ahead=0):
+        """What the broker says of the contract from now on."""
+
+        def snapshots(contracts, timeout=30000, cb=None):
+            stamp = int((self.app.clock.now() + timedelta(seconds=ahead)).timestamp() * 1_000_000_000)
+            return [SimpleNamespace(ts=stamp, buy_price=bid, sell_price=ask, close=last) for _ in contracts]
+
+        self.app.broker.snapshots = snapshots
+
+    def test_quotes_refused_since_the_start_are_an_interruption(self):
+        for name, answer in (('no price', (0, 0, 0)), ('ahead of the clock', (19999, 20001, 20000, 60))):
+            with self.subTest(name):
+                self.begin()
+                self.engine.quotes.clear()
+                self.answers(*answer)
+                self.watch((8, 58), (9, 5))
+                self.assert_quiet()
+                self.watch((9, 5), (9, 7))
+                (row,) = self.quotes()
+                self.assertEqual((row.code, row.level, row.ended_at), ('QUOTE_INTERRUPTED', 'URGENT', None))
+                self.app.close()
+
+    def test_a_contract_locked_at_its_limit_is_told_as_that(self):
+        for name, answer in (('down', (0, 18000, 18000)), ('up', (22000, 0, 22000))):
+            for seen in (True, False):
+                with self.subTest(name, seen=seen):
+                    self.begin()
+                    if seen:
+                        self.watch((10, 0), (10, 2))
+                    else:
+                        self.engine.quotes.clear()
+                    self.answers(*answer)
+                    self.watch((10, 2), (10, 14))
+                    (row,) = self.quotes()
+                    self.assertEqual((row.code, row.level, row.position, row.action_code), ('QUOTE_LIMIT_LOCKED', 'URGENT', 'YES', 'WATCH_PRICE'))
+                    self.assertGreater(row.notified_at, row.started_at)  # again after ten minutes
+                    self.answers(19999, 20001, 20000)
+                    self.watch((10, 14), (10, 16))
+                    self.assertIsNotNone(self.quotes()[0].ended_at)
+                    self.app.close()
+
+    def test_the_closing_auction_without_a_buyer_is_no_limit(self):
         self.begin()
-        self.engine.quotes.clear()
-        self.watch((8, 58), (9, 17), lambda now: rehearsal.taipei(rehearsal.YESTERDAY, 13, 30))
-        (row,) = self.quotes()
-        self.assertEqual((row.code, row.level), ('QUOTE_UNTRADED', 'WARNING'))
-        self.assertTrue(rehearsal.taipei(DAY, 9, 5) <= row.started_at <= rehearsal.taipei(DAY, 9, 6))
+        self.watch((13, 20), (13, 25))
+        self.answers(0, 20001, 20000)
+        self.watch((13, 25), (13, 32))
+        self.assert_quiet()
 
     def test_the_owner_watches_the_thin_contract_he_bought_himself(self):
         self.begin()

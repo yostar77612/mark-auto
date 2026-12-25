@@ -21,8 +21,8 @@ from quantlab.trading.application.shadow_contracts import SHADOW_STRATEGIES, Sha
 from quantlab.trading.application.shadow_record import compose_view
 from quantlab.trading.domain.auto_cycle import QUOTE_VALID_FOR, quote_usable
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
-from quantlab.trading.domain.models import Environment, OrderStatus
-from quantlab.trading.domain.notices import DOWN, NO, UNKNOWN, UP, YES, Snapshot, Strategy
+from quantlab.trading.domain.models import Environment, OrderStatus, Side
+from quantlab.trading.domain.notices import DOWN, LIMIT_LOCKED, NO, QUOTES, UNKNOWN, UP, YES, Snapshot, Strategy
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.shadow_events import session_end, session_open, strategy_version
 from . import notice_exits
@@ -40,7 +40,6 @@ _DAYS_EVERY = 30.0
 _DATES_EVERY = 60.0
 _IN_DOUBT = frozenset((OrderStatus.UNKNOWN, OrderStatus.SUBMITTING))
 _OPENING = timedelta(minutes=5)  # a contract may well wait so long for its first trade
-_QUOTES = ('QUOTE_INTERRUPTED', 'QUOTE_UNTRADED')
 _UNFILLED = frozenset((notice_exits.UNFILLED, notice_exits.PARTLY, notice_exits.LEFT_OPEN))  # as far as the broker has told
 _ZERO = Decimal('0')
 
@@ -130,6 +129,7 @@ class NoticeReader:
                 exits_known=known,
                 unknown_orders=entries,
                 sending=(*sending, *on_the_way),
+                mismatched=self._part('positions of the broker', lambda: self._mismatched(engine, state), None) if broker == UP else None,
                 ended=self._part('sessions', lambda: self._ended(engine, state), ()),
                 **(self._part('quotes', lambda: self._quotes(engine, state), {}) if reconciliation == UP else {}),
                 strategies=self._part('strategies', lambda: self._strategies(state), None),
@@ -224,6 +224,32 @@ class NoticeReader:
                     found.append((f'{lot.instrument_id} {left}'.rstrip(), code))
         return tuple(dict.fromkeys(found)), tuple(dict.fromkeys(sending)), known
 
+    def _mismatched(self, engine, state) -> tuple[str, ...] | None:
+        """Instruments of which the broker holds more than the ledger can explain, or the opposite; None while it has not answered.
+
+        The engine takes no such answer over: it sends nothing any more, and its ledger may well say that there is no position.
+        Less than the ledger holds is an interrupted reconciliation, which has its own notice."""
+        if state.environment is not Environment.BROKER_SIMULATION or self.bundle.manual_runtime is None:
+            return None
+        now, since, found = engine.clock.now(), self._broker_since, []
+        rows = [row for row in getattr(self.bundle.manual_runtime, 'observed', ()) if row.as_of >= since]
+        rows = [row for row in rows if timedelta(0) <= now - row.as_of <= timedelta(seconds=OBSERVED_SECONDS)]
+        for row in rows:
+            for position in row.positions:
+                key = position.instrument_id
+                low = high = sum(
+                    lot.quantity * (1 if lot.direction is Side.BUY else -1)
+                    for lot in state.positions
+                    if (lot.account_ref, lot.instrument_id) == (row.account_ref, key)
+                )
+                for order in state.orders:  # one whose result is unknown has a notice of its own
+                    if order.status in _IN_DOUBT and (order.plan.account_ref, order.plan.instrument_id) == (row.account_ref, key):
+                        left = order.plan.quantity - order.filled
+                        low, high = (low, high + left) if order.plan.side is Side.BUY else (low - left, high)
+                if position.quantity > max(high, 0) or position.quantity < min(low, 0):
+                    found.append(key)
+        return tuple(dict.fromkeys(found)) if found or {row.account_ref for row in rows} >= set(engine.gateways) else None
+
     @staticmethod
     def _held(engine, state) -> list[tuple]:
         """(instrument, its specification, its day session, whether the program guards a stop of it) of the open positions."""
@@ -239,7 +265,7 @@ class NoticeReader:
         now, found = engine.clock.now(), []
         for instrument_id, _spec, session, _guarded in self._held(engine, state):
             if now >= session.closes_at:
-                found += [(code, instrument_id, session.closes_at) for code in _QUOTES]
+                found += [(code, instrument_id, session.closes_at) for code in QUOTES]
             elif now >= session.opens_at:
                 found.append((notice_exits.LEFT_OPEN, instrument_id, session.opens_at))
         return tuple(found)
@@ -252,30 +278,32 @@ class NoticeReader:
         the limit the engine uses itself."""
         if state.environment is not Environment.BROKER_SIMULATION:
             return {}
-        now, interrupted, untraded, unjudged = engine.clock.now(), [], [], set()
+        now, interrupted, locked, untraded, unjudged = engine.clock.now(), [], [], [], set()
         refusals = getattr(self.bundle.manual_runtime, 'quote_refusals', {})
         for instrument_id, spec, session, guarded in self._held(engine, state):
             if not session.opens_at + QUOTE_VALID_FOR < now < session.closes_at:
-                unjudged.update((code, instrument_id) for code in _QUOTES)
+                unjudged.update((code, instrument_id) for code in QUOTES)
                 continue
             quote, refusal = engine.quotes.get(instrument_id), refusals.get(instrument_id)
             if quote_usable(quote, now):
                 continue
-            trades = session.opens_at + _OPENING <= now < notice_exits.trading_until(spec, session)
-            first = quote is None or quote.trade_date < state.trading_day
-            if not (
+            closing = now >= notice_exits.trading_until(spec, session)
+            trades = session.opens_at + _OPENING <= now and not closing
+            if refusal == LIMIT_LOCKED and not closing:
+                locked.append((instrument_id, guarded))
+            elif not (
                 quote is not None
                 and timedelta(0) <= now - quote.received_at <= QUOTE_VALID_FOR
                 or refusal == 'session_closed'  # a trade of an earlier session
-                or refusal == 'validation_failed'
-                and (first or not trades)  # without the prices of a contract that trades
+                or refusal in ('validation_failed', LIMIT_LOCKED)
+                and not trades  # no prices yet, or none in the closing auction
             ):
                 interrupted.append((instrument_id, guarded))
             elif not trades:
                 unjudged.add(('QUOTE_UNTRADED', instrument_id))
             elif guarded:
                 untraded.append(instrument_id)
-        return dict(quotes=tuple(interrupted), untraded=tuple(untraded), unjudged=frozenset(unjudged))
+        return dict(quotes=tuple(interrupted), locked=tuple(locked), untraded=tuple(untraded), unjudged=frozenset(unjudged))
 
     @staticmethod
     def _automatic(state, lock: str | None) -> tuple[str, str]:

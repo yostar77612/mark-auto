@@ -19,6 +19,7 @@ from .shadow_events import session_end, session_open
 URGENT, WARNING, INFO = 'URGENT', 'WARNING', 'INFO'
 YES, NO, UNKNOWN = 'YES', 'NO', 'UNKNOWN'
 UP, DOWN = 'UP', 'DOWN'  # of a part of the program; '' is undecided
+LIMIT_LOCKED = 'limit_locked'  # why a quote was refused, told to the notices only; for the engine it is a refusal like any other
 
 REPEAT_EVERY = timedelta(minutes=10)
 CLEAR_FOR = timedelta(seconds=60)  # so long a condition stays away before it counts as over
@@ -43,7 +44,8 @@ KINDS: Mapping[str, Kind] = {
     'EXIT_UNSENT': Kind(URGENT, 'CLOSE_AT_BROKER', timedelta(seconds=10), 'EXIT'),
     'EXIT_UNKNOWN': Kind(URGENT, 'CHECK_BROKER_ORDER', _NOW, 'EXIT'),
     'EXIT_OVERDUE': Kind(URGENT, 'CLOSE_AT_BROKER', timedelta(seconds=10), 'EXIT'),
-    # The order is at the broker: closing by hand as well would sell twice. The reader measures how long it has been there.
+    # The order is at the broker: closing by hand as well would sell twice, and once it is cancelled the engine sends another
+    # one. The reader measures how long it has been there.
     'EXIT_UNFILLED': Kind(URGENT, 'CHECK_EXIT_ORDER', _NOW, 'EXIT'),
     'EXIT_PARTLY_FILLED': Kind(URGENT, 'CHECK_EXIT_ORDER', _NOW, 'EXIT'),
     'EXIT_LEFT_OPEN': Kind(WARNING, 'WATCH_NEXT_SESSION', timedelta(seconds=30), 'EXIT'),  # the fill of the closing auction may still come
@@ -54,7 +56,10 @@ KINDS: Mapping[str, Kind] = {
     'ENGINE_STALLED': Kind(URGENT, 'RESTART_AND_RECONCILE', _NOW, 'ENGINE'),
     'BROKER_DISCONNECTED': Kind(URGENT, 'RECONNECT_BROKER', timedelta(seconds=10), session=True),
     'RECONCILE_INTERRUPTED': Kind(URGENT, 'CHECK_BROKER_POSITION', session=True),
+    # More than the ledger holds, or the other way round. A fill is at the broker a moment before it is in the ledger.
+    'POSITION_MISMATCH': Kind(URGENT, 'CLOSE_AT_BROKER', timedelta(seconds=10), session=True),
     'QUOTE_INTERRUPTED': Kind(URGENT, 'CHECK_BROKER_POSITION', timedelta(seconds=10), 'QUOTE', session=True),
+    'QUOTE_LIMIT_LOCKED': Kind(URGENT, 'WATCH_PRICE', timedelta(seconds=10), 'QUOTE', session=True),
     'QUOTE_UNTRADED': Kind(WARNING, 'WATCH_PRICE', timedelta(seconds=10), 'QUOTE', FLAPPING_FOR, session=True, once=True),
     'MARKET_INTERRUPTED': Kind(WARNING, 'CHECK_CONNECTION', session=True),
     'AUTOMATIC_PAUSED': Kind(WARNING, 'PREPARE_AND_RESUME', clear=_NOW),  # only the owner ends it, at once
@@ -77,8 +82,8 @@ SENDING = timedelta(seconds=10)  # an order handed to the broker for so long wit
 _LOCKS = {'STALLED': 'ENGINE_STALLED', 'LEDGER': 'LEDGER_FAILED', 'FAULT': 'ENGINE_FAULT'}
 # Whether a position is affected follows from the trouble itself, not from what the book holds now.
 _EXITS = tuple(code for code, kind in KINDS.items() if kind.family == 'EXIT')
-_QUOTES = ('QUOTE_INTERRUPTED', 'QUOTE_UNTRADED')
-_OWN_POSITION = frozenset((*_EXITS, *_QUOTES, 'ORDER_UNKNOWN', 'SHADOW_STOPPED', 'BACKUP_FAILED'))
+QUOTES = tuple(code for code, kind in KINDS.items() if kind.family == 'QUOTE')
+_OWN_POSITION = frozenset((*_EXITS, *QUOTES, 'ORDER_UNKNOWN', 'POSITION_MISMATCH', 'SHADOW_STOPPED', 'BACKUP_FAILED'))
 
 
 def _about(subject: str) -> str:
@@ -112,8 +117,10 @@ class Snapshot:
     unknown_orders: tuple[str, ...] | None = None  # instruments
     sending: tuple[tuple[str, str], ...] = ()  # (instrument, code) of what is on its way to the broker right now
     quotes: tuple[tuple[str, bool], ...] | None = None  # open positions whose quote gets no answer; True: a stop of the program depends on it
+    locked: tuple[tuple[str, bool], ...] = ()  # the same of contracts that have no buyer or no seller: they are at their limit
     untraded: tuple[str, ...] = ()  # open positions whose quote is answered but too old to judge their stop by: nothing traded
     unjudged: frozenset[tuple[str, str]] = frozenset()  # (code, instrument) that this moment says nothing about, as an auction
+    mismatched: tuple[str, ...] | None = None  # instruments of which the broker holds more than the ledger, or the opposite
     ended: tuple[tuple[str, str, datetime], ...] = ()  # (code, instrument) that ended with a session of the instrument, and when
     book: bool = True  # False: there never was a ledger, so there is no position of the program
     broker: str = ''
@@ -182,12 +189,20 @@ def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str
         if (code, subject) not in known:
             add(code, subject, position=UNKNOWN, confirm=SENDING)
     if facts.quotes is None:
-        undecided.update(_QUOTES)
+        undecided.update(QUOTES)
     elif facts.in_session:
         for subject, protective in facts.quotes:
             add('QUOTE_INTERRUPTED', subject, position=YES, level=URGENT if protective else WARNING)
+        for subject, protective in facts.locked:
+            add('QUOTE_LIMIT_LOCKED', subject, position=YES, level=URGENT if protective else WARNING)
         for subject in facts.untraded:
             add('QUOTE_UNTRADED', subject, position=YES)
+
+    if facts.mismatched is None or not facts.in_session:
+        undecided.add('POSITION_MISMATCH')
+    else:
+        for subject in facts.mismatched:
+            add('POSITION_MISMATCH', subject, position=YES)
 
     # Between two sessions nothing can be closed: a connection lost at night waits for the next opening.
     for code, part, detail in (

@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Protocol
 
 from quantlab.trading.domain.models import InstrumentSpec, Quote
@@ -123,9 +124,7 @@ def latest(context: MarketDataContext, instrument_id: str) -> Quote | None:
     ahead = timedelta(0) < source_at - now <= MAX_CLOCK_BEHIND
     quote = Quote(
         instrument_id,
-        sdk_decimal(sdk_value(raw, 'buy_price'), 'bid'),
-        sdk_decimal(sdk_value(raw, 'sell_price'), 'ask'),
-        sdk_decimal(sdk_value(raw, 'close'), 'last'),
+        *_prices(raw),
         source_at,
         source_at if ahead else now,
         trade_date,
@@ -139,3 +138,15 @@ def latest(context: MarketDataContext, instrument_id: str) -> Quote | None:
     due = waited is not None and waited.source_at <= now
     context.waiting_quotes[instrument_id] = quote if due or waited is None else waited
     return replace(waited, received_at=now) if due else None
+
+
+ONE_SIDED = 'quote without a bid or without an ask'  # a contract locked at its limit: nobody buys, or nobody sells
+
+
+def _prices(raw: object) -> tuple[Decimal, Decimal, Decimal]:
+    bid = sdk_decimal(sdk_value(raw, 'buy_price'), 'bid')
+    ask = sdk_decimal(sdk_value(raw, 'sell_price'), 'ask')
+    last = sdk_decimal(sdk_value(raw, 'close'), 'last')
+    if last > 0 and min(bid, ask) == 0 < max(bid, ask):
+        raise DomainError('validation_failed', ONE_SIDED)  # the quote would refuse it with the same code; this says why
+    return bid, ask, last
