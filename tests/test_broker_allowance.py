@@ -196,6 +196,57 @@ class AllowanceTests(unittest.TestCase):
         self.assertLessEqual((self.clock.now() - self.bundle.engine.quotes[self.case.spec.instrument_id].source_at).total_seconds(), 10)
         self.assertEqual(self.bundle.engine.quotes[self.case.spec.instrument_id].source_at.microsecond % 500000, 0)
 
+    def test_a_missing_neighbour_does_not_take_a_round_from_a_held_contract(self):
+        self.contracts(5)
+        self.case.ready()
+        original = self.native.snapshots
+        seen = []
+
+        def snapshots(contracts, **options):
+            seen.append(tuple(item.code for item in contracts))
+            return [row for row in original(contracts, **options) if row.code != 'TMFA7']
+
+        self.native.snapshots = snapshots
+        held = frozenset((self.case.spec.instrument_id,))
+        with self.assertLogs(LOGGER, 'WARNING'):
+            for _ in range(30):
+                self.clock.value += timedelta(seconds=0.5)
+                self.manual._ask_quotes(self.manual.adapter, tuple(self.manual.adapter.bindings), held)
+        self.assertEqual(len(seen), 30)
+        self.assertTrue(all('TMFL6' in query for query in seen))
+
+    def test_single_retry_requires_the_requested_contract_code_and_recovers(self):
+        self.contracts(5)
+        self.case.ready()
+        key = self.case.spec.instrument_id
+        before = self.bundle.engine.quotes[key]
+        original = self.native.snapshots
+        retries = []
+
+        def snapshots(contracts, **options):
+            rows = original(contracts, **options)
+            if len(contracts) > 1:
+                return rows[1:]
+            self.assertEqual(contracts[0].code, 'TMFL6')
+            retries.append(self.clock.now())
+            if len(retries) == 1:
+                rows[0].code = 'TMFA7'
+            elif len(retries) == 2:
+                del rows[0].code
+            return rows
+
+        self.native.snapshots = snapshots
+        with self.assertLogs(LOGGER, 'WARNING'):
+            self.rounds(6.5)
+            self.assertEqual(len(retries), 1)
+            self.assertEqual(self.bundle.engine.quotes[key], before)
+            self.rounds(5)
+            self.assertEqual(len(retries), 2)
+            self.assertEqual(self.bundle.engine.quotes[key], before)
+            self.rounds(5)
+        self.assertEqual(len(retries), 3)
+        self.assertEqual(self.bundle.engine.quotes[key].source_at, retries[-1])
+
     def test_a_joint_query_that_always_fails_leaves_each_contract_a_quote_of_its_own(self):
         self.contracts(5)
         self.case.ready()

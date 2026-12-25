@@ -133,7 +133,7 @@ class ManualRuntime:
         self.port_lock = Lock()
         self.automatic_subscription = None
         self.resource_store = ManualResourceStore(bundle)
-        self.owner.on_account_query = lambda market: self.queries.count() if market is Market.INDEX_FUTURE else None
+        self.owner.on_account_query = lambda market: self.queries.reserve(futures=market is Market.INDEX_FUTURE)
         self.reads = PositionReads(self._now, AccountQueries(self._now))  # every connection starts anew, on the count on disk
         self.rounds = QuoteRounds()
         self.quote_load = 0, 0  # contracts of the catalogue, and those with a position or a working order
@@ -532,7 +532,8 @@ class ManualRuntime:
         if not asked:
             return ()
         try:
-            answers = {asked[0]: adapter.latest(asked[0])} if alone else adapter.latest_many(asked)
+            # A single retry must prove the contract code just like a joint answer.
+            answers = adapter.latest_many(asked)
         except DomainError as error:
             answers = dict.fromkeys(asked, error)
         else:

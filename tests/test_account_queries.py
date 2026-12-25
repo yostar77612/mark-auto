@@ -87,6 +87,35 @@ class CountTests(unittest.TestCase):
 
 
 class PositionReadTests(unittest.TestCase):
+    def test_three_accounts_share_one_allowance_across_two_watches(self):
+        accounts = frozenset('ABC')
+        last = dict.fromkeys(accounts)
+        for second in range(0, 2 * 86400, 5):
+            self.clock.value = MONDAY + timedelta(seconds=second)
+            self.reads.begin({}, accounts, held=True)
+            for account in accounts:
+                if self.reads.wanted(account, last[account], ()):
+                    last[account] = self.clock.value
+                if watched(self.clock.value):
+                    self.assertLess((self.clock.value - last[account]).total_seconds(), 30)
+            self.assertGreater(self.queries.left(), 0)
+
+    def test_connection_and_refresh_share_burst_and_daily_limits(self):
+        for _ in range(24):
+            self.queries.reserve(futures=False)
+        self.assertTrue(self.round())
+        with self.assertRaises(DomainError) as refused:
+            self.queries.reserve(futures=True)
+        self.assertEqual(refused.exception.code, 'rate_limited')
+        self.clock.value += timedelta(seconds=5)
+        self.queries.reserve(futures=True)
+        self.assertEqual(self.queries.left(), MOST - 2)
+        while self.queries.left():
+            self.queries.count()
+        with self.assertRaises(DomainError):
+            self.queries.reserve(futures=True)
+        self.assertEqual(self.queries.left(), 0)
+
     def setUp(self):
         self.clock = Clock(at(10))
         self.queries = AccountQueries(self.clock.now)

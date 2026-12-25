@@ -42,25 +42,25 @@ def left(asked_today: int, asked_since_reset: int) -> int:
     return MOST - max(asked_today, asked_since_reset)
 
 
-def _spare(now: datetime, asked_today: int, asked_since_reset: int, pace: int) -> int:
+def _spare(now: datetime, asked_today: int, asked_since_reset: int, pace: int, accounts: int) -> int:
     """What is left once the rest of the watch has been served at `pace`. Before 08:00 the other count starts anew first."""
-    needed = watch_seconds_left(now) // pace
+    needed = accounts * (watch_seconds_left(now) // pace)
     before_reset = now.astimezone(_TAIPEI).time() < WATCH_START
     return min(MOST - asked_today - needed, MOST - asked_since_reset - (0 if before_reset else needed))
 
 
-def read_pace(now: datetime, asked_today: int, asked_since_reset: int, *, held: bool, wanted: bool = False) -> int | None:
+def read_pace(now: datetime, asked_today: int, asked_since_reset: int, *, held: bool, wanted: bool = False, accounts: int = 1) -> int | None:
     """Seconds between two reads of the positions while nothing happens; None when no more may be spent on waiting.
 
     held: a position is open or an order is working. Its watch is served to the last query; without one the watch stops
     first, which leaves new positions refused for want of fresh facts. wanted: the user is giving commands."""
     if left(asked_today, asked_since_reset) <= 0:
         return None
-    ample = _spare(now, asked_today, asked_since_reset, WATCH) >= EVENTS
+    ample = _spare(now, asked_today, asked_since_reset, WATCH, accounts) >= EVENTS
     if watched(now):
         if ample:
             return WATCH
-        return SPARING if held or _spare(now, asked_today, asked_since_reset, SPARING) >= EVENTS // 3 else None
+        return SPARING if held or _spare(now, asked_today, asked_since_reset, SPARING, accounts) >= EVENTS // 3 else None
     if ample:
         return SPARING if wanted else REST
-    return SLOWEST if _spare(now, asked_today, asked_since_reset, SPARING) >= EVENTS // 3 else None
+    return SLOWEST * accounts if _spare(now, asked_today, asked_since_reset, SPARING, accounts) >= EVENTS // 3 else None

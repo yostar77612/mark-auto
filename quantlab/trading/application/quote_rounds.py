@@ -8,6 +8,7 @@ price on screen; `running` starts and ends some minutes around the session.
 from datetime import datetime
 from typing import Callable
 
+from quantlab.trading.domain.models import Quote
 from quantlab.trading.domain.validation import DomainError
 
 OTHERS_SECONDS = 1.9  # the rounds are at least half a second apart, so this is every fourth
@@ -22,6 +23,7 @@ class QuoteRounds:
     def __init__(self) -> None:
         self.asked: dict[str, datetime] = {}
         self.unanswered: dict[str, int] = {}  # joint queries in a row that brought nothing for it
+        self.responsive: set[str] = set()
         self.alone: dict[str, datetime] = {}
         self.was_alone = False
 
@@ -36,10 +38,12 @@ class QuoteRounds:
             key for key in instruments if self._passed(self.asked.get(key), now, (0 if key in held else OTHERS_SECONDS) if key in open_now else CLOSED_SECONDS)
         )
         if not self.was_alone:
+            protected = open_now & held & self.responsive
             left_out = [
                 key
                 for key in open_now
                 if self.unanswered.get(key, 0) >= UNANSWERED_ROUNDS
+                and not protected - {key}
                 and self._passed(self.alone.get(key), now, ALONE_SECONDS if key in held else ALONE_OTHERS_SECONDS)
             ]
             if left_out:
@@ -53,6 +57,10 @@ class QuoteRounds:
     def answered(self, answers: dict[str, object]) -> None:
         """The outcome of a joint query. A single one proves nothing about the next joint one."""
         for key, answer in answers.items():
+            if isinstance(answer, Quote):
+                self.responsive.add(key)
+            else:
+                self.responsive.discard(key)
             if isinstance(answer, DomainError) and answer.detail in UNANSWERED:
                 self.unanswered[key] = self.unanswered.get(key, 0) + 1
             else:

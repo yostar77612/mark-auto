@@ -1,5 +1,6 @@
 """The daily count of the futures account queries, and when the positions of an account are read again."""
 
+from collections import deque
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from threading import RLock
@@ -13,6 +14,8 @@ from .market_traffic import MemoryTally, TallyStorePort, _turned
 
 _TAIPEI = ZoneInfo('Asia/Taipei')
 WANTED = timedelta(minutes=5)
+_BURST = 25
+_WINDOW = timedelta(seconds=5)
 
 
 @dataclass(frozen=True)
@@ -28,6 +31,7 @@ class AccountQueries:
         self.now, self.store = now, store
         self.lock = RLock()
         self.tally = AccountQueryTally(**store.load())
+        self.recent: deque[datetime] = deque()
 
     def _current(self) -> AccountQueryTally:
         now, tally = self.now(), self.tally
@@ -48,18 +52,32 @@ class AccountQueries:
             if (other.traffic_day, other.asked_since_reset) > (self.tally.traffic_day, self.tally.asked_since_reset):
                 self.tally = replace(self.tally, traffic_day=other.traffic_day, asked_since_reset=other.asked_since_reset)
             tally = self._current()
+            if left(tally.asked_today, tally.asked_since_reset) <= 0:
+                raise DomainError('rate_limited', 'the daily futures account query allowance is used up')
             self.tally = replace(tally, asked_today=tally.asked_today + 1, asked_since_reset=tally.asked_since_reset + 1)
             self.store.save(asdict(self.tally))
+
+    def reserve(self, *, futures: bool) -> None:
+        """Reserve a query before calling the broker, including calls that subsequently fail."""
+        with self.lock:
+            now = self.now()
+            while self.recent and now - self.recent[0] >= _WINDOW:
+                self.recent.popleft()
+            if len(self.recent) >= _BURST:
+                raise DomainError('rate_limited', 'the five-second account query allowance is used up')
+            if futures:
+                self.count()
+            self.recent.append(max(now, self.recent[-1]) if self.recent else now)
 
     def left(self) -> int:
         with self.lock:
             tally = self._current()
             return left(tally.asked_today, tally.asked_since_reset)
 
-    def pace(self, *, held: bool, wanted: bool) -> int | None:
+    def pace(self, *, held: bool, wanted: bool, accounts: int) -> int | None:
         with self.lock:
             tally = self._current()
-            return read_pace(self.now(), tally.asked_today, tally.asked_since_reset, held=held, wanted=wanted)
+            return read_pace(self.now(), tally.asked_today, tally.asked_since_reset, held=held, wanted=wanted, accounts=accounts)
 
 
 class PositionReads:
@@ -83,7 +101,7 @@ class PositionReads:
     def begin(self, local: dict[str, object], futures: frozenset[str], *, held: bool) -> None:
         self.local, self.futures = local, futures
         wanted = self.wanted_until is not None and self.now() <= self.wanted_until
-        self.pace = self.queries.pace(held=held, wanted=wanted)
+        self.pace = self.queries.pace(held=held, wanted=wanted, accounts=max(1, len(futures)))
 
     def doubt(self, accounts) -> None:
         for account in accounts:
@@ -110,10 +128,10 @@ class PositionReads:
         now, facts = self.now(), (self.local.get(account), remote)
         changed = facts != self.known.get(account)
         if self._due(account, read_at, facts, now):
-            if account not in self.futures or self.queries.left() > 0:
+            futures = account in self.futures
+            if not futures or self.queries.left() > 0:
+                self.queries.reserve(futures=futures)
                 self.known[account], self.tried[account] = facts, now
-                if account in self.futures:
-                    self.queries.count()
                 return True
             if changed or read_at is None:
                 raise DomainError('manual_account_observation_required', 'the account queries of this day are used up')
