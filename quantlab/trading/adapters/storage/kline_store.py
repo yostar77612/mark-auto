@@ -87,6 +87,7 @@ def _decode_day(instrument_id: str, row: tuple) -> LiveBar:
 
 
 _READ = 'SELECT * FROM bars_1m WHERE instrument_id=? AND start_utc>=? AND start_utc<? ORDER BY start_utc'
+_LAST = 'SELECT * FROM bars_1m WHERE instrument_id=? ORDER BY start_utc DESC LIMIT 1'
 # A daily or weekly chart of several years would decode about 65,000 minutes per year; SQLite sums them per trade date
 # instead (five years of one stock, 2026-11-26: 0.2 s, where fetching the plain rows alone took 1.9 s). The extremes come
 # back as REAL and are compared as numbers: for the SDK's K-bar rows, stored as the text of a float, repr gives back the
@@ -115,6 +116,10 @@ _FULL_CHECK_INTERVAL = timedelta(days=30)
 # Each open store keeps one meta row under this prefix until close(); a row left behind marks an unclean exit.
 _OPEN_TOKEN = 'open:'
 
+
+# How long a question about the state of the cache waits for a read of another thread, which holds the lock for a few
+# milliseconds. An update holds it longer and is still refused.
+_READ_WAIT_SECONDS = 0.05
 
 # Bound how long close() waits after interrupting an in-flight background quick_check.
 _CLOSE_INTERRUPT_WAIT_SECONDS = 1.0
@@ -154,6 +159,22 @@ def _wal_bytes(path: Path) -> int | None:
         return 0
     except OSError:
         return None
+
+
+class KlineReader:
+    """The bars through a read-only connection of its own; for the one thread that opened it."""
+
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self._db = db
+
+    @_disk_io()
+    def read(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
+        return tuple(_decode(row) for row in self._db.execute(_READ, _range(instrument_id, start, end)).fetchall())
+
+    @_disk_io()
+    def last_bar(self, instrument_id: str) -> LiveBar | None:
+        row = self._db.execute(_LAST, (identity(instrument_id),)).fetchone()
+        return _decode(row) if row is not None else None
 
 
 class KlineStore:
@@ -481,7 +502,7 @@ class KlineStore:
     @property
     def verification_revision(self) -> int:
         self._require_ready()
-        if not self._lock.acquire(blocking=False):
+        if not self._lock.acquire(timeout=_READ_WAIT_SECONDS):
             raise DomainError('official_stock_invalid', 'official cache is being updated')
         try:
             self._require_ready()
@@ -596,6 +617,17 @@ class KlineStore:
             rows = self._db.execute(_READ, (instrument_id, first, last)).fetchall()
         return tuple(_decode(row) for row in rows)
 
+    @contextmanager
+    def reader(self) -> Iterator[KlineReader]:
+        """For a long read in the background: it neither waits for the lock of this store nor keeps others waiting for it."""
+        self._require_ready()
+        with _disk_io():
+            db = sqlite3.connect(self.path.as_uri() + '?mode=ro', timeout=2, uri=True)
+        try:
+            yield KlineReader(db)
+        finally:
+            db.close()
+
     @_disk_io()
     def read_cached(self, instrument_id: str, start: datetime, end: datetime) -> tuple[LiveBar, ...]:
         """Same answer as read; the chart's repeated year-long reads decode only rows new or upserted since the last one.
@@ -692,7 +724,7 @@ class KlineStore:
         identity(instrument_id)
         with self._lock:
             self._require_ready()
-            row = self._db.execute('SELECT * FROM bars_1m WHERE instrument_id=? ORDER BY start_utc DESC LIMIT 1', (instrument_id,)).fetchone()
+            row = self._db.execute(_LAST, (instrument_id,)).fetchone()
         return _decode(row) if row is not None else None
 
     @_disk_io()

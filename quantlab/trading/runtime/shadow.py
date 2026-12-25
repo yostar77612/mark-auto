@@ -151,8 +151,9 @@ def attach_shadow(bundle, *, autostart: bool = True) -> ShadowRuntime:
     def history_sessions(day: date) -> SessionSet:
         # A new board each time: one that is kept answers from its cache until the last stored minute changes, and a day
         # before that can be completed without that.
-        board = ResearchStrategyBoard(store, facts.settlement_days, now)
-        return board.load_sessions(INSTRUMENT_ID, now=datetime.combine(day, time(), TAIPEI)).sessions
+        with store.reader() as bars:  # some two hundred and eighty reads, while the daily strategies need the store
+            board = ResearchStrategyBoard(bars, facts.settlement_days, now)
+            return board.load_sessions(INSTRUMENT_ID, now=datetime.combine(day, time(), TAIPEI)).sessions
 
     recorder = ShadowRecorder(
         ShadowStore(bundle.launch.root / 'market' / 'shadow_record.sqlite3'),

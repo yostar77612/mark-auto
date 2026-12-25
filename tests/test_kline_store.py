@@ -298,6 +298,42 @@ class KlineStoreTests(unittest.TestCase):
         self.assertLess(day.high - day.low, Decimal('1e-14'))
 
 
+class ReaderTests(unittest.TestCase):
+    """Long reads go through a connection of their own: nobody waits for them, and they can change nothing."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / 'a folder # with 100% odd % names' / 'klines.sqlite3'
+        self.store = KlineStore(self.path)
+        self.addCleanup(self.store.close)
+        self.store.upsert(tuple(minute(index) for index in range(5)))
+
+    def test_it_reads_what_the_store_reads_also_what_was_written_meanwhile(self):
+        span = 'TWSE:2330', minute(0).start, minute(10).start
+        with self.store.reader() as reader:
+            self.assertEqual((reader.read(*span), reader.last_bar('TWSE:2330')), (self.store.read(*span), minute(4)))
+            self.assertIsNone(reader.last_bar('TWSE:2317'))
+            self.store.upsert((minute(5),))
+            self.assertEqual((reader.read(*span), reader.last_bar('TWSE:2330')), (self.store.read(*span), minute(5)))
+
+    def test_it_can_write_nothing_and_is_closed_afterwards(self):
+        with self.store.reader() as reader:
+            with self.assertRaises(sqlite3.OperationalError):
+                reader._db.execute('DELETE FROM bars_1m')
+        with self.assertRaises(sqlite3.ProgrammingError):
+            reader._db.execute('SELECT 1')
+        self.assertEqual(len(self.store.read('TWSE:2330', minute(0).start, minute(10).start)), 5)
+
+    def test_a_store_that_is_not_ready_or_gone_is_told_apart(self):
+        with patch.object(self.store, '_checking', True), self.assertRaises(DomainError) as raised, self.store.reader():
+            pass
+        self.assertEqual(raised.exception.code, 'kline_store_checking')
+        with patch.object(self.store, 'path', self.path.with_name('missing.sqlite3')), self.assertRaises(OSError), self.store.reader():
+            pass
+        self.assertFalse(self.path.with_name('missing.sqlite3').exists())
+
+
 def _corrupt_middle(path):
     """Overwrite 2,000 bytes in the middle of the file: quick_check fails, the schema still reads."""
     raw = bytearray(path.read_bytes())

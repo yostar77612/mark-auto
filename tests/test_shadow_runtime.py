@@ -632,6 +632,30 @@ class RuntimeTests(Terminal):
         shadow.turn()
         self.assertEqual(shadow.view(ShadowQuery('DS18')).code, 'market_data_not_connected')
 
+    def test_reading_a_year_before_the_open_never_waits_for_the_bar_store_nor_keeps_it(self):
+        """Between 08:00 and 08:45 the record reads its history; the daily strategies ask the store for its state meanwhile."""
+        self.store.upsert(tuple(replace(bar, final=True) for bar in _minutes(3)))
+        service = self.service()
+        shadow = attach_shadow(self.bundle(service), autostart=False)
+        self.closers.append(shadow.close)
+        service.poll()
+        held, release, read = threading.Event(), threading.Event(), []
+
+        def hold():
+            with self.store._lock:
+                held.set()
+                release.wait(10)
+
+        holder = threading.Thread(target=hold, daemon=True)
+        reader = threading.Thread(target=lambda: read.append(shadow.recorder.history_sessions(self.clock.date())), daemon=True)
+        holder.start()
+        self.assertTrue(held.wait(5))
+        reader.start()
+        reader.join(5)
+        self.assertEqual(len(read), 1)
+        release.set()
+        holder.join(5)
+
     def test_the_market_thread_hands_over_the_dates_and_the_states_as_values(self):
         service = self.service()
         bundle = self.bundle(service)
