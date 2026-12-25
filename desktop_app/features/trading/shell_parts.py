@@ -3,6 +3,8 @@
 Widgets only; they are told what to show and are styled by theme.py through object names and properties.
 """
 
+from dataclasses import dataclass
+
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout, QWidget
@@ -10,6 +12,15 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolBut
 from desktop_app.features.trading.flow_layout import FlowLayout
 from desktop_app.features.trading.widgets import button
 from desktop_app.strings.catalog import ui_text
+from quantlab.trading.application.contracts import UiAction
+from quantlab.trading.domain.models import Environment
+
+STOP_TITLES = {
+    UiAction.STOP_NEW: 'ux2.unconfirmed.stop',
+    UiAction.CANCEL_ENTRIES: 'ux2.unconfirmed.cancel_entries',
+    UiAction.FLATTEN: 'ux2.unconfirmed.flatten',
+}
+_ENVIRONMENTS = {Environment.LOCAL: 'v2.local', Environment.BROKER_SIMULATION: 'v2.broker_sim', Environment.LIVE: 'v2.live'}
 
 
 def _restyle(widget: QWidget, name: str, value) -> None:
@@ -161,6 +172,37 @@ class SelectionActionBar(QWidget):
         self.setVisible(bool(label))
 
 
+@dataclass(frozen=True)
+class StopTitle:
+    """Names a stop, a cancel or a close by the facts that were on screen when it was pressed.
+
+    `lot_id` tells two positions of one instrument apart and is never shown; `detail` is what the user knows them by.
+    `crowded` says that the instrument alone did not name the position.
+    """
+
+    action: UiAction
+    environment: Environment
+    account_ref: str
+    lot_id: str = ''
+    instrument_id: str = ''
+    detail: str = ''
+    crowded: bool = False
+
+    @property
+    def key(self) -> tuple:
+        return self.action, self.environment, self.account_ref, self.lot_id
+
+    def alike(self, other: 'StopTitle') -> bool:
+        """Both would read the same without the detail."""
+        return (*self.key[:3], self.instrument_id) == (*other.key[:3], other.instrument_id)
+
+    def text(self, *, with_environment: bool, with_detail: bool) -> str:
+        account = self.account_ref
+        if with_environment:
+            account = ui_text('ux2.unconfirmed.environment').format(account, ui_text(_ENVIRONMENTS[self.environment]))
+        return ui_text(STOP_TITLES[self.action]).format(account, self.detail if with_detail and self.detail else self.instrument_id)
+
+
 class FeedbackBar(QFrame):
     """The answer of the last command, on whichever page is open.
 
@@ -170,14 +212,15 @@ class FeedbackBar(QFrame):
     `owner` names what the line speaks of; every new line sets it. Whoever wants to update a line later, unasked, may
     do so only while the line is still its own, so a late outcome never replaces the answer of another command.
 
-    `failures` holds what became of a stop, a cancel or a close that did not go through, by the title that names it. They
-    stand above `text`, which is all that later lines replace, until they are closed or the same thing is sent again.
+    `failures` holds what became of a stop, a cancel or a close that did not go through, by the key of its `StopTitle`.
+    They stand above `text`, which is all that later lines replace, until they are closed or the same thing is sent again.
     """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('trading_feedback_bar')
         self.owner, self.text, self.failures = None, '', {}
+        self.environment = None  # the one on screen
         self.setAutoFillBackground(True)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 2, 6, 2)
@@ -209,14 +252,28 @@ class FeedbackBar(QFrame):
         self.show_message(self.text, self.owner)
         self.hide()
 
-    def show_failure(self, title: str, text: str, owner=None) -> None:
-        self.failures[title] = text
+    def set_environment(self, environment: Environment) -> None:
+        if environment is not self.environment:
+            self.environment = environment
+            if self.failures:
+                self.show_message(self.text, self.owner)
+
+    def show_failure(self, title: StopTitle, text: str, owner=None) -> None:
+        self.failures[title.key] = title, text
         self.show_message('', owner)
+
+    def _failure_lines(self) -> list[str]:
+        titles = [title for title, _ in self.failures.values()]
+        elsewhere = any(title.environment is not self.environment for title in titles)
+        return [
+            title.text(with_environment=elsewhere, with_detail=title.crowded or sum(title.alike(other) for other in titles) > 1) + failure
+            for title, failure in self.failures.values()
+        ]
 
     def show_message(self, text: str, owner=None) -> None:
         self.owner, self.text = owner, text
         # A failure stays while the account or the state of the engine changes, so it always says what failed and where.
-        text = '\n'.join((*(title + failure for title, failure in self.failures.items()), *([text] if text else ())))
+        text = '\n'.join((*self._failure_lines(), *([text] if text else ())))
         self.message.setText(text)
         self.message.setAccessibleName(text)
         self.setVisible(bool(text))

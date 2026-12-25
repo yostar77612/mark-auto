@@ -64,7 +64,7 @@ class ManualActions:
             for item in (self.window._operation, self.window._priority_operation)
         )
 
-    def refuse_while_busy(self, stop_title=''):
+    def refuse_while_busy(self, stop_title=None):
         """Say that a press during the reading of the state, or during another command, was not sent and never will be on its own."""
         if self.busy():
             self.window._refuse(ui_text('ux2.not_sent_stop' if self.window._priority_operation is not None else 'ux2.not_sent'), stop_title)
@@ -141,7 +141,7 @@ class ManualActions:
             None,
         )
 
-    def _ready(self, capability, stop_title=''):
+    def _ready(self, capability, stop_title=None):
         state = self.window.state
         return self.matches(state) and not self.unresolved(state) and getattr(state.manual, capability) and not self.refuse_while_busy(stop_title)
 
@@ -152,7 +152,7 @@ class ManualActions:
             self.window._feedback(ui_text('v2.state_conflict'))
         return ready
 
-    def _confirm(self, text, stop_title=''):
+    def _confirm(self, text, stop_title=None):
         state = self.window.state
         stamp = (state.version, state.manual.scope)
         if not self.window._confirm(ui_text('m2m.confirm_scope').format(state.account_ref, text)):
@@ -163,7 +163,7 @@ class ManualActions:
             return False
         return True
 
-    def _send(self, action, *, order=None, book=None, mutation=None, target_id=''):
+    def _send(self, action, *, order=None, book=None, mutation=None, target_id='', stop_title=None):
         state = self.window.state
         scope = state.manual.scope
         self.window.command(
@@ -176,6 +176,7 @@ class ManualActions:
             manual_mutation=mutation,
             connection_generation=scope.connection_generation,
             connection_revision=scope.connection_revision,
+            stop_title=stop_title,
         )
         # Only retain intents actually handed to this window's worker.
         operation = self.window._operation

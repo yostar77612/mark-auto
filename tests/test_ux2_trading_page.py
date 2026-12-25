@@ -613,6 +613,122 @@ class EverySecondTests(PageCase):
                 self.click('flatten_button')
                 self.assertEqual(bar.message.text(), ui_text('v2.completed'))
 
+    REFUSED = UiReceipt(False, 'risk_rejected', 'refused')
+
+    def two_lots(self, environment, account, **second):
+        """Two positions of one instrument; `second` is how the later one differs."""
+        held = replace(
+            self.facade.state.positions[0], account_ref=account, strategy_id='manual-1', sellable_quantity=1000, quantity=1000, entry_day='2026-12-01'
+        )
+        manual = self.facade.state.manual
+        lots = (replace(held, lot_id='lot-1'), replace(held, lot_id='lot-2', **second))
+        self.enter(environment, positions=lots, manual=replace(manual, instruments=manual.instruments[:1], preview=None))
+        self.window.feedback_bar.close_button.click()
+        return tuple(f'TWSE:2330 · 做多／買進 1 張 · manual-1 v{lot.strategy_version} · {lot.entry_day} 進場' for lot in lots)
+
+    def close_lot(self, row, *, refused=False, confirm=True):
+        self.pick(self.window.positions, row)
+        send = self.facade.execute
+        with patch.object(self.facade, 'execute', side_effect=lambda command: self.REFUSED if refused else send(command)):
+            sent, asked = self.click('flatten_button', confirm=confirm)
+        self.window.manual_controls.intents.pending.clear()
+        return sent, asked
+
+    def lines(self):
+        return self.window.feedback_bar.message.text().split('\n')
+
+    def test_two_positions_of_one_instrument_each_keep_their_own_failure(self):
+        for environment, account in ((SIM, 'sim-stock'), (LOCAL, 'local-stock')):
+            for name, second in (('entry day', {'entry_day': '2026-12-02'}), ('strategy version', {'strategy_version': 9}), ('alike', {})):
+                with self.subTest(environment.value, differs=name):
+                    first, other = self.two_lots(environment, account, **second)
+                    if not second:
+                        first, other = first + ' · 按下時在第 1 列', other + ' · 按下時在第 2 列'
+                    failures = [f'「平倉 {lot}」沒有確認完成（帳戶 {account}）：refused' for lot in (first, other)]
+                    self.assertNotEqual(*failures)
+                    self.close_lot(0, refused=True)
+                    self.assertEqual(self.lines(), failures[:1])
+                    self.close_lot(1, refused=True)
+                    self.assertEqual(self.lines(), failures)
+                    self.assertNotIn('lot-', self.window.feedback_bar.message.text())
+                    self.close_lot(0)
+                    self.assertEqual(self.lines(), [failures[1], ui_text('v2.completed')])
+                    self.close_lot(1)
+                    self.assertEqual(self.lines(), [ui_text('v2.completed')])
+
+    def test_a_close_that_was_declined_takes_no_failure_away(self):
+        for environment, account in ((SIM, 'sim-stock'), (LOCAL, 'local-stock')):
+            for row in (1, 0):  # the other position, and the very one that was refused
+                with self.subTest(environment.value, row=row):
+                    first, _ = self.two_lots(environment, account, entry_day='2026-12-02')
+                    self.close_lot(0, refused=True)
+                    failure = f'「平倉 {first}」沒有確認完成（帳戶 {account}）：refused'
+                    _, asked = self.close_lot(row, confirm=False)
+                    self.assertEqual(len(asked), 1)
+                    self.assertEqual(self.lines()[0], failure)
+
+    def test_failures_of_two_lots_differ_even_when_each_was_alone_when_it_was_pressed(self):
+        first, other = self.two_lots(LOCAL, 'local-stock', entry_day='2026-12-02')
+        lots = self.facade.state.positions
+        for lot in lots:
+            self.apply(positions=(lot,))
+            self.close_lot(0, refused=True)
+        self.assertEqual(self.lines(), [f'「平倉 {lot}」沒有確認完成（帳戶 local-stock）：refused' for lot in (first, other)])
+
+    def test_a_close_is_named_by_the_account_it_was_pressed_in(self):
+        """The account changes, and the position leaves, while the question is open or the preview is answered."""
+        held = self.facade.state.positions
+        for environment, account in ((SIM, 'sim-stock'), (LOCAL, 'local-stock')):
+            with self.subTest(environment.value):
+                self.apply(positions=held)
+                self.two_lots(environment, account)
+                self.apply(positions=self.facade.state.positions[:1])
+                self.pick(self.window.positions, 0)
+                send = self.facade.execute
+
+                def leave():
+                    self.facade.state = replace(self.facade.state, version=self.facade.state.version + 1, account_ref='other', positions=())
+
+                def execute(command):
+                    if command.action is not UiAction.PREVIEW_MANUAL:
+                        return self.REFUSED
+                    receipt = send(command)
+                    leave()
+                    return receipt
+
+                def ask(_text):
+                    leave()
+                    self.window.apply_state(self.facade.state)
+                    return True
+
+                with patch.object(self.facade, 'execute', side_effect=execute), patch.object(self.window, '_confirm', side_effect=ask):
+                    self.window.flatten_button.click()
+                    self.drain()
+                self.assertEqual(self.window.state.account_ref, 'other')
+                self.assertEqual(
+                    self.lines(), [f'「平倉 TWSE:2330」沒有確認完成（帳戶 {account}）：' + (ui_text('v2.state_conflict') if environment is SIM else 'refused')]
+                )
+
+    def test_a_stop_of_one_environment_does_not_speak_for_the_other(self):
+        """Before the first sign-in the account has the same name in both."""
+        name = 'sinopac-pending'
+        self.enter(SIM, account_ref=name)
+        with patch.object(self.facade, 'execute', side_effect=lambda command: self.REFUSED):
+            self.window.command(UiAction.STOP_NEW)
+            self.drain()
+        self.assertEqual(self.lines(), [f'「停止新倉」沒有確認完成（帳戶 {name}）：refused'])
+        self.enter(LIVE, account_ref=name)
+        elsewhere = f'「停止新倉」沒有確認完成（帳戶 {name} · 券商模擬）：refused'
+        self.assertEqual(self.lines(), [elsewhere])
+        self.window.command(UiAction.STOP_NEW)
+        self.drain()
+        self.assertEqual(self.lines(), [elsewhere, ui_text('v2.completed')])
+        self.enter(SIM, account_ref=name)
+        self.assertEqual(self.lines()[0], f'「停止新倉」沒有確認完成（帳戶 {name}）：refused')
+        self.window.command(UiAction.STOP_NEW)
+        self.drain()
+        self.assertEqual(self.lines(), [ui_text('v2.completed')])
+
     def test_a_refused_change_of_environment_leaves_no_button_on_that_was_off(self):
         self.enter(SIM, positions=(replace(self.facade.state.positions[0], account_ref='sim-stock', strategy_id='strategy-1'),))
         self.pick(self.window.positions)

@@ -35,4 +35,7 @@ ENTRIES = (
     (78, 4275, 'ux2.unconfirmed.stop', '「停止新倉」沒有確認完成（帳戶 {0}）：'),
     (78, 4276, 'ux2.unconfirmed.cancel_entries', '「撤銷進場單」沒有確認完成（帳戶 {0}）：'),
     (78, 4277, 'ux2.unconfirmed.flatten', '「平倉 {1}」沒有確認完成（帳戶 {0}）：'),
+    (78, 4278, 'ux2.unconfirmed.position', '{0} · {1} · {2} · {3} 進場'),
+    (78, 4279, 'ux2.unconfirmed.row', '{0} · 按下時在第 {1} 列'),
+    (78, 4280, 'ux2.unconfirmed.environment', '{0} · {1}'),
 )
