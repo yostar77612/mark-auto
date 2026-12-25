@@ -951,7 +951,7 @@ class HeldSettingsFileTests(unittest.TestCase):
 
         def snapshots(contracts, timeout=30000, cb=None):
             stamp = wall_ns(self.clock.now())
-            return [SimpleNamespace(ts=stamp, buy_price=self.bid, sell_price=self.bid + 1, close=self.bid + 1)]
+            return [SimpleNamespace(code=item.code, ts=stamp, buy_price=self.bid, sell_price=self.bid + 1, close=self.bid + 1) for item in contracts]
 
         self.native.snapshots = snapshots
         resources = case.resources
