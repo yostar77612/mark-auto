@@ -48,6 +48,7 @@ class NoticeStorePort(Protocol):
     def summary(self, day: date) -> tuple[bool, str] | None: ...
     def summary_dates(self) -> dict[date, bool]: ...
     def closes(self) -> list[tuple]: ...
+    def revisions(self) -> dict[tuple[str, ...], int]: ...
     def remembered(self) -> dict[str, str]: ...
     def close(self) -> None: ...
 
@@ -181,6 +182,7 @@ class NoticeCenter:
         self._summaries: dict[date, bool] = {}
         self._written: dict[date, DailySummaryView] = {}  # by this process: shown also when the disk refuses them
         self._closes: dict[tuple[str, str, str, str], Close] = {}
+        self._revisions: dict[tuple[str, ...], int] = {}  # the last one of each point, also of those taken back
         self._pruned: date | None = None
 
     @property
@@ -218,7 +220,7 @@ class NoticeCenter:
         try:
             known = self.store.notices(facts.now - SHOWN, limit=100_000)
             values, last, dates = self.store.remembered(), self.store.last_seen(), self.store.seen_dates()
-            summaries, closes = self.store.summary_dates(), self.store.closes()
+            summaries, closes, revisions = self.store.summary_dates(), self.store.closes(), self.store.revisions()
         except DomainError as error:
             self._failed(error)  # meanwhile the notices go on without what earlier runs wrote
             self._loaded = error.code == 'notice_store_damaged'  # that is out of reach for good
@@ -229,11 +231,13 @@ class NoticeCenter:
             if key in former.active:
                 self._changed('REPLACED', replace(former.active[key], ended_at=notice.started_at, superseded=True), notice.started_at)
         self._episodes.active, self._episodes.ended = {**former.active, **self._episodes.active}, {**former.ended, **self._episodes.ended}
+        self._episodes.told = {**former.told, **self._episodes.told}
         self._recent = {**{row.notice_id: row for row in known}, **self._recent}
         deployed = json.loads(values['deployed']) if 'deployed' in values else None
         self._memory = _Memory(values.get('running') == '1', None if deployed is None else frozenset(deployed), values.get('position'), values)
         self._summaries, self._last_seen = {**summaries, **self._summaries}, last
         self._first_day = min((day for day in (*dates[:1], self._first_day) if day is not None), default=None)
+        self._revisions = {**revisions, **self._revisions}
         for row in closes:
             point = ClosingPoint(date.fromisoformat(row[0]), *row[1:4], *(Decimal(value) for value in row[4:8]), row[10])
             self._closes.setdefault(tuple(row[:4]), Close(point, row[8], bool(row[9])))
@@ -335,15 +339,15 @@ class NoticeCenter:
                 continue
             if former is not None:  # more is known of that day now; both values stay on file
                 logger.warning('closing point of %s corrected (%s)', point.trade_date, point.source)
-            revision = 0 if former is None else former.point.revision + 1
+            self._revisions[key] = revision = self._revisions.get(key, -1) + 1
             close = replace(close, point=replace(point, revision=revision))
             self._closes = {**self._closes, key: close}  # readers of the screen iterate over it
             values = (str(value) for value in (point.realized, point.unrealized, point.costs, point.equity))
             self._waiting.append(('close', (*key, *values, close.model, int(close.began), revision, _utc(now))))
         for key in revoked:
             if key in self._closes:
+                self._waiting.append(('revoked', (*key, self._closes[key].point.revision)))
                 self._closes = {other: close for other, close in self._closes.items() if other != key}
-                self._waiting.append(('revoked', key))
 
     def _write(self, now: datetime) -> None:
         today = now.astimezone(TAIPEI).date()

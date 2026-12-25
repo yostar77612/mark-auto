@@ -3,6 +3,8 @@
 The engine closes a position for its stop, the expiry of the contract, the longest holding time, the forced exit of the day,
 the time limit of an intraday model, and the exit its strategy decides at the close of a bar. While automatic trading is
 paused it decides none of the last two kinds, so nobody writes down that an exit is due; here the same rules are asked for them.
+
+An exit that was sent is watched as well: the position is there until it is filled.
 """
 
 from collections.abc import Callable
@@ -17,16 +19,29 @@ from quantlab.trading.application.research import ResearchResult, exit_signal
 from quantlab.trading.application.research_model_execution import _today_session_complete, is_research_model_record, model_exit_reason
 from quantlab.trading.application.research_strategy_board import ResearchStrategyBoard
 from quantlab.trading.application.state import ACTIVE
-from quantlab.trading.domain.auto_cycle import complete_buckets, force_exit_window, held_bars_over, position_overdue, standing_exit
+from quantlab.trading.domain.auto_cycle import RETRY_INTERVAL, complete_buckets, force_exit_window, held_bars_over, position_overdue, standing_exit
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
-from quantlab.trading.domain.models import Environment, OrderStatus
+from quantlab.trading.domain.models import Environment, Market, OrderStatus
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.strategy import is_intraday_research_model
 from .official_daily_source import OfficialDailyStockSource
 
 UNSENT, IN_DOUBT, OVERDUE = 'EXIT_UNSENT', 'EXIT_UNKNOWN', 'EXIT_OVERDUE'
+UNFILLED, PARTLY, LEFT_OPEN = 'EXIT_UNFILLED', 'EXIT_PARTLY_FILLED', 'EXIT_LEFT_OPEN'
 SENDING = 'SENDING'
 _ASK_AGAIN = timedelta(minutes=5)  # for a decision whose history is not there yet
+CLOSING_AUCTION = timedelta(minutes=5)  # of the stocks: nothing trades from 13:25 to the single match at 13:30
+
+
+def trading_until(spec, session) -> datetime:
+    """When an order can no longer be filled at once."""
+    return session.closes_at - CLOSING_AUCTION if spec.market is Market.STOCK else session.closes_at
+
+
+def remaining(state, lot) -> str:
+    """'2/4': what is left of a position some of which its exits have closed; '' when they closed nothing."""
+    closed = sum(order.filled for order in state.orders if order.plan.exit_lot_id == lot.lot_id)
+    return f'{lot.quantity}/{lot.quantity + closed}' if closed else ''
 
 
 class ExitWatch:
@@ -53,8 +68,15 @@ class ExitWatch:
         spec = engine.catalog.resolve(lot.instrument_id)
         calendar = calendar_for_instrument(engine.calendar, spec)
         window = force_exit_window(lot.policy.kind, spec.market, calendar.day_session(lot.holding_origin)) if typed else None
-        if any(order.status in ACTIVE for order in orders):
-            return OVERDUE if window is not None and position_overdue(window, now, lot.quantity) else ''
+        working = any(order.status in ACTIVE for order in orders)
+        if working and window is not None and position_overdue(window, now, lot.quantity):
+            return OVERDUE
+        if state.environment is Environment.BROKER_SIMULATION:  # the local simulation fills when its owner advances it
+            sent = self._sent(state, lot, orders, spec, calendar, window, now)
+            if sent:
+                return sent
+        if working:
+            return ''
         today = now.astimezone(TAIPEI).date()
         due = (
             window is not None
@@ -69,6 +91,30 @@ class ExitWatch:
             and self._decided(engine, state, lot, record, calendar, now)
         )
         return UNSENT if due else ''
+
+    @staticmethod
+    def _sent(state, lot, orders, spec, calendar, window, now: datetime) -> str:
+        """What became of the exit that was sent last: not filled in the time after which the engine itself would send another
+        one, or still not when its session closed."""
+        if not orders or orders[-1].status in (OrderStatus.REJECTED, OrderStatus.FILLED):
+            return ''
+        last = orders[-1].plan.decision_at
+        days = [row for row in calendar.sessions if row.kind == 'DAY']
+        session = next((row for row in days if row.trade_date == last.astimezone(TAIPEI).date()), None)
+        if session is None:
+            return ''
+        if now >= session.closes_at:
+            if any(row.trade_date > session.trade_date and row.opens_at <= now for row in days):
+                return ''  # the next session decides anew
+            return OVERDUE if window is not None else LEFT_OPEN
+        if orders[-1].status not in ACTIVE:
+            return ''
+        # The forced exit is cancelled and sent again at a new price: that is one exit, waiting since the first of them.
+        first = min((row.plan.decision_at for row in orders if window is not None and row.plan.decision_at >= window.due_at), default=last)
+        waited = min(now, trading_until(spec, session)) - max(min(first, last), session.opens_at)
+        if waited <= RETRY_INTERVAL:
+            return ''
+        return PARTLY if remaining(state, lot) else UNFILLED
 
     @staticmethod
     def _standing(engine, state, lot, spec, now: datetime) -> bool:

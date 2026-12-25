@@ -5,14 +5,18 @@ The notice loop of runtime/server.py runs on its own thread beside the three oth
 
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
 import full_day_rehearsal as rehearsal
+from test_trading_adapters import instrument
 from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.application.notice_contracts import NoticeQuery
-from quantlab.trading.domain.models import OrderStatus
+from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
+from quantlab.trading.domain.models import HoldingKind, Market, OrderStatus
 from quantlab.trading.runtime import notices
+from quantlab.trading.runtime.notice_exits import ExitWatch
 from quantlab.trading.runtime.protocol import Operation, Request
 
 DAY = rehearsal.TODAY
@@ -235,12 +239,71 @@ class FaultTests(Day):
         state = engine.state
         (lot,) = (lot for lot in state.positions if lot.quantity)
         entry = next(order for order in state.orders if order.order_id == lot.lot_id)
-        working = replace(entry, order_id='exit', status=OrderStatus.ACCEPTED, plan=replace(entry.plan, reduce_only=True, exit_lot_id=lot.lot_id))
-        sent = replace(state, orders=(*state.orders, working))
         for clock, alone, with_order in (((10, 0), (), ()), ((13, 36), ('EXIT_UNSENT',), ()), ((13, 46), ('EXIT_UNSENT',), ('EXIT_OVERDUE',))):
-            self.app.clock.value = rehearsal.taipei(DAY, *clock)
+            self.app.clock.value = now = rehearsal.taipei(DAY, *clock)
+            plan = replace(entry.plan, reduce_only=True, exit_lot_id=lot.lot_id, decision_at=now - timedelta(seconds=30), deadline=now)
+            sent = replace(state, orders=(*state.orders, replace(entry, order_id='exit', status=OrderStatus.ACCEPTED, filled=0, plan=plan)))
             self.assertEqual(tuple(code for _subject, code in reader._exits(engine, state)[0]), alone, clock)
             self.assertEqual(tuple(code for _subject, code in reader._exits(engine, sent)[0]), with_order, clock)
+
+    def test_what_became_of_an_exit_that_was_sent(self):
+        self.begin()
+        engine, reader = self.app.engine, rehearsal.server.NoticeReader(self.app.bundle)
+        (held,) = (lot for lot in engine.state.positions if lot.quantity)
+        entry = next(order for order in engine.state.orders if order.order_id == held.lot_id)
+        swing = replace(held, policy=replace(held.policy, kind=HoldingKind.SWING, min_days=1, max_days=60))
+        monday = rehearsal.date(2026, 10, 27)
+
+        def found(now, *exits, lot=swing, answering=True):
+            """``exits``: when each was sent, its status and what it filled."""
+            orders = []
+            for index, (sent, status, filled) in enumerate(exits):
+                plan = replace(entry.plan, reduce_only=True, exit_lot_id=lot.lot_id, decision_at=sent, deadline=sent + timedelta(seconds=30))
+                orders.append(replace(entry, order_id=f'exit{index}', key=f'exit{index}', status=status, filled=filled, plan=plan))
+            left = replace(lot, quantity=4 - sum(row[2] for row in exits), sellable_quantity=0)
+            self.app.clock.value = now
+            state = replace(engine.state, orders=(*engine.state.orders, *orders), positions=(left,))
+            return [(subject.removeprefix(SPEC).strip(), code) for subject, code in reader._exits(engine, state, answering)[0]]
+
+        def at(*clock, day=DAY):
+            return rehearsal.taipei(day, *clock)
+
+        accepted, partly, gone, refused = OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED
+        self.assertEqual(found(at(10, 0, 30), (at(10), accepted, 0)), [])
+        self.assertEqual(found(at(10, 0, 31), (at(10), accepted, 0)), [('', 'EXIT_UNFILLED')])
+        self.assertEqual(found(at(10, 0, 31), (at(10), accepted, 0), answering=False), [])  # it may be filled by now
+        self.assertEqual(found(at(10, 0, 31), (at(10), partly, 1)), [('3/4', 'EXIT_PARTLY_FILLED')])
+        self.assertEqual(found(at(10, 0, 10), (at(9), gone, 0), (at(10), accepted, 0)), [])  # the one before is another exit
+        self.assertEqual(found(at(8, 45, 20), (at(8), accepted, 0)), [])  # nothing trades before the open
+        self.assertEqual(found(at(13, 45), (at(10), accepted, 0)), [('', 'EXIT_LEFT_OPEN')])
+        self.assertEqual(found(at(13, 45), (at(10), gone, 1)), [('3/4', 'EXIT_LEFT_OPEN')])  # the broker took back the rest
+        self.assertEqual(found(at(13, 45), (at(10), gone, 0), lot=held), [('', 'EXIT_OVERDUE')])
+        self.assertEqual(found(at(8, 0, day=monday), (at(10), gone, 0)), [('', 'EXIT_LEFT_OPEN')])
+        self.assertEqual(found(at(9, 0, day=monday), (at(10), gone, 0)), [])
+        # The forced exit is one, however often it is priced again; an order from before it is not part of it.
+        self.assertEqual(found(at(13, 36, 5), (at(13, 35), gone, 0), (at(13, 36), accepted, 0), lot=held), [('', 'EXIT_UNFILLED')])
+        self.assertEqual(found(at(13, 35, 20), (at(11), gone, 0), (at(13, 35), accepted, 0), lot=held), [])
+        # Refused today, the exit is due again whatever the price does now.
+        self.assertEqual(found(at(10, 0, 31), (at(10), refused, 0)), [('', 'EXIT_UNSENT')])
+        self.assertEqual(found(at(9, 0, day=monday), (at(10), refused, 0)), [])
+
+    def test_an_exit_of_a_stock_waits_for_the_match_of_the_closing_auction(self):
+        self.begin()
+        engine, stock = self.app.engine, instrument(Market.STOCK)
+        calendar = calendar_for_instrument(engine.calendar, stock)
+        lot = SimpleNamespace(lot_id='lot', quantity=1000)
+        entry = engine.state.orders[-1]
+
+        def sent(at, now):
+            plan = replace(entry.plan, reduce_only=True, exit_lot_id='lot', decision_at=at, deadline=at + timedelta(seconds=30))
+            order = replace(entry, status=OrderStatus.ACCEPTED, filled=0, plan=plan)
+            return ExitWatch._sent(SimpleNamespace(orders=(order,)), lot, [order], stock, calendar, None, now)
+
+        clock = lambda *value: rehearsal.taipei(DAY, *value)  # noqa: E731
+        self.assertEqual(sent(clock(13, 24, 50), clock(13, 29, 59)), '')
+        self.assertEqual(sent(clock(13, 27), clock(13, 29, 59)), '')
+        self.assertEqual(sent(clock(13, 24), clock(13, 24, 31)), 'EXIT_UNFILLED')
+        self.assertEqual(sent(clock(13, 27), clock(13, 30)), 'EXIT_LEFT_OPEN')
 
     def test_an_exit_whose_result_is_unknown(self):
         self.begin()

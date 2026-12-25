@@ -4,7 +4,7 @@
 condition begins, one when it is over, and for an urgent one another every ten minutes in between.
 
 Losing a connection or the quotes matters while the market is open. Such a notice ends with the session, unresolved, and the next
-session is judged anew.
+session is judged anew. A contract that simply does not trade is not an interruption: it has a notice of its own, once a session.
 
 What a snapshot cannot tell is undecided. It neither begins nor ends a notice: a program that has just been started knows
 nothing yet, and that is not the same as nothing being wrong.
@@ -23,6 +23,7 @@ UP, DOWN = 'UP', 'DOWN'  # of a part of the program; '' is undecided
 REPEAT_EVERY = timedelta(minutes=10)
 CLEAR_FOR = timedelta(seconds=60)  # so long a condition stays away before it counts as over
 FLAPPING_FOR = timedelta(minutes=10)  # and so long when it was over and came back within this time
+ONCE_FOR = timedelta(hours=12)  # longer than a session, shorter than the time to the next one
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class Kind:
     family: str = ''  # of the same trouble under another name: the later name replaces the former
     clear: timedelta = CLEAR_FOR  # how long it has to stay away before it is over
     session: bool = False  # it is about the open market and ends with it
+    once: bool = False  # told once a session, however often it comes back
 
 
 _NOW = timedelta(0)
@@ -41,6 +43,10 @@ KINDS: Mapping[str, Kind] = {
     'EXIT_UNSENT': Kind(URGENT, 'CLOSE_AT_BROKER', timedelta(seconds=10), 'EXIT'),
     'EXIT_UNKNOWN': Kind(URGENT, 'CHECK_BROKER_ORDER', _NOW, 'EXIT'),
     'EXIT_OVERDUE': Kind(URGENT, 'CLOSE_AT_BROKER', timedelta(seconds=10), 'EXIT'),
+    # The order is at the broker: closing by hand as well would sell twice. The reader measures how long it has been there.
+    'EXIT_UNFILLED': Kind(URGENT, 'CHECK_EXIT_ORDER', _NOW, 'EXIT'),
+    'EXIT_PARTLY_FILLED': Kind(URGENT, 'CHECK_EXIT_ORDER', _NOW, 'EXIT'),
+    'EXIT_LEFT_OPEN': Kind(WARNING, 'WATCH_NEXT_SESSION', timedelta(seconds=30), 'EXIT'),  # the fill of the closing auction may still come
     'ORDER_UNKNOWN': Kind(URGENT, 'CHECK_BROKER_ORDER'),
     # The heartbeat runs every five seconds and names a stall; until then it looks like a failed write.
     'LEDGER_FAILED': Kind(URGENT, 'RESTART_AND_RECONCILE', timedelta(seconds=6), 'ENGINE'),
@@ -48,7 +54,8 @@ KINDS: Mapping[str, Kind] = {
     'ENGINE_STALLED': Kind(URGENT, 'RESTART_AND_RECONCILE', _NOW, 'ENGINE'),
     'BROKER_DISCONNECTED': Kind(URGENT, 'RECONNECT_BROKER', timedelta(seconds=10), session=True),
     'RECONCILE_INTERRUPTED': Kind(URGENT, 'CHECK_BROKER_POSITION', session=True),
-    'QUOTE_INTERRUPTED': Kind(URGENT, 'CHECK_BROKER_POSITION', timedelta(seconds=10), session=True),
+    'QUOTE_INTERRUPTED': Kind(URGENT, 'CHECK_BROKER_POSITION', timedelta(seconds=10), 'QUOTE', session=True),
+    'QUOTE_UNTRADED': Kind(WARNING, 'WATCH_PRICE', timedelta(seconds=10), 'QUOTE', FLAPPING_FOR, session=True, once=True),
     'MARKET_INTERRUPTED': Kind(WARNING, 'CHECK_CONNECTION', session=True),
     'AUTOMATIC_PAUSED': Kind(WARNING, 'PREPARE_AND_RESUME', clear=_NOW),  # only the owner ends it, at once
     'STRATEGY_DISABLED': Kind(INFO, 'CHECK_STRATEGY'),  # his own doing
@@ -69,8 +76,14 @@ EVENTS = frozenset(code for code, kind in KINDS.items() if kind.level == INFO)
 SENDING = timedelta(seconds=10)  # an order handed to the broker for so long without an answer is in doubt as well
 _LOCKS = {'STALLED': 'ENGINE_STALLED', 'LEDGER': 'LEDGER_FAILED', 'FAULT': 'ENGINE_FAULT'}
 # Whether a position is affected follows from the trouble itself, not from what the book holds now.
-_OWN_POSITION = frozenset(('EXIT_UNSENT', 'EXIT_UNKNOWN', 'EXIT_OVERDUE', 'ORDER_UNKNOWN', 'QUOTE_INTERRUPTED', 'SHADOW_STOPPED', 'BACKUP_FAILED'))
-_EXITS = ('EXIT_UNSENT', 'EXIT_UNKNOWN', 'EXIT_OVERDUE')
+_EXITS = tuple(code for code, kind in KINDS.items() if kind.family == 'EXIT')
+_QUOTES = ('QUOTE_INTERRUPTED', 'QUOTE_UNTRADED')
+_OWN_POSITION = frozenset((*_EXITS, *_QUOTES, 'ORDER_UNKNOWN', 'SHADOW_STOPPED', 'BACKUP_FAILED'))
+
+
+def _about(subject: str) -> str:
+    """The instrument of a subject; what is left of a partly filled exit stands behind it."""
+    return subject.partition(' ')[0]
 
 
 @dataclass(frozen=True)
@@ -98,7 +111,10 @@ class Snapshot:
     exits_known: bool = True  # False: of some position it could not be told
     unknown_orders: tuple[str, ...] | None = None  # instruments
     sending: tuple[tuple[str, str], ...] = ()  # (instrument, code) of what is on its way to the broker right now
-    quotes: tuple[tuple[str, bool], ...] | None = None  # open positions without a usable quote; True: a stop of the program depends on it
+    quotes: tuple[tuple[str, bool], ...] | None = None  # open positions whose quote gets no answer; True: a stop of the program depends on it
+    untraded: tuple[str, ...] = ()  # open positions whose quote is answered but too old to judge their stop by: nothing traded
+    unjudged: frozenset[tuple[str, str]] = frozenset()  # (code, instrument) that this moment says nothing about, as an auction
+    ended: tuple[tuple[str, str, datetime], ...] = ()  # (code, instrument) that ended with a session of the instrument, and when
     book: bool = True  # False: there never was a ledger, so there is no position of the program
     broker: str = ''
     broker_code: str = ''
@@ -134,14 +150,15 @@ class Condition:
 @dataclass(frozen=True)
 class Judgement:
     raised: tuple[Condition, ...] = ()
-    undecided: frozenset[str] = frozenset()  # codes
+    undecided: frozenset[str | tuple[str, str]] = frozenset()  # codes, or a code of one instrument
     position: str | None = None  # as it is now, for what is still undecided
+    ended: tuple[tuple[str, str, datetime], ...] = ()
 
 
 def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str] | None = None) -> Judgement:
     """``was_running``: automatic trading ran when it was last seen. ``deployed``: the strategies that were active then."""
     raised: list[Condition] = []
-    undecided: set[str] = set()
+    undecided: set[str | tuple[str, str]] = set(facts.unjudged)
 
     def add(code: str, subject: str = '', *, position: str = facts.position, level: str = '', **more) -> None:
         raised.append(Condition(code, subject, level or KINDS[code].level, position, **more))
@@ -165,10 +182,12 @@ def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str
         if (code, subject) not in known:
             add(code, subject, position=UNKNOWN, confirm=SENDING)
     if facts.quotes is None:
-        undecided.add('QUOTE_INTERRUPTED')
+        undecided.update(_QUOTES)
     elif facts.in_session:
         for subject, protective in facts.quotes:
             add('QUOTE_INTERRUPTED', subject, position=YES, level=URGENT if protective else WARNING)
+        for subject in facts.untraded:
+            add('QUOTE_UNTRADED', subject, position=YES)
 
     # Between two sessions nothing can be closed: a connection lost at night waits for the next opening.
     for code, part, detail in (
@@ -201,7 +220,7 @@ def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str
     for stage in facts.faulted:
         if not (facts.lock and stage in ('HEARTBEAT', 'TRADING')):  # the lock says more
             add('BACKGROUND_FAULT', stage)
-    return Judgement(tuple(raised), frozenset(undecided), None if facts.strategies is None else facts.position)
+    return Judgement(tuple(raised), frozenset(undecided), None if facts.strategies is None else facts.position, facts.ended)
 
 
 @dataclass(frozen=True)
@@ -232,6 +251,7 @@ def _within(earlier: datetime, now: datetime, span: timedelta) -> bool:
 class Episodes:
     active: dict[tuple[str, str], Notice] = field(default_factory=dict)
     ended: dict[tuple[str, str], datetime] = field(default_factory=dict)
+    told: dict[tuple[str, str], datetime] = field(default_factory=dict)  # when each last began
     _seen: dict[tuple[str, str], datetime] = field(default_factory=dict)  # raised, not confirmed yet
     _clear: dict[tuple[str, str], datetime] = field(default_factory=dict)  # gone, not over yet
     _flapping: set[tuple[str, str]] = field(default_factory=set)
@@ -243,6 +263,7 @@ class Episodes:
         for row in sorted(notices, key=lambda row: row.started_at):
             if row.code in EVENTS:
                 continue
+            result.told[row.key] = row.started_at
             if row.ended_at is None:
                 result.active[row.key] = row
             elif not row.superseded:
@@ -255,20 +276,23 @@ class Episodes:
         ``closed``: when the session in which something began was over, or None while it is not."""
         changes = []
         for notice in tuple(self.active.values()):
-            over = closed(notice.started_at) if KINDS[notice.code].session else None
+            ends = [closed(notice.started_at)] if KINDS[notice.code].session else []
+            ends += [at for code, subject, at in judgement.ended if (code, subject) == (notice.code, _about(notice.subject)) and notice.started_at < at]
+            over = min((at for at in ends if at is not None), default=None)
             if over is not None and over <= now:
                 changes.append(('CLOSED', self._end(notice, over, superseded=True, unresolved=True)))
         raised = {row.key: row for row in judgement.raised}
         changes += [change for row in judgement.raised for change in self._raise(row, now)]
         self._seen = {key: at for key, at in self._seen.items() if key in raised}
-        named = {(KINDS[code].family, subject) for code, subject in raised if (code, subject) in self.active and KINDS[code].family}
+        named = {(KINDS[code].family, _about(subject)) for code, subject in raised if (code, subject) in self.active and KINDS[code].family}
         for key, notice in tuple(self.active.items()):
             if key in raised:
                 continue
-            if (KINDS[key[0]].family, key[1]) in named:
+            about = _about(key[1])
+            if (KINDS[key[0]].family, about) in named:
                 changes.append(('REPLACED', self._end(notice, now, superseded=True)))
                 continue
-            if key[0] in judgement.undecided:
+            if key[0] in judgement.undecided or (key[0], about) in judgement.undecided:
                 self._clear.pop(key, None)
                 if judgement.position not in (None, notice.position) and key[0] not in _OWN_POSITION:
                     self.active[key] = notice = replace(notice, position=judgement.position)
@@ -294,6 +318,8 @@ class Episodes:
         if notice is not None and row.since is not None and row.since > notice.started_at:
             changes, notice = [('END', self._end(notice, row.since))], None
         if notice is None:
+            if KINDS[row.code].once and row.key in self.told and _within(self.told[row.key], now, ONCE_FOR):
+                return changes
             confirm = KINDS[row.code].confirm if row.confirm is None else row.confirm
             if _within(self._seen.setdefault(row.key, now), now, confirm):
                 return []
@@ -303,7 +329,7 @@ class Episodes:
             notice = Notice(f'{row.code}:{row.subject}:{now.isoformat()}', row.code, row.subject, row.level, row.position, row.detail, now, now)
             if KINDS[row.code].clear and row.key in self.ended and _within(self.ended[row.key], now, FLAPPING_FOR):
                 self._flapping.add(row.key)
-            self.active[row.key] = notice
+            self.active[row.key], self.told[row.key] = notice, now
             return [*changes, ('START', notice)]
         worse = row.level == URGENT != notice.level
         due = row.level == URGENT and not _within(notice.notified_at, now, REPEAT_EVERY)

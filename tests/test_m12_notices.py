@@ -60,6 +60,9 @@ WRONG = {
     'EXIT_UNSENT': (dict(exits=(('TMF', 'EXIT_UNSENT'),)), 'TMF'),
     'EXIT_UNKNOWN': (dict(exits=(('TMF', 'EXIT_UNKNOWN'),)), 'TMF'),
     'EXIT_OVERDUE': (dict(exits=(('TMF', 'EXIT_OVERDUE'),)), 'TMF'),
+    'EXIT_UNFILLED': (dict(exits=(('TMF', 'EXIT_UNFILLED'),)), 'TMF'),
+    'EXIT_PARTLY_FILLED': (dict(exits=(('TMF 2/4', 'EXIT_PARTLY_FILLED'),)), 'TMF 2/4'),
+    'EXIT_LEFT_OPEN': (dict(exits=(('TMF', 'EXIT_LEFT_OPEN'),)), 'TMF'),
     'ORDER_UNKNOWN': (dict(unknown_orders=('TMF',)), 'TMF'),
     'LEDGER_FAILED': (dict(lock='LEDGER'), ''),
     'ENGINE_FAULT': (dict(lock='FAULT'), ''),
@@ -67,6 +70,7 @@ WRONG = {
     'BROKER_DISCONNECTED': (dict(broker=DOWN), ''),
     'RECONCILE_INTERRUPTED': (dict(reconciliation=DOWN), ''),
     'QUOTE_INTERRUPTED': (dict(quotes=(('TMF', True),)), 'TMF'),
+    'QUOTE_UNTRADED': (dict(untraded=('TMF',)), 'TMF'),
     'MARKET_INTERRUPTED': (dict(market=DOWN), ''),
     'AUTOMATIC_PAUSED': (dict(automatic='HALTED', automatic_code='automatic_market_gap'), ''),
     'STRATEGY_EVIDENCE_EXPIRED': (dict(strategies=(Strategy('s1', 1, 'DS18', 'RULE_VALID', True),)), 'DS18'),
@@ -115,24 +119,25 @@ class RuleTests(Folder):
                 start = at(hour=9)
                 self.center.turn(well(start))
                 self.assertEqual(self.shown(), [])
-                now = self.run_from(start + timedelta(seconds=2), 20, **wrong)
+                now = self.run_from(start + timedelta(seconds=2), 40, **wrong)
                 (row,) = self.shown()
                 self.assertEqual((row.code, row.subject, row.level, row.ended_at), (code, subject, KINDS[code].level, None))
                 self.assertEqual(row.action_code, KINDS[code].action)
                 began, told = row.started_at, row.notified_at
-                now = self.run_from(now, 560, 10, **wrong)
+                now = self.run_from(now, 540, 10, **wrong)
                 self.assertEqual([(row.started_at, row.notified_at) for row in self.shown()], [(began, told)])  # once
                 now = self.run_from(now, 100, 10, **wrong)
                 (row,) = self.shown()
                 waited = row.notified_at - told
                 self.assertTrue(timedelta(minutes=10) <= waited <= timedelta(minutes=10, seconds=12) if code in URGENT else not waited, waited)
                 over = now + timedelta(seconds=2)
-                self.run_from(over, 58)
+                clear = int(KINDS[code].clear.total_seconds()) or 60
+                self.run_from(over, clear - 2)
                 self.assertEqual(self.shown()[0].ended_at, None if KINDS[code].clear else over)
-                self.run_from(over + timedelta(seconds=60), 0)
+                self.run_from(over + timedelta(seconds=clear), 0)
                 (row,) = self.shown()
                 self.assertEqual((row.ended_at, row.superseded), (over, False))
-                self.run_from(over + timedelta(seconds=62), 60)
+                self.run_from(over + timedelta(seconds=clear + 2), 60)
                 self.assertEqual(self.shown(), [row])  # and once only
 
     def test_whether_a_position_is_affected_is_never_guessed(self):
@@ -223,6 +228,55 @@ class RuleTests(Folder):
     def test_the_quote_of_a_position_the_owner_guards_himself_is_a_warning(self):
         self.run_from(at(), 12, quotes=(('TMF', False),))
         self.assertEqual([(row.code, row.level) for row in self.shown()], [('QUOTE_INTERRUPTED', 'WARNING')])
+
+    def test_a_thin_contract_is_told_once_a_session_also_after_a_restart(self):
+        thin = dict(untraded=('TMF',))
+        self.run_from(at(FRIDAY, 9, 10), 20, **thin)
+        self.assertEqual([(row.code, row.level, row.position) for row in self.shown()], [('QUOTE_UNTRADED', 'WARNING', YES)])
+        now = self.run_from(at(FRIDAY, 9, 11), 700, 10)
+        self.assertIsNotNone(self.shown()[0].ended_at)
+        self.run_from(now, 60, **thin)
+        self.restart()
+        self.run_from(now + timedelta(minutes=2), 60, **thin)
+        self.assertEqual(len(self.shown()), 1)
+        self.run_from(at(MONDAY, 9, 10), 20, **thin)
+        self.assertEqual(len(self.shown(kind='HISTORY')), 2)
+
+    def test_a_thin_contract_whose_quotes_then_stop_did_not_recover(self):
+        now = self.run_from(at(), 20, untraded=('TMF', '2330'))
+        self.run_from(now, 20, quotes=(('TMF', True),), untraded=('2330',))
+        rows = {(row.code, row.subject): row for row in self.shown()}
+        self.assertEqual((rows['QUOTE_UNTRADED', 'TMF'].superseded, rows['QUOTE_UNTRADED', '2330'].ended_at), (True, None))
+        self.assertEqual((rows['QUOTE_INTERRUPTED', 'TMF'].level, rows['QUOTE_INTERRUPTED', 'TMF'].ended_at), ('URGENT', None))
+
+    def test_a_moment_that_says_nothing_about_one_contract_leaves_its_notice(self):
+        now = self.run_from(at(), 20, quotes=(('TMF', True), ('2330', True)))
+        self.run_from(now, 90, unjudged=frozenset({('QUOTE_INTERRUPTED', '2330')}))
+        self.assertEqual({row.subject: row.ended_at is None for row in self.shown()}, {'TMF': False, '2330': True})
+
+    def test_a_notice_ends_with_the_session_of_its_own_contract(self):
+        now = self.run_from(at(hour=13, minute=29), 60, quotes=(('TMF', True), ('2330', True)))
+        ended = (('QUOTE_INTERRUPTED', '2330', at(hour=13, minute=30)), ('EXIT_LEFT_OPEN', 'TMF', at(hour=8, minute=45)))
+        self.run_from(now, 20, quotes=(('TMF', True),), ended=ended)
+        rows = {row.subject: row for row in self.shown()}
+        self.assertEqual((rows['2330'].ended_at, rows['2330'].unresolved, rows['TMF'].ended_at), (at(hour=13, minute=30), True, None))
+
+    def test_a_position_left_open_is_told_until_its_market_opens_again(self):
+        self.run_from(at(FRIDAY, 13, 45), 60, exits=(('TMF 2/4', 'EXIT_LEFT_OPEN'),))
+        self.run_from(at(FRIDAY, 14), 3600 * 60, 3600, exits=(('TMF 2/4', 'EXIT_LEFT_OPEN'),))
+        (row,) = (row for row in self.shown() if row.code == 'EXIT_LEFT_OPEN')
+        self.assertEqual((row.level, row.notified_at, row.ended_at), ('WARNING', row.started_at, None))
+        self.run_from(at(MONDAY, 8, 45), 4, ended=(('EXIT_LEFT_OPEN', 'TMF', at(MONDAY, 8, 45)),))
+        (row,) = (row for row in self.shown() if row.code == 'EXIT_LEFT_OPEN')
+        self.assertEqual((row.ended_at, row.unresolved), (at(MONDAY, 8, 45), True))
+
+    def test_an_exit_that_is_filled_bit_by_bit_stays_the_same_trouble(self):
+        now = self.run_from(at(), 0, exits=(('TMF', 'EXIT_UNFILLED'),))
+        for left in ('3/4', '1/4'):
+            now = self.run_from(now + timedelta(seconds=2), 0, exits=((f'TMF {left}', 'EXIT_PARTLY_FILLED'),))
+        self.assertEqual([(row.subject, row.superseded, row.ended_at is None) for row in self.shown()], [('TMF 1/4', False, True), ('TMF 3/4', True, False), ('TMF', True, False)])
+        self.run_from(now + timedelta(seconds=2), 60)
+        self.assertEqual((self.shown()[0].superseded, self.shown()[0].ended_at), (False, now + timedelta(seconds=2)))
 
     def test_without_a_ledger_ever_nothing_is_urgent(self):
         for lock in ('LEDGER', 'STALLED', 'FAULT'):
@@ -598,6 +652,8 @@ class CloseTests(Folder):
         for _ in range(2):
             self.assertEqual([(row.equity, row.revision) for row in self.closes()], [(D(999), 1)])
             self.restart()
+            self.center.turn(well(at(second=5)))  # what is on disk alone
+            self.assertEqual([(row.equity, row.revision) for row in self.closes()], [(D(999), 1)])
             self.center.turn(well(at(second=6)), (), (Close(close(DAY, 999)),))
         self.assertEqual(self.center.store._rows('SELECT equity,revision FROM closes ORDER BY revision'), [('5', 0), ('999', 1)])
 
@@ -607,6 +663,27 @@ class CloseTests(Folder):
             self.center.turn(well(at()), (), (Close(close(DAY, 5)),), ((DAY.isoformat(), 'BROKER_SIMULATION', 's1', '1'),))
             self.assertEqual([row.source for row in self.closes()], ['SHADOW'])
             self.restart()
+
+    def test_a_new_value_after_one_was_taken_back_is_there_after_a_restart_as_well(self):
+        key = (DAY.isoformat(), 'BROKER_SIMULATION', 's1', '1')
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                self.setUp()
+                self.center.turn(well(at()), (), (Close(close(DAY, 5)),))
+                self.center.turn(well(at(second=2)), (), (Close(close(DAY, 5)),), (key,))
+                if restarted:
+                    self.restart()
+                    self.center.turn(well(at(second=3)), (), (Close(close(DAY, 5)),), (key,))
+                self.assertEqual(self.closes(), ())
+                self.center.turn(well(at(second=4)), (), (Close(close(DAY, 7)),))
+                for _ in range(2):
+                    self.assertEqual([(row.equity, row.revision) for row in self.closes()], [(D(7), 1)])
+                    self.restart()
+                    self.center.turn(well(at(second=6)))
+                self.center.turn(well(at(second=8)), (), (), (key,))
+                self.restart()
+                self.center.turn(well(at(second=10)))
+                self.assertEqual(self.closes(), ())
 
     def test_the_shadow_point_counts_finished_trades_and_the_open_one_at_the_close(self):
         def trade(entry, leave, result='MATCH', **values):
@@ -659,16 +736,16 @@ class ContractTests(Folder):
                 NoticeQuery(*values)
 
     def test_every_code_has_its_three_sentences(self):
-        texts = {key: value for _phase, _order, key, value in ENTRIES}
+        texts = {key.lower(): value for _phase, _order, key, value in ENTRIES}
         for code, kind in KINDS.items():
-            self.assertTrue(texts['notice.what.' + code].endswith('。'))
-            self.assertIn('notice.action.' + kind.action, texts)
-            self.assertIn('notice.level.' + kind.level, texts)
+            self.assertTrue(texts['notice.what.' + code.lower()].endswith('。'))
+            self.assertIn('notice.action.' + kind.action.lower(), texts)
+            self.assertIn('notice.level.' + kind.level.lower(), texts)
         for position in (YES, NO, UNKNOWN):
-            self.assertIn('notice.position.' + position, texts)
+            self.assertIn('notice.position.' + position.lower(), texts)
         numbers = [order for _phase, order, _key, _value in ENTRIES]
         self.assertEqual(numbers, list(range(3830, 3830 + len(numbers))))
-        self.assertLessEqual(numbers[-1], 3890)
+        self.assertLessEqual(numbers[-1], 3899)
 
     def test_no_field_is_meant_for_an_account_or_a_message_of_the_broker(self):
         names = {part for cls in (Snapshot, *(type(row) for row in self.shown())) for field in fields(cls) for part in field.name.split('_')}
