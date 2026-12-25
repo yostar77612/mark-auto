@@ -18,24 +18,29 @@ from zoneinfo import ZoneInfo
 
 _TAIPEI = ZoneInfo('Asia/Taipei')
 WATCH_START, WATCH_END = time(8), time(14)
+BUSY_WATCH_START, BUSY_WATCH_END = time(8, 40), time(13, 50)
 PER_DAY = 3000
+BURST_LIMIT, BURST_SECONDS = 25, 5
 MOST = PER_DAY - 50  # the rest is left to the connection and to what was asked before a crash
 EVENTS = 300
 WATCH, SPARING, REST, SLOWEST = 15, 25, 60, 300  # seconds between two reads; SPARING still keeps the facts within 30
+BUSY_WATCH = 27
 
 
-def watched(now: datetime) -> bool:
+def watched(now: datetime, accounts: int = 1) -> bool:
     local = now.astimezone(_TAIPEI)
-    return local.weekday() < 5 and WATCH_START <= local.time() < WATCH_END
+    start, end = (BUSY_WATCH_START, BUSY_WATCH_END) if accounts >= 4 else (WATCH_START, WATCH_END)
+    return local.weekday() < 5 and start <= local.time() < end
 
 
-def watch_seconds_left(now: datetime) -> int:
+def watch_seconds_left(now: datetime, accounts: int = 1) -> int:
     """What is still to come of the watch of this calendar day."""
     local = now.astimezone(_TAIPEI)
-    if local.weekday() >= 5 or local.time() >= WATCH_END:
+    start, end = (BUSY_WATCH_START, BUSY_WATCH_END) if accounts >= 4 else (WATCH_START, WATCH_END)
+    if local.weekday() >= 5 or local.time() >= end:
         return 0
-    start = max(local, datetime.combine(local.date(), WATCH_START, _TAIPEI))
-    return int((datetime.combine(local.date(), WATCH_END, _TAIPEI) - start).total_seconds())
+    begins = max(local, datetime.combine(local.date(), start, _TAIPEI))
+    return int((datetime.combine(local.date(), end, _TAIPEI) - begins).total_seconds())
 
 
 def left(asked_today: int, asked_since_reset: int) -> int:
@@ -44,7 +49,7 @@ def left(asked_today: int, asked_since_reset: int) -> int:
 
 def _spare(now: datetime, asked_today: int, asked_since_reset: int, pace: int, accounts: int) -> int:
     """What is left once the rest of the watch has been served at `pace`. Before 08:00 the other count starts anew first."""
-    needed = accounts * (watch_seconds_left(now) // pace)
+    needed = accounts * (watch_seconds_left(now, accounts) // pace)
     before_reset = now.astimezone(_TAIPEI).time() < WATCH_START
     return min(MOST - asked_today - needed, MOST - asked_since_reset - (0 if before_reset else needed))
 
@@ -57,10 +62,11 @@ def read_pace(now: datetime, asked_today: int, asked_since_reset: int, *, held: 
     if left(asked_today, asked_since_reset) <= 0:
         return None
     ample = _spare(now, asked_today, asked_since_reset, WATCH, accounts) >= EVENTS
-    if watched(now):
+    sparing = BUSY_WATCH if accounts >= 4 else SPARING
+    if watched(now, accounts):
         if ample:
             return WATCH
-        return SPARING if held or _spare(now, asked_today, asked_since_reset, SPARING, accounts) >= EVENTS // 3 else None
+        return sparing if held or _spare(now, asked_today, asked_since_reset, sparing, accounts) >= EVENTS // 3 else None
     if ample:
         return SPARING if wanted else REST
-    return SLOWEST * accounts if _spare(now, asked_today, asked_since_reset, SPARING, accounts) >= EVENTS // 3 else None
+    return SLOWEST * accounts if _spare(now, asked_today, asked_since_reset, sparing, accounts) >= EVENTS // 3 else None

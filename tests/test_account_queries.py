@@ -85,6 +85,24 @@ class CountTests(unittest.TestCase):
         self.assertIn('account query tally ignored', logs.output[0])
         self.assertEqual(second.left(), MOST - 3)
 
+    def test_a_persisted_burst_blocks_a_restarted_engine_without_spending_the_daily_count(self):
+        self.clock.value = at(10)
+        first = AccountQueries(self.clock.now, self.store)
+        for _ in range(25):
+            first.reserve(futures=False)
+        self.clock.value = at(10, 0, 1)
+        again = AccountQueries(self.clock.now, AccountQueryStore(self.store.path))
+        before = (again.tally.asked_today, again.tally.asked_since_reset, again.left())
+        with self.assertRaises(DomainError) as refused:
+            again.reserve(futures=True)
+        self.assertEqual(refused.exception.code, 'rate_limited')
+        self.assertEqual((again.tally.asked_today, again.tally.asked_since_reset, again.left()), before)
+        self.clock.value = at(10, 0, 5)
+        again.reserve(futures=True)
+        self.assertEqual(again.tally.asked_today, before[0] + 1)
+        self.assertEqual(again.tally.asked_since_reset, before[1] + 1)
+        self.assertEqual(again.left(), before[2] - 1)
+
 
 class PositionReadTests(unittest.TestCase):
     def test_three_accounts_share_one_allowance_across_two_watches(self):
@@ -99,6 +117,42 @@ class PositionReadTests(unittest.TestCase):
                 if watched(self.clock.value):
                     self.assertLess((self.clock.value - last[account]).total_seconds(), 30)
             self.assertGreater(self.queries.left(), 0)
+
+    def test_four_held_accounts_stay_fresh_through_the_day_session_below_the_daily_cap(self):
+        accounts = frozenset('ABCD')
+        last = dict.fromkeys(accounts)
+        oldest = 0.0
+        min_left = MOST
+        max_asked = 0
+        now = at(8)
+        end = at(14, day=1)
+        step = timedelta(seconds=0.5)
+        day0_start, day0_end = at(8, 45), at(13, 45)
+        day1_start, day1_end = at(8, 45, day=1), at(13, 45, day=1)
+        while now <= end:
+            self.clock.value = now
+            self.reads.begin({}, accounts, held=True)
+            in_session = (day0_start <= now <= day0_end) or (day1_start <= now <= day1_end)
+            for account in accounts:
+                if self.reads.wanted(account, last[account], ()):
+                    last[account] = now
+                if in_session:
+                    if last[account] is None:
+                        self.fail(f'no observation for {account} at {now}')
+                    age = (now - last[account]).total_seconds()
+                    if age > oldest:
+                        oldest = age
+            left = self.queries.left()
+            if left < min_left:
+                min_left = left
+            asked = max(self.queries.tally.asked_today, self.queries.tally.asked_since_reset)
+            if asked > max_asked:
+                max_asked = asked
+            now += step
+        self.assertLess(oldest, 30)
+        self.assertGreater(min_left, 0)
+        self.assertLess(max_asked, MOST)
+        self.assertLess(max_asked, PER_DAY)
 
     def test_connection_and_refresh_share_burst_and_daily_limits(self):
         for _ in range(24):
@@ -170,6 +224,23 @@ class PositionReadTests(unittest.TestCase):
         self.assertFalse(self.round(60))  # nothing changed: the facts grow old and every rule refuses them
         with self.assertRaises(DomainError):
             self.round(remote=('filled',))
+        self.assertEqual(self.queries.left(), 0)
+
+    def test_a_stock_only_round_still_reads_every_fifteen_seconds_when_futures_allowance_is_exhausted(self):
+        while self.queries.left():
+            self.queries.count()
+        self.assertEqual(self.queries.left(), 0)
+        self.clock.value += timedelta(seconds=5)
+        read_at = None
+        asked = []
+        for _ in range(61):
+            self.clock.value += timedelta(seconds=0.5)
+            self.reads.begin({'S': ()}, frozenset(), held=False)
+            read = self.reads.wanted('S', read_at, ())
+            if read:
+                read_at = self.clock.now()
+            asked.append(read)
+        self.assertEqual(asked, [index in (0, 30, 60) for index in range(61)])
         self.assertEqual(self.queries.left(), 0)
 
     def day(self, *, held=False, wanted=False, changes=0):

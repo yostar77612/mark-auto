@@ -215,6 +215,48 @@ class AllowanceTests(unittest.TestCase):
         self.assertEqual(len(seen), 30)
         self.assertTrue(all('TMFL6' in query for query in seen))
 
+    def test_two_held_contracts_keep_both_fresh_when_the_joint_answer_drops_one(self):
+        self.contracts(2)
+        self.case.ready()
+        bindings = tuple(self.manual.adapter.bindings)
+        held = frozenset(bindings)
+        original = self.native.snapshots
+        seen = []
+        quotes = {}
+
+        def snapshots(contracts, **options):
+            codes = tuple(item.code for item in contracts)
+            seen.append((self.clock.now(), codes))
+            rows = original(contracts, **options)
+            if len(contracts) > 1:
+                return [row for row in rows if row.code != 'TMFA7']
+            return rows
+
+        self.native.snapshots = snapshots
+        start = self.clock.now()
+        with self.assertLogs(LOGGER, 'WARNING'):
+            for _ in range(62):
+                self.clock.value += timedelta(seconds=0.5)
+                for quote in self.manual._ask_quotes(self.manual.adapter, bindings, held):
+                    quotes[quote.instrument_id] = quote
+                if self.clock.now() - start >= timedelta(seconds=10):
+                    for key in held:
+                        self.assertIn(key, quotes)
+                        quote = quotes[key]
+                        self.assertGreater(quote.source_at, start)
+                        self.assertLessEqual((self.clock.now() - quote.source_at).total_seconds(), 10)
+        queries = [codes for _, codes in seen]
+        solo = [codes for codes in queries if codes == ('TMFA7',)]
+        remaining = [codes for codes in queries if codes != ('TMFA7',)]
+        self.assertEqual(set(quotes), set(held))
+        self.assertEqual(len(seen), 62)
+        self.assertEqual(len({moment for moment, _ in seen}), 62)
+        self.assertGreaterEqual(len(solo), 2)
+        self.assertTrue(remaining)
+        self.assertTrue(all('TMFL6' in codes for codes in remaining))
+        for key in held:
+            self.assertLessEqual((self.clock.now() - quotes[key].source_at).total_seconds(), 10)
+
     def test_single_retry_requires_the_requested_contract_code_and_recovers(self):
         self.contracts(5)
         self.case.ready()

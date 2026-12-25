@@ -43,7 +43,7 @@ class QuoteRounds:
                 key
                 for key in open_now
                 if self.unanswered.get(key, 0) >= UNANSWERED_ROUNDS
-                and not protected - {key}
+                and (key in held or not protected)
                 and self._passed(self.alone.get(key), now, ALONE_SECONDS if key in held else ALONE_OTHERS_SECONDS)
             ]
             if left_out:

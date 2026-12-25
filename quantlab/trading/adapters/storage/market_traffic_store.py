@@ -6,6 +6,8 @@ import logging
 import os
 from pathlib import Path
 
+from quantlab.trading.domain.account_quota import BURST_LIMIT
+
 logger = logging.getLogger(__name__)
 _FIELDS = {'day': str, 'spent': int, 'extra': int, 'reading': int, 'session': str, 'queries': int, 'asked': float}
 
@@ -37,10 +39,13 @@ class MarketTrafficStore:
         except (OSError, ValueError, RecursionError) as error:
             logger.warning('%s unreadable (%s)', self.name, type(error).__name__)
             return {}
-        if not _valid(body, self.fields):
+        if not self.valid(body):
             logger.warning('%s ignored', self.name)
             return {}
         return body
+
+    def valid(self, body: object) -> bool:
+        return _valid(body, self.fields)
 
     def save(self, body: dict) -> None:
         temporary = self.path.with_name(self.path.name + '.tmp')
@@ -55,3 +60,16 @@ class MarketTrafficStore:
 class AccountQueryStore(MarketTrafficStore):
     fields = {'today': str, 'asked_today': int, 'traffic_day': str, 'asked_since_reset': int}
     name = 'account query tally'
+
+    def valid(self, body: object) -> bool:
+        if not isinstance(body, dict):
+            return False
+        data = body.copy()
+        recent = data.pop('recent', [])  # older tallies only have daily counters
+        return (
+            _valid(data, self.fields)
+            and isinstance(recent, list)
+            and len(recent) <= BURST_LIMIT
+            and all(type(asked) in (float, int) and 0 <= asked < float('inf') for asked in recent)
+            and recent == sorted(recent)
+        )
