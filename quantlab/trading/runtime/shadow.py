@@ -14,6 +14,7 @@ from threading import Event, Thread
 from quantlab.build_info import build_commit
 from quantlab.trading.adapters.storage.shadow_store import ShadowStore
 from quantlab.trading.application.research_strategy_board import ResearchStrategyBoard
+from quantlab.trading.application.research_strategy_contracts import REFETCH_PRIORITY
 from quantlab.trading.application.shadow_contracts import ShadowQuery, ShadowView
 from quantlab.trading.application.shadow_record import ShadowRecorder
 from quantlab.trading.domain.research_strategies import TAIPEI, SessionSet
@@ -26,7 +27,6 @@ _IDLE_SECONDS = 0.5
 _CLOSE_SECONDS = 1.5  # the program closes within two seconds
 _CALENDAR_DAYS = 420  # more than the record looks back to judge a day
 _DATES_EVERY = timedelta(minutes=1)
-_LAST = 20_000  # the priority of a download nobody waits for; the screener asks with 10,000
 _NOT_CONNECTED = 'market_data_not_connected'
 
 
@@ -89,7 +89,7 @@ class _HandOver:
         if wanted is not None and self.market.session.connected:
             self.facts.wanted = None
             # All of that session once more, although it is marked as downloaded, and after whatever anybody else waits for.
-            self.history.request(watch_future('TMFR1'), session_open(wanted), session_end(wanted, False), _LAST, force=True)
+            self.history.request(watch_future('TMFR1'), session_open(wanted), session_end(wanted, False), REFETCH_PRIORITY, force=True)
         now = self.market.now()
         if self._dates_at is not None and now < self._dates_at:
             return

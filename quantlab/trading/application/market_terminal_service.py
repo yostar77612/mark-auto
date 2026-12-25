@@ -22,6 +22,7 @@ from .contracts import MarketSeriesPage, MarketSeriesQuery, MarketWatchView, Ove
 from .history_sync import AFTER_CLOSE, HistorySync, HistorySyncState
 from .market_terminal_views import watch_view
 from .order_book_contracts import OrderBookView, TapeEntry
+from .research_strategy_contracts import REFETCH_PRIORITY
 
 logger = logging.getLogger(__name__)
 
@@ -707,6 +708,15 @@ class MarketTerminalService:
         end = datetime.combine(local.date(), time(13, 46), _TAIPEI)
         for item in self.background:
             self.history.request(item, start, end, _BACKGROUND_PRIORITY, force=True)
+
+    def download_background(self, ranges: tuple[tuple[datetime, datetime], ...]) -> bool:
+        """Fetch what is not stored yet of the series kept in the background; False while nothing can be asked."""
+        if not self.background or not self.session.connected:
+            return False
+        for item in self.background:
+            for start, end in ranges:
+                self.history.request(item, start, end, REFETCH_PRIORITY)
+        return True
 
     def _remember_loss(self, loss: TickLoss) -> None:
         key, first, last = loss.instrument_id, loss.first_source_at, loss.last_source_at
