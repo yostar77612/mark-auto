@@ -156,7 +156,6 @@ class RuntimeBundle:
             self.market_connection = MarketConnection(self.launch.root)
         self.sinopac_connection = self.market_connection if self.launch.sinopac else None
         self.manual_runtime = None
-        self.wake_facts = lambda: None  # before a command of the user that needs account facts of now
         self.automatic_runtime = None
         if self.sinopac_connection is not None:
             from .manual_trading import ManualRuntime
@@ -378,6 +377,10 @@ class RuntimeBundle:
     @property
     def closed(self) -> bool:
         return self.engine.state.engine_closed if self.engine is not None else self.facade.state.engine_closed
+
+    @staticmethod
+    def wake_facts() -> None:
+        """Before a command of the user that needs account facts of now; the manual runtime takes its place."""
 
     def execute(self, command: UiCommand) -> UiReceipt:
         from .automatic import PREPARATION_ACTIONS
