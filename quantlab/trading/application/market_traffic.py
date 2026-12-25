@@ -75,6 +75,7 @@ class TrafficBudget:
         self.limit = SMALLEST_LIMIT
         self.row_bytes = SNAPSHOT_ROW_BYTES
         self.answered_at: datetime | None = None  # the last query that returned data
+        self.engine_ahead: Callable[[], int] = lambda: 0  # what the trading engine will still need of this day
         self._rows = self._bars = 0
         self._samples: deque[tuple[datetime, int, int, int]] = deque()  # when, reading, rows and bars asked for until then
         self._pace = FASTEST
@@ -147,13 +148,13 @@ class TrafficBudget:
 
     def round_pace(self) -> int | None:
         with self.lock:
-            pace = round_pace(self.used(), self.limit, self.stocks() * self.row_bytes, self.now(), self._pace)
+            pace = round_pace(self.used() + self.engine_ahead(), self.limit, self.stocks() * self.row_bytes, self.now(), self._pace)
             self._pace = pace or self._pace
             return pace
 
     def allows(self, purpose: Purpose) -> bool:
         with self.lock:
-            used, now = self.used(), self.now()
+            used, now = self.used() + self.engine_ahead(), self.now()
             if queries_counted(now) and not queries_allowed(purpose, self.tally.queries):
                 return False
             return bytes_allowed(purpose, used, self.limit, self.stocks() * self.row_bytes, now)
