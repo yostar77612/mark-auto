@@ -9,7 +9,7 @@ from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PySide6.QtCore import Qt, QThreadPool, QRect
 from PySide6.QtTest import QTest
@@ -26,7 +26,7 @@ from desktop_app.features.trading.market_watch_rows import series_bars
 from desktop_app.features.trading.window import TradingWindow
 from desktop_app.strings.catalog import ui_text
 from quantlab.research_core.adapters.market_layout import LayoutStore, FILE_NAME
-from quantlab.trading.application.contextnavigation import CompositeFacade
+from quantlab.trading.application.contextnavigation import CompositeFacade, _failure
 from quantlab.trading.application.contracts import (
     ContextNavigationRequest,
     ContextOption,
@@ -1006,6 +1006,36 @@ class SwitchTests(unittest.TestCase):
         self.wait_for(lambda: not self.widget._requests)
         self.assertNotIn(ui_text('watch.request_error'), texts + self.messages)
         self.assertTrue(self.widget.chart.bars)
+
+    def test_a_busy_engine_is_named_wherever_a_request_was_refused(self):
+        self.open()
+        self.wait_for(lambda: bool(self.widget.chart.bars) and not self.widget._requests)
+        busy, panel = ui_text('engine.busy'), self.widget.research
+        self.assertIn('沒有執行', busy)
+        refuse = dict.fromkeys(('market_series', 'select_market_instrument', 'research_strategies', 'shadow_record'), DomainError('engine_busy'))
+        with patch.multiple(self.facade, **{name: Mock(side_effect=error) for name, error in refuse.items()}):
+            self.widget.load_series()
+            self.wait_for(lambda: not self.widget._requests)
+            self.assertEqual((self.messages[-1], self.widget.history_error.text()), (busy, busy))
+            self.messages.clear()
+            self.widget.select_instrument(OTHER.instrument_id)
+            self.wait_for(lambda: not self.widget._requests)
+            self.assertIn(busy, self.messages)
+            self.widget.tabs.setCurrentWidget(panel)
+            self.wait_for(lambda: not panel._requests and not panel.shadow._requests)
+            self.assertEqual((panel.info.text(), panel.shadow.state_line.text()), (busy, busy))
+        self.assertEqual(_failure('engine_busy').message, busy)
+
+    def test_a_saved_watchlist_stays_saved_when_only_the_state_after_it_is_refused(self):
+        self.open()
+        self.wait_for(lambda: bool(self.widget.chart.bars) and not self.widget._requests)
+        self.messages.clear()
+        with patch.object(self.facade, 'execute', return_value=UiReceipt(True, 'completed', '')) as execute:
+            with patch.object(self.facade, 'snapshot', side_effect=DomainError('engine_busy')):
+                self.widget._save_watchlist((STOCK.instrument_id,))
+                self.wait_for(lambda: not self.widget._busy)
+        self.assertEqual(execute.call_count, 1)
+        self.assertNotIn(ui_text('engine.busy'), self.messages)  # it was done
 
     def test_a_conflict_of_the_chart_is_read_again_once_and_then_shown(self):
         self.open()

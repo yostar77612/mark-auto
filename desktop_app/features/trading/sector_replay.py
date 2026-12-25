@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSlider, QTableWidget, QTableWidgetItem, QVBoxLayout
 
 from desktop_app.features.trading.sector_board import amount_text
+from desktop_app.features.trading.market_watch import request_error_text
 from desktop_app.features.trading.widgets import measured_once
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.sector_contracts import SectorHistoryQuery
@@ -126,6 +127,8 @@ class SectorReplayDialog(QDialog):
                 self._request(query)
             elif generation == self._generation:
                 self.render(view if error is None else None)
+                if error is not None:
+                    self.message.setText(request_error_text(error, 'sector.replay_failed'))
 
         self.defer(lambda: facade.sector_history(query), completed)
 

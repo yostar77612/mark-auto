@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, QEvent
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QWidget, QMenu, QDialog, QVBoxLayout, QLabel
 from desktop_app.strings.catalog import ui_text
-from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
+from desktop_app.features.trading.market_watch import PendingRequests, _Result, request_error_text, save_watchlist, start_request
 from desktop_app.features.trading.market_watch_rows import series_bars
 from desktop_app.features.trading.market_terminal_rows import number, price_number, state_label, diagnostic_text, source_text, _change_direction
 from desktop_app.features.trading.market_terminal_widgets import identify, build_terminal, render_quote_table, render_status, render_chart
@@ -48,7 +48,7 @@ class MarketTerminalWidget(QWidget):
         def finish(value, error):
             self._requests.discard(result)
             if error is not None and not quiet:
-                self.show_message(ui_text('watch.request_error'))
+                self.show_message(request_error_text(error))
             completed(value, error)
 
         result = _Result(finish)
@@ -270,9 +270,9 @@ class MarketTerminalWidget(QWidget):
                 self._render_status()
             elif error is not None:
                 self._series_read = None
-                self.show_message(ui_text('watch.request_error'))
+                self.show_message(request_error_text(error))
                 self.history_error.setText(
-                    ui_text('terminal.cache_checking') if getattr(error, 'code', '') == 'kline_store_checking' else ui_text('watch.request_error')
+                    ui_text('terminal.cache_checking') if getattr(error, 'code', '') == 'kline_store_checking' else request_error_text(error)
                 )
                 self.retry.show()
             elif generation != self._generation:
@@ -327,10 +327,6 @@ class MarketTerminalWidget(QWidget):
             UiAction.SAVE_SETTINGS, self.state.version, watchlist=watches, context_id=self.state.context_id, context_epoch=self.state.context_epoch
         )
 
-        def operation():
-            receipt = self.facade.execute(command)
-            return receipt, self.facade.snapshot() if receipt.accepted else None
-
         def completed(value, error):
             self._busy = False
             if error is None:
@@ -341,7 +337,7 @@ class MarketTerminalWidget(QWidget):
                 else:
                     self.show_message(receipt.message)
 
-        self._submit(operation, completed)
+        self._submit(lambda: save_watchlist(self.facade, command), completed)
 
     def _context_menu(self, point):
         item = self.table.itemAt(point)

@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from desktop_app.features.trading.market_terminal_rows import price_number
-from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
+from desktop_app.features.trading.market_watch import PendingRequests, _Result, request_error_text, start_request
 from desktop_app.features.trading.shadow_panel import ShadowPanel
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyQuery
@@ -296,7 +296,7 @@ class ResearchStrategyPanel(QWidget):
         def completed(value, error):
             self._inflight -= 1
             if error is not None:
-                self.info.setText(ui_text('research_strat.load_failed'))
+                self.info.setText(request_error_text(error, 'research_strat.load_failed'))
             elif serial == self._serial:
                 self.render_view(value)
             if self._again and not self._inflight:

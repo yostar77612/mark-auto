@@ -5,6 +5,7 @@ from .m12_shadow import ENTRIES as _part_m12_shadow
 from .m12_recovery import ENTRIES as _part_m12_recovery
 from .ux2_shell import ENTRIES as _part_ux2_shell
 from .ux2_pages import ENTRIES as _part_ux2_pages
+from .engine_busy import ENTRIES as _part_engine_busy
 from .market_quota import ENTRIES as _part_market_quota
 from .alerts import ENTRIES as _part_alerts
 from .m2_trading import ENTRIES as _part_m2_trading
@@ -223,4 +224,5 @@ PARTS = (
     _part_ux2_shell,
     _part_ux2_pages,
     _part_market_quota,
+    _part_engine_busy,
 )

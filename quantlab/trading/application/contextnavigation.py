@@ -13,6 +13,8 @@ from quantlab.trading.domain.models import Environment
 
 
 def _failure(code: str) -> UiReceipt:
+    if code == 'engine_busy':  # refused before it began, so it may be pressed again
+        return UiReceipt(False, code, '引擎忙碌，這次沒有執行；請稍後再按一次。')
     error = ERROR_TABLE.get(code, ERROR_TABLE['operation_failed'])
     return UiReceipt(False, code, error.explanation + ' ' + error.action)
 

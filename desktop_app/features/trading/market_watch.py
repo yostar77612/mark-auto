@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import MarketWatchView, UiAction, UiCommand
+from quantlab.trading.domain.validation import DomainError
 from desktop_app.features.trading.market_watch_rows import freshness_text, header_text, quote_detail_text, watch_rows, series_bars, series_status
 from desktop_app.features.trading.series_reader import SERIES_RESYNC_SECONDS, read_series
 from desktop_app.features.trading.widgets import rows, selected_id
@@ -73,6 +74,24 @@ def _drain():
         _arm()
     else:
         _PUMP['outstanding'] = 0
+
+
+def request_error_text(error, otherwise='watch.request_error'):
+    """What to say of a request without an answer. A busy engine has done nothing of it, which no other failure can promise."""
+    return ui_text('engine.busy' if getattr(error, 'code', '') == 'engine_busy' else otherwise)
+
+
+def save_watchlist(facade, command):
+    """The receipt, and the state after it when the engine had time to say; what was saved stays saved without that."""
+    receipt = facade.execute(command)
+    if not receipt.accepted:
+        return receipt, None
+    try:
+        return receipt, facade.snapshot()
+    except DomainError as error:
+        if error.code != 'engine_busy':
+            raise
+        return receipt, None
 
 
 class _Result:
@@ -235,7 +254,7 @@ class MarketWatchWidget(QWidget):
         def finish(value, error):
             self._requests.discard(result)
             if error is not None:
-                self.message.setText(ui_text('watch.request_error'))
+                self.message.setText(request_error_text(error))
             completed(value, error)
 
         result = _Result(finish)
@@ -355,10 +374,6 @@ class MarketWatchWidget(QWidget):
         state = self.state
         command = UiCommand(UiAction.SAVE_SETTINGS, state.version, watchlist=watches, context_id=state.context_id, context_epoch=state.context_epoch)
 
-        def operation():
-            receipt = self.facade.execute(command)
-            return receipt, self.facade.snapshot() if receipt.accepted else None
-
         def completed(value, error):
             self._busy = False
             if error is not None:
@@ -370,4 +385,4 @@ class MarketWatchWidget(QWidget):
             if state is not None:
                 self.render(state)
 
-        self._submit(operation, completed)
+        self._submit(lambda: save_watchlist(self.facade, command), completed)

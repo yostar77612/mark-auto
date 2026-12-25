@@ -1198,6 +1198,42 @@ class SectorDetailOnTerminalEngineTests(unittest.TestCase):
     def shows_whole_read(self, widget):
         return repr(widget.chart.bars) == repr(series_bars(self.feed.whole(widget.stock_id, widget.period)))
 
+    def test_a_conflict_is_read_again_from_the_start_once_and_then_shown(self):
+        """A switch between two pages leaves the engine they came from; the other one knows nothing of that read."""
+        widget = self.make_widget()
+        real, label = widget.facade.market_series, widget._label_chart
+        for failures in (1, 2):
+            answers, queries = [DomainError('state_conflict')] * failures, []
+
+            def series(query):
+                queries.append(query)
+                if answers:
+                    raise answers.pop()
+                return real(query)
+
+            widget.facade.market_series, failed = series, []
+            widget._label_chart = lambda: (failed.append(widget._detail_failed), label())
+            widget._refresh_detail()
+            self.assertEqual(failed, [failures == 2])
+            self.assertIsNone(widget._detail_loading)
+            if failures == 1:
+                self.assertEqual((queries[1].offset, queries[1].market_revision), (0, None))
+                self.assertTrue(self.shows_whole_read(widget))
+
+    def test_a_busy_engine_is_named_and_what_was_asked_is_not_called_unknown(self):
+        from desktop_app.strings.catalog import ui_text
+
+        widget = self.make_widget()
+
+        def busy(*_):
+            raise DomainError('engine_busy')
+
+        widget.facade.sector_board = widget.facade.select_market_instrument = busy
+        widget.refresh()
+        self.assertEqual((widget.status.text(), widget.members_hint.text()), (ui_text('engine.busy'), ui_text('engine.busy')))
+        widget.select_stock('TWSE:2317')
+        self.assertEqual(widget.detail_title.text(), ui_text('engine.busy'))
+
     def play(self, rounds=60):
         from unittest.mock import patch
 

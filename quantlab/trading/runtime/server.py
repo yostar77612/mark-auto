@@ -1,5 +1,6 @@
 """Independent authenticated local engine; GUI lifetime does not own positions."""
 
+from collections import deque
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -23,7 +24,7 @@ from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
 from quantlab.trading.domain.automatic_calendar import TAIPEI
 from quantlab.trading.domain.validation import DomainError
-from .bootstrap import EngineFactory, RuntimeBundle, build_runtime
+from .bootstrap import Beside, EngineFactory, RuntimeBundle, build_runtime
 from .config import RuntimeLaunch
 from .control_secret import protect
 from .market_daily import start_market_daily
@@ -54,6 +55,7 @@ _SAFETY_ACTIONS = frozenset(
 _SHARES = {'safety': 8, 'snapshot': 4, 'command': 4, 'read': 8}
 _UNREAD = 4  # more connections than all shares together: what a new one asks can always be read, and be answered
 _FULL_SECONDS = 1.0
+_MARKET_POLL_SECONDS = 0.5  # how long a trading round waits for the market poll before it
 
 
 def _share(request: Request) -> str:
@@ -336,25 +338,31 @@ def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
 
     A display or alert fault never skips protective exits and never latches the trade journal; a trading fault does.
     What a failed stage means for trading is applied inside the trading stage, so a fault there stays fail-closed.
+
+    The market poll and the alerts wait for the K-line store and the broker. They run before the trading of the same round,
+    unless they take long: exits, stops and entries then go on without them, and what they hand over is used when it comes.
     """
     market, alerts, trading = _FailureLog('market poll'), _FailureLog('alert scan'), _FailureLog('trading cycle')
-    while not stopped.wait(0.5):
-        market_code, alert_failed = '', False
+    beside, failures = Beside('markauto-market-poll'), deque()
+
+    def look() -> None:
         try:
             bundle.poll_market()
         except Exception as error:
             market.record(error)
-            market_code = error.code if isinstance(error, DomainError) else 'operation_failed'
+            failures.append(error.code if isinstance(error, DomainError) else 'operation_failed')
         try:
             bundle.poll_alerts()
         except Exception as error:
             alerts.record(error)
-            alert_failed = True
+            bundle.alerts.poll_failed()
+
+    while not stopped.wait(0.5):
         try:
-            if market_code:
-                bundle.market_failed(market_code)
-            if alert_failed:
-                bundle.alerts.poll_failed()
+            if (looked := beside.run(look, _MARKET_POLL_SECONDS)) is not None:
+                looked.result()
+            while failures:
+                bundle.market_failed(failures.popleft())
             bundle.pump()
         except DomainError:
             # The coordinator journals typed issues. Unknown broker state
