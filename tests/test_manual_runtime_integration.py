@@ -227,6 +227,20 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(self.bundle.manual_runtime.error, 'reconciliation_required')
         self.assertEqual(len(self.native._seen), before)
 
+    def test_a_refused_quote_keeps_the_facts_of_the_broker_and_logs_its_reason_once(self):
+        self.ready()
+        before = self.bundle.engine.quotes[self.spec.instrument_id]
+        good = self.native.snapshots
+        self.native.snapshots = lambda contracts, **_: [SimpleNamespace(ts=wall_ns(self.clock.now()), buy_price=24999, sell_price=0, close=25000)]
+        with self.assertLogs('quantlab.trading.runtime.manual_trading', 'WARNING') as logs:
+            for _ in range(3):
+                self.bundle.poll_ports()
+        (line,) = (line for line in logs.output if self.spec.instrument_id in line)  # some cases hold a stock as well
+        self.assertIn(f'Quote refused: {self.spec.instrument_id} validation_failed (ask)', line)
+        self.assertEqual(self.bundle.manual_runtime.error, '')
+        self.assertEqual(self.bundle.engine.quotes[self.spec.instrument_id], before)  # it ages and is refused as stale
+        self.native.snapshots = good
+
     def test_cached_aliases_cannot_materialize_after_key_loss_on_valid_empty_ledger(self):
         from quantlab.trading.adapters.storage.ledger import Ledger
 
