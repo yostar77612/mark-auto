@@ -66,9 +66,11 @@ def faults_text(summary: DailySummaryView, unsure: bool) -> str:
         if subject:
             what += ' ' + ui_text('noticeui.line_subject').format(subject)
         if fault.seconds is None:
-            lasted = ui_text('noticeui.not_ended')
+            lasted = ui_text('noticeui.unresolved' if fault.unresolved else 'noticeui.not_ended')
         else:
             lasted = ui_text('noticeui.minutes').format(fault.seconds // 60) if fault.seconds >= 60 else ui_text('noticeui.under_minute')
+            if fault.unresolved:
+                lasted = ui_text('noticeui.head').format(lasted, ui_text('noticeui.unresolved'))
         lines.append(ui_text('noticeui.head').format(ui_text('noticeui.duration').format(moment(fault.started_at), lasted), what))
     lines = _listed(lines, _FAULTS_SHOWN)
     if unsure:
@@ -188,7 +190,7 @@ class DailySummaryPanel(QGroupBox):
             lines.append(ui_text(doubt if summary is not None else 'noticeui.summary_failed'))
             lines.append(ui_text('noticeui.line_reason').format(trouble))
         elif loading:
-            lines.append(ui_text('noticeui.history_loading'))
+            lines.append(ui_text('noticeui.summary_loading'))
         elif summary is None:
             lines.append(ui_text('noticeui.summary_preparing' if preparing else 'noticeui.summary_none'))
         if summary is not None and not summary.complete:

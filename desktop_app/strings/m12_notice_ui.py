@@ -78,4 +78,6 @@ ENTRIES = (
     (78, 4253, 'noticeui.unreadable', '無法讀取通知，目前狀況未知。'),
     (78, 4254, 'noticeui.untracked', '已停止追蹤（不代表已恢復）'),
     (78, 4255, 'noticeui.unwatched', '目前沒有監看'),
+    (78, 4256, 'noticeui.unresolved', '收盤時仍未恢復'),
+    (78, 4257, 'noticeui.summary_loading', '每日摘要讀取中。'),
 )

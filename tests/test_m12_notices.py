@@ -661,11 +661,11 @@ class ContractTests(Folder):
     def test_every_code_has_its_three_sentences(self):
         texts = {key: value for _phase, _order, key, value in ENTRIES}
         for code, kind in KINDS.items():
-            self.assertTrue(texts['notice.what.' + code].endswith('。'))
-            self.assertIn('notice.action.' + kind.action, texts)
-            self.assertIn('notice.level.' + kind.level, texts)
+            self.assertTrue(texts['notice.what.' + code.lower()].endswith('。'))
+            self.assertIn('notice.action.' + kind.action.lower(), texts)
+            self.assertIn('notice.level.' + kind.level.lower(), texts)
         for position in (YES, NO, UNKNOWN):
-            self.assertIn('notice.position.' + position, texts)
+            self.assertIn('notice.position.' + position.lower(), texts)
         numbers = [order for _phase, order, _key, _value in ENTRIES]
         self.assertEqual(numbers, list(range(3830, 3830 + len(numbers))))
         self.assertLessEqual(numbers[-1], 3890)

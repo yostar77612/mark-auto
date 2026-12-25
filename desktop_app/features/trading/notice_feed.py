@@ -27,8 +27,6 @@ NOTICES_STOPPED = 'NOTICES_STOPPED'  # the engine answers, and says that nobody 
 _HALTED_STATES = ('STOPPED', 'OFFLINE')
 _WATCHING_STATES = ('RECORDING', 'UNSAVED')  # WAITING decides nothing
 _OWN = 'desktop:'  # the identities of what the desktop says itself
-# Events that have an end from their first moment on: they are told once and never "recover".
-_EVENT_WARNINGS = ('STRATEGY_DISABLED',)
 
 # The page that shows what an action is about (the row of the navigation); NOTHING has none. Opening it is all that happens.
 ACTION_PAGES = {
@@ -51,7 +49,7 @@ _EXCHANGES = ('TWSE', 'TPEX', 'TAIFEX')
 def words(prefix: str, code: str, unknown: str = 'noticeui.unknown_code') -> str:
     """The text of ``prefix.code``; a code this version does not know reads as unknown, never as normal."""
     try:
-        return ui_text(prefix + code)
+        return ui_text(prefix + code.lower())
     except KeyError:
         logger.warning('notice code without words: %s%s', prefix, code)
         return ui_text(unknown)
@@ -59,12 +57,12 @@ def words(prefix: str, code: str, unknown: str = 'noticeui.unknown_code') -> str
 
 def what_text(notice: NoticeView) -> str:
     if notice.code == NOTICES_STOPPED:
-        return ui_text('notice.state.STOPPED')
+        return ui_text('notice.state.stopped')
     return words('notice.what.', notice.code)
 
 
 def position_text(notice: NoticeView) -> str:
-    return words('notice.position.', notice.position, 'notice.position.UNKNOWN')
+    return words('notice.position.', notice.position, 'notice.position.unknown')
 
 
 def action_text(code: str) -> str:
@@ -112,6 +110,8 @@ def reason_of(notice: NoticeView) -> str:
 
 
 def state_of(notice: NoticeView) -> str:
+    if notice.unresolved:
+        return ui_text('noticeui.unresolved')
     if notice.superseded:  # one of the desktop is only ever given up, never renamed
         return ui_text('noticeui.untracked' if notice.notice_id.startswith(_OWN) else 'noticeui.replaced')
     if notice.ended_at is None:
@@ -120,7 +120,7 @@ def state_of(notice: NoticeView) -> str:
 
 
 def _is_event(notice: NoticeView) -> bool:
-    return notice.level == INFO or notice.code in _EVENT_WARNINGS
+    return notice.level == INFO
 
 
 def entry_text(notice: NoticeView, *, watched: bool = True) -> str:
@@ -194,9 +194,9 @@ class ToastRules:
     def take(self, notices: tuple[NoticeView, ...]) -> tuple[Toast, ...]:
         due = []
         for notice in notices:
-            if notice.level == INFO or notice.superseded:
+            if notice.level == INFO or notice.superseded or notice.unresolved:
                 continue
-            recovered = notice.ended_at is not None and notice.code not in _EVENT_WARNINGS
+            recovered = notice.ended_at is not None
             if recovered:
                 if notice.notice_id in self._over:
                     continue
@@ -260,6 +260,10 @@ class EngineWatch(OwnNotice):
         self._on_the_way = False  # a request has left and is not answered
         self._failures = 0
 
+    @property
+    def waiting(self) -> bool:
+        return self._on_the_way
+
     def asked(self, now: float) -> None:
         self._on_the_way = True
         if self._since is None:
@@ -313,7 +317,7 @@ class HaltWatch(OwnNotice):
             return
         level = WARNING if position == 'NO' else URGENT
         action = 'RESTART_WHEN_FLAT' if level == WARNING else 'RESTART_AND_RECONCILE'
-        reason = words('notice.reason.', code, 'shadow.unknown_reason') if code else ui_text('notice.state.' + state)
+        reason = words('notice.reason.', code, 'shadow.unknown_reason') if code else words('notice.state.', state)
         if self.notice is None:
             identity = f'{_OWN}{NOTICES_STOPPED}:{wall.isoformat()}'
             self.notice = NoticeView(identity, level, NOTICES_STOPPED, wall, wall, None, position, action, '', code or state, reason)

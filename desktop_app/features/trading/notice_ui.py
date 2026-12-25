@@ -57,7 +57,7 @@ HISTORY_SECONDS = 30.0
 TOAST_GAP_SECONDS = 5.0  # Windows shows one at a time
 _OFF = 'off'  # the saved preference is a list, as every value of the presentation preferences
 _CHANGES_ENGINE = (UiAction.SWITCH_CONTEXT, UiAction.ADD_CONTEXT, UiAction.SHUTDOWN_ENGINE)
-_DOUBTFUL = ('UNSAVED', 'STOPPED', 'OFFLINE')  # what such an engine lists may be incomplete: never "there is nothing"
+_TRUSTED_STATES = ('RECORDING', 'WAITING')  # any other state may be incomplete: never "there is nothing"
 
 
 class WindowsToaster:
@@ -220,6 +220,7 @@ class NoticeDesk:
         self._book = self._book_key()
         self._shut_down = False
         self._stopped = False
+        self._busy = ''  # never more than one notices request at a time
         self._forget()
         self.dialog = NoticeDialog(window)
         self.badge = StatusBadge('header_notice_badge', self.open)
@@ -255,12 +256,11 @@ class NoticeDesk:
         self.summary_read = False
         self.summary_failed = False
         self.summary_state = ('', '')
-        self._busy: set[str] = set()
         self._next = dict.fromkeys(('CURRENT', 'SUMMARY', 'HISTORY'), 0.0)
         self._shown_summary = None
 
     def _context_key(self) -> tuple:
-        return self.window.state.context_epoch, self.window.state.context_id
+        return (self.window.state.context_epoch, *self._book_key())
 
     def _book_key(self) -> tuple:
         state = self.window.state
@@ -320,7 +320,7 @@ class NoticeDesk:
         elif self._changing_engine():
             self.watch.pause()
         elif self.supported:
-            if 'CURRENT' in self._busy:
+            if self._busy:
                 self.watch.asked(now)
             self.watch.check(now, wall)
             self._read_due(now)
@@ -328,33 +328,50 @@ class NoticeDesk:
         self.render()
 
     def _read_due(self, now: float) -> None:
-        if 'CURRENT' not in self._busy and now >= self._next['CURRENT']:
+        if self._busy:
+            return
+        if now >= self._next['CURRENT']:
             self._next['CURRENT'] = now + CURRENT_SECONDS
             self.watch.asked(now)
             self._fetch(NoticeQuery('CURRENT'), self._current_read)
-        if 'SUMMARY' not in self._busy and now >= self._next['SUMMARY']:
+            return
+        if now >= self._next['SUMMARY']:
             self._next['SUMMARY'] = now + SUMMARY_SECONDS
             wanted = self.summary_day
             self._fetch(NoticeQuery('SUMMARY', wanted), lambda board, error: self._summary_read(wanted, board, error))
+            return
         history_wanted = self.dialog.isVisible() and self.dialog.history.isChecked()
-        if history_wanted and 'HISTORY' not in self._busy and now >= self._next['HISTORY']:
+        if history_wanted and now >= self._next['HISTORY']:
             self._next['HISTORY'] = now + HISTORY_SECONDS
             self._fetch(NoticeQuery('HISTORY'), self._history_read)
 
     def _fetch(self, query: NoticeQuery, done) -> None:
         kind, generation, facade = query.kind, self._generation, self.window.facade
-        self._busy.add(kind)
+        self._busy = kind
 
         def completed(value, error):
             self._requests.discard(result)
+            self._busy = ''
             if generation != self._generation or self._context_key() != self._context:  # of the book that was left
                 return
-            self._busy.discard(kind)
             if self._changing_engine():  # whose answer this is cannot be told
+                return
+            if getattr(error, 'code', '') == 'state_conflict':
+                self._next[kind] = 0.0
+                if kind == 'CURRENT' or self.watch.waiting:
+                    self.watch.pause()
                 return
             if error is not None:
                 logger.warning('notices not read (%s, %s)', kind, type(error).__name__)
+            if kind != 'CURRENT' and self.watch.waiting:
+                if error is None:
+                    self.watch.answered(self.now())
+                else:
+                    self.watch.failed()
+                self._announce(self.clock())
             done(value, error)
+            if not self._stopped and not self.engine_closed() and not self._changing_engine() and self.supported:
+                self._read_due(self.clock())
 
         result = _Result(completed)
         self._requests.add(result)
@@ -424,12 +441,12 @@ class NoticeDesk:
         if self.engine_closed():
             return ui_text('noticeui.closed')
         if self.watch.notice is not None:
-            return ui_text('notice.what.ENGINE_SILENT')
+            return ui_text('notice.what.engine_silent')
         if failed or self.failed:
             return ui_text('noticeui.reason_read_failed')
         current = (self.board.state, self.board.code) if self.board is not None else ('', '')
         for state, code in (read, current):
-            if state in _DOUBTFUL:
+            if state and state not in _TRUSTED_STATES:
                 return words('notice.reason.', code, 'shadow.unknown_reason') if code else words('notice.state.', state)
         return ''
 
@@ -491,7 +508,7 @@ class NoticeDesk:
             control.setText(entry)
             control.setAccessibleName(entry)
         # That nothing is watched has its own words, which no count may push aside.
-        urgent, warnings = active_counts(tuple(row for row in notices if row.code != NOTICES_STOPPED))
+        urgent, warnings = active_counts(tuple(row for row in notices if row is not self.halt.notice))
         off = ui_text('noticeui.badge_off') if self._off() else ''
         counted, name = '', ''
         if urgent or warnings:
@@ -511,7 +528,7 @@ class NoticeDesk:
     def _state_text(self) -> str:
         """What the list can be trusted with. Anything but a running record is said outright."""
         if not self.supported:
-            return ui_text('notice.state.OFFLINE')
+            return ui_text('notice.state.offline')
         if self.engine_closed():
             return ui_text('noticeui.closed')
         if self.board is None:
@@ -529,7 +546,7 @@ class NoticeDesk:
         dialog = self.dialog
         _say(dialog.state, self._state_text())
         board = self.board
-        trouble = self._trouble(('', ''), False) if board is not None or self.failed else ''
+        trouble = self._trouble(('', ''), False)
         dialog.mark_state(bool(trouble) or board is None or board.state != 'RECORDING')
         problems = []
         if self.send_failed:
