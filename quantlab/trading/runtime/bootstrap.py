@@ -156,12 +156,14 @@ class RuntimeBundle:
             self.market_connection = MarketConnection(self.launch.root)
         self.sinopac_connection = self.market_connection if self.launch.sinopac else None
         self.manual_runtime = None
+        self.wake_facts = lambda: None  # before a command of the user that needs account facts of now
         self.automatic_runtime = None
         if self.sinopac_connection is not None:
             from .manual_trading import ManualRuntime
             from .automatic import AutomaticRuntime
 
             self.manual_runtime = ManualRuntime(self)
+            self.wake_facts = self.manual_runtime.wake_facts
             self.automatic_runtime = AutomaticRuntime(self)
         if self.engine is not None:
             self.watch_settings.restore(self.engine)
@@ -402,13 +404,12 @@ class RuntimeBundle:
         if self.automatic_runtime is not None and self.automatic_runtime.handles(command):
             if self.closing or self.closed or self.control_failed:
                 return UiReceipt(False, 'state_conflict', '')
-            if self.manual_runtime is not None:
-                self.manual_runtime.wake_facts()
+            self.wake_facts()
             return self.automatic_runtime.execute(command)
         if isinstance(command, UiCommand) and self.manual_runtime is not None and self.manual_runtime.handles(command):
             if self.closing or self.closed or self.control_failed:
                 return UiReceipt(False, 'state_conflict', '')
-            self.manual_runtime.wake_facts()
+            self.wake_facts()
             return self.manual_runtime.execute(command)
         if isinstance(command, UiCommand) and command.action is UiAction.PREVIEW_PREFLIGHT and self.sinopac_connection is not None:
             return preview_preflight_receipt(self, command)
