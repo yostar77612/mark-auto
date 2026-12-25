@@ -38,7 +38,7 @@ ENTRIES = (
     (78, 3551, 'research_model.exit_rule_exit', '收盤突破前高／跌破前低或 RSI 回中'),
     (78, 3552, 'research_model.exit_max_hold', '持有到期'),
     (78, 3553, 'research_model.exit_model_flat', '模型已空手或反向'),
-    (78, 3554, 'research_model.reason_data_missing', '模型資料未更新，今日不動作'),
+    (78, 3554, 'research_model.reason_data_missing', '模型資料未更新，今日不動作（持倉的規則出場延後，停損照常）'),
     (78, 3555, 'research_model.reason_settlement_day', '結算日不進場'),
     (78, 3556, 'research_model.reason_size_zero', '口數不足：資金不足 1 口（不暫停自動執行）'),
     (
