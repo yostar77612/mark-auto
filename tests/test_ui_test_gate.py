@@ -20,6 +20,7 @@ def fixture():
         'test_e1_minute.Core.test_a',
         'test_ds18_engine.Core.test_a',
         'test_m12_fixture.Core.test_a',
+        'test_trading_full_day_fixture.Core.test_a',
     ]
     research = ['test_research.Research.test_a']
     parts = {'core': core, 'research': research}
@@ -48,7 +49,8 @@ def fixture():
         'desktop-trading': core[6:8],
         'overflow': core[8:9],
         'overflow-2': core[9:10],
-        'rehearsal': core[10:],
+        'rehearsal': core[10:11],
+        'full-day': core[11:],
         'research': research,
     }
     reports = []
@@ -74,7 +76,9 @@ def fixture():
             report.update(
                 core_slice=key,
                 core_slice_plan=run_test_group.LINUX_CORE_PLAN,
-                core_slice_assignments={name: selections[name][:] for name in ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal')},
+                core_slice_assignments={
+                    name: selections[name][:] for name in ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal', 'full-day')
+                },
                 core_slice_context={
                     'head_sha': context['head_sha'],
                     'run_id': context['run_id'],
@@ -127,12 +131,12 @@ class UiTestGateTests(unittest.TestCase):
         values = fixture()
         result = self.verify(*values)
         self.assertTrue(result['successful'])
-        self.assertEqual(result['tests_run'], 12)
+        self.assertEqual(result['tests_run'], 13)
         self.assertEqual(len(result['streamlit_cases']), 5)
-        self.assertEqual(result['producers'], ['desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal', 'research'])
+        self.assertEqual(result['producers'], ['desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal', 'full-day', 'research'])
 
     def test_each_slice_and_research_must_have_its_own_current_proof(self):
-        for role in ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal', 'research'):
+        for role in ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal', 'full-day', 'research'):
             for mode in ('missing', 'duplicate', 'incomplete', 'wrong-attempt', 'wrong-source', 'native-source', 'assignment', 'old-plan', 'new-skip'):
                 values = fixture()
                 reports = values[0]
@@ -356,9 +360,17 @@ class UiTestGateTests(unittest.TestCase):
         rows = re.findall(r'^          - \{group: ([^,}]+)(?:, core_slice: ([^}]+))?\}$', producers, re.MULTILINE)
         self.assertCountEqual(
             rows,
-            [('core', 'desktop-trading'), ('core', 'paper-remaining'), ('core', 'overflow'), ('core', 'overflow-2'), ('core', 'rehearsal'), ('research', '')],
+            [
+                ('core', 'desktop-trading'),
+                ('core', 'paper-remaining'),
+                ('core', 'overflow'),
+                ('core', 'overflow-2'),
+                ('core', 'rehearsal'),
+                ('core', 'full-day'),
+                ('research', ''),
+            ],
         )
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 7)
         self.assertIn(
             "name: desktop-auth-ui-linux312-${{ matrix.group }}${{ matrix.core_slice && format('-{0}', matrix.core_slice) || '' }}-attempt-${{ github.run_attempt }}",
             producers,
