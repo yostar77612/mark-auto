@@ -38,6 +38,7 @@ from quantlab.trading.domain.watch import (
 )
 from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
 from tests.test_market_session import FakeApi, FakeSecrets
+from tests.market_time_fixtures import wall_ns
 
 BIG, SMALL, MICRO = (watch_future(code) for code in ('TXFR1', 'MXFR1', 'TMFR1'))
 STOCK = WatchInstrument('TWSE:2330', WatchKind.STOCK, 'TSE', '2330', 'TSMC')
@@ -396,7 +397,7 @@ class FuturesSessionTests(SessionHarness):
         self.assertEqual(Decimal('20100'), self.session.quote_details(BIG.instrument_id)['reference_price'])
 
     def wall(self, *parts):
-        return int(datetime(*parts, tzinfo=timezone.utc).timestamp() * 1e9)
+        return wall_ns(datetime(*parts, tzinfo=TAIPEI))
 
     def test_futures_history_labels_day_and_night_bars_and_drops_off_session_minutes(self):
         rows = (

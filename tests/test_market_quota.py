@@ -24,6 +24,7 @@ from quantlab.trading.runtime.sector_board import SectorPoller, tally_path
 from tests.market_quota_day import CASES, COMBINED, run_days
 
 import quantlab.trading.runtime.protocol  # noqa: F401  (registers wire types)
+from tests.market_time_fixtures import wall_ns
 
 TAIPEI = timezone(timedelta(hours=8))
 MB = 1_000_000
@@ -184,7 +185,7 @@ class EmptyRoundTests(unittest.TestCase):
             batches.append(len(contracts))
             if len(batches) > 1:
                 return []
-            stamp = int(OPEN.timestamp() * 1e9)
+            stamp = wall_ns(OPEN)
             fields = dict(close=100, change_rate=1, change_type='Up', volume_ratio=1, ts=stamp, total_amount=1, total_volume=1)
             return [SimpleNamespace(code=contract.code, **fields) for contract in contracts]
 

@@ -14,7 +14,8 @@ from quantlab.trading.domain.live_bars import DataGap
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime.live_market import RoutedMarketData
 from shioaji_tick_fakes import TickSDK, tick_gateway
-from test_trading_adapters import D, NOW
+from test_trading_adapters import D
+from tests.market_time_fixtures import TAIPEI, wall_ns
 
 
 class HistorySDK(TickSDK):
@@ -34,10 +35,10 @@ class HistorySDK(TickSDK):
         self.history_calls.append((contract.code, start, end, timeout))
         if start in self.fail_dates:
             raise ConnectionError('fake history failure')
-        begin = datetime.fromisoformat(start).replace(tzinfo=NOW.tzinfo)
-        stop = datetime.fromisoformat(end).replace(tzinfo=NOW.tzinfo) + timedelta(days=1)
-        stamps = () if self.empty else tuple(begin + timedelta(hours=1, minutes=i + 1) for i in range(10))
-        stamps = tuple(stamp for stamp in stamps if stamp < stop)
+        begin = datetime.fromisoformat(start).replace(tzinfo=TAIPEI)
+        stop = datetime.fromisoformat(end).replace(tzinfo=TAIPEI) + timedelta(days=1)
+        stamps = () if self.empty else tuple(begin + timedelta(hours=9, minutes=i + 1) for i in range(10))
+        stamps = tuple(wall_ns(stamp) for stamp in stamps if stamp < stop)
         return SimpleNamespace(
             ts=stamps, Open=[99] * len(stamps), High=[99] * len(stamps), Low=[99] * len(stamps), Close=[99] * len(stamps), Volume=[1] * len(stamps)
         )

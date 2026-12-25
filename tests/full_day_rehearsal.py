@@ -56,6 +56,7 @@ from quantlab.trading.runtime.config import RuntimeLaunch
 from quantlab.trading.runtime.protocol import Operation, Request
 from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
 from quantlab.trading.runtime.sinopac_resources import ContractPriceLimits, SinopacResources
+from tests.market_time_fixtures import wall_clock, wall_ns
 
 D = Decimal
 UTC = timezone.utc
@@ -168,7 +169,7 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
         self._reachable()
         if self.quotes_down:
             return []
-        stamp = int(self.clock.now().timestamp() * 1_000_000_000)
+        stamp = wall_ns(self.clock.now())
         return [SimpleNamespace(ts=stamp, buy_price=self.price - 1, sell_price=self.price + 1, close=self.price) for _ in contracts]
 
     def place_order(self, contract, order, timeout=30000, cb=None):
@@ -548,7 +549,7 @@ class Rehearsal:
         now = self.clock.now()
         if 'fop' in self.broker.callbacks:
             trial = now.astimezone(TAIPEI).time() < time(8, 45)  # before the open the exchange only sends trial matches
-            self.broker.callbacks['fop']('TAIFEX', SimpleNamespace(code=CODE, datetime=now, close=price, volume=1, simtrade=trial))
+            self.broker.callbacks['fop']('TAIFEX', SimpleNamespace(code=CODE, datetime=wall_clock(now), close=price, volume=1, simtrade=trial))
         if self.feed.trading and self.feed.connected and now.astimezone(TAIPEI).time() >= time(9):  # the indices on screen open at 09:00
             day = now.astimezone(TAIPEI).date()
             self.feed.ticks.extend(Tick(shown, D(price), 1, now, now, day, source='SHIOAJI') for shown in sorted(self.feed.subscribed))

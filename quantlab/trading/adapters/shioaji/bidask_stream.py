@@ -5,22 +5,16 @@ Vendor exception text is never exposed.
 """
 
 import logging
-from datetime import datetime
 from threading import Lock
-from zoneinfo import ZoneInfo
 
 from quantlab.trading.domain.bidask import LEVELS, BidAskSnapshot
-from .sdk import sdk_decimal, sdk_text, sdk_time, sdk_value
+from .sdk import market_time, sdk_decimal, sdk_text, sdk_value
 
 logger = logging.getLogger(__name__)
-_TAIPEI = ZoneInfo('Asia/Taipei')
 
 
 def normalise_bidask(raw: object, instrument_id: str) -> BidAskSnapshot:
-    stamp = sdk_value(raw, 'datetime')
-    if isinstance(stamp, datetime) and stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=_TAIPEI)
-    stamp = sdk_time(stamp)
+    stamp = market_time(sdk_value(raw, 'datetime'))
     bid_prices, ask_prices = sdk_value(raw, 'bid_price'), sdk_value(raw, 'ask_price')
     bid_volumes, ask_volumes = sdk_value(raw, 'bid_volume'), sdk_value(raw, 'ask_volume')
     if any(len(column) < LEVELS for column in (bid_prices, ask_prices, bid_volumes, ask_volumes)):

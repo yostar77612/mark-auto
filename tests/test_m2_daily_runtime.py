@@ -31,6 +31,7 @@ from quantlab.trading.runtime.build import synthetic_history
 from quantlab.trading.runtime.preflight import sinopac_preflight_facts
 from quantlab.trading.runtime.protocol import Operation
 from quantlab.trading.runtime.daily_automatic import _open, route_daily
+from tests.market_time_fixtures import wall_clock
 
 D = Decimal
 
@@ -729,7 +730,7 @@ class BuiltDailyRuntimeTests(unittest.TestCase):
         stream.elapsed = lambda: began + (clock.now() - subscribed).total_seconds()  # time passes; nobody sets the clock
         for minute in range((session.closes_at - session.opens_at) // timedelta(minutes=1)):
             clock.value = session.opens_at + timedelta(minutes=minute, seconds=10)
-            callback('TAIFEX', SimpleNamespace(code='TMFL6', datetime=clock.now(), close=25000, volume=1))
+            callback('TAIFEX', SimpleNamespace(code='TMFL6', datetime=wall_clock(clock.now()), close=25000, volume=1))
         clock.value = session.closes_at - timedelta(seconds=1)
         bundle.poll_ports()
         clock.value = session.closes_at

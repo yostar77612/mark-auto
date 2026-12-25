@@ -37,6 +37,7 @@ from quantlab.trading.runtime.sinopac_resources import ContractPriceLimits, Sino
 import test_manual_trading as fixtures
 from test_trading_adapters import MutableClock, instrument
 from test_trading_sdk_facade import Unit
+from tests.market_time_fixtures import wall_ns
 
 D = Decimal
 
@@ -125,7 +126,7 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
             stock = contracts[0].code == '0050'
             return [
                 SimpleNamespace(
-                    ts=int(self.clock.now().timestamp() * 1_000_000_000),
+                    ts=wall_ns(self.clock.now()),
                     buy_price=19.99 if stock else 24999,
                     sell_price=20 if stock else 25000,
                     close=20 if stock else 25000,
