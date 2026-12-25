@@ -316,7 +316,7 @@ class EngineWatch(OwnNotice):
         self._since: float | None = None  # when the first request left of those not answered yet
         self._on_the_way = False  # a request has left and is not answered
         self._failures = 0
-        self._unread = False  # the notices themselves could not be read: no other answer makes up for that
+        self._unread = False  # a request failed: only the notices themselves, once read, make up for that
         self._refused: tuple[float, float] | None = None  # the first and the last refusal of an unbroken row
 
     @property
@@ -328,10 +328,10 @@ class EngineWatch(OwnNotice):
         if self._since is None:
             self._since = now
 
-    def failed(self, *, notices: bool = True) -> None:
+    def failed(self) -> None:
         self._on_the_way = False
         self._failures += 1
-        self._unread = self._unread or notices
+        self._unread = True
 
     def release(self) -> NoticeView | None:
         self.pause()

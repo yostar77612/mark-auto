@@ -407,8 +407,7 @@ class NoticeDesk:
                 self.watch.pause()
             if self._engine in self._busy:
                 self.watch.asked(now)
-            if changing is None:
-                self.watch.check(now, wall)
+            self.watch.check(now, wall)
             self.halt.repeat(wall)
             self._read_due(now)
         self._announce(now)
@@ -455,7 +454,7 @@ class NoticeDesk:
                 if error is None:
                     self.watch.alive(self.now())
                 else:
-                    self.watch.failed(notices=False)
+                    self.watch.failed()
                 self._announce(self.clock())
             done(value, error)
             if not self._stopped and not self.engine_closed():

@@ -291,6 +291,18 @@ class EngineWatchTests(unittest.TestCase):
                     self.run_steps(watch, ((18, 'answer'),))
                     self.assertIsNone(watch.notice)
 
+    def test_another_answer_ends_a_silence_only_while_no_request_has_failed_since_the_notices_were_read(self):
+        for before, ends in (((), True), (((0, 'ask'), (0, 'fail')), False), (((0, 'ask'), (0, 'fail'), (1, 'answer')), True)):
+            with self.subTest(before=before):
+                watch = EngineWatch()
+                self.run_steps(watch, (*before, (2, 'ask'), (30, 'check')))
+                self.assertIsNotNone(watch.notice)
+                self.run_steps(watch, ((31, 'alive'),))
+                self.assertEqual(watch.notice is None, ends)
+                watch.release()  # what failed at one engine says nothing of the next
+                self.run_steps(watch, ((40, 'ask'), (60, 'check'), (61, 'alive')))
+                self.assertIsNone(watch.notice)
+
     def test_silent_then_repeated_then_recovered(self):
         watch, rules = EngineWatch(), ToastRules(START)
         self.run_steps(watch, ((0, 'ask'), (15, 'check')))
@@ -1827,6 +1839,20 @@ class AnsweringEngineTests(DeskCase):
                 else:  # the same start of it says that it is over
                     self.assertFalse(self.desk.badge.isVisible())
 
+    def test_an_engine_left_again_before_it_answered_loses_nothing(self):
+        self.world()
+        self.a.current = (notice('EXIT_UNSENT', position='YES'),)
+        self.steps()
+        self.switch('b')
+        self.steps()
+        self.a.broken = True
+        self.switch('a')
+        self.step(1)
+        self.assertEqual(self.desk.badge.text(), ui_text('noticeui.badge_urgent').format(1))
+        self.switch('b')
+        self.steps()
+        self.assert_apart('notice.what.exit_unsent', 'noticeui.left_state')
+
     def test_what_was_seen_and_goes_on_again_is_told_when_it_vanishes(self):
         self.world()
         self.a.current = (notice('EXIT_UNSENT', position='YES'),)
@@ -1975,6 +2001,22 @@ class ManyUrgentTests(DeskCase):
         self.assertEqual(self.desk.badge.text(), ui_text('noticeui.badge_urgent').format(301))
         self.desk.open()
         self.assertEqual(len(self.texts()), 301)
+
+    def test_a_summary_that_is_refused_does_not_put_off_the_silence_of_the_notices(self):
+        self.step(1)
+
+        def notices(query):
+            if query.kind == 'CURRENT':
+                raise ConnectionError('private detail')
+            raise DomainError('state_conflict', 'context changed during read')
+
+        self.facade.notices = notices
+        self.desk.open()
+        self.desk.dialog.history.setChecked(True)
+        for _ in range(60):
+            self.step(1)
+        (toast,) = self.toaster.sent
+        self.assertIn(ui_text('notice.what.engine_silent'), toast.body)
 
     def test_a_summary_that_answers_does_not_end_the_silence_of_the_notices(self):
         self.step(1)
