@@ -8,6 +8,7 @@ from quantlab.trading.adapters.shioaji.sdk_facade import ShioajiSDKFacade
 from quantlab.trading.domain.models import Environment, Market
 from test_trading_adapters import MutableClock, instrument, NOW
 from test_trading_sdk_facade import QuoteType, QuoteVersion, Unit
+from tests.market_time_fixtures import wall_clock
 
 
 class TickSDK:
@@ -56,7 +57,9 @@ class TickSDK:
         return None
 
     def emit(self, code='0', *, kind='fop', **changes):
+        """The exact time of the trade is given; the SDK sends it as a wall clock."""
         raw = SimpleNamespace(**dict({'code': code, 'datetime': NOW, 'close': 100.25, 'volume': 1}, **changes))
+        raw.datetime = wall_clock(raw.datetime)
         return self.callbacks[kind]('TAIFEX', raw)
 
 

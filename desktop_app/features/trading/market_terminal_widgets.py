@@ -269,8 +269,10 @@ def render_status(host):
         host.history_error.setText(ui_text('terminal.cache_temp_unavailable'))
     elif status and status.warning_code == 'kline_store_recovery_failed':
         host.history_error.setText(ui_text('terminal.cache_recovery_failed'))
-    elif status and (status.warning_code == 'history_quota_low' or status.history_state.paused):
+    elif status and (status.warning_code == 'history_quota_low' or (status.history_state.paused and host.state.market_connection == 'CONNECTED')):
         host.history_error.setText(ui_text('terminal.quota_paused'))
+    elif host.history_error.text() == ui_text('terminal.quota_paused'):  # a lost connection pauses it too, and that is no quota
+        host.history_error.setText('')
     elif host._last_warning in ('market_clock_behind', 'kline_store_checking', 'kline_store_temporarily_unavailable', 'kline_store_recovery_failed'):
         host.history_error.setText('')
     if status and status.warning_code == 'kline_store_unavailable' and host._last_warning != status.warning_code:

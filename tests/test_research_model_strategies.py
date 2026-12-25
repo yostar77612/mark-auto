@@ -155,6 +155,9 @@ class _ScriptedModelSource:
         )
         return self.result, snap
 
+    def history_whole(self, snapshot, today):
+        return True  # one minute stands for each earlier day of the script; ResearchStrategyBoard judges real ones
+
 
 class _ModelFixture:
     """Reusable broker-simulation fixture wrapping AutomaticEngineTests with TMF front + next month contracts."""

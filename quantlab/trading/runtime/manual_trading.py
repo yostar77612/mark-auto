@@ -14,7 +14,7 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from quantlab.trading.adapters.shioaji.gateway import PENDING_PREFIX, ShioajiAdapter
-from quantlab.trading.adapters.shioaji.market_data import ONE_SIDED
+from quantlab.trading.adapters.shioaji.market_data import OneSidedQuote
 from quantlab.trading.adapters.shioaji.sdk import SDK_VERSION
 from quantlab.trading.adapters.storage.ledger import Ledger
 from quantlab.trading.application.context import Catalog, ExecutionConfiguration
@@ -449,6 +449,13 @@ class ManualRuntime:
                 except DomainError:
                     pass  # The service durably latches the unknown observation.
 
+    def _quote_refused(self, instrument_id, error):
+        """Without a quote nothing is entered or stopped, so the reason belongs in the log. A closed session is no fault."""
+        key = f'{instrument_id} {error.code}'
+        if error.code != 'session_closed' and monotonic() - self.logged.get(key, float('-inf')) >= _REPEATED_REFUSAL_LOG_SECONDS:
+            self.logged[key] = monotonic()
+            logger.warning('Quote refused: %s %s (%s)', instrument_id, error.code, error.detail)  # the detail is never vendor text
+
     def query_failed(self):
         """An unexpected fault proves nothing about the account: halt until a later refresh succeeds."""
         self._failed('operation_failed')
@@ -499,8 +506,8 @@ class ManualRuntime:
                         if quote is not None:
                             quotes.append(quote)
                     except DomainError as error:
-                        refusals[instrument_id] = LIMIT_LOCKED if error.detail == ONE_SIDED else error.code
-                        continue
+                        refusals[instrument_id] = LIMIT_LOCKED if isinstance(error, OneSidedQuote) else error.code
+                        self._quote_refused(instrument_id, error)
             self.quote_refusals, self.observed = refusals, tuple(observations)
             current, current_selected, current_shared = self._accepted()
             if stamp != (current.generation, current.revision, current_selected, current_shared):

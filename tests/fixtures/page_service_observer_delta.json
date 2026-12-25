@@ -574,6 +574,281 @@
             "symbol": "BackgroundSyncTests.setUp"
           },
           "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_m12_preparation.py",
+            "kind": "patch.object",
+            "name": "backup",
+            "occurrence": 1,
+            "receiver": "journal",
+            "symbol": "ConflictTests.test_a_failed_or_differing_copy_clears_nothing"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_m12_stale_signals.py",
+            "kind": "assignment",
+            "name": "bars",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "LateModelSignalTests.setUp"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_market_quota_history.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "HistoryResumeTests.test_a_long_chart_gets_its_last_weeks_first_and_even_when_the_queries_for_older_years_are_used_up"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_market_quota_history.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "HistoryResumeTests.test_a_reset_that_comes_late_is_noticed_within_ten_minutes_without_asking_all_the_time"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_market_quota_history.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "HistoryResumeTests.test_an_earlier_answer_with_data_proves_nothing_and_every_reading_reaches_the_shared_tally"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_market_quota_history.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "HistoryResumeTests.test_an_empty_answer_counts_as_fetched_only_after_a_later_answer_with_data"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_market_quota_history.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "HistoryResumeTests.test_an_empty_answer_nothing_proved_real_is_asked_for_again_after_the_reset"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_market_quota_history.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "HistoryResumeTests.test_optional_downloads_wait_while_needed_history_goes_on"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_market_quota_history.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "HistoryResumeTests.test_queries_of_the_session_are_counted_wherever_they_come_from"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_market_quota_history.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "HistoryResumeTests.test_the_years_behind_a_chart_leave_room_for_the_bars_of_today"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_shadow_record.py",
+            "kind": "assignment",
+            "name": "bars",
+            "occurrence": 1,
+            "receiver": "self.kline",
+            "symbol": "Harness.finalize"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_shadow_record.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "h",
+            "symbol": "HistoryBeforeTheOpenTests.test_a_change_after_the_last_look_is_loaded_at_the_first_trade"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_shadow_record.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "h",
+            "symbol": "HistoryBeforeTheOpenTests.test_a_restart_in_the_first_minute_does_not_go_on_with_another_history"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_shadow_record.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "h",
+            "symbol": "HistoryBeforeTheOpenTests.test_history_that_changed_after_the_open_is_unobserved_when_judged"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_shadow_record.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "h",
+            "symbol": "HistoryBeforeTheOpenTests.test_the_day_before_completed_before_the_open_is_loaded_again"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_shadow_record.py",
+            "kind": "assignment",
+            "name": "bars",
+            "occurrence": 1,
+            "receiver": "h.kline",
+            "symbol": "IncompleteHistoryTests.next_day"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_shadow_record.py",
+            "kind": "assignment",
+            "name": "bars",
+            "occurrence": 1,
+            "receiver": "h.kline",
+            "symbol": "UnobservedTests.test_a_day_the_program_did_not_run_is_unobserved_and_a_holiday_is_no_day"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_shadow_runtime.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "Exchange.__init__"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_shadow_runtime.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "Heard.__init__"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_shadow_runtime.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "Terminal.setUp"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_market_quota_history.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "HistoryResumeTests.test_an_interrupted_chart_goes_on_where_it_stopped_and_leaves_no_stretch_out"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_es_missing_days.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "EngineFixture.setUp"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_es_missing_days.py",
+            "kind": "assignment",
+            "name": "bars",
+            "occurrence": 1,
+            "receiver": "self.broker",
+            "symbol": "HeldPositionTests.setUp"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_model_refetch_priority.py",
+            "kind": "assignment",
+            "name": "market",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "RefetchTests.open"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_model_refetch_priority.py",
+            "kind": "assignment",
+            "name": "bars",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "RefetchTests.setUp"
+          },
+          "count": 1
         }
       ]
     },

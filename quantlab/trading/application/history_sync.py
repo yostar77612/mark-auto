@@ -10,8 +10,12 @@ from time import monotonic, sleep
 from typing import Callable
 from zoneinfo import ZoneInfo
 
+from quantlab.trading.domain.market_quota import Purpose, traffic_day
 from quantlab.trading.domain.validation import DomainError, aware, decimal_value, integer
+from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.watch import WatchInstrument
+from .market_traffic import TrafficBudget
+from .research_strategy_contracts import MODEL_SERIES, REFETCH_PRIORITY
 from quantlab.trading.ports.history import HistorySessionPort, HistoryTarget, HistoryUsage, KlineStorePort
 
 logger = logging.getLogger(__name__)
@@ -56,6 +60,7 @@ class HistorySyncState:
     quota_known: bool
     usage: HistoryUsage | None
     history_error: tuple[tuple[str, str], ...]
+    optional_held: bool = False  # optional downloads wait for traffic; everything else goes on
 
 
 # A failed query (most often the broker timing out while the session opens: every K-line query timed out
@@ -66,6 +71,12 @@ RETRY_DELAYS = (30.0, 60.0, 120.0, 240.0, 300.0)
 CHECKING_RETRY_DELAY = 5.0
 # Bounds how fast the worker can repeat an unexpected failure.
 UNEXPECTED_FAILURE_PAUSE = 1.0
+# Requests from this priority on are optional: they wait while the budget says the allowance is needed elsewhere.
+OPTIONAL_PRIORITY = 10_000
+HOLD_RECHECK = 60.0
+TODAY_SPAN = timedelta(days=29)  # one query: what starts later belongs to the day's upkeep, not to the years behind a chart
+# A quota pause looks at the usage again this often, and at once when the broker's traffic day turns at 08:00.
+QUOTA_RECHECK = 600.0
 
 
 class HistorySync:
@@ -102,9 +113,16 @@ class HistorySync:
         self._checking_deferred: list[HistoryRequest] = []
         self._check_callback_registered = False
         self._attempts: dict[str, int] = {}
+        self._gave_up: set[str] = set()  # series of which one part fetched again was given up while more of them wait
         self._running = ''
         self._paused = False
-        self._paused_day: date | None = None
+        self._paused_day: date | None = None  # traffic day of a quota pause; None for any other pause
+        self._paused_at = 0.0
+        self._held_until = 0.0
+        self._read_at = float('-inf')  # when the usage was last read
+        self.budget: TrafficBudget | None = None
+        self._offline = False
+        self._unproven: list[tuple[datetime, HistoryRequest, datetime, datetime]] = []
         self._usage: HistoryUsage | None = None
         self._stopped = Event()
         self._requests: deque[float] = deque()
@@ -145,6 +163,7 @@ class HistorySync:
             self._lookback(main, self.settings.daily_lookback_days if main in (*indices, *watchlist) else self.settings.minute_lookback_days, 0)
         for index, instrument in enumerate((*indices, *watchlist)):
             self._lookback(instrument, self.settings.daily_lookback_days, 2 + index)
+        self._offline = False
         self.resume()
 
     def watch_added(self, instrument: WatchInstrument) -> None:
@@ -184,7 +203,7 @@ class HistorySync:
     def disconnected(self) -> None:
         self._disconnected_at = self.now().astimezone(timezone.utc)
         with self._condition:
-            self._paused = True
+            self._offline, self._paused, self._paused_day = True, True, None
 
     def reconnected(self, instruments: tuple[WatchInstrument, ...]) -> None:
         end = self.now().astimezone(timezone.utc).replace(second=0, microsecond=0)
@@ -192,6 +211,7 @@ class HistorySync:
             for index, instrument in enumerate(instruments):
                 self.request(instrument, self._disconnected_at.replace(second=0, microsecond=0), end, index)
         self._disconnected_at = None
+        self._offline = False
         self.resume()
 
     def after_close(self, instruments: tuple[WatchInstrument, ...], *, trading_day: bool = True) -> None:
@@ -206,18 +226,55 @@ class HistorySync:
 
     def resume(self) -> None:
         with self._condition:
+            if self._offline:
+                return  # the user's retry button must not send queries into a lost connection
             self._paused = False
             self._paused_day = None
             self._condition.notify_all()
 
     def resume_if_new_day(self) -> None:
+        """End a quota pause once the usage may have changed; the next request then reads it before asking for bars.
+
+        Empty answers that nothing proved real by 08:00 are asked for again with the new allowance."""
         with self._condition:
-            if self._paused_day is not None and self.now().astimezone(_TAIPEI).date() != self._paused_day:
+            today = traffic_day(self.now())
+            for asked, item, start, stop in self._unproven:
+                if traffic_day(asked) != today and item.generation == self._generations.get(item.instrument.instrument_id, 0):
+                    self.request(item.instrument, start, stop, item.priority, force=item.force)
+            self._unproven = [entry for entry in self._unproven if traffic_day(entry[0]) == today]
+            if (
+                not self._offline
+                and self._paused_day is not None
+                and (traffic_day(self.now()) != self._paused_day or self.clock() - self._paused_at >= QUOTA_RECHECK)
+            ):
                 self.resume()
+
+    def _optional_waits(self) -> bool:
+        return self.clock() < self._held_until
+
+    def _earlier_waits(self, item: HistoryRequest) -> bool:
+        """The daily models' series are stored oldest first, so a part to be asked for again holds back everything after it."""
+        if item.instrument.instrument_id not in MODEL_SERIES:
+            return False
+        waiting = (*self._queue, *(other for _, other in self._deferred), *self._checking_deferred)
+        return any(other.instrument.instrument_id == item.instrument.instrument_id and other.start < item.start for other in waiting)
+
+    def _urgency(self, item: HistoryRequest) -> int:
+        """What waits for an earlier part of a models' series lends that part its place in the queue."""
+        if item.instrument.instrument_id not in MODEL_SERIES:
+            return item.priority
+        same = (other for other in self._queue if other.instrument.instrument_id == item.instrument.instrument_id)
+        return min(other.priority for other in same if other.start >= item.start)
+
+    def _ready(self) -> list[int]:
+        """Queue positions that may run now."""
+        waits = self._optional_waits()
+        return [index for index, item in enumerate(self._queue) if (not waits or item.priority < OPTIONAL_PRIORITY) and not self._earlier_waits(item)]
 
     def state(self) -> HistorySyncState:
         with self._condition:
-            return HistorySyncState(len(self._queue), self._running, self._paused, self._usage is not None, self._usage, tuple(self._errors.items()))
+            held = self._optional_waits() and any(item.priority >= OPTIONAL_PRIORITY for item in self._queue)
+            return HistorySyncState(len(self._queue), self._running, self._paused, self._usage is not None, self._usage, tuple(self._errors.items()), held)
 
     def is_backfilling(self, instrument_id: str) -> bool:
         with self._condition:
@@ -329,6 +386,8 @@ class HistorySync:
     def _schedule_retry(self, item: HistoryRequest) -> bool:
         with self._condition:
             instrument_id = item.instrument.instrument_id
+            if item.priority == REFETCH_PRIORITY and instrument_id in self._gave_up:
+                return False
             attempt = self._attempts.get(instrument_id, 0)
             if attempt >= len(RETRY_DELAYS) or item.generation != self._generations.get(instrument_id, 0):
                 self._attempts.pop(instrument_id, None)
@@ -342,8 +401,16 @@ class HistorySync:
         """Show the failure and keep the range for the retry button, which starts with a full set of retries."""
         with self._condition:
             self._attempts.pop(item.instrument.instrument_id, None)
+            if item.priority == REFETCH_PRIORITY and self._more_to_refetch(item):
+                self._gave_up.add(item.instrument.instrument_id)
+            else:
+                self._gave_up.discard(item.instrument.instrument_id)
             self._errors[item.instrument.instrument_id] = code
             self._failed[item.instrument.instrument_id] = item
+
+    def _more_to_refetch(self, item: HistoryRequest) -> bool:
+        """Each of them would be retried for as long again, with the day's own bars waiting behind them all: they get one try."""
+        return any(other.priority == REFETCH_PRIORITY and other.instrument.instrument_id == item.instrument.instrument_id for other in self._queue)
 
     def _work(self) -> None:
         while not self._stopped.is_set():
@@ -360,14 +427,20 @@ class HistorySync:
             while not self._stopped.is_set():
                 self._promote_checking_deferred()
                 self._promote_due_retries()
+                self.resume_if_new_day()
                 checking = self._store_checking()
-                if self._queue and not self._paused and not checking:
+                if self._ready() and not self._paused and not checking:
                     return
                 if checking:
                     self._register_check_wakeup()
                     if not self._store_checking():
                         continue
-                wake = min((due for due, _ in self._deferred), default=None)
+                wakes = [due for due, _ in self._deferred]
+                if self._paused_day is not None:
+                    wakes.append(self._paused_at + QUOTA_RECHECK)
+                elif self._queue and self._optional_waits():
+                    wakes.append(self._held_until)
+                wake = min(wakes, default=None)
                 timeout = None if wake is None else max(0.05, wake - self.clock())
                 if checking and self._queue and not self._paused and not callable(getattr(self.store, 'on_check_done', None)):
                     timeout = CHECKING_RETRY_DELAY if timeout is None else min(timeout, CHECKING_RETRY_DELAY)
@@ -378,6 +451,12 @@ class HistorySync:
         if self._shared_rate_limiter is not None:
             self._shared_rate_limiter()
             return
+        if self.budget is not None:
+            self.budget.count_kbars_query()
+        self.reserve_rate()
+
+    def reserve_rate(self) -> None:
+        """One market-data query of any kind; snapshots share the broker's limit per ten seconds."""
         with self._rate_lock:
             self._rate_limit()
 
@@ -396,12 +475,15 @@ class HistorySync:
         day = self.now().astimezone(_TAIPEI).date()
         if self.store.queried_bars(day) >= self.settings.daily_bar_limit:
             return False
+        self._read_at = self.clock()
         try:
             self._usage = self.session.usage()
         except (OSError, RuntimeError, ValueError):
             # Usage is an external optional SDK operation; absence is explicitly allowed.
             self._usage = None
         usage = self._usage
+        if self.budget is not None:
+            self.budget.observe(usage)
         return usage is None or Decimal(usage.limit_bytes - usage.used_bytes) >= usage.limit_bytes * self.settings.quota_reserve_ratio
 
     def run_next(self) -> bool:
@@ -409,9 +491,10 @@ class HistorySync:
             with self._condition:
                 self._promote_checking_deferred()
                 self._promote_due_retries()
-                if self._stopped.is_set() or self._paused or not self._queue:
+                ready = self._ready()
+                if self._stopped.is_set() or self._paused or not ready:
                     return False
-                index = min(range(len(self._queue)), key=lambda i: self._queue[i].priority)
+                index = min(ready, key=lambda i: self._urgency(self._queue[i]))
                 item = self._queue.pop(index)
                 self._running = item.instrument.instrument_id
             try:
@@ -435,50 +518,141 @@ class HistorySync:
                     self._condition.notify_all()
             return True
 
+    def _pause_for_quota(self, item: HistoryRequest, start: datetime) -> None:
+        self.request(item.instrument, start, item.end, item.priority, force=item.force)
+        with self._condition:
+            self._paused, self._paused_day, self._paused_at = True, traffic_day(self.now()), self.clock()
+        self._errors[item.instrument.instrument_id] = 'history_quota_low'
+
+    def _held_back(self, item: HistoryRequest, start: datetime, rest: datetime) -> bool:
+        """Put a request off, from `rest` on, while the purpose of its next part must leave the allowance to a more important one."""
+        optional = item.priority >= OPTIONAL_PRIORITY
+        purpose = Purpose.OPTIONAL if optional else Purpose.TODAY if start >= self._recent_since() or item.priority == REFETCH_PRIORITY else Purpose.OLDER
+        if self.budget is None or self.budget.allows(purpose):
+            return False
+        if self.clock() - self._read_at >= QUOTA_RECHECK:  # the figure that holds it back may be out of date
+            self._available()
+            if self.budget.allows(purpose):
+                return False
+        until = self.clock() + HOLD_RECHECK
+        if optional:
+            with self._condition:
+                self._held_until = until  # holds all of them, so a long queue asks once
+            self.request(item.instrument, rest, item.end, item.priority, force=item.force)
+            return True
+        with self._condition:
+            self._deferred.append((until, replace(item, start=rest)))
+        self._errors[item.instrument.instrument_id] = 'history_quota_low'
+        return True
+
+    def _settle_empty(self) -> None:
+        """Record empty answers as fetched once a later query of the same traffic day returned data: then the allowance was
+        not used up when they were given. Without that proof the range is simply asked for again."""
+        proof = self.budget.answered_at if self.budget is not None else None
+        if proof is None:
+            return
+        with self._condition:
+            proven = [entry for entry in self._unproven if entry[0] <= proof and traffic_day(entry[0]) == traffic_day(proof)]
+            self._unproven = [entry for entry in self._unproven if entry not in proven]
+            for _, item, start, stop in proven:
+                if item.generation == self._generations.get(item.instrument.instrument_id, 0):
+                    self.store.mark_coverage(item.instrument.instrument_id, start, stop)
+
+    def _record_answer(self, item: HistoryRequest, bars: tuple[LiveBar, ...], asked: datetime, start: datetime, stop: datetime) -> bool:
+        """Store the bars; True when the range may be recorded as fetched."""
+        self.store.record_queried_bars(self.now().astimezone(_TAIPEI).date(), len(bars))
+        if self.budget is None:
+            return True
+        self.budget.spent(bars=len(bars), answered=bool(bars))
+        if not bars:
+            self._note_empty(asked, item, start, stop)
+        return bool(bars)
+
+    def _note_empty(self, asked: datetime, item: HistoryRequest, start: datetime, stop: datetime) -> None:
+        """One entry per stretch: ranges that touch are kept as one, as young as its last answer."""
+        with self._condition:
+            apart = []
+            for entry in self._unproven:
+                same = entry[1].instrument.instrument_id == item.instrument.instrument_id and entry[1].generation == item.generation
+                if same and entry[2] <= stop and entry[3] >= start:
+                    start, stop = min(start, entry[2]), max(stop, entry[3])
+                else:
+                    apart.append(entry)
+            self._unproven = [*apart, (asked, item, start, stop)]
+
+    def _recent_since(self) -> datetime:
+        # On a full hour, so the seconds a request waits do not turn its last weeks into older history.
+        return self.now().astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0) - TODAY_SPAN + timedelta(hours=1)
+
+    def _wanted(self, item: HistoryRequest, ranges: tuple[tuple[datetime, datetime], ...]) -> tuple[tuple[datetime, datetime], ...]:
+        """What is still to be asked for. A range answered with nothing today is not asked for again before the reset, and
+        the last weeks of a chart come first: they have a share of the allowance of their own. Not so for the daily models'
+        series: their readers take a new last bar as the sign that everything before it is there."""
+        if self.budget is None or item.force:
+            return ranges
+        for _, other, start, stop in self._unproven:
+            if other.instrument.instrument_id == item.instrument.instrument_id:
+                ranges = tuple(part for first, last in ranges for part in ((first, min(last, start)), (max(first, stop), last)) if part[0] < part[1])
+        if item.priority >= OPTIONAL_PRIORITY or item.instrument.instrument_id in MODEL_SERIES:
+            return ranges
+        cut = self._recent_since()
+        recent = tuple((max(first, cut), last) for first, last in ranges if last > cut)
+        return (*recent, *((first, min(last, cut)) for first, last in ranges if first < cut))
+
     def _sync(self, item: HistoryRequest) -> None:
         if self._store_checking():
             raise DomainError('kline_store_checking', 'K-line store integrity check in progress')
+        self._settle_empty()
         local = self.now().astimezone(_TAIPEI)
         intraday = local.weekday() < 5 and time(9) <= local.time() < time(13, 30)
         ranges = ((item.start, item.end),) if item.force and not intraday else self.store.missing_ranges(item.instrument.instrument_id, item.start, item.end)
-        for start, end in ranges:
+        wanted = self._wanted(item, ranges)
+        for index, (start, end) in enumerate(wanted):
+            later = [first for first, _ in wanted[index + 1 :]]
             while start < end:
+                rest = min((start, *later))  # where an interrupted request goes on: older parts may still be to come
                 with self._condition:
                     if self._stopped.is_set() or item.generation != self._generations.get(item.instrument.instrument_id, 0):
                         return
                 stop = min(end, start + timedelta(days=self.settings.chunk_days))
+                if self._held_back(item, start, rest):
+                    return
                 if not self._available():
-                    self.request(item.instrument, start, item.end, item.priority, force=item.force)
-                    with self._condition:
-                        self._paused = True
-                        self._paused_day = self.now().astimezone(_TAIPEI).date()
-                    self._errors[item.instrument.instrument_id] = 'history_quota_low'
+                    self._pause_for_quota(item, rest)
                     return
                 self.reserve_query()
+                asked = self.now()
                 with self._condition:
                     if self._stopped.is_set() or item.generation != self._generations.get(item.instrument.instrument_id, 0):
                         return
                 bars = self.session.history(item.instrument, start, stop)
                 if any(bar.instrument_id != item.instrument.instrument_id or not start <= bar.start < stop or bar.end > stop for bar in bars):
                     raise DomainError('history_query_failed', 'history range identity')
-                day = self.now().astimezone(_TAIPEI).date()
-                self.store.record_queried_bars(day, len(bars))
+                if not bars and not self._available():
+                    # Beyond the daily traffic the broker answers with nothing: never record that range as fetched.
+                    self._pause_for_quota(item, rest)
+                    return
+                fetched = self._record_answer(item, bars, asked, start, stop)
                 with self._condition:
                     if self._stopped.is_set() or item.generation != self._generations.get(item.instrument.instrument_id, 0):
                         return
                     self.store.upsert(bars, source='SHIOAJI_KBARS')
-                    self.store.mark_coverage(item.instrument.instrument_id, start, stop)
+                    if fetched:
+                        self.store.mark_coverage(item.instrument.instrument_id, start, stop)
+                self._settle_empty()
                 start = stop
                 # Yield between chunks so a newly selected main chart takes priority.
                 with self._condition:
                     higher = any(other.priority < item.priority for other in self._queue)
-                if higher and start < item.end:
-                    self.request(item.instrument, start, item.end, item.priority, force=item.force)
+                rest = min(([start] if start < item.end else []) + later, default=None)
+                if higher and rest is not None:
+                    self.request(item.instrument, rest, item.end, item.priority, force=item.force)
                     return
         self._errors.pop(item.instrument.instrument_id, None)
         self._failed.pop(item.instrument.instrument_id, None)
         with self._condition:
             self._attempts.pop(item.instrument.instrument_id, None)
+            self._gave_up.discard(item.instrument.instrument_id)
         self.on_complete(item.instrument.instrument_id)
 
     def close(self, timeout: float = 2) -> bool:

@@ -583,14 +583,14 @@ class ShadowPanelTests(unittest.TestCase):
 
     def test_without_quotes_it_says_not_connected_and_leads_to_the_settings(self):
         opened = []
-        self.panel.navigation = SimpleNamespace(setCurrentRow=opened.append)  # the panel is its own window here
+        self.panel.settings_requested.connect(lambda: opened.append('settings'))
         self.panel.render_view(ShadowView('ES10', 'OFFLINE'))
         self.assertEqual(self.panel.state_line.text(), '影子紀錄：行情未連線')
         self.assertEqual(self.panel.summary.text(), '—')
         self.assertEqual(self.panel.empty.reason.text(), ui_text('shadow.empty_offline'))
         self.assertFalse(self.panel.empty.next.isHidden())
         self.panel.empty.next.click()
-        self.assertEqual(opened, [5])
+        self.assertEqual(opened, ['settings'])
         rows = [comparison()]
         self.panel.render_view(view(rows=rows))
         self.assertTrue(self.panel.empty.isHidden())

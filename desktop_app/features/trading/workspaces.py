@@ -337,6 +337,7 @@ def _market_page(self) -> None:
         else:
             layout.addWidget(self.market_watch, 1)
         self.pages.addWidget(content)
+        self.market_watch.research.shadow.settings_requested.connect(lambda: self.navigation.setCurrentRow(5))
         # Retain the historical table/route API for the host's general renderer.
         self.market_refresh_button = button('v2.refresh_market', 'market_refresh_button')
         self.market_refresh_button.clicked.connect(self.refresh)

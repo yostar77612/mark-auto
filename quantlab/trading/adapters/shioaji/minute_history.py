@@ -13,8 +13,7 @@ from quantlab.trading.domain.minute_contract import is_tmf_contract
 from quantlab.trading.domain.validation import DomainError, aware
 from quantlab.trading.ports.history import HistoryTarget, HistoryUsage
 from .market_data import MarketDataContext
-from .market_session import history_time
-from .sdk import sdk_decimal, sdk_value
+from .sdk import market_time, sdk_decimal, sdk_value
 
 
 class TMFMinuteHistorySession:
@@ -62,7 +61,7 @@ class TMFMinuteHistorySession:
             raise DomainError('validation_failed', 'TMF history column lengths')
         bars, seen = [], set()
         for stamp, opening, high, low, close, volume in zip(*columns):
-            finish = history_time(stamp)
+            finish = market_time(stamp)
             begin = finish - timedelta(minutes=1)
             if not start <= begin < end:
                 continue

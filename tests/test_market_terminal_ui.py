@@ -487,6 +487,40 @@ class TerminalTests(unittest.TestCase):
         self.assertIn(ui_text('terminal.source_sim'), text)
         self.assertEqual(quote_values(FIXED_INDICES[0], quote(FIXED_INDICES[0]))[-1], ui_text('watch.unknown'))
 
+    def test_the_shadow_record_leads_to_the_settings_of_the_window(self):
+        window = TradingWindow(self.facade, self.facade.state, market_watch=self.widget)
+        window.poll.stop()
+        try:
+            window.navigation.setCurrentRow(2)
+            self.widget.research.shadow.empty.next.click()
+            self.assertEqual((window.navigation.currentRow(), window.pages.currentIndex()), (5, 5))
+        finally:
+            QThreadPool.globalInstance().waitForDone(3000)
+            self.app.processEvents()
+            self.widget.setParent(None)
+            shiboken6.delete(window)
+
+    def test_a_lost_connection_is_not_called_a_used_up_allowance(self):
+        def shown(connection, code, paused):
+            self.widget.state = replace(self.facade.state, market_connection=connection)
+            self.widget._terminal_status = SimpleNamespace(
+                subscription_count=1,
+                subscription_limit=20,
+                temporary_id='',
+                usage=None,
+                warning_code=code,
+                history_state=SimpleNamespace(paused=paused),
+            )
+            self.widget._render_status()
+            return self.widget.history_error.text() == ui_text('terminal.quota_paused')
+
+        self.widget.history_error.setText('')
+        self.assertFalse(shown('DISCONNECTED', '', True))  # history stops with the connection
+        self.assertTrue(shown('CONNECTED', '', True))
+        self.assertFalse(shown('DISCONNECTED', '', True))  # and the earlier text does not stay
+        self.assertTrue(shown('CONNECTED', 'history_quota_low', False))
+        self.assertFalse(shown('CONNECTED', '', False))
+
     def test_real_trading_window_contains_terminal_at_both_sizes(self):
         window = TradingWindow(self.facade, self.facade.state, market_watch=self.widget)
         window.poll.stop()
@@ -618,6 +652,14 @@ class ScreenerTabTests(unittest.TestCase):
         self.assertEqual(tabs.tabText(4), '研究策略')
         self.assertIs(tabs.widget(4), self.widget.research)
         self.assertEqual(self.facade.screener_queries, [])  # nothing is fetched while another tab is showing
+
+    def test_the_list_says_why_quotes_or_downloads_wait_for_traffic(self):
+        held = ScreenerView('SURGE', 'ALL', 'STALE', data_at=NOW, notice='QUOTA_PAUSED', resume_at=NOW, downloads_held=True)
+        self.panel.render_view(held)
+        self.assertIn('流量將滿，暫停更新；預計', self.panel.info.text())
+        self.assertIn('選股的 K 線下載暫停中', self.panel.info.text())
+        self.panel.render_view(ScreenerView('SURGE', 'ALL', 'LIVE', data_at=NOW, notice='QUOTA_SLOWED'))
+        self.assertNotIn('流量', self.panel.info.text())
 
     def test_the_menu_lists_the_choices_in_order_and_ends_with_the_settings(self):
         menu = self.panel.build_menu()

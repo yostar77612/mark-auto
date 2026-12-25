@@ -148,7 +148,7 @@ def _intraday_model_projection(state, key, raw_block, order_days, orders) -> tup
     if raw_block == 'strategy_settlement_day':
         return 'strategy_settlement_day', 'strategy_settlement_day'
     today = state.trading_day
-    has_open = any(lot.quantity and (lot.strategy_id, lot.strategy_version) == key for lot in state.positions)
+    has_open = _holds(state, key)
     has_pending = any(not o.plan.reduce_only and o.status in ACTIVE and order_days[o.order_id] == today for o in orders)
     has_today_exit = any(o.plan.reduce_only and o.filled > 0 and order_days[o.order_id] == today for o in orders)
     today_decision = next(
@@ -178,6 +178,10 @@ def _intraday_model_projection(state, key, raw_block, order_days, orders) -> tup
     return '', ''
 
 
+def _holds(state, key) -> bool:
+    return any(lot.quantity and (lot.strategy_id, lot.strategy_version) == key for lot in state.positions)
+
+
 def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_days, orders, resolved, blocked) -> StrategyView:
     key = (s.strategy_id, s.version)
     track = tracks.get(key)
@@ -202,6 +206,8 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
             )
             if latest_intent is not None and latest_intent.code == 'research_model_size_zero' and latest_intent.target_trade_date >= state.trading_day:
                 model_notice_code = 'research_model_size_zero'
+    elif is_model and not is_intraday_model and recent_signal == 'research_model_data_missing' and _holds(state, key):
+        model_notice_code = recent_signal  # its position still waits for the exit the rules decide
     return StrategyView(
         s.strategy_id,
         s.form.name,

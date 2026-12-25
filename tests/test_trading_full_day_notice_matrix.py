@@ -12,6 +12,7 @@ from unittest.mock import patch
 import unittest
 
 import full_day_rehearsal as rehearsal
+from market_time_fixtures import wall_ns
 from test_trading_adapters import instrument
 from test_trading_full_day_notices import DAY, LOGGER, SPEC, Day
 from desktop_app.strings.m12_notices import ENTRIES
@@ -420,13 +421,17 @@ class StockQuoteTests(Day):
         """What the broker says of the contract from now on."""
 
         def snapshots(contracts, timeout=30000, cb=None):
-            stamp = int((self.app.clock.now() + timedelta(seconds=ahead)).timestamp() * 1_000_000_000)
+            stamp = wall_ns(self.app.clock.now() + timedelta(seconds=ahead))
             return [SimpleNamespace(ts=stamp, buy_price=bid, sell_price=ask, close=last) for _ in contracts]
 
         self.app.broker.snapshots = snapshots
 
     def test_quotes_refused_since_the_start_are_an_interruption(self):
-        for name, answer in (('no price', (0, 0, 0)), ('ahead of the clock', (19999, 20001, 20000, 60))):
+        for name, answer in (
+            ('no price', (0, 0, 0)),
+            ('a minute ahead of the clock', (19999, 20001, 20000, 60)),
+            ('eight hours ahead', (19999, 20001, 20000, 8 * 3600)),
+        ):
             with self.subTest(name):
                 self.begin()
                 self.engine.quotes.clear()
@@ -434,6 +439,17 @@ class StockQuoteTests(Day):
                 self.watch((8, 58), (9, 5))
                 self.assert_quiet()
                 self.watch((9, 5), (9, 7))
+                (row,) = self.quotes()
+                self.assertEqual((row.code, row.level, row.ended_at), ('QUOTE_INTERRUPTED', 'URGENT', None))
+                self.app.close()
+
+    def test_quotes_from_the_future_are_an_interruption_after_a_good_one_as_well(self):
+        for ahead in (60, 8 * 3600):
+            with self.subTest(ahead):
+                self.begin()
+                self.watch((10, 0), (10, 2))
+                self.answers(19999, 20001, 20000, ahead)
+                self.watch((10, 2), (10, 4))
                 (row,) = self.quotes()
                 self.assertEqual((row.code, row.level, row.ended_at), ('QUOTE_INTERRUPTED', 'URGENT', None))
                 self.app.close()

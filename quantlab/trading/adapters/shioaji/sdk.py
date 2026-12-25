@@ -1,9 +1,10 @@
 """SDK-facing types and conversions, confined to this adapter package."""
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
 from quantlab.trading.domain.models import InstrumentSpec, PriceBand
 from quantlab.trading.domain.validation import DomainError, identity
@@ -11,6 +12,8 @@ from quantlab.trading.ports.contracts import BROKER_SDK_VERSION
 from .stock_grid import StockGridEvidence
 
 SDK_VERSION = BROKER_SDK_VERSION
+TAIPEI = ZoneInfo('Asia/Taipei')
+_WALL_CLOCK_ZERO = datetime(1970, 1, 1, tzinfo=TAIPEI)
 
 
 @dataclass(frozen=True)
@@ -115,17 +118,31 @@ def sdk_text(raw: object) -> str:
 
 
 def sdk_time(value: object) -> datetime:
-    if isinstance(value, datetime):
-        if value.tzinfo is None or value.utcoffset() is None:
-            raise DomainError('reconciliation_required', 'SDK naive timestamp requires explicit source timezone')
-        return value.astimezone(timezone.utc)
+    """A datetime that carries its own timezone. Numbers are refused: their encoding depends on the field, see market_time."""
+    if not isinstance(value, datetime):
+        raise DomainError('validation_failed', 'SDK timestamp')
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise DomainError('reconciliation_required', 'SDK naive timestamp requires explicit source timezone')
+    return value.astimezone(timezone.utc)
+
+
+def market_time(value: object) -> datetime:
+    """The exact time of a market-data field, which carries the Taipei wall clock and not UTC.
+
+    A numeric ts (snapshots, historical ticks, K-lines, scanners) counts nanoseconds as if that wall clock were UTC:
+    1779114600000000000 is 14:30 in Taipei. The datetime of a callback is the same wall clock without a timezone.
+    https://sinotrade.github.io/zh/tutor/market_data/snapshot/ and .../historical/
+    Never use it for order and deal reports (order_ts, modified_ts, exchange_ts, deal ts): those are true epoch seconds.
+    """
     if type(value) in (int, float):
-        # SDK snapshot/history Unix timestamps use nanoseconds.
         try:
-            return datetime.fromtimestamp(float(value) / 1_000_000_000, timezone.utc)
-        except (OverflowError, OSError, ValueError):
+            # Added within the zone, so this moves the wall clock.
+            return (_WALL_CLOCK_ZERO + timedelta(microseconds=round(value / 1000))).astimezone(timezone.utc)
+        except (OverflowError, ValueError):
             raise DomainError('validation_failed', 'SDK timestamp range') from None
-    raise DomainError('validation_failed', 'SDK timestamp')
+    if isinstance(value, datetime) and value.tzinfo is None:
+        return value.replace(tzinfo=TAIPEI).astimezone(timezone.utc)
+    return sdk_time(value)
 
 
 def query_error(error: Exception, detail: str) -> DomainError:

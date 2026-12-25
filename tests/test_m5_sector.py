@@ -28,6 +28,7 @@ from desktop_app.features.trading.sector_board import SERIES_TAIL_BARS, _detail_
 from desktop_app.features.trading.market_watch_rows import series_bars
 from desktop_app.features.trading.series_reader import read_series
 from tests import series_read_simulator as simulator
+from tests.market_time_fixtures import wall_ns
 
 TAIPEI = timezone(timedelta(hours=8))
 OPEN = datetime(2026, 11, 9, 10, 0, tzinfo=TAIPEI)  # a Monday, in session
@@ -121,7 +122,7 @@ class DomainTests(unittest.TestCase):
 
 
 def raw_snapshot(code='2330', close=100, rate=1.5, change_type='Up', volume_ratio=1.2, ts=None, amount=123456789, volume=2000, **extra):
-    stamp = ts or int(datetime(2026, 11, 9, 2, 0, tzinfo=timezone.utc).timestamp() * 1e9)
+    stamp = ts or wall_ns(datetime(2026, 11, 9, 2, 0, tzinfo=timezone.utc))
     return SimpleNamespace(
         code=code,
         close=close,
@@ -317,7 +318,8 @@ class ServiceTests(unittest.TestCase):
         self.rows[:] = []
         self.service.refresh()
         self.assertEqual(calls, [])
-        self.assertEqual(self.service.board().state, 'CLOSED')
+        view = self.service.board()
+        self.assertEqual((view.state, view.failed, view.notice), ('EMPTY', True, 'NO_DATA'))  # a failure, never a closed market
 
     def test_live_board_ranks_by_equal_weight_and_lists_members_with_leader(self):
         self.service.refresh()
@@ -602,6 +604,33 @@ class BoardWidgetTests(unittest.TestCase):
         self.assertIn('非交易時段', widget.status.text())
         widget.render_board(SectorBoardView('STALE', OPEN, 45, 10, 1, service.board().groups))
         self.assertIn('資料延遲 45 秒', widget.status.text())
+        groups = service.board().groups
+        widget.render_board(SectorBoardView('LIVE', OPEN, 5, 120, 1, groups, notice='QUOTA_SLOWED'))
+        self.assertIn('每 120 秒 · 流量吃緊，已放慢；爆量警示暫停判斷', widget.status.text())
+        self.assertIn('最快每 60 秒更新', widget.status.toolTip())
+        self.assertIn('爆量警示暫停判斷', widget.status.toolTip())
+        self.assertNotIn('才會出現', widget.status.toolTip())  # no alert is on its way
+        widget.render_board(SectorBoardView('LIVE', OPEN, 5, 60, 1, groups))
+        self.assertIn('約 40–60 秒才會出現', widget.status.toolTip())
+        self.assertNotIn('暫停判斷', widget.status.text() + widget.status.toolTip())
+        paused = SectorBoardView('STALE', OPEN, 900, 60, 1, groups, notice='QUOTA_PAUSED', resume_at=OPEN.replace(hour=8) + timedelta(days=1))
+        widget.render_board(paused)
+        self.assertIn('資料延遲 900 秒', widget.status.text())
+        self.assertIn('預計 11/10 08:00 恢復', widget.status.text())
+        self.assertIn('預計 11/10 08:00 恢復', widget.status.toolTip())
+        self.assertNotIn('每', widget.status.text())  # a paused board has no pace
+        self.assertGreater(widget.rank.rowCount(), 0)  # the last round stays on screen
+        widget.render_board(SectorBoardView('STALE', OPEN, 900, 60, 1, groups, failed=True, notice='NO_DATA'))
+        self.assertIn('券商沒有回傳報價', widget.status.text())
+
+    def test_a_long_status_wraps_inside_the_page_instead_of_widening_it(self):
+        widget, service = self.make()
+        widget.render_board(SectorBoardView('OFFLINE'))
+        narrow = widget.minimumSizeHint().width()
+        paused = SectorBoardView('STALE', OPEN, 9000, 60, 1, notice='QUOTA_PAUSED', resume_at=OPEN)
+        widget.render_board(paused)
+        self.assertEqual(widget.minimumSizeHint().width(), narrow)
+        self.assertTrue(widget.status.wordWrap())
 
     def test_groups_without_a_value_sort_last_in_both_directions(self):
         widget, service = self.make()

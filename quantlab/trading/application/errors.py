@@ -13,7 +13,9 @@ V2_ERROR_TEXT = {
     'research_model_simulation_only': ErrorText('研究模型策略只允許在永豐模擬環境建立與執行。', '請切換至永豐模擬環境；正式環境與本機模擬不支援。'),
     'research_model_data_insufficient': ErrorText('微台近月日盤歷史資料不足 120 個交易日，無法產生研究證據。', '待 K 線庫補齊微台近月日盤資料後再重新研究。'),
     'research_model_source_unavailable': ErrorText('尚未接上研究模型資料來源。', '確認本機 K 線庫與研究模型來源可用後重試。'),
-    'research_model_data_missing': ErrorText('模型資料未更新，今日不動作。', '確認微台近月日盤分 K 已同步至今天收盤。'),
+    'research_model_data_missing': ErrorText(
+        '模型資料未更新，今日不動作。', '微台近月日盤分 K 有缺日，或還沒同步到今天收盤；連線後會自動補抓，補齊後重新判定。'
+    ),
     'research_model_size_zero': ErrorText('目前研究模型資金不足以承作 1 口。', '維持不進場，不影響自動交易；需要時可調整新版本的資金配置。'),
     'research_model_margin_insufficient': ErrorText(
         '策略可用資金不足以支付 1 口小台保證金與成本，今日不進場。', '維持不進場，不暫停自動執行；需要時可調整新版本的資金配置。'
@@ -182,7 +184,7 @@ V2_ERROR_TEXT = {
     'market_sdk_missing': ErrorText('此安裝版未包含永豐元件，', '請安裝新版'),
     'market_data_not_connected': ErrorText('行情未連線。', '先連線，或改看本機已有的歷史 K 線。'),
     'market_clock_behind': ErrorText('這台電腦的時鐘比交易所慢超過 2 秒，成交無法即時更新。', '請到 Windows 設定 → 時間與語言 → 日期和時間，按「立即同步」。'),
-    'history_quota_low': ErrorText('今日行情流量將滿。', '歷史更新已暫停，明日或額度恢復後再試。'),
+    'history_quota_low': ErrorText('今日行情流量將滿。', '歷史更新已暫停，額度恢復後會自動接續，最晚 08:00。'),
     'history_query_failed': ErrorText('歷史 K 線更新失敗。', '保留本機已有資料，恢復行情連線後按重試。'),
     'symbol_not_found': ErrorText('找不到這個商品。', '確認股號；未連線時只能搜尋本機已有資料。'),
     'kline_store_unavailable': ErrorText('本機 K 線庫無法使用。', '原檔已保留，已建立新檔；可重新更新歷史。'),
