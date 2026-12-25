@@ -26,7 +26,7 @@ from quantlab.trading.application.notice_contracts import DailySummaryView, Noti
 from quantlab.trading.application.shadow_contracts import SHADOW_STRATEGIES
 from quantlab.trading.application.workflows import fill_local_pending, mark_risk, step
 from quantlab.trading.domain import shadow_events
-from quantlab.trading.domain.auto_cycle import EvaluationCursor
+from quantlab.trading.domain.auto_cycle import EvaluationCursor, held_bars_over
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.models import Environment, OrderStatus, Side
 from quantlab.trading.domain.research_strategies import TAIPEI
@@ -150,11 +150,12 @@ class ReaderTests(Program):
 
     def test_a_market_that_closed_while_it_was_interrupted(self):
         """S7: it ends with the session, unresolved, and the next day is judged anew."""
-        self.now = datetime(2026, 12, 24, 13, 40, tzinfo=TAIPEI)
+        self.now = datetime(2026, 12, 24, 13, 20, tzinfo=TAIPEI)
+        self.freshness = 'LIVE'
         self.look(20)
-        self.bundle.market_terminal.session.connected = False
-        self.look(20)
-        self.bundle.market_terminal.session.connected, self.freshness = True, 'CLOSED'  # the indices closed at 13:30
+        self.freshness = 'STOPPED'
+        self.look(580)
+        self.freshness = 'CLOSED'  # the indices closed at 13:30, and nobody will know whether they came back
         self.look(1200)
         row = self.shown()['MARKET_INTERRUPTED']
         self.assertEqual((row.ended_at, row.unresolved, row.superseded), (datetime(2026, 12, 24, 13, 45, tzinfo=TAIPEI), True, True))
@@ -162,9 +163,20 @@ class ReaderTests(Program):
         self.look(120)
         self.assertNotIn('MARKET_INTERRUPTED', self.shown())
         self.assertIn(row, self.notices.view(NoticeQuery('HISTORY')).notices)
-        for day, expected in ((MORNING.date(), [('MARKET_INTERRUPTED', 280, True)]), (self.now.date(), [])):
+        for day, expected in ((MORNING.date(), [('MARKET_INTERRUPTED', 1480, True)]), (self.now.date(), [])):
             summary = self.notices.center._with_faults(DailySummaryView(day, True, self.now), self.notices.center.store.notices())
             self.assertEqual([(fault.code, fault.seconds, fault.unresolved) for fault in summary.faults], expected)
+
+    def test_a_connection_that_is_back_after_the_indices_closed_has_recovered(self):
+        self.now = datetime(2026, 12, 24, 13, 28, tzinfo=TAIPEI)
+        self.look(20)
+        self.bundle.market_terminal.session.connected = False
+        self.look(220)
+        self.bundle.market_terminal.session.connected, self.freshness = True, 'CLOSED'
+        back = self.now
+        self.look(1200)
+        row = self.shown()['MARKET_INTERRUPTED']
+        self.assertEqual((row.ended_at, row.unresolved), (back, False))
 
     def test_the_answer_of_a_former_connection_does_not_count_for_the_next(self):
         self.bundle.manual_runtime, self.bundle.sinopac_connection = object(), owner()
@@ -435,6 +447,43 @@ class DecidedExitTests(unittest.TestCase):
             self.assertEqual(asked, [bars[1].end, bars[2].end])
             self.assertFalse(self.decided(self.states(paused=False)))  # running, the engine decides on each bar
             self.assertFalse(self.decided())  # and what was missed before is its business
+
+    def test_an_official_daily_strategy_wanted_out_while_nobody_asked_it(self):
+        """Which history it is asked for, and that no bar from after the close of the day before counts."""
+        self.now, self.engine.calendar = datetime(2026, 12, 24, 10, tzinfo=TAIPEI), built_in_calendar()
+        previous = self.engine.calendar.day_session(date(2026, 12, 23))
+        basis, early = SimpleNamespace(start=date(2026, 9, 1)), SimpleNamespace(available_at=previous.closes_at + timedelta(seconds=1))
+        bars = SimpleNamespace(available_at=previous.closes_at), early
+        research = object.__new__(notice_exits.ResearchResult)
+        object.__setattr__(research, 'daily_basis', basis)
+        self.record.research_blob, asked = 'blob', []
+
+        class Source:
+            def __init__(self, store, clock):
+                pass
+
+            def history(self, instrument_id, calendar, *, through, start):
+                asked.append((instrument_id, through, start))
+                return 'history'
+
+        for wants in (True, False):
+            self.watch = ExitWatch(None, frozenset)
+            with (
+                patch.object(notice_exits, 'is_research_model_record', return_value=False),
+                patch.object(notice_exits, 'uses_official_daily', return_value=True),
+                patch.object(notice_exits, 'loads', return_value=research),
+                patch.object(notice_exits, 'OfficialDailyStockSource', Source),
+                patch.object(notice_exits, 'prepare_daily_projection', return_value=SimpleNamespace(signals=bars)),
+                patch.object(notice_exits, 'exit_signal', return_value=wants) as signal,
+            ):
+                self.assertEqual([self.decided(), self.decided()], [wants] * 2)
+            signal.assert_called_once_with(self.record, bars[:1], previous.closes_at)  # nothing from after that close
+        self.assertEqual(asked, [('X', date(2026, 12, 23), basis.start)] * 2)
+
+    def test_the_clock_counts_for_the_bars_only_when_the_first_ones_are_missing(self):
+        ends = [self.now + timedelta(minutes=n) for n in (1, 2, 4)]
+        for from_open, held, over in ((True, 4, False), (False, 4, True), (True, 3, True), (False, 5, False)):
+            self.assertEqual(held_bars_over(held, self.now, ends, ends[-1], from_open=from_open), over, (from_open, held))
 
 
 class LocalBookTests(Program):

@@ -118,6 +118,7 @@ class ManualRuntime:
         self.error = 'not_connected'
         self.logged: dict[str, float] = {}  # when each code was last written to the log
         self.protective_stamp = None
+        self.quote_refusals: dict[str, str] = {}  # why the last round took no quote of an instrument, for the notices
         self.last_scopes = {}
         self.refresh_lock = Lock()
         self.port_lock = Lock()
@@ -475,7 +476,7 @@ class ManualRuntime:
                     else ()
                 )
             # Every wait below runs outside the writer and composition locks.
-            observations, quotes = [], []
+            observations, quotes, refusals = [], [], {}
             with self.port_lock:
                 if automatic_futures and self.automatic_subscription != automatic_futures:
                     receipt = adapter.subscribe(automatic_futures)
@@ -493,8 +494,10 @@ class ManualRuntime:
                         quote = adapter.latest(instrument_id)
                         if quote is not None:
                             quotes.append(quote)
-                    except DomainError:
+                    except DomainError as error:
+                        refusals[instrument_id] = error.code
                         continue
+            self.quote_refusals = refusals
             current, current_selected, current_shared = self._accepted()
             if stamp != (current.generation, current.revision, current_selected, current_shared):
                 raise DomainError('state_conflict', 'observation belongs to an obsolete owner')

@@ -32,7 +32,7 @@ _SCHEMA = (
     f' realized TEXT NOT NULL, unrealized TEXT NOT NULL, costs TEXT NOT NULL, equity TEXT NOT NULL, model TEXT NOT NULL, began INTEGER NOT NULL,'
     f' revision INTEGER NOT NULL, written_at TEXT NOT NULL, PRIMARY KEY({_CLOSE},revision))',
     f'CREATE TABLE IF NOT EXISTS revoked(trade_date TEXT NOT NULL, source TEXT NOT NULL, strategy_id TEXT NOT NULL, version TEXT NOT NULL,'
-    f' PRIMARY KEY({_CLOSE}))',
+    f' revision INTEGER NOT NULL, PRIMARY KEY({_CLOSE},revision))',  # that one and every former one
     'CREATE TABLE IF NOT EXISTS remembered(id INTEGER PRIMARY KEY, name TEXT NOT NULL, value TEXT NOT NULL)',
 )
 _ADD = {
@@ -42,7 +42,7 @@ _ADD = {
     'seen': 'INSERT OR IGNORE INTO seen VALUES(?,?)',
     'summary': 'INSERT OR IGNORE INTO summaries VALUES(?,?,?)',
     'close': 'INSERT OR IGNORE INTO closes VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-    'revoked': 'INSERT OR IGNORE INTO revoked VALUES(?,?,?,?)',
+    'revoked': 'INSERT OR IGNORE INTO revoked VALUES(?,?,?,?,?)',
     'remembered': 'INSERT INTO remembered(name,value) VALUES(?,?)',
 }
 Row = tuple[str, tuple]  # a name of _ADD and the values
@@ -179,9 +179,14 @@ class NoticeStore:
     def closes(self) -> list[tuple]:
         """The last revision of each point the program still stands by."""
         return self._rows(
-            f'SELECT {_CLOSE},realized,unrealized,costs,equity,model,began,max(revision) FROM closes WHERE ({_CLOSE}) NOT IN (SELECT {_CLOSE} FROM revoked)'
+            f'SELECT {_CLOSE},realized,unrealized,costs,equity,model,began,max(revision) FROM closes AS c WHERE NOT EXISTS (SELECT 1 FROM revoked AS r'
+            ' WHERE (r.trade_date,r.source,r.strategy_id,r.version)=(c.trade_date,c.source,c.strategy_id,c.version) AND r.revision>=c.revision)'
             f' GROUP BY {_CLOSE} ORDER BY {_CLOSE}'
         )
+
+    def revisions(self) -> dict[tuple[str, ...], int]:
+        """The last revision of every point, those taken back as well."""
+        return {row[:4]: row[4] for row in self._rows(f'SELECT {_CLOSE},max(revision) FROM closes GROUP BY {_CLOSE}')}
 
     def remembered(self) -> dict[str, str]:
         return {row[0]: row[1] for row in self._rows('SELECT name,value,max(id) FROM remembered GROUP BY name')}

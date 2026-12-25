@@ -135,6 +135,8 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
         self.clock = clock
         self.price = 20000
         self.quotes_down = self.offline = False
+        self.quote_fault: BaseException | None = None  # raised instead of a snapshot while everything else answers
+        self.last_trade: datetime | None = None  # the time of the snapshots, when it is not now
         self.hold = False  # accepted orders rest at the broker without a fill
         self.fill_quantity: int | None = None  # no order fills further than this
         self.elsewhere = 0  # contracts the position was changed by outside this application, without an order to show for it
@@ -166,9 +168,11 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
 
     def snapshots(self, contracts, timeout=30000, cb=None):
         self._reachable()
+        if self.quote_fault is not None:
+            raise self.quote_fault
         if self.quotes_down:
             return []
-        stamp = int(self.clock.now().timestamp() * 1_000_000_000)
+        stamp = int((self.last_trade or self.clock.now()).timestamp() * 1_000_000_000)
         return [SimpleNamespace(ts=stamp, buy_price=self.price - 1, sell_price=self.price + 1, close=self.price) for _ in contracts]
 
     def place_order(self, contract, order, timeout=30000, cb=None):

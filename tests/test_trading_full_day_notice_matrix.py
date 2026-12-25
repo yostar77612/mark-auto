@@ -7,19 +7,25 @@ has to end in an urgent notice that names the affected position. The same states
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
 import full_day_rehearsal as rehearsal
+from test_trading_adapters import instrument
 from test_trading_full_day_notices import DAY, LOGGER, SPEC, Day
+from desktop_app.strings.m12_notices import ENTRIES
+from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.contracts import UiAction
+from quantlab.trading.application.manual_book import MANUAL_PREFIX
 from quantlab.trading.application.daily_state import DailyIntent
 from quantlab.trading.domain.auto_cycle import EvaluationCursor
-from quantlab.trading.domain.models import HoldingKind
+from quantlab.trading.domain.models import HoldingKind, HoldingPolicy, Market, PositionLot
 from quantlab.trading.domain.validation import DomainError
 
 START = 58  # the minute from which something is wrong
 FALLING = (19900, 19910, 19890, 19900)  # below the stop of the long
+TEXTS = {key.lower(): text for _phase, _number, key, text in ENTRIES}
 STATES = ('running', 'stopped by the owner', 'paused by a fault', 'restarted and not resumed')
 
 
@@ -241,6 +247,213 @@ class InFlightTests(Matrix):
 
         self.exit_during(look)
         self.assertEqual(seen[0]['EXIT_UNKNOWN'], ('URGENT', 'UNKNOWN'))
+
+
+class SentExitTests(Matrix):
+    """The exit is at the broker and is not filled: the position is as unprotected as without one."""
+
+    def falling(self, first, last):
+        for index in range(first, last):
+            self.app.minute(DAY, index, FALLING)
+
+    def test_an_exit_that_rests(self):
+        for state in STATES:
+            with self.subTest(state):
+                self.held(state)
+                app = self.app
+                app.broker.hold = True
+                self.falling(START, START + 1)
+                self.assertEqual([row for row in self.told().values() if row.level == 'URGENT'], [])  # it was sent a moment ago
+                self.falling(START + 1, START + 4)
+                (row,) = (row for row in self.board().notices if row.level == 'URGENT')
+                self.assertEqual((row.code, row.position, row.subject, row.ended_at, row.action_code), ('EXIT_UNFILLED', 'YES', SPEC, None, 'CHECK_EXIT_ORDER'))
+                self.assertIn('一直沒有成交', TEXTS['notice.what.exit_unfilled'])
+                self.assertEqual(app.broker.net(), 4)
+                app.broker.hold = False
+                app.broker.fill_working()
+                self.falling(START + 4, START + 7)
+                self.assertEqual(app.broker.net(), 0)
+                self.assertIsNotNone(self.told()['EXIT_UNFILLED'].ended_at)
+                app.close()
+
+    def test_an_exit_filled_in_part_tells_what_is_left(self):
+        for state in STATES[:2]:
+            with self.subTest(state):
+                self.held(state)
+                self.app.broker.fill_quantity = 2
+                self.falling(START, START + 4)
+                (row,) = (row for row in self.board().notices if row.level == 'URGENT')
+                self.assertEqual((row.code, row.position, row.subject, row.ended_at), ('EXIT_PARTLY_FILLED', 'YES', SPEC + ' 2/4', None))
+                self.assertIn('剩餘/全部', TEXTS['notice.what.exit_partly_filled'])
+                self.app.close()
+
+    def test_a_forced_exit_priced_again_and_again_is_one_exit_until_the_close(self):
+        self.held('stopped by the owner')
+        app = self.app
+        app.silence(DAY, START, 285)
+        app.broker.quotes_down, app.broker.hold = False, True
+        app.run(DAY, self.path, 288, rehearsal.MINUTES)
+        forced = [row for row in app.broker.arrived if rehearsal.minute_index(row[0]) >= 290]
+        self.assertGreater(len(forced), 3)  # the engine cancels it and sends it again
+        (row,) = (row for row in self.board().notices if row.code == 'EXIT_UNFILLED')
+        self.assertIsNone(row.ended_at)
+        self.assertNotIn('EXIT_UNSENT', {row.code for row in self.board().notices if row.started_at > rehearsal.minute_start(DAY, 291)})
+        for second in (0, 6, 12):
+            app.clock.value = rehearsal.taipei(DAY, 13, 45, second)
+            app.cycle()
+        rows = self.told()
+        self.assertEqual((rows['EXIT_OVERDUE'].level, rows['EXIT_OVERDUE'].ended_at), ('URGENT', None))
+        self.assertIn('還沒平掉', TEXTS['notice.what.exit_overdue'])
+        self.assertTrue(rows['EXIT_UNFILLED'].superseded)
+
+
+class StockQuoteTests(Day):
+    """A stock held over the hours of the stock market, thinly traded or not at all, against quotes that really are gone.
+
+    The account of the rehearsal holds futures only. So the loops ask for the quotes of the future as ever, and the notices are
+    shown the engine with one stock in its book, whose quotes these are."""
+
+    STOCK = instrument(Market.STOCK)
+
+    def begin(self):
+        app = self.app = rehearsal.installed(self, notices=True)
+        app.before_open(DAY)
+        self.engine, self.strategy, self.last = app.engine, 'swing', None
+
+    def look(self):
+        engine, key, runtime = self.engine, self.STOCK.instrument_id, self.app.bundle.manual_runtime
+        policy = HoldingPolicy(HoldingKind.SWING, 1, 60)
+        lot = PositionLot('stock', self.app.alias, key, self.strategy, 1, policy, 1000, rehearsal.D(20000), DAY, 0, holding_origin_trade_date=DAY)
+        shown = SimpleNamespace(
+            state=replace(engine.state, positions=(lot,)),
+            quotes={key: replace(engine.quotes[SPEC], instrument_id=key)} if SPEC in engine.quotes else {},
+            catalog=Catalog((self.STOCK,)),
+            calendar=engine.calendar,
+            clock=engine.clock,
+            gateways=engine.gateways,
+            manual_observations=engine.manual_observations,
+            storage_failed=False,
+            fees=engine.fees,
+            mxf_fee_per_contract=None,
+        )
+        refusals = {key: runtime.quote_refusals[SPEC]} if SPEC in runtime.quote_refusals else {}
+        with patch.object(self.app.bundle, 'engine', shown), patch.object(runtime, 'quote_refusals', refusals):
+            self.app.look()
+
+    def watch(self, start, end, traded=None):
+        """``traded``: the time of the last trade at a moment; every moment has one without it."""
+        app, (hour, minute), (last_hour, last_minute) = self.app, start, end
+        now, until = rehearsal.taipei(DAY, hour, minute), rehearsal.taipei(DAY, last_hour, last_minute)
+        while now < until:
+            app.clock.value = now
+            last = traded(now) if traded is not None else now
+            app.broker.last_trade = self.last = max(last, self.last) if self.last is not None else last  # never an earlier one again
+            app.query()
+            self.look()
+            now += timedelta(seconds=2)
+
+    def quotes(self):
+        return [row for row in self.board().notices if row.code.startswith('QUOTE')]
+
+    def assert_quiet(self):
+        self.assertEqual([(row.code, row.started_at) for row in self.board().notices if row.level != 'INFO'], [])
+
+    @staticmethod
+    def every(seconds):
+        return lambda now: now - timedelta(seconds=now.timestamp() % seconds)
+
+    def test_the_closing_auction_is_no_interruption(self):
+        self.begin()
+        self.watch((13, 20), (13, 32), lambda now: min(now, rehearsal.taipei(DAY, 13, 24, 59)))
+        self.assert_quiet()
+
+    def test_no_trade_in_the_first_five_minutes_is_none(self):
+        before = rehearsal.taipei(rehearsal.YESTERDAY, 13, 30)
+        for name, last in (('at the close before', before), ('after it, outside of any session', before + timedelta(hours=1))):
+            with self.subTest(name):
+                self.begin()
+                self.engine.quotes.clear()  # the future traded until 13:45
+                self.watch((8, 58), (9, 8), lambda now, last=last: last if now < rehearsal.taipei(DAY, 9, 5) else now)
+                self.assert_quiet()
+                self.app.close()
+
+    def test_a_contract_that_has_no_price_yet_is_none(self):
+        self.begin()
+        self.engine.quotes.clear()
+        self.app.broker.price = 0
+        self.watch((8, 58), (9, 5))
+        self.assert_quiet()
+        self.app.broker.price = 20000
+        self.watch((9, 5), (9, 8))
+        self.assert_quiet()
+
+    def test_a_thin_contract_is_told_once_and_not_as_an_interruption(self):
+        for seconds in (45, 120):
+            with self.subTest(seconds):
+                self.begin()
+                self.watch((10, 0), (10, 20), self.every(seconds))
+                (row,) = self.quotes()
+                self.assertEqual((row.code, row.level, row.position, row.action_code), ('QUOTE_UNTRADED', 'WARNING', 'YES', 'WATCH_PRICE'))
+                self.assertEqual((row.notified_at, row.ended_at), (row.started_at, None))
+                self.assertIn('最近沒有成交', TEXTS['notice.what.quote_untraded'])
+                self.watch((10, 20), (10, 31))
+                self.assertIsNotNone(self.quotes()[0].ended_at)
+                self.watch((10, 31), (10, 36), self.every(seconds))
+                self.assertEqual(len(self.quotes()), 1)  # the same thing again
+                self.assertEqual({row.level for row in self.board().notices} & {'URGENT'}, set())
+                self.app.close()
+
+    def test_the_first_trade_that_never_comes_is_told_after_the_opening(self):
+        self.begin()
+        self.engine.quotes.clear()
+        self.watch((8, 58), (9, 17), lambda now: rehearsal.taipei(rehearsal.YESTERDAY, 13, 30))
+        (row,) = self.quotes()
+        self.assertEqual((row.code, row.level), ('QUOTE_UNTRADED', 'WARNING'))
+        self.assertTrue(rehearsal.taipei(DAY, 9, 5) <= row.started_at <= rehearsal.taipei(DAY, 9, 6))
+
+    def test_the_owner_watches_the_thin_contract_he_bought_himself(self):
+        self.begin()
+        self.strategy = MANUAL_PREFIX + "owner"
+        self.watch((10, 0), (10, 10), self.every(120))
+        self.assert_quiet()
+
+    def test_queries_that_fail_or_come_back_empty_are_an_interruption(self):
+        def fails():
+            self.app.broker.quote_fault = ConnectionError('rehearsal')
+
+        def empty():
+            self.app.broker.quotes_down = True
+
+        def unpriced():
+            self.app.broker.price = 0
+
+        for wrong in (fails, empty, unpriced):
+            for thin in (None, self.every(45)):
+                with self.subTest(wrong.__name__, thin=thin is not None):
+                    self.begin()
+                    self.watch((10, 0), (10, 4), thin)
+                    wrong()
+                    self.watch((10, 4), (10, 6), thin)
+                    row = next(row for row in self.quotes() if row.level == 'URGENT')
+                    self.assertEqual((row.code, row.position, row.ended_at), ('QUOTE_INTERRUPTED', 'YES', None))
+                    self.assertTrue(all(row.superseded for row in self.quotes() if row.code == 'QUOTE_UNTRADED'))
+                    self.assertIn('報價中斷，程式無法判斷停損', TEXTS['notice.what.quote_interrupted'])
+                    self.app.close()
+
+    def test_an_interruption_in_the_auction_ends_with_the_stock_market_unresolved(self):
+        self.begin()
+        self.watch((13, 20), (13, 26))
+        self.app.broker.quote_fault = ConnectionError('rehearsal')
+        self.watch((13, 26), (13, 33))
+        (row,) = self.quotes()
+        self.assertEqual((row.code, row.level, row.ended_at, row.unresolved), ('QUOTE_INTERRUPTED', 'URGENT', rehearsal.taipei(DAY, 13, 30), True))
+
+    def test_a_lost_connection_is_told_as_that(self):
+        self.begin()
+        self.watch((10, 0), (10, 2), self.every(45))
+        self.app.feed.connected = False
+        self.watch((10, 2), (10, 4), self.every(45))
+        self.assertEqual([row.code for row in self.board().notices if row.level == 'URGENT'], ['BROKER_DISCONNECTED'])
 
 
 del Day, Matrix

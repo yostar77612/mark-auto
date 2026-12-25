@@ -62,4 +62,11 @@ ENTRIES = (
     (78, 3888, 'notice.task.request', '畫面查詢'),
     (78, 3889, 'notice.task.notices', '異常監看'),
     (78, 3890, 'notice.what.quote_interrupted', '持倉合約的報價中斷，程式無法判斷停損，部位目前沒有保護。'),
+    (78, 3891, 'notice.what.quote_untraded', '持倉合約最近沒有成交，停損以最後成交價判斷不了。行情查詢正常，不是斷線。'),
+    (78, 3892, 'notice.what.exit_unfilled', '出場單已送出，但一直沒有成交，部位還在。'),
+    (78, 3893, 'notice.what.exit_partly_filled', '出場單只成交一部分，部位還沒平完；對象後面的數字是「剩餘/全部」數量。'),
+    (78, 3894, 'notice.what.exit_left_open', '已經收盤，出場單沒有全部成交，部位沒有平掉。'),
+    (78, 3895, 'notice.action.watch_price', '自己留意這個合約的價格，需要時到券商端處理。'),
+    (78, 3896, 'notice.action.check_exit_order', '到券商端查看這筆出場單；要手動平倉，先取消它，避免重複下單。'),
+    (78, 3897, 'notice.action.watch_next_session', '到券商端核對部位，下一個交易時段留意有沒有平掉。'),
 )
