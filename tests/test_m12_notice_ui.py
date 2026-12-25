@@ -27,6 +27,7 @@ from desktop_app.features.trading.notice_feed import (
     ENGINE_SILENT,
     READS_REFUSED,
     EngineWatch,
+    HaltWatch,
     Toast,
     ToastQueue,
     ToastRules,
@@ -34,6 +35,7 @@ from desktop_app.features.trading.notice_feed import (
     entry_text,
     level_text,
     ordered,
+    position_of,
     position_text,
     reason_of,
     subject_text,
@@ -326,6 +328,112 @@ class EngineWatchTests(unittest.TestCase):
         self.run_steps(watch, ((20, 'closed'),))
         self.assertIsNone(watch.notice)
         self.assertEqual(rules.take(watch.notices()), ())
+
+
+class HaltWatchTests(unittest.TestCase):
+    def test_reliable_yes_replaces_unknown_in_an_existing_urgent_halt_without_a_duplicate_toast(self):
+        watch, rules = HaltWatch(), ToastRules(START)
+        watch.check('STOPPED', '', 'UNKNOWN', START)
+        initial = watch.notice
+        self.assertEqual((initial.level, initial.position, initial.action_code), ('URGENT', 'UNKNOWN', 'RESTART_AND_RECONCILE'))
+        self.assertEqual(len(rules.take(watch.notices())), 1)
+        later = START + MINUTE
+        watch.check('STOPPED', '', 'NO', later)
+        self.assertEqual(watch.notice, initial)
+        self.assertEqual(rules.take(watch.notices()), ())
+        watch.check('STOPPED', '', 'YES', later)
+        self.assertEqual(watch.notice.position, 'YES')
+        self.assertEqual(
+            (watch.notice.notice_id, watch.notice.level, watch.notice.started_at, watch.notice.notified_at, watch.notice.action_code),
+            (initial.notice_id, 'URGENT', initial.started_at, initial.notified_at, initial.action_code),
+        )
+        self.assertEqual(rules.take(watch.notices()), ())
+        upgraded = watch.notice
+        for position in ('UNKNOWN', 'NO'):
+            watch.check('STOPPED', '', position, later + MINUTE)
+            self.assertEqual(watch.notice, upgraded)
+            self.assertEqual(rules.take(watch.notices()), ())
+        watch.repeat(START + 10 * MINUTE)
+        (repeat_toast,) = rules.take(watch.notices())
+        self.assertTrue(repeat_toast.urgent)
+        self.assertIn(ui_text('notice.position.yes'), repeat_toast.body)
+
+    def test_warning_to_urgent_escalation_notifies_and_can_later_upgrade_unknown_to_yes(self):
+        for position in ('YES', 'UNKNOWN'):
+            with self.subTest(position=position):
+                watch, rules = HaltWatch(), ToastRules(START)
+                watch.check('STOPPED', '', 'NO', START)
+                initial = watch.notice
+                self.assertEqual((initial.level, initial.position, initial.action_code), ('WARNING', 'NO', 'RESTART_WHEN_FLAT'))
+                self.assertEqual([toast.urgent for toast in rules.take(watch.notices())], [False])
+                escalated_at = START + MINUTE
+                watch.check('STOPPED', '', position, escalated_at)
+                self.assertEqual(
+                    (watch.notice.notice_id, watch.notice.level, watch.notice.position, watch.notice.action_code, watch.notice.notified_at),
+                    (initial.notice_id, 'URGENT', position, 'RESTART_AND_RECONCILE', escalated_at),
+                )
+                self.assertEqual([toast.urgent for toast in rules.take(watch.notices())], [True])
+                if position == 'UNKNOWN':
+                    watch.check('STOPPED', '', 'YES', escalated_at + MINUTE)
+                    self.assertEqual(
+                        (watch.notice.notice_id, watch.notice.level, watch.notice.position, watch.notice.notified_at),
+                        (initial.notice_id, 'URGENT', 'YES', escalated_at),
+                    )
+                    self.assertEqual(rules.take(watch.notices()), ())
+
+
+class PositionOfTests(unittest.TestCase):
+    @staticmethod
+    def _state(*, environment=Environment.LOCAL, quantity=0, other_account=False, verified=True, reconciliation_verified=True):
+        base = support.state_fixture()
+        account = 'account-sim' if environment is not Environment.LOCAL else base.account_ref
+        other = account + '-other'
+        refs = (account, other) if other_account else (account,)
+        accounts = tuple(replace(base.accounts[0], account_ref=ref, environment=environment) for ref in refs)
+        contexts = (ContextOption(base.context_id, base.context_id, environment, refs),)
+        positions = (replace(base.positions[0], quantity=quantity),) if quantity else ()
+        conn_accounts = (
+            tuple(SinopacAccountView(ref, f'Stock *{1234 + index}', Market.STOCK, True, index == 0) for index, ref in enumerate(refs))
+            if environment is not Environment.LOCAL
+            else ()
+        )
+        return replace(
+            base,
+            environment=environment,
+            account_ref=account,
+            accounts=accounts,
+            contexts=contexts,
+            positions=positions,
+            orders=(),
+            financial_facts_verified=verified,
+            reconciliation=(),
+            reconciliation_verified=reconciliation_verified,
+            sinopac_connection=replace(base.sinopac_connection, accounts=conn_accounts),
+        )
+
+    def test_requires_same_engine_for_both_yes_and_no(self):
+        for environment in (Environment.LOCAL, Environment.BROKER_SIMULATION):
+            with self.subTest(environment=environment):
+                holding = self._state(environment=environment, quantity=1000)
+                flat = self._state(environment=environment, quantity=0)
+                self.assertEqual(position_of(holding, True), 'UNKNOWN')
+                self.assertEqual(position_of(holding, True, same_engine=False), 'UNKNOWN')
+                self.assertEqual(position_of(flat, True, same_engine=False), 'UNKNOWN')
+                self.assertEqual(position_of(holding, False, same_engine=True), 'UNKNOWN')
+                self.assertEqual(position_of(holding, True, same_engine=True), 'YES')
+                self.assertEqual(position_of(flat, True, same_engine=True), 'NO')
+
+    def test_same_engine_yes_allows_other_accounts_while_no_requires_sole_verified_account(self):
+        for environment in (Environment.LOCAL, Environment.BROKER_SIMULATION):
+            with self.subTest(environment=environment):
+                multi_holding = self._state(environment=environment, quantity=1000, other_account=True, verified=False)
+                multi_flat = self._state(environment=environment, quantity=0, other_account=True)
+                unverified_flat = self._state(environment=environment, quantity=0, verified=False)
+                self.assertEqual(position_of(multi_holding, True, same_engine=True), 'YES')
+                self.assertEqual(position_of(multi_flat, True, same_engine=True), 'UNKNOWN')
+                self.assertEqual(position_of(unverified_flat, True, same_engine=True), 'UNKNOWN')
+        unreconciled_broker = self._state(environment=Environment.BROKER_SIMULATION, quantity=0, reconciliation_verified=False)
+        self.assertEqual(position_of(unreconciled_broker, True, same_engine=True), 'UNKNOWN')
 
 
 def summary(day=DAY, *, complete=True, strategies=None, differences=(), faults=(), unobserved=(), tomorrow=(), created=None):
@@ -1982,13 +2090,54 @@ class AnsweringEngineTests(DeskCase):
                 self._run_twenty_two_minutes()
                 self._assert_urgent_unknown_halt()
 
+    def test_an_old_flat_screen_cannot_clear_a_halt_while_the_book_changes(self):
+        for action in (UiAction.SWITCH_CONTEXT, UiAction.SAVE_AND_CONNECT_SINOPAC, UiAction.SELECT_SINOPAC_ACCOUNTS):
+            with self.subTest(action=action):
+                self.world()
+                lot = replace(self.a.state.positions[0], quantity=1000)
+                self.a.flat()
+                self.show_state()
+                self.steps()
+                self.window._operation = SimpleNamespace(command=SimpleNamespace(action=action))
+                self.a.board_state = 'STOPPED'
+                try:
+                    self.steps()
+                    self.assertEqual(self.desk.halt.notice.position, 'UNKNOWN')
+                finally:
+                    self.window._operation = None
+                self.steps()
+                self.assertEqual(self.desk.halt.notice.position, 'UNKNOWN')
+                initial = self.desk.halt.notice
+                sent = len(self.toaster.sent)
+                self.assertEqual(sent, 1)
+                self.a.state = replace(self.a.state, positions=(lot,))
+                self.show_state()
+                self.steps()
+                self.assertEqual(self.desk.halt.notice.position, 'YES')
+                self.assertEqual(self.desk.halt.notice.level, 'URGENT')
+                self.assertEqual(self.desk.halt.notice.notice_id, initial.notice_id)
+                self.assertEqual(self.desk.halt.notice.notified_at, initial.notified_at)
+                self.assertEqual(len(self.toaster.sent), sent)
+
+    def test_no_broker_account_list_is_not_proof_of_a_flat_book(self):
+        self.world()
+        self.ports.books['sim'] = self.simulation
+        self.simulation.flat()
+        self.connect()
+        self.switch('sim')
+        self.steps()
+        self.simulation.board_state = 'STOPPED'
+        self._run_twenty_two_minutes()
+        self._assert_urgent_unknown_halt()
+
     def test_a_halt_is_a_single_warning_only_when_the_answering_engine_is_certainly_flat(self):
         for broker in (False, True):
             with self.subTest(broker=broker):
                 self.world()
                 if broker:
                     self.ports.books['sim'] = self.simulation
-                    self.simulation.flat()
+                    sole = SinopacAccountView(self.simulation.state.account_ref, 'Stock *1234', Market.STOCK, True, True)
+                    self.simulation.flat(connection_accounts=(sole,))
                     self.connect()
                     self.switch('sim')
                     host = self.simulation
@@ -2027,6 +2176,77 @@ class AnsweringEngineTests(DeskCase):
                 self.assertIn(ui_text('notice.level.urgent'), entry)
                 self.assertIn(ui_text('notice.position.yes'), entry)
                 self.desk.dialog.close()
+
+    def test_a_local_position_appearing_while_watching_halted_broker_simulation_stays_unknown(self):
+        self.world()
+        lot = replace(self.a.state.positions[0], quantity=1000)
+        sole = SinopacAccountView(self.simulation.state.account_ref, 'Stock *1234', Market.STOCK, True, True)
+        self.a.flat()
+        self.simulation.flat(connection_accounts=(sole,))
+        self.show_state()
+        self.connect()
+        self.steps()
+        self.simulation.board_state = 'STOPPED'
+        self.steps()
+        self.assertEqual((self.desk.halt.notice.level, self.desk.halt.notice.position), ('URGENT', 'UNKNOWN'))
+        self.assertEqual(len(self.toaster.sent), 1)
+        # Local screen gains a position without changing the selected broker simulation engine.
+        self.a.state = replace(self.a.state, positions=(lot,))
+        self.show_state()
+        self.steps()
+        for _ in range(20):
+            self.step(30)
+        self.assertEqual((self.desk.halt.notice.level, self.desk.halt.notice.position), ('URGENT', 'UNKNOWN'))
+        self.assertEqual([toast.urgent for toast in self.toaster.sent], [True, True])
+        for toast in self.toaster.sent:
+            lines = toast.body.splitlines()
+            self.assertIn(ui_text('notice.position.unknown'), lines)
+            self.assertNotIn(ui_text('notice.position.yes'), lines)
+            self.assertNotIn(ui_text('notice.position.no'), lines)
+        self.desk.open()
+        (entry,) = self.texts()
+        lines = entry.splitlines()
+        self.assertIn(ui_text('notice.level.urgent'), entry)
+        self.assertIn(ui_text('noticeui.line_position').format(ui_text('notice.position.unknown')), lines)
+        self.assertNotIn(ui_text('noticeui.line_position').format(ui_text('notice.position.yes')), lines)
+        self.assertNotIn(ui_text('noticeui.line_position').format(ui_text('notice.position.no')), lines)
+        self.desk.dialog.close()
+
+    def test_a_visible_position_on_the_same_multi_account_engine_upgrades_an_unknown_halt_to_yes(self):
+        self.world()
+        self.ports.books['sim'] = self.simulation
+        lot = replace(self.simulation.state.positions[0], quantity=1000)
+        other = 'account-BROKER_SIMULATION-futures'
+        sim_accounts = (
+            SinopacAccountView(self.simulation.state.account_ref, 'Stock *1234', Market.STOCK, True, True),
+            SinopacAccountView(other, 'Futures *5678', Market.INDEX_FUTURE, True, False),
+        )
+        self.simulation.flat(accounts=(self.simulation.state.account_ref, other), connection_accounts=sim_accounts)
+        self.ports.extra_accounts['sim'] = (self.simulation.state.account_ref, other)
+        self.connect()
+        self.switch('sim')
+        self.steps()
+        self.simulation.board_state = 'STOPPED'
+        self.steps()
+        initial = self.desk.halt.notice
+        self.assertEqual((initial.level, initial.position), ('URGENT', 'UNKNOWN'))
+        self.assertEqual(len(self.toaster.sent), 1)
+        self.simulation.state = replace(self.simulation.state, positions=(lot,))
+        self.show_state()
+        self.steps()
+        self.assertEqual(self.desk.halt.notice.position, 'YES')
+        self.assertEqual(self.desk.halt.notice.level, 'URGENT')
+        self.assertEqual(self.desk.halt.notice.notice_id, initial.notice_id)
+        self.assertEqual(self.desk.halt.notice.notified_at, initial.notified_at)
+        self.assertEqual(len(self.toaster.sent), 1)
+        for _ in range(20):
+            self.step(30)
+        self.assertEqual([toast.urgent for toast in self.toaster.sent], [True, True])
+        self.assertIn(ui_text('notice.position.yes'), self.toaster.sent[-1].body.splitlines())
+        self.desk.open()
+        (entry,) = self.texts()
+        self.assertIn(ui_text('noticeui.line_position').format(ui_text('notice.position.yes')), entry.splitlines())
+        self.desk.dialog.close()
 
     def test_an_acknowledged_desktop_notice_seen_going_on_again_returns_when_left_again(self):
         for kind, what in (

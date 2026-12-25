@@ -66,6 +66,7 @@ _OFF = 'off'  # the saved preference is a list, as every value of the presentati
 # for the snapshots and the change it waits for, of 10 s each. After that, waiting for it explains no silence.
 CHANGE_SECONDS = 300.0
 _CHANGES_ENGINE = (UiAction.SWITCH_CONTEXT, UiAction.ADD_CONTEXT, UiAction.SHUTDOWN_ENGINE)
+_CHANGES_BOOK = (*_CHANGES_ENGINE, UiAction.SAVE_AND_CONNECT_SINOPAC, UiAction.SELECT_SINOPAC_ACCOUNTS, UiAction.DISCONNECT_SINOPAC)
 _TRUSTED_STATES = ('RECORDING', 'WAITING')  # any other state may be incomplete: never "there is nothing"
 
 
@@ -335,9 +336,14 @@ class NoticeDesk:
     def _source(self) -> str:
         return self.window.facade.notice_source() if self.supported else ''
 
+    _unconfirmed_screen = None
+
     def _screen_engine(self) -> str:
         """Identity of the engine whose book is on screen, or '' when it cannot be confirmed."""
         state = self.window.state
+        if state is self._unconfirmed_screen:
+            return ''
+        self._unconfirmed_screen = None
         return self.window.facade.book_source(state.context_id, state.context_epoch) if self.supported else ''
 
     def _seen_own(self, notice: NoticeView | None) -> None:
@@ -389,6 +395,9 @@ class NoticeDesk:
     def _changing(self) -> UiAction | None:
         """The change of engine the owner asked for, as long as it may still be working on it."""
         operation = self.window._operation
+        if operation is not None and operation.command is not None and operation.command.action in _CHANGES_BOOK:
+            # A completed command can precede the first snapshot of the new book.
+            self._unconfirmed_screen = self.window.state
         if operation is None or operation.command is None or operation.command.action not in _CHANGES_ENGINE:
             self._change = None
             return None

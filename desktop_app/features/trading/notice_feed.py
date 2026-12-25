@@ -275,19 +275,21 @@ def _only_account(state) -> bool:
         if option is None or set(option.account_refs) != {account}:
             return False
     connection = state.sinopac_connection.accounts
+    if state.environment is not Environment.LOCAL and not connection:
+        return False
     return not connection or {row.alias for row in connection} == {account}
 
 
 def position_of(state, reachable: bool, *, same_engine: bool = False) -> str:
     """Whether a position is at stake, from the state on screen: YES, NO, or UNKNOWN.
 
-    NO only when the account on screen is verified flat, belongs to the answering engine, and is its sole account.
+    YES or NO only when the account on screen belongs to the answering engine; NO also requires its sole account to be verified flat.
     """
-    if not reachable:
+    if not reachable or not same_engine:
         return 'UNKNOWN'
     if any(lot.quantity for lot in state.positions):
         return 'YES'
-    if not same_engine or not _only_account(state):
+    if not _only_account(state):
         return 'UNKNOWN'
     broker = state.environment is not Environment.LOCAL  # the local engine has no broker book to reconcile
     doubtful = not state.financial_facts_verified or state.reconciliation or broker and not state.reconciliation_verified
@@ -432,6 +434,8 @@ class HaltWatch(OwnNotice):
             self.notice = NoticeView(identity, level, NOTICES_STOPPED, wall, wall, None, position, action, '', code or state, reason)
         elif level == URGENT and self.notice.level != URGENT:  # something is at stake now: told again
             self.notice = replace(self.notice, level=URGENT, position=position, action_code=action, notified_at=wall)
+        elif self.notice.level == URGENT and self.notice.position == 'UNKNOWN' and position == 'YES':
+            self.notice = replace(self.notice, position=position)
 
     def closed(self, wall: datetime) -> None:
         self._end(wall, superseded=True)
