@@ -9,12 +9,13 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox, QGroupBox, QLabel, QLineEdit, QSpinBox, QTableWidget, QWidget
+from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox, QGroupBox, QInputDialog, QLabel, QLineEdit, QSpinBox, QTableWidget, QWidget
 
+from desktop_app.features.trading.manual_presenter import reason_text
 from desktop_app.features.trading.widgets import selected_id
 from desktop_app.shell.theme import _apply_trading_page_theme, apply_theme, style_automatic_controls
 from desktop_app.strings.catalog import ui_text
-from quantlab.trading.application.contracts import AutomaticView, ManualTradingView, OrderView, ReconciliationView, UiAction
+from quantlab.trading.application.contracts import AutomaticView, ManualTradingView, OrderView, ReconciliationView, UiAction, UiReceipt
 from quantlab.trading.domain.models import QuantityUnit, Side
 from tests.test_ux2_trading_commands import FAULT, LIVE, LOCAL, SIM, TradingPageCase
 
@@ -36,6 +37,11 @@ ACCOUNT_ACTIONS = ('stop_button', 'cancel_entries_button', 'reconcile_button', '
 def difference(**changes):
     row = ReconciliationView('sim-stock', 'TWSE:2330', 1000, 0, 0, QuantityUnit.SHARE, 'POSITION', '', 'OPEN', '2026-12-24T01:00:00Z')
     return replace(row, **changes)
+
+
+def not_closed(reason, instrument='TWSE:2330'):
+    """The whole line of a position that was not closed."""
+    return f'「平倉 {instrument}」沒有確認完成（帳戶 sim-stock）：{reason}'
 
 
 class PageCase(TradingPageCase):
@@ -243,7 +249,7 @@ class SelectionTests(PageCase):
             QTest.mouseClick(self.control('flatten_button'), Qt.MouseButton.LeftButton)
             self.drain()
         self.assertEqual(([command.action for command in self.facade.commands], len(asked)), ([UiAction.PREVIEW_MANUAL], 1))
-        self.assertEqual(self.window.notice.text(), ui_text('v2.state_conflict'))
+        self.assertEqual(self.window.notice.text(), not_closed(ui_text('v2.state_conflict')))
         self.assertEqual(self.caption(), '')
 
 
@@ -473,12 +479,14 @@ class EverySecondTests(PageCase):
         for name in ('flatten_button', 'manual_cancel', 'manual_amend', 'resume_button', 'manual_preview', 'manual_test'):
             with self.subTest(name):
                 gate = self.held_reading()
+                self.window.feedback_bar.close_button.click()
                 self.window._feedback('')
                 self.window._not_sent = ''
                 with patch.object(self.window, '_confirm') as confirm:
                     QTest.mouseClick(self.control(name), Qt.MouseButton.LeftButton)
                 confirm.assert_not_called()
-                self.assertEqual(self.window.feedback_bar.message.text(), ui_text('ux2.not_sent'))
+                refused = ui_text('ux2.not_sent')
+                self.assertEqual(self.window.feedback_bar.message.text(), not_closed(refused) if name == 'flatten_button' else refused)
                 gate.set()
                 self.drain()
                 self.assertEqual(self.facade.commands, [])
@@ -495,6 +503,115 @@ class EverySecondTests(PageCase):
                 gates[0].set()
                 self.drain()
                 self.assertEqual(self.facade.commands, [])
+
+    def test_a_position_that_was_not_closed_is_said_until_it_is_closed_or_tried_again(self):
+        """Closing in the simulation takes a preview, a question and an order; each of them can fail."""
+        self.enter(SIM)
+        self.pick(self.window.positions)
+        send, bar = self.facade.execute, self.window.feedback_bar
+        refusals = {
+            'preview refused': (UiAction.PREVIEW_MANUAL, UiReceipt(False, 'risk_rejected', 'refused')),
+            'order refused': (UiAction.SUBMIT_MANUAL, UiReceipt(False, 'risk_rejected', 'refused')),
+            'changed while asking': (None, None),
+        }
+        for name, (action, receipt) in refusals.items():
+            with self.subTest(name):
+                self.enter(SIM)
+
+                def answer(_text):
+                    if action is None:
+                        self.apply(daily_pnl=Decimal(7))
+                    return True
+
+                with (
+                    patch.object(self.facade, 'execute', side_effect=lambda command: receipt if command.action is action else send(command)),
+                    patch.object(self.window, '_confirm', side_effect=answer),
+                ):
+                    self.control('flatten_button').click()
+                    self.drain()
+                failure = not_closed('refused' if receipt else ui_text('v2.state_conflict'))
+                self.assertEqual(bar.message.text(), failure)
+                self.window.manual_controls.intents.pending.clear()
+                self.window.command(UiAction.RECONCILE)
+                self.drain()
+                self.assertEqual(bar.message.text().split('\n'), [failure, ui_text('v2.completed')])
+                for self.facade.failure in (True, False):
+                    self.window.refresh()
+                    self.drain()
+                self.assertEqual(bar.message.text(), failure)
+        with patch.object(self.window, '_confirm', return_value=True):
+            self.control('flatten_button').click()
+            self.drain()
+        self.assertEqual(bar.message.text(), ui_text('v2.completed'))
+
+    def test_a_position_that_cannot_be_closed_now_stays_said_as_well(self):
+        send, bar = self.facade.execute, self.window.feedback_bar
+
+        def not_allowed(command):
+            receipt = send(command)
+            manual = self.facade.state.manual
+            if command.action is UiAction.PREVIEW_MANUAL:
+                self.facade.state = replace(
+                    self.facade.state, manual=replace(manual, preview=replace(manual.preview, allowed=False, reasons=('risk_rejected',)))
+                )
+            return receipt
+
+        ready, held = self.facade.state.manual, self.facade.state.positions[0]
+        silent = replace(ready, instruments=tuple(replace(item, bid=None, ask=None) for item in ready.instruments))
+        owned = replace(held, account_ref='sim-stock', strategy_id='manual-1')
+        for name, failure, facts in (
+            ('not allowed', reason_text('risk_rejected'), {}),
+            ('no quote', ui_text('m2m.stale_quote'), {'manual': silent}),
+            ('nothing to sell', ui_text('u2.exit_unavailable'), {'positions': (replace(owned, sellable_quantity=0),)}),
+        ):
+            with self.subTest(name):
+                self.enter(SIM, **{'manual': ready, **facts})
+                self.pick(self.window.positions)
+                with patch.object(self.facade, 'execute', side_effect=not_allowed), patch.object(self.window, '_confirm') as confirm:
+                    self.control('flatten_button').click()
+                    self.drain()
+                confirm.assert_not_called()
+                self.window.command(UiAction.RECONCILE)
+                self.drain()
+                self.assertEqual(bar.message.text().split('\n'), [not_closed(failure), ui_text('v2.completed')])
+
+    def test_a_flatten_pressed_during_another_command_stays_refused_in_sight(self):
+        self.enter(SIM)
+        self.pick(self.window.positions)
+        gate = self.held_reading()
+        self.control('flatten_button').click()
+        gate.set()
+        self.drain()
+        self.window.command(UiAction.RECONCILE)
+        self.drain()
+        self.assertEqual(self.window.feedback_bar.message.text().split('\n'), [not_closed(ui_text('ux2.not_sent')), ui_text('v2.completed')])
+
+    def test_closing_another_position_does_not_hide_the_one_that_was_not_closed(self):
+        bar = self.window.feedback_bar
+        for environment, account in ((SIM, 'sim-stock'), (LOCAL, 'local-stock')):
+            with self.subTest(environment.value):
+                held = replace(self.facade.state.positions[0], account_ref=account, strategy_id='manual-1', sellable_quantity=1000)
+                manual = self.facade.state.manual
+                quoted = (manual.instruments[0], replace(manual.instruments[0], instrument_id='TWSE:2317'))
+                self.enter(
+                    environment,
+                    positions=(replace(held, lot_id='lot-1', instrument_id='TWSE:2330'), replace(held, lot_id='lot-2', instrument_id='TWSE:2317')),
+                    manual=replace(manual, instruments=quoted, preview=None),
+                )
+                bar.close_button.click()
+                refusal = patch.object(self.facade, 'execute', side_effect=lambda command: UiReceipt(False, 'risk_rejected', 'refused'))
+                failure = f'「平倉 TWSE:2330」沒有確認完成（帳戶 {account}）：refused'
+                self.pick(self.window.positions, 0)
+                with refusal:
+                    self.click('flatten_button')
+                self.assertEqual(bar.message.text(), failure)
+                self.pick(self.window.positions, 1)
+                sent, _ = self.click('flatten_button')
+                self.assertEqual(sent[-1].manual_order.exit_lot_id if environment is SIM else sent[-1].target_id, 'lot-2')
+                self.assertEqual(bar.message.text().split('\n'), [failure, ui_text('v2.completed')])
+                self.pick(self.window.positions, 0)
+                self.click('flatten_button')
+                self.assertEqual(bar.message.text(), ui_text('v2.completed'))
 
     def test_a_refused_change_of_environment_leaves_no_button_on_that_was_off(self):
         self.enter(SIM, positions=(replace(self.facade.state.positions[0], account_ref='sim-stock', strategy_id='strategy-1'),))
@@ -556,6 +673,31 @@ class KeyboardTests(PageCase):
             self.drain()
         confirm.assert_called_once()
         self.assertEqual([(command.action, command.target_id) for command in self.facade.commands], [(UiAction.FLATTEN, 'lot-1')])
+
+    def test_the_focus_never_falls_on_a_button_that_sends_without_asking(self):
+        for name, stay in (('manual_cancel', True), ('manual_amend', True), ('manual_cancel', False)):
+            with self.subTest(name, pressed=stay):
+                self.enter(SIM)
+                self.pick(self.window.orders)
+                self.window.activateWindow()
+                control, visited = self.control(name), []
+                control.setFocus()
+                self.assertIs(self.window.focusWidget(), control)
+                self.app.focusChanged.connect(lambda _old, new, seen=visited: seen.append(new))
+                self.addCleanup(self.app.focusChanged.disconnect)
+                with patch.object(self.window, '_confirm', return_value=True), patch.object(QInputDialog, 'getText', return_value=('41', True)):
+                    if stay:
+                        QTest.keyClick(control, Qt.Key.Key_Space)
+                    else:  # the button goes off by itself
+                        self.apply(manual=replace(self.facade.state.manual, can_mutate=False))
+                    self.assertIs(self.window.focusWidget(), self.window.orders)
+                    self.drain()
+                self.app.focusChanged.disconnect()
+                self.doCleanups()
+                self.assertIs(self.window.focusWidget(), self.window.orders)
+                self.assertFalse({self.window.reconcile_button, self.control('trading_auto_reconcile')} & set(visited))
+                self.apply(manual=replace(self.facade.state.manual, can_mutate=True))
+        self.assertEqual([command.action for command in self.facade.commands], [UiAction.CANCEL_MANUAL, UiAction.AMEND_MANUAL])
 
 
 if __name__ == '__main__':

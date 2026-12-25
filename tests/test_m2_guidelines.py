@@ -85,7 +85,7 @@ class M2GuidelinesTests(unittest.TestCase):
                 getattr(self.window, name).click()
             self.drain()
             self.assertIs(self.facade.commands[-1].action, action)
-        before = len(self.facade.commands)
+        before, account = len(self.facade.commands), self.window.state.account_ref
 
         def reenter(_):
             self.window.apply_state(replace(self.window.state, version=self.window.state.version + 1, account_ref='another-book'))
@@ -94,7 +94,8 @@ class M2GuidelinesTests(unittest.TestCase):
         with patch.object(self.window, '_confirm', side_effect=reenter):
             self.window.cancel_entries_button.click()
         self.assertEqual(len(self.facade.commands), before)
-        self.assertEqual(self.window.notice.text(), ui_text('v2.state_conflict'))
+        # The cancel belonged to the account that was confirmed, not to the one that came on screen meanwhile.
+        self.assertEqual(self.window.notice.text(), f'「撤銷進場單」沒有確認完成（帳戶 {account}）：' + ui_text('v2.state_conflict'))
 
     def test_six_default_position_columns_and_real_preference_restore(self):
         self.assertEqual({i for i in range(12) if not self.window.positions.isColumnHidden(i)}, {0, 1, 2, 5, 8, 9})

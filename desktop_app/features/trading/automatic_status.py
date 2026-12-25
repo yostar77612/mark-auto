@@ -183,7 +183,7 @@ class AutomaticControls:
         bar = self.window.feedback_bar
         if text:
             bar.show_message(text)
-        elif previous and bar.message.text() == previous:
+        elif previous and bar.text == previous:
             bar.show_message('')
 
     def _show_summary(self):

@@ -19,9 +19,9 @@ class ManualExitPreview:
 
     def start(self, position):
         controller, state = self.controller, self.controller.window.state
-        manual = state.manual
+        manual, title = state.manual, controller.window.stop_title(UiAction.FLATTEN, position.instrument_id)
         if (
-            not controller._ready('can_mutate')
+            not controller._ready('can_mutate', title)
             or not manual.confirmed
             or manual.capital is None
             or (position.account_ref, position.strategy_id) != (state.account_ref, manual.book_id)
@@ -31,11 +31,11 @@ class ManualExitPreview:
         side = Side.SELL if position.direction is Side.BUY else Side.BUY
         price = (instrument.bid if side is Side.SELL else instrument.ask) if instrument else None
         if price is None:
-            controller.window._feedback(ui_text('m2m.stale_quote'))
+            controller.window._feedback(ui_text('m2m.stale_quote'), stop_title=title)
             return
         quantity = min(position.quantity, position.sellable_quantity)
         if quantity <= 0:
-            controller.window._feedback(ui_text('u2.exit_unavailable'))
+            controller.window._feedback(ui_text('u2.exit_unavailable'), stop_title=title)
             return
         order = ManualOrderForm(manual.scope, str(uuid4()), position.instrument_id, side, quantity, price, price, exit_lot_id=position.lot_id)
         controller.invalidate()
@@ -66,20 +66,21 @@ class ManualExitPreview:
             return
         preview, version, capital = self.review
         order = self.request
+        title = controller.window.stop_title(UiAction.FLATTEN, order.instrument_id)
         # Consume the review before entering the nested confirmation event loop.
         self.request, self.review = None, None
         if (
-            not controller._ready('can_mutate')
+            not controller._ready('can_mutate', title)
             or state.manual.scope != preview.scope
             or state.version != version
             or selected_id(controller.window.positions) != order.exit_lot_id
             or state.manual.capital != capital
             or preview.expires_at <= datetime.now(timezone.utc)
         ):
-            controller.window._feedback(ui_text('v2.state_conflict'))
+            controller.window._feedback(ui_text('v2.state_conflict'), stop_title=title)
             return
         if not preview.allowed:
-            controller.window._feedback(' '.join(reason_text(code) for code in preview.reasons))
+            controller.window._feedback(' '.join(reason_text(code) for code in preview.reasons), stop_title=title)
             return
         text = (
             ui_text('u2.exit_details').format(
@@ -95,17 +96,17 @@ class ManualExitPreview:
             + '\n'
             + ui_text('u2.exit_warning')
         )
-        if not controller._confirm(text):
+        if not controller._confirm(text, title):
             return
         current = controller.window.state
         if (
-            not controller._ready('can_mutate')
+            not controller._ready('can_mutate', title)
             or current.manual.preview != preview
             or current.manual.capital != capital
             or selected_id(controller.window.positions) != order.exit_lot_id
             or preview.expires_at <= datetime.now(timezone.utc)
         ):
-            controller.window._feedback(ui_text('v2.state_conflict'))
+            controller.window._feedback(ui_text('v2.state_conflict'), stop_title=title)
             return
         confirmed = replace(
             order, quantity=preview.quantity, limit_price=preview.limit_price, stop_price=preview.stop_price, confirmed=True, preview_id=preview.preview_id

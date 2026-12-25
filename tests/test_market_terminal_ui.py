@@ -491,9 +491,11 @@ class TerminalTests(unittest.TestCase):
         window = TradingWindow(self.facade, self.facade.state, market_watch=self.widget)
         window.poll.stop()
         try:
+            window.settings_tabs.select('backup')
             window.navigation.setCurrentRow(2)
             self.widget.research.shadow.empty.next.click()
             self.assertEqual((window.navigation.currentRow(), window.pages.currentIndex()), (5, 5))
+            self.assertEqual(window.settings_tabs.widget.currentWidget().objectName(), 'settings_tab_connection')
         finally:
             QThreadPool.globalInstance().waitForDone(3000)
             self.app.processEvents()
