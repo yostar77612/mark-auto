@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 _TAIPEI = ZoneInfo('Asia/Taipei')
 _TIMEOUT_MS = 15_000  # the connection itself gives up after ten seconds
 DAY_CLOSE = time(13, 45)  # of the futures day session, the later one; a test compares it with the engine's
+CLOSE_DUE = time(14, 30)  # latest minute the engine writes the day's summary and close; a test compares it with SUMMARY_AT
 _STATES = ('WAITING', 'UNSAVED', 'STOPPED', 'OFFLINE')
 _ANSWERING = ('RECORDING', 'UNSAVED', 'STOPPED')  # their records are what there is; of the others nothing is known
 
@@ -286,7 +287,15 @@ class PerformancePanel(QWidget):
         source = self.source.currentData()
         now = self.now()
         self.curves = build_curves(
-            closes, source, self.strategy_id(), self.period, now.date(), self.trading_days, today_closed=now.time() >= DAY_CLOSE, local_day=self._local_day
+            closes,
+            source,
+            self.strategy_id(),
+            self.period,
+            now.date(),
+            self.trading_days,
+            today_closed=now.time() >= CLOSE_DUE,
+            today_pending=DAY_CLOSE <= now.time() < CLOSE_DUE,
+            local_day=self._local_day,
         )
         self._render_reading()
         self.source_note.setText(ui_text('ux2.performance.note_' + source.lower()))
@@ -377,15 +386,17 @@ class PerformancePanel(QWidget):
 
     def _line_text(self, line: Line) -> str:
         late = ui_text('ux2.performance.line_late').format(len(line.after)) if line.after else ''
+        pending = ui_text('ux2.performance.line_pending') if line.pending_today else ''
+        tail = late + pending
         if not line.points:
-            return ui_text('ux2.performance.line_outside').format(self._title(line)) + late
+            return ui_text('ux2.performance.line_outside').format(self._title(line)) + tail
         last = line.points[-1]
         words = self._title(line), _date(last.day), money(last.equity)
         if line.recorded < 2:
-            return ui_text('ux2.performance.line_accumulating').format(*words, line.recorded) + late
+            return ui_text('ux2.performance.line_accumulating').format(*words, line.recorded) + tail
         # Without a gap between the closes but with days after them, 'none missing' would be untrue.
         gaps = ui_text('ux2.performance.line_gaps').format(len(line.missing)) if line.missing or not late else ''
-        return ui_text('ux2.performance.line').format(*words, f'{line.max_drawdown:,.0f}', len(line.points)) + gaps + late
+        return ui_text('ux2.performance.line').format(*words, f'{line.max_drawdown:,.0f}', len(line.points)) + gaps + tail
 
     @staticmethod
     def _range_text(curves: Curves) -> str:
@@ -408,4 +419,6 @@ class PerformancePanel(QWidget):
                 rows.append(ui_text('ux2.performance.day_missing').format(self._title(line)))
             elif day in line.after:
                 rows.append(ui_text('ux2.performance.day_late').format(self._title(line)))
+            elif line.pending_today and day == self.now().date():
+                rows.append(ui_text('ux2.performance.day_pending').format(self._title(line)))
         return '\n'.join(rows)

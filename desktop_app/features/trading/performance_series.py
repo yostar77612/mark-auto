@@ -34,6 +34,7 @@ class Line:
     missing: tuple[date, ...]  # trading days inside the period and between two recorded closes that have none
     segments: tuple[tuple[Point, ...], ...]  # the points without a missing day between them
     after: tuple[date, ...] = ()  # all finished trading days since the last close, also outside the period; none for a replaced version
+    pending_today: bool = False  # today's session ended, its close may still be written, and this version has none yet
 
     @property
     def max_drawdown(self) -> Decimal | None:
@@ -98,9 +99,18 @@ def _replaced(key: tuple[str, str], histories: dict) -> bool:
 
 
 def build_curves(
-    closes, source: str, strategy_id: str, period: str, today: date, calendar: tuple[date, ...], *, today_closed: bool = False, local_day: date | None = None
+    closes,
+    source: str,
+    strategy_id: str,
+    period: str,
+    today: date,
+    calendar: tuple[date, ...],
+    *,
+    today_closed: bool = False,
+    today_pending: bool = False,
+    local_day: date | None = None,
 ) -> Curves:
-    """``strategy_id`` '' takes every strategy; ``today_closed``: the day session of today is over.
+    """``strategy_id`` '' takes every strategy; ``today_closed``: today's close is already due; ``today_pending``: session ended, close still being gathered.
 
     The local simulation has days of its own: every weekday, and ``local_day`` is the one it is in, when that is known."""
     recorded: dict[tuple[str, str], list] = {}
@@ -129,8 +139,10 @@ def build_curves(
         points = tuple(point for point in history if point.day >= start)
         closed = {point.day for point in history}
         missing = tuple(day for day in days if first <= day and history[0].day < day < history[-1].day and day not in closed)
-        after = () if _replaced(key, histories) else tuple(day for day in finished if day > history[-1].day)
-        lines.append(Line(*key, looks[key], len(history), points, missing, _segments(points, missing), after))
+        replaced = _replaced(key, histories)
+        after = () if replaced else tuple(day for day in finished if day > history[-1].day)
+        pending = not local and today_pending and not today_closed and not replaced and today in days and today > history[-1].day
+        lines.append(Line(*key, looks[key], len(history), points, missing, _segments(points, missing), after, pending))
     drawn = {point.day for line in lines for point in line.points}
     slots = tuple(sorted(drawn | {day for day in finished if day >= first})) if drawn else ()
     return Curves(tuple(lines), slots, len(wanted) - len(shown), verified or local)

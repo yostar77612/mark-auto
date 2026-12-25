@@ -138,8 +138,37 @@ class SeriesTests(unittest.TestCase):
     def test_a_replaced_version_is_not_late_but_the_one_that_replaced_it_can_be(self):
         view = curves((close('12-08', '1'), close('12-09', '2'), close('12-10', '3', version='2'), close('12-09', '3', strategy_id='B')))
         self.assertEqual([(line.strategy_id, line.version, len(line.after)) for line in view.lines], [('A', '1', 0), ('A', '2', 10), ('B', '1', 11)])
-        same_day = curves((close('12-08', '1'), close('12-09', '2'), close('12-09', '3', version='2')))
-        self.assertEqual([(line.strategy_id, line.version, len(line.after)) for line in same_day.lines], [('A', '1', 0), ('A', '2', 11)])
+        for older, newer in (('1', '2'), ('9', '10')):
+            with self.subTest(older=older, newer=newer):
+                same_day = curves((close('12-08', '1', version=older), close('12-09', '2', version=older), close('12-09', '3', version=newer)))
+                self.assertEqual([(line.strategy_id, line.version, len(line.after)) for line in same_day.lines], [('A', older, 0), ('A', newer, 11)])
+
+    def test_today_between_close_and_summary_is_pending_without_hatching(self):
+        pair = (close('12-22', '1'), close('12-23', '2'))
+        for name, rows, source, today, closed, pending, expected_pending, expected_after, expected_slots in (
+            ('trading day pending', pair, 'BROKER_SIMULATION', day('12-24'), False, True, True, (), 2),
+            ('already closed today', (*pair, close('12-24', '3')), 'BROKER_SIMULATION', day('12-24'), False, True, False, (), 3),
+            ('holiday is not pending', pair, 'BROKER_SIMULATION', day('12-25'), False, True, False, (day('12-24'),), 3),
+            ('weekend is not pending', (close('12-17', '1'), close('12-18', '2')), 'BROKER_SIMULATION', day('12-20'), False, True, False, (), 2),
+            ('after summary due', pair, 'BROKER_SIMULATION', day('12-24'), True, False, False, (day('12-24'),), 3),
+            (
+                'local simulation is never wall-clock pending',
+                (close('12-22', '1', source='LOCAL'), close('12-23', '2', source='LOCAL')),
+                'LOCAL',
+                day('12-24'),
+                False,
+                True,
+                False,
+                (),
+                2,
+            ),
+        ):
+            with self.subTest(name):
+                view = curves(rows, source=source, today=today, today_closed=closed, today_pending=pending)
+                (line,) = view.lines
+                self.assertEqual((line.pending_today, line.after, len(view.slots)), (expected_pending, expected_after, expected_slots))
+        replaced = curves((close('12-22', '1'), close('12-23', '2', version='2')), today=day('12-24'), today_pending=True)
+        self.assertEqual([(line.version, line.pending_today) for line in replaced.lines], [('1', False), ('2', True)])
 
     def test_the_days_of_the_local_simulation_after_its_last_close(self):
         closes = (close('12-08', '1', source='LOCAL'), close('12-09', '2', source='LOCAL'))

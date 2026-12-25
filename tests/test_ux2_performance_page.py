@@ -5,7 +5,7 @@ import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from threading import Event
 from time import monotonic
@@ -19,11 +19,12 @@ from PySide6.QtWidgets import QApplication, QStyleOptionViewItem
 import shiboken6
 
 from desktop_app.features.trading.performance_chart import ticks
-from desktop_app.features.trading.performance_panel import DAY_CLOSE
+from desktop_app.features.trading.performance_panel import CLOSE_DUE, DAY_CLOSE
 from desktop_app.features.trading.window import TradingWindow
 from desktop_app.shell.theme import CHART_COLORS, _apply_trading_page_theme, apply_theme
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import PerformanceView
+from quantlab.trading.application.notice_center import SUMMARY_AT
 from quantlab.trading.application.notice_contracts import ClosingPoint, NoticeBoard, NoticeQuery
 from quantlab.trading.domain.automatic_calendar import TMF_CLOSE
 from quantlab.trading.domain.models import Environment, Market
@@ -272,13 +273,38 @@ class PerformancePageTests(unittest.TestCase):
 
     def test_the_day_of_today_is_late_only_after_the_close(self):
         self.assertEqual(DAY_CLOSE, TMF_CLOSE)
-        for hour, minute, late in ((9, 0, False), (13, 44, False), (13, 45, True)):
+        self.assertEqual(CLOSE_DUE, time(*SUMMARY_AT))
+        for hour, minute, pending, late, slots in (
+            (9, 0, False, False, 2),
+            (13, 44, False, False, 2),
+            (13, 45, True, False, 2),
+            (14, 29, True, False, 2),
+            (14, 30, False, True, 3),
+        ):
             with self.subTest(hour=hour, minute=minute):
                 panel = self.open((close('12-22', '1'), close('12-23', '2')), page=0)
                 panel.now = lambda: NOW.replace(day=24, hour=hour, minute=minute)
                 self.window.navigation.setCurrentRow(PAGE)
                 self.settle()
+                self.assertEqual('今天的收盤還在整理' in self.words()[0], pending)
                 self.assertEqual('最新收盤之後 1 個交易日沒有紀錄' in self.words()[0], late)
+                self.assertEqual((len(panel.curves.slots), bool(panel.curves.lines[0].after)), (slots, late))
+        # Another strategy already closed today: today is on the axis, not hatched, and cursor tells pending for B.
+        panel = self.open((close('12-23', '1'), close('12-24', '2'), close('12-22', '1', strategy_id='B'), close('12-23', '2', strategy_id='B')), page=0)
+        panel.now = lambda: NOW.replace(day=24, hour=14, minute=0)
+        self.window.navigation.setCurrentRow(PAGE)
+        self.settle()
+        self.assertNotIn('今天的收盤還在整理', self.words()[0])
+        self.assertIn('今天的收盤還在整理', self.words()[1])
+        self.assertNotIn(ui_text('ux2.performance.gap_note'), panel.range.text())
+        self.assertIn('B v1：今天的收盤還在整理', panel._day_text(date(2026, 12, 24)))
+        # A holiday at 14:00 is never pending.
+        panel = self.open((close('12-22', '1'), close('12-23', '2')), page=0)
+        panel.now = lambda: NOW.replace(day=25, hour=14, minute=0)
+        self.window.navigation.setCurrentRow(PAGE)
+        self.settle()
+        self.assertNotIn('今天的收盤還在整理', self.words()[0])
+        self.assertIn('最新收盤之後 1 個交易日沒有紀錄', self.words()[0])
 
     def test_the_local_day_of_the_engine_tells_which_local_days_are_over(self):
         panel = self.open((close('12-08', '1', source='LOCAL'), close('12-09', '2', source='LOCAL')), page=0)
@@ -326,6 +352,53 @@ class PerformancePageTests(unittest.TestCase):
         self.window.apply_state(replace(self.window.state, version=9, performance=(result(first), result(second), result('A'))))
         _words, cells, _items = self.named((first, 1, '同名'), (second, 1, '同名'), ('A', 1, 'DS18'))
         self.assertEqual(cells, ['同名（a1b2c3d4e） v1', '同名（a1b2c3d4f） v1', 'DS18（A） v1'])
+
+    def test_ordinary_strategy_codes_stay_whole_and_long_ones_avoid_every_known_code(self):
+        same = '現股跨日策略'
+        for name, rows, expected_cells, expected_choices in (
+            (
+                'strategy-1/3/12',
+                (('strategy-1', 1, 'ES10'), ('strategy-3', 1, same), ('strategy-12', 1, same)),
+                ['ES10（strategy-1） v1', f'{same}（strategy-3） v1', f'{same}（strategy-12） v1'],
+                {'ES10（strategy-1）', f'{same}（strategy-3）', f'{same}（strategy-12）'},
+            ),
+            (
+                'strategy-2/10',
+                (('strategy-1', 1, '甲'), ('strategy-2', 1, same), ('strategy-10', 1, same)),
+                ['甲 v1', f'{same}（strategy-2） v1', f'{same}（strategy-10） v1'],
+                {'甲', f'{same}（strategy-2）', f'{same}（strategy-10）'},
+            ),
+            (
+                'strategy-1/10/11',
+                (('strategy-1', 1, same), ('strategy-10', 1, same), ('strategy-11', 1, same)),
+                [f'{same}（strategy-1） v1', f'{same}（strategy-10） v1', f'{same}（strategy-11） v1'],
+                {f'{same}（strategy-1）', f'{same}（strategy-10）', f'{same}（strategy-11）'},
+            ),
+            (
+                'shadow collision keeps full strategy-2',
+                (('strategy-1', 9, 'x'), ('strategy-1', 10, 'y'), ('strategy-2', 1, 'DS18')),
+                ['x v9', 'y v10', 'DS18（strategy-2） v1'],
+                {'y', 'DS18（strategy-2）'},
+            ),
+        ):
+            with self.subTest(name):
+                closes = [close(when, '1', strategy_id=sid, version=str(ver)) for sid, ver, _ in rows for when in ('12-21', '12-22')]
+                self.open(closes)
+                self.window.apply_state(replace(self.window.state, version=9, performance=tuple(result(sid, ver) for sid, ver, _ in rows)))
+                words, cells, items = self.named(*rows)
+                self.assertEqual(len(words), len(expected_cells))
+                self.assertEqual({text.split('｜')[0] for text in words}, set(expected_cells))
+                self.assertEqual(cells, expected_cells)
+                self.assertEqual(set(items), expected_choices)
+        # Long codes (>16 chars) may be shortened, but must not match the full or shortened code of ANY known strategy.
+        first = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+        second = 'b9b8b7b6b5b4b3b2b1b0a9a8a7a6a5a4'
+        other_exact = 'a1b2c3d4e5f60718'
+        other_long = 'a1b2c3d4e5f607182999999999999999'
+        self.open()
+        self.window.apply_state(replace(self.window.state, version=9, performance=(result(first), result(second), result(other_exact), result(other_long))))
+        _words, cells, _items = self.named((first, 1, '同名'), (second, 1, '同名'), (other_exact, 1, '他名'), (other_long, 1, '另名'))
+        self.assertEqual(cells, ['同名（a1b2c3d4e5f60718293） v1', '同名（b9b8b7b6） v1', '他名 v1', '另名 v1'])
 
     def test_a_long_name_is_told_in_full(self):
         self.open(GAPPED)

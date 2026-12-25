@@ -6,7 +6,8 @@ A version keeps the name it was given. When two strategies carry the same name, 
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.shadow_contracts import SHADOW_STRATEGIES
 
-_CODE = 8  # of a generated code this much is shown, or more when that is not enough to tell two apart
+_FULL = 16  # codes up to this length are always shown in full (covers every strategy-N)
+_CODE = 8  # starting prefix when a longer code is shortened, extended until unique against every known strategy
 
 
 def _version(version: str) -> str:
@@ -19,22 +20,29 @@ class StrategyNames:
         self._names = {(row.strategy_id, str(row.version)): name for row in strategies if (name := ' '.join(row.name.split()))}
         self._latest = {row.strategy_id: str(row.version) for row in sorted(strategies, key=lambda row: row.version)}
         # The shadow record has no names, so a strategy may well be called like one of its codes.
-        self._sharing: dict[str, set[str]] = {code: {code} for code in {*SHADOW_STRATEGIES, *known, *self._latest}}
+        self._known = frozenset({*SHADOW_STRATEGIES, *known, *self._latest})
+        self._sharing: dict[str, set[str]] = {code: {code} for code in self._known}
         for (strategy_id, _), name in self._names.items():
             self._sharing.setdefault(name, set()).add(strategy_id)
 
     def __eq__(self, other) -> bool:
-        return isinstance(other, StrategyNames) and (self._names, self._latest, self._sharing) == (other._names, other._latest, other._sharing)
+        return isinstance(other, StrategyNames) and (self._names, self._latest, self._known, self._sharing) == (
+            other._names,
+            other._latest,
+            other._known,
+            other._sharing,
+        )
 
     def _label(self, strategy_id: str, version: str) -> str:
         name = self._names.get((strategy_id, version), strategy_id)
         sharing = self._sharing.get(name, {strategy_id}) | {strategy_id}
-        return name if len(sharing) == 1 else ui_text('ux2.performance.name_with_code').format(name, self._code(strategy_id, sharing))
+        return name if len(sharing) == 1 else ui_text('ux2.performance.name_with_code').format(name, self._code(strategy_id))
 
-    @staticmethod
-    def _code(strategy_id: str, sharing: set[str]) -> str:
+    def _code(self, strategy_id: str) -> str:
+        if len(strategy_id) <= _FULL:
+            return strategy_id
         length = _CODE
-        while length < len(strategy_id) and sum(code.startswith(strategy_id[:length]) for code in sharing) > 1:
+        while length < len(strategy_id) and any(other != strategy_id and other.startswith(strategy_id[:length]) for other in self._known):
             length += 1
         return strategy_id[:length]
 
