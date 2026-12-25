@@ -97,7 +97,10 @@ class ModelHistoryOrderTests(unittest.TestCase):
     def read_prepared(self):
         """The automatic strategies' way in: the prepared source of the engine."""
         engine = SimpleNamespace(
-            daily_signal_cached_only=True, lock=self._lock(), daily_signal_source=None, state=SimpleNamespace(automatic=SimpleNamespace(auto_paused=False), trading_day=self.now.date())
+            daily_signal_cached_only=True,
+            lock=self._lock(),
+            daily_signal_source=None,
+            state=SimpleNamespace(automatic=SimpleNamespace(auto_paused=False), trading_day=self.now.date()),
         )
         bundle = SimpleNamespace(
             launch=SimpleNamespace(environment=Environment.BROKER_SIMULATION),

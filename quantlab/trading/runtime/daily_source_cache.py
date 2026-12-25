@@ -91,9 +91,8 @@ class _Needs:
     now: object
 
     def met_by(self, other: '_Needs') -> bool:
-        return (
-            (not self.requests or self.source is other.source and self.requests <= other.requests)
-            and (not self.models or self.model_source is other.model_source and self.models <= other.models and self.today == other.today)
+        return (not self.requests or self.source is other.source and self.requests <= other.requests) and (
+            not self.models or self.model_source is other.model_source and self.models <= other.models and self.today == other.today
         )
 
 
@@ -127,7 +126,12 @@ def _needs(bundle, engine) -> _Needs | None:
                 except DomainError:
                     requests = ()
         return _Needs(
-            source, frozenset(requests), model_source, frozenset(row[:3] for row in items), engine.state.trading_day if items else None, items[0][3] if items else None
+            source,
+            frozenset(requests),
+            model_source,
+            frozenset(row[:3] for row in items),
+            engine.state.trading_day if items else None,
+            items[0][3] if items else None,
         )
 
 
@@ -139,8 +143,8 @@ def _prepare_models(needs: _Needs) -> ModelEvaluations | DomainError | None:
         return evaluate_models(needs.model_source, keys, needs.today, needs.now)
     except DomainError:
         pass
-    try:  # an answer that failed once does not pause the strategies
-        return evaluate_models(needs.model_source, keys, needs.today, needs.now)
+    try:  # a read that failed does not pause the strategies as long as there is an earlier answer
+        return evaluate_models(needs.model_source, keys, needs.today, needs.now, again=True)
     except DomainError as error:
         return error
 

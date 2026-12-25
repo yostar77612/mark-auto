@@ -249,6 +249,28 @@ class ResearchStrategyBoard:
         self._model_cache[cache_key] = pair
         return pair
 
+    def cached_evaluation(
+        self,
+        model_id: str,
+        capital: Decimal,
+        *,
+        instrument_id: str = DEFAULT_INSTRUMENT,
+        risk_fraction: Decimal = DEFAULT_RISK_FRACTION,
+        now: datetime | None = None,
+    ) -> tuple[ModelResult, ModelSessionSnapshot] | None:
+        """What was evaluated before for this part of today, while the store cannot say whether anything is new."""
+        if self._session_cache is None:
+            return None
+        snapshot = self._session_cache[1]
+        current = now or self.now()
+        today = current.astimezone(TAIPEI).date()
+        closed_today = session_closed(today, today in snapshot.settlement_days, current)
+        post_delay = closed_today and _post_settle_delay(today, snapshot.settlement_days, current)
+        if snapshot.cache_key[0] != instrument_id or snapshot.today != today or snapshot.closed_today != closed_today or snapshot.cache_key[4] != post_delay:
+            return None
+        found = self._model_cache.get((snapshot.cache_key, model_id, capital, risk_fraction))
+        return found if found is not None and found[1] is snapshot else None
+
     def view(self, query: ResearchStrategyQuery) -> ResearchStrategyView:
         if self.store is None:
             return ResearchStrategyView(query.instrument_id, 'OFFLINE', capital=self.capital, ds18=Ds18ForwardView(state='OFFLINE'))

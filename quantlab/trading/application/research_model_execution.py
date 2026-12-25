@@ -345,10 +345,17 @@ class ModelEvaluations:
         )
 
 
-def evaluate_models(source, keys, today: date, now: datetime) -> ModelEvaluations | None:
-    """Reads the store and runs the models, so never under a lock; None while new minutes come in between every time."""
+def evaluate_models(source, keys, today: date, now: datetime, *, again: bool = False) -> ModelEvaluations | None:
+    """Reads the store and runs the models, so never under a lock; None while new minutes come in between every time.
+
+    ``again``: the store has just failed, so what was evaluated before is good enough, once its days are found whole."""
+
+    def evaluated(key: ModelKey):
+        known = source.cached_evaluation(key[0], key[1], risk_fraction=key[2], now=now) if again else None
+        return source.evaluate_model(key[0], key[1], risk_fraction=key[2], now=now) if known is None else known
+
     for _ in range(3):
-        found = {key: source.evaluate_model(key[0], key[1], risk_fraction=key[2], now=now) for key in keys}
+        found = {key: evaluated(key) for key in keys}
         first = next(iter(found.values()))[1]
         if all(snapshot is first or snapshot.sessions == first.sessions for _, snapshot in found.values()):
             break
