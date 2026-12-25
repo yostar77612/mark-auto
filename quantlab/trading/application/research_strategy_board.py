@@ -242,33 +242,12 @@ class ResearchStrategyBoard:
         snapshot = self.load_sessions(instrument_id, now=now)
         cache_key = (snapshot.cache_key, model_id, capital, risk_fraction)
         cached = self._model_cache.get(cache_key)
-        if cached is not None:
+        if cached is not None and cached[1] is snapshot:  # sessions read again have the same key
             return cached
         result = run_model(snapshot.sessions, model_id, capital=capital, risk_fraction=risk_fraction)
         pair = (result, snapshot)
         self._model_cache[cache_key] = pair
         return pair
-
-    def cached_evaluation(
-        self,
-        model_id: str,
-        capital: Decimal,
-        *,
-        instrument_id: str = DEFAULT_INSTRUMENT,
-        risk_fraction: Decimal = DEFAULT_RISK_FRACTION,
-        now: datetime | None = None,
-    ) -> tuple[ModelResult, ModelSessionSnapshot] | None:
-        """Return an already-prepared evaluation for today without disk I/O or model compute."""
-        if self._session_cache is None:
-            return None
-        snapshot = self._session_cache[1]
-        current = now or self.now()
-        today = current.astimezone(TAIPEI).date()
-        closed_today = session_closed(today, today in snapshot.settlement_days, current)
-        post_delay = closed_today and _post_settle_delay(today, snapshot.settlement_days, current)
-        if snapshot.cache_key[0] != instrument_id or snapshot.today != today or snapshot.closed_today != closed_today or snapshot.cache_key[4] != post_delay:
-            return None
-        return self._model_cache.get((snapshot.cache_key, model_id, capital, risk_fraction))
 
     def view(self, query: ResearchStrategyQuery) -> ResearchStrategyView:
         if self.store is None:

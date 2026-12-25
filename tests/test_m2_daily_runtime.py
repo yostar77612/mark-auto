@@ -617,7 +617,7 @@ class DailyRouteGuardTests(unittest.TestCase):
 
         observed = []
 
-        def checking_then_ready(eng):
+        def checking_then_ready(eng, prepared=None):
             observed.append(len(observed))
             if len(observed) == 1:
                 raise DomainError('kline_store_checking', 'K-line store integrity check in progress')
