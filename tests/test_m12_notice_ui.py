@@ -23,6 +23,7 @@ from desktop_app.features.trading import TradingWindow, notice_ui
 from desktop_app.features.trading.notice_feed import (
     ACTION_PAGES,
     ENGINE_SILENT,
+    READS_REFUSED,
     EngineWatch,
     Toast,
     ToastRules,
@@ -41,7 +42,7 @@ from desktop_app.features.trading.notice_ui import NoticeDesk
 from desktop_app.features.trading.notification_settings import add_notification_settings
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import UiAction, UiReceipt
-from quantlab.trading.application.notice_contracts import DailySummaryView, NoticeBoard, NoticeView, SummaryFault, SummaryStrategy
+from quantlab.trading.application.notice_contracts import DailySummaryView, NoticeBoard, NoticeQuery, NoticeView, SummaryFault, SummaryStrategy
 from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.notices import KINDS
 from quantlab.trading.domain.validation import DomainError
@@ -135,6 +136,15 @@ class WordTests(unittest.TestCase):
         self.assertIn(ui_text('noticeui.unresolved'), text)
         self.assertNotIn(ui_text('noticeui.ended'), text)
         self.assertNotIn(ui_text('noticeui.replaced'), text)
+        # Nothing in it may read as over: no advice of the past, no time of an end.
+        for key in ('noticeui.line_action_then', 'noticeui.line_action'):
+            self.assertNotIn(ui_text(key).format(action_text(quote.action_code)), text.split('\n'))
+        self.assertIn(ui_text('noticeui.line_action_unresolved').format(action_text(quote.action_code)), text)
+        self.assertIn(ui_text('noticeui.line_time_unresolved').format('12/24 09:00', '12/24 09:10'), text)
+        self.assertNotIn('結束時間', text)
+        recovered = entry_text(replace(quote, ended_at=START + 10 * MINUTE))
+        self.assertIn(ui_text('noticeui.line_action_then').format(action_text(quote.action_code)), recovered)
+        self.assertIn(ui_text('noticeui.line_time').format('12/24 09:00', '12/24 09:10'), recovered)
 
     def test_lasting_ones_come_first_the_urgent_before_the_others_and_a_later_group_wins(self):
         warning = notice('MARKET_INTERRUPTED', at=START + 2 * MINUTE)
@@ -206,7 +216,7 @@ class ToastRuleTests(unittest.TestCase):
 
 
 class EngineWatchTests(unittest.TestCase):
-    """Steps of (second, what): ask, fail, answer, pause, closed, check."""
+    """Steps of (second, what): ask, fail, answer, alive, refuse, pause, closed, check."""
 
     CASES = (
         ('two quick failures, then fifteen seconds', ((0, 'ask'), (0, 'fail'), (3, 'ask'), (3, 'fail'), (14, 'check')), False),
@@ -230,6 +240,10 @@ class EngineWatchTests(unittest.TestCase):
                 watch.failed()
             elif step == 'answer':
                 watch.answered(wall)
+            elif step == 'alive':
+                watch.alive(wall)
+            elif step == 'refuse':
+                watch.refused(float(second), wall)
             elif step == 'pause':
                 watch.pause()
             elif step == 'closed':
@@ -243,6 +257,28 @@ class EngineWatchTests(unittest.TestCase):
                 watch = EngineWatch()
                 self.run_steps(watch, steps)
                 self.assertEqual(watch.notice is not None, silent)
+
+    def test_refusals_without_end_are_told_in_their_own_words(self):
+        cases = (
+            ('fifteen seconds', ((0, 'refuse'), (8, 'refuse'), (15, 'refuse'), (16, 'check')), False),
+            ('longer', ((0, 'refuse'), (8, 'refuse'), (16, 'refuse')), True),
+            ('answered in between', ((0, 'refuse'), (8, 'refuse'), (9, 'answer'), (10, 'refuse'), (20, 'refuse')), False),
+            ('something else answered in between', ((0, 'refuse'), (8, 'refuse'), (9, 'alive'), (16, 'refuse')), True),
+            ('a change the owner asked for', ((0, 'refuse'), (8, 'refuse'), (9, 'pause'), (16, 'refuse')), False),
+            ('slept between two', ((0, 'refuse'), (7200, 'refuse')), False),
+        )
+        for name, steps, told in cases:
+            with self.subTest(name):
+                watch = EngineWatch()
+                self.run_steps(watch, steps)
+                self.assertEqual(watch.notice is not None, told)
+                if told:
+                    self.assertEqual((watch.notice.code, watch.notice.level, watch.notice.started_at), (READS_REFUSED, 'URGENT', START))
+                    self.assertEqual(what_text(watch.notice), ui_text('noticeui.reads_refused'))
+                    self.run_steps(watch, ((17, 'alive'),))
+                    self.assertIsNotNone(watch.notice, 'the notices are still unread')
+                    self.run_steps(watch, ((18, 'answer'),))
+                    self.assertIsNone(watch.notice)
 
     def test_silent_then_repeated_then_recovered(self):
         watch, rules = EngineWatch(), ToastRules(START)
@@ -460,7 +496,8 @@ class DeskTests(DeskCase):
                 self.assertEqual(self.window.feedback_bar.message.text(), ui_text('noticeui.send_failed'))
                 self.desk.open()
                 self.assertIn(ui_text('noticeui.send_failed'), self.desk.dialog.problems.text())
-                self.assertIn(str(works), self.identities())
+                self.assertEqual(self.identities(), [str(works)])
+                self.assertEqual(len(self.texts()), 1)
                 self.desk.dialog.close()
         self.toaster.works = True
         self.facade.current = (notice('LEDGER_FAILED'),)
@@ -938,6 +975,82 @@ class HungEngineTests(DeskCase):
         self.assertEqual({query.kind for query in self.facade.queries}, {'CURRENT', 'SUMMARY', 'HISTORY'})
 
 
+class SlowFacade(Facade):
+    """An engine whose every answer waits until the test lets that one go."""
+
+    def __init__(self):
+        super().__init__()
+        self.waiting = []
+
+    def notices(self, query):
+        go = Event()
+        self.waiting.append(go)
+        go.wait(10)
+        return super().notices(query)
+
+
+class SlowEngineTests(DeskCase):
+    facade_type = SlowFacade
+
+    def second(self):
+        self.seconds += 1
+        self.desk.tick()
+        self.settle()
+
+    def settle(self):
+        QTest.qWait(60)
+        self.app.processEvents()
+
+    def let_go(self, index=0):
+        self.facade.waiting.pop(index).set()
+        self.settle()
+
+    def finish(self):
+        while self.facade.waiting:
+            self.desk._stopped = True
+            self.let_go()
+
+    def test_every_question_gets_its_turn_and_the_urgent_one_every_other(self):
+        self.addCleanup(self.finish)
+        self.desk.open()
+        self.desk.dialog.history.setChecked(True)
+        for second in range(1, 81):
+            self.second()
+            if second % 4 == 0:
+                self.let_go()
+        kinds = [query.kind for query in self.facade.queries]
+        self.assertEqual(kinds[0], 'CURRENT')
+        for kind in ('SUMMARY', 'HISTORY'):
+            self.assertGreaterEqual(kinds.count(kind), 2, kinds)
+        for first, second in zip(kinds, kinds[1:]):
+            self.assertIn('CURRENT', (first, second), kinds)  # never two others in a row
+        self.assertGreater(kinds.count('CURRENT'), len(kinds) / 2)
+
+    def test_the_engine_of_the_book_shown_now_does_not_wait_for_the_one_that_was_left(self):
+        self.addCleanup(self.finish)
+        self.second()
+        self.assertEqual(len(self.facade.waiting), 1)  # the first engine takes the question and is stuck
+        change_book(self, 'other')
+        self.facade.current = (notice('EXIT_UNSENT', identity='here'),)
+        self.second()
+        self.assertEqual(len(self.facade.waiting), 2)
+        self.let_go(1)
+        self.assertEqual(len(self.toaster.sent), 1)
+        while len(self.facade.waiting) > 1:
+            self.let_go(1)
+        home = self.desk._left and next(iter(self.desk._left))
+        change_book(self, home[0])
+        self.second()
+        self.second()
+        self.assertEqual(len(self.facade.waiting), 1, 'its first question is still on the way')
+        self.facade.current = (notice('LEDGER_FAILED', identity='late'),)
+        self.let_go()  # asked before the book was left: not taken
+        self.assertIsNone(self.desk.board)
+        self.second()
+        self.let_go()
+        self.assertIsNotNone(self.desk.board)
+
+
 class UnreadableTests(DeskCase):
     """What cannot be read is said to be unreadable, with the reason; only a running record may say there is nothing."""
 
@@ -1011,6 +1124,16 @@ class UnreadableTests(DeskCase):
         self.assertNotIn(ui_text('noticeui.summary_none'), self.panel_note())
         self.assertIn(ui_text('noticeui.closed'), self.panel_note())
 
+    def test_the_summary_alone_cannot_be_read(self):
+        for state, code in self.CASES:
+            with self.subTest(state=state, code=code):
+                self.facade.kind_states = {'SUMMARY': (state, code)}  # the notices themselves are fine
+                self.step()
+                self.assertEqual(self.desk.board.state, 'RECORDING')
+                self.assertIn(ui_text('noticeui.summary_failed'), self.panel_note())
+                self.assertIn(self.reason(state, code), self.panel_note())
+                self.assertNotIn(ui_text('noticeui.summary_none'), self.panel_note())
+
     def test_a_summary_of_a_doubtful_store_is_shown_as_doubtful(self):
         self.facade.board_state, self.facade.board_code = 'UNSAVED', 'journal_failed'
         self.facade.summaries = {DAY: summary()}
@@ -1073,9 +1196,12 @@ class HaltedWatchTests(DeskCase):
                 self.toaster.sent.clear()
                 self.facade.board_state = state
                 self.step()
-                for _ in range(20):
+                for _ in range(19):
                     self.step()
                 (toast,) = self.toaster.sent
+                self.step()  # ten minutes: only an urgent one is told again
+                self.assertEqual(self.toaster.sent, [toast] * (2 if urgent else 1))
+                del self.toaster.sent[1:]
                 self.assertEqual(toast.urgent, urgent)
                 self.assertIn(ui_text('notice.state.stopped'), toast.body)
                 self.assertEqual(self.desk.badge.text(), ui_text('noticeui.badge_off'))
@@ -1109,6 +1235,17 @@ class HaltedWatchTests(DeskCase):
         self.step()
         self.assertEqual([toast.urgent for toast in self.toaster.sent], [False, True])
 
+    def test_an_urgent_halt_is_told_every_ten_minutes_also_while_the_engine_starts_again(self):
+        self.holding(1000)
+        self.facade.board_state = 'STOPPED'
+        for _ in range(81):  # forty minutes
+            self.step()
+        self.assertEqual([toast.urgent for toast in self.toaster.sent], [True] * 5)
+        self.facade.board_state = 'WAITING'
+        for _ in range(20):
+            self.step()
+        self.assertEqual(len(self.toaster.sent), 6)
+
     def test_closing_the_engine_is_neither_a_halt_nor_a_recovery(self):
         self.desk.command_answered(UiAction.SHUTDOWN_ENGINE, UiReceipt(True, '', '', ''))
         self.facade.board_state = 'STOPPED'
@@ -1138,9 +1275,42 @@ class HaltedWatchTests(DeskCase):
 
 
 class BookChangeTests(DeskCase):
-    """Another engine is not a recovery, and what was urgent does not leave the bar."""
+    """The badge counts what the engine on watch says is going on. What was urgent elsewhere is apart, until it is seen."""
 
-    def test_what_lasted_stays_on_the_bar_as_not_watched_until_its_engine_is_read_again(self):
+    def left(self):
+        listed = self.desk.dialog.left.list
+        return [listed.item(row).text() for row in range(listed.count())] if self.desk.dialog.left.isVisibleTo(self.desk.dialog) else []
+
+    def assert_only_left(self, what, state='noticeui.left_state'):
+        """Not counted, said once on the bar, and in the part of its own."""
+        self.assertEqual(self.desk.badge.text(), ui_text('noticeui.badge_left').format(1))
+        self.assertIn(ui_text('noticeui.badge_left_name').format(1), self.desk.badge.accessibleName())
+        self.assertEqual(self.window.notice_entry.text(), ui_text('notice.title'))
+        self.desk.open()
+        (entry,) = self.left()
+        self.assertIn(ui_text(what), entry)
+        self.assertIn(ui_text(state), entry.split('\n')[0])
+        self.assertNotIn(ui_text(what), '\n'.join(self.texts()))
+        self.desk.dialog.close()
+
+    def assert_nothing_left(self):
+        self.assertFalse(self.desk.badge.isVisible(), self.desk.badge.text())
+        self.desk.open()
+        self.assertEqual(self.left(), [])
+        self.desk.dialog.close()
+
+    def leave_urgent(self):
+        self.facade.current = (notice('EXIT_UNSENT', position='YES'), notice('MARKET_INTERRUPTED'))
+        change_book(self, 'first')
+        self.step()
+        self.step()
+        self.assertEqual(len(self.toaster.sent), 2)
+        self.toaster.sent.clear()
+        self.facade.current = ()
+        change_book(self, 'other')
+        self.step()
+
+    def test_what_was_urgent_is_apart_until_its_engine_is_watched_again(self):
         urgent = notice('EXIT_UNSENT', position='YES')
         for ended in (None, START + 5 * MINUTE):
             with self.subTest(ended=ended):
@@ -1154,21 +1324,105 @@ class BookChangeTests(DeskCase):
                 self.step()
                 self.step()
                 self.assertEqual(self.toaster.sent, [])
-                self.assertIn(ui_text('noticeui.badge_urgent').format(1), self.desk.badge.text())
-                self.desk.open()
-                self.assertIn(ui_text('noticeui.unwatched'), self.texts()[0])
-                self.desk.dialog.close()
+                self.assert_only_left('notice.what.exit_unsent')
                 self.facade.current = (replace(first, ended_at=ended),)
                 change_book(self, 'first')
                 self.step()
                 self.step()
                 recovered = [toast for toast in self.toaster.sent if ui_text('notice.what.exit_unsent') in toast.body]
                 self.assertEqual(len(recovered), 0 if ended is None else 1)
+                self.assertEqual(self.desk.badge.isVisible(), ended is None)
                 self.desk.open()
-                self.assertNotIn(ui_text('noticeui.unwatched'), self.texts()[0])
+                self.assertEqual(self.left(), [])
+                self.assertIn(ui_text('noticeui.active' if ended is None else 'noticeui.ended'), self.texts()[0])
                 self.desk.dialog.close()
                 self.facade.current = (replace(first, ended_at=START + 6 * MINUTE),)
                 self.step()
+
+    def test_going_back_clears_what_that_engine_no_longer_lists(self):
+        self.leave_urgent()
+        self.assert_only_left('notice.what.exit_unsent')  # the warning is not kept
+        change_book(self, 'first')
+        self.facade.broken = True  # until it answers, what was known of it counts, as not watched
+        self.step(1)
+        self.assertIn(ui_text('noticeui.badge_urgent').format(1), self.desk.badge.text())
+        self.desk.open()
+        self.assertIn(ui_text('noticeui.unwatched'), self.texts()[0])
+        self.desk.dialog.close()
+        self.facade.broken = False
+        self.facade.board_state = 'WAITING'  # it knows nothing yet
+        self.step(3)
+        self.assertIn(ui_text('noticeui.badge_urgent').format(1), self.desk.badge.text())
+        self.facade.board_state = 'RECORDING'
+        self.step(3)
+        self.assert_nothing_left()
+        self.assertEqual(self.toaster.sent, [])  # nobody saw it recover
+
+    def test_the_owner_acknowledges_it_once_and_it_does_not_come_back(self):
+        self.leave_urgent()
+        self.desk.open()
+        self.app.processEvents()
+        self.click(self.desk.dialog.left.button)
+        self.assertEqual(self.left(), [])
+        self.assertIs(self.app.focusWidget(), self.desk.dialog.close_button)
+        self.desk.dialog.close()
+        for _ in range(5):
+            self.step()
+            self.assert_nothing_left()
+        self.facade.current = (notice('EXIT_UNSENT', position='YES'),)
+        change_book(self, 'first')
+        self.step()
+        self.assertEqual(self.desk.badge.text(), ui_text('noticeui.badge_urgent').format(1))  # it is still going on there
+        self.facade.current = ()
+        change_book(self, 'other')
+        self.step()
+        self.assert_nothing_left()
+        self.assertEqual(self.facade.commands, [])
+
+    def test_the_count_and_what_is_apart_are_never_added(self):
+        self.leave_urgent()
+        self.facade.current = (notice('ORDER_UNKNOWN'),)
+        self.step()
+        expected = ui_text('noticeui.head').format(ui_text('noticeui.badge_urgent').format(1), ui_text('noticeui.badge_left').format(1))
+        self.assertEqual(self.desk.badge.text(), expected)
+        self.assertEqual(self.window.notice_entry.text(), ui_text('noticeui.entry_count').format(1))
+
+    def test_what_is_apart_keeps_its_place_and_focus_while_it_is_read_again(self):
+        self.facade.current = tuple(notice('ORDER_UNKNOWN', identity=f'n{index}', at=START - index * MINUTE) for index in range(12))
+        change_book(self, 'first')
+        self.step()
+        self.facade.current = ()
+        change_book(self, 'other')
+        self.step()
+        self.desk.open()
+        self.app.processEvents()
+        listed = self.desk.dialog.left.list
+        listed.setFocus()
+        listed.verticalScrollBar().setValue(200)
+        self.app.processEvents()
+        self.assertEqual(listed.verticalScrollBar().value(), 200)
+        for _ in range(3):
+            self.step(3)
+        self.assertEqual(listed.verticalScrollBar().value(), 200)
+        self.assertIs(self.app.focusWidget(), listed)
+
+    def test_accounts_of_one_broker_connection_share_their_engine(self):
+        state = self.window.state
+        self.window.state = replace(state, sinopac_connection=replace(state.sinopac_connection, generation='login-1'))
+        self.facade.current = (notice('EXIT_UNSENT', position='YES'),)
+        self.facade.board_state = 'STOPPED'
+        change_book(self, 'first')
+        self.step()
+        self.step()
+        told = len(self.toaster.sent)
+        change_book(self, 'other')
+        self.step(1)
+        self.assertEqual(len(self.toaster.sent), told)  # neither again nor as recovered
+        self.assertEqual(self.desk.left_notices(), ((), ()))
+        self.assertIn(ui_text('noticeui.badge_urgent').format(1), self.desk.badge.text())
+        self.facade.board_state, self.facade.current = 'RECORDING', (notice('EXIT_UNSENT', position='YES', ended=START + MINUTE),)
+        self.step()
+        self.assert_nothing_left()
 
     def test_a_silent_engine_does_not_recover_because_another_one_answers(self):
         change_book(self, 'first')
@@ -1182,23 +1436,34 @@ class BookChangeTests(DeskCase):
         self.step()
         self.step()
         self.assertEqual(len(self.toaster.sent), 1)
-        self.assertIn(ui_text('noticeui.badge_urgent').format(1), self.desk.badge.text())
-        self.desk.open()
-        self.assertIn(ui_text('noticeui.unwatched'), self.texts()[0])
-        self.desk.dialog.close()
+        self.assert_only_left('notice.what.engine_silent')
         change_book(self, 'first')
         self.step()
         self.step()
         self.assertEqual(len(self.toaster.sent), 2)
         self.assertIn(ui_text('notice.recovered').format(ui_text('notice.what.engine_silent')), self.toaster.sent[1].body)
+        self.assert_nothing_left()
 
-    def test_a_notice_that_vanishes_from_the_engine_without_ending_stays(self):
-        self.facade.current = (notice('LEDGER_FAILED'),)
+    def test_a_notice_that_vanishes_from_the_engine_without_ending_is_not_lost(self):
+        self.facade.current = (notice('LEDGER_FAILED'), notice('MARKET_INTERRUPTED'))
         self.step()
         self.facade.current = ()
+        self.facade.board_state = 'WAITING'  # started again: it knows nothing yet
         self.step()
-        self.assertIn(ui_text('noticeui.badge_urgent').format(1), self.desk.badge.text())
-        self.assertEqual(len(self.toaster.sent), 1)
+        self.assertEqual(self.desk.badge.text(), ui_text('noticeui.badge_urgent').format(1))
+        self.facade.board_state = 'RECORDING'
+        self.step()
+        self.assert_only_left('notice.what.ledger_failed', 'noticeui.gone_state')
+        self.assertFalse(any(ui_text('notice.recovered').format('') in toast.body for toast in self.toaster.sent))
+        self.facade.current = (notice('LEDGER_FAILED'),)
+        self.step()
+        self.assertEqual(self.desk.badge.text(), ui_text('noticeui.badge_urgent').format(1))
+        self.facade.current = ()
+        self.step()
+        self.desk.open()
+        self.click(self.desk.dialog.left.button)
+        self.desk.dialog.close()
+        self.assert_nothing_left()
 
     def test_switching_account_or_environment_without_epoch_bump_still_changes_book(self):
         self.step(1)
@@ -1210,9 +1475,9 @@ class BookChangeTests(DeskCase):
         self.window.state = replace(self.window.state, environment=Environment.BROKER_SIMULATION, account_ref='other-acct')
         self.step()
         self.assertEqual(len(self.toaster.sent), 1)
-        self.assertIn(ui_text('noticeui.badge_urgent').format(1), self.desk.badge.text())
+        self.assert_only_left('notice.what.engine_silent')
 
-    def test_urgent_halted_notices_of_a_left_book_stay_visible_on_the_bar(self):
+    def test_a_halt_goes_with_the_engine_that_was_left(self):
         state = self.window.state
         lot = replace(state.positions[0], quantity=1000)
         self.window.state = replace(state, positions=(lot,), financial_facts_verified=True)
@@ -1222,8 +1487,53 @@ class BookChangeTests(DeskCase):
         self.facade.board_state = 'RECORDING'
         change_book(self, 'other')
         self.step()
-        self.assertTrue(self.desk.badge.isVisible())
-        self.assertIn(ui_text('noticeui.badge_urgent').format(1), self.desk.badge.text())
+        self.assert_only_left('notice.state.stopped')
+        change_book(self, 'first')
+        self.step()
+        self.step()
+        self.assertIn(ui_text('notice.recovered').format(ui_text('notice.state.stopped')), self.toaster.sent[-1].body)
+        self.assert_nothing_left()
+
+    def test_an_answer_during_a_change_the_owner_asked_for_is_not_taken(self):
+        self.step(1)
+        taken = self.desk.board
+        self.facade.current = (notice('ORDER_UNKNOWN'),)
+        self.window._operation = SimpleNamespace(command=SimpleNamespace(action=UiAction.SWITCH_CONTEXT))
+        self.addCleanup(setattr, self.window, '_operation', None)
+        self.desk._fetch(NoticeQuery('CURRENT'), self.desk._current_read)  # left just before the change began
+        self.pump()
+        self.assertIs(self.desk.board, taken)
+        self.assertEqual(self.toaster.sent, [])
+        self.window._operation = None
+        self.step(1)  # refused after all: asked again at once
+        self.assertEqual(len(self.toaster.sent), 1)
+
+    def test_refusals_without_end_say_that_nothing_is_watched(self):
+        self.step(1)
+        original = self.facade.notices
+
+        def notices(query):
+            raise DomainError('state_conflict', 'context changed during read')
+
+        self.facade.notices = notices
+        for _ in range(19):  # refused from the third second on
+            self.step(1)
+        self.assertEqual(self.toaster.sent, [])
+        self.step(1)
+        (toast,) = self.toaster.sent
+        self.assertIn(ui_text('noticeui.reads_refused'), toast.body)
+        self.assertNotIn(ui_text('notice.what.engine_silent'), toast.body)
+        self.assertIn(ui_text('noticeui.badge_off'), self.desk.badge.text())
+        self.desk.open()
+        self.assertIn(ui_text('noticeui.reads_refused'), self.desk.dialog.state.text())
+        self.assertNotIn(ui_text('notice.state.recording'), self.desk.dialog.state.text())
+        self.assertIn(ui_text('noticeui.reads_refused'), self.window.daily_summary.note.text())
+        self.desk.dialog.close()
+        self.facade.notices = original
+        self.step(1)
+        self.step(6)
+        self.assertEqual(len(self.toaster.sent), 2)
+        self.assertFalse(self.desk.badge.isVisible())
 
     def test_state_conflict_is_not_silence_and_asks_again_without_waiting(self):
         self.step(1)
@@ -1252,6 +1562,22 @@ class BookChangeTests(DeskCase):
         self.assertFalse(self.desk.history_failed)
         self.step(1)
         self.assertIsNotNone(self.desk.history)
+
+    def test_a_question_that_is_always_refused_does_not_keep_the_others_waiting(self):
+        original = self.facade.notices
+
+        def notices(query):
+            if query.kind == 'SUMMARY':
+                raise DomainError('state_conflict', 'context changed during read')
+            return original(query)
+
+        self.facade.notices = notices
+        self.desk.open()
+        self.desk.dialog.history.setChecked(True)
+        for _ in range(12):
+            self.step(3)
+        self.assertIsNotNone(self.desk.history)
+        self.assertEqual(self.toaster.sent, [])  # the notices themselves are read
 
     def test_never_more_than_one_notices_request_at_a_time(self):
         from threading import Lock

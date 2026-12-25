@@ -24,9 +24,12 @@ REPEAT_EVERY = timedelta(minutes=10)
 START_GRACE = timedelta(seconds=15)
 ENGINE_SILENT = 'ENGINE_SILENT'
 NOTICES_STOPPED = 'NOTICES_STOPPED'  # the engine answers, and says that nobody keeps the notices
+READS_REFUSED = 'READS_REFUSED'  # it answers, and refuses every read because the account or the connection keeps changing
 _HALTED_STATES = ('STOPPED', 'OFFLINE')
-_WATCHING_STATES = ('RECORDING', 'UNSAVED')  # WAITING decides nothing
+WATCHING_STATES = ('RECORDING', 'UNSAVED')  # WAITING decides nothing
 _OWN = 'desktop:'  # the identities of what the desktop says itself
+OWN_CODES = (ENGINE_SILENT, NOTICES_STOPPED, READS_REFUSED)
+_OWN_WORDS = {NOTICES_STOPPED: 'notice.state.stopped', READS_REFUSED: 'noticeui.reads_refused'}
 
 # The page that shows what an action is about (the row of the navigation); NOTHING has none. Opening it is all that happens.
 ACTION_PAGES = {
@@ -56,8 +59,8 @@ def words(prefix: str, code: str, unknown: str = 'noticeui.unknown_code') -> str
 
 
 def what_text(notice: NoticeView) -> str:
-    if notice.code == NOTICES_STOPPED:
-        return ui_text('notice.state.stopped')
+    if notice.code in _OWN_WORDS:
+        return ui_text(_OWN_WORDS[notice.code])
     return words('notice.what.', notice.code)
 
 
@@ -123,19 +126,26 @@ def _is_event(notice: NoticeView) -> bool:
     return notice.level == INFO
 
 
-def entry_text(notice: NoticeView, *, watched: bool = True) -> str:
-    """One entry of the list: what happened, the position, what to do, when. ``watched``: somebody still looks at it."""
-    over = notice.ended_at is not None and not _is_event(notice)
+def _action_key(notice: NoticeView) -> str:
+    if notice.unresolved:  # nobody saw it recover: still something to do, not advice of the past
+        return 'noticeui.line_action_unresolved'
+    return 'noticeui.line_action_then' if notice.ended_at is not None and not _is_event(notice) else 'noticeui.line_action'
+
+
+def entry_text(notice: NoticeView, *, unwatched: str = '') -> str:
+    """One entry of the list: what happened, the position, what to do, when. ``unwatched``: the words for why nobody looks at it."""
     lines = [
-        ui_text('noticeui.head').format(level_text(notice.level), state_of(notice) if watched else ui_text('noticeui.unwatched')),
+        ui_text('noticeui.head').format(level_text(notice.level), unwatched or state_of(notice)),
         ui_text('noticeui.line_what').format(what_text(notice)),
         ui_text('noticeui.line_position').format(position_text(notice)),
-        ui_text('noticeui.line_action_then' if over else 'noticeui.line_action').format(action_text(notice.action_code)),
+        ui_text(_action_key(notice)).format(action_text(notice.action_code)),
     ]
     if _is_event(notice):
         lines.append(ui_text('noticeui.line_at').format(moment(notice.started_at)))
+    elif notice.unresolved and notice.ended_at is not None:
+        lines.append(ui_text('noticeui.line_time_unresolved').format(moment(notice.started_at), moment(notice.ended_at)))
     else:
-        if not watched or notice.superseded and notice.notice_id.startswith(_OWN):
+        if unwatched or notice.superseded and notice.notice_id.startswith(_OWN):
             end = ui_text('watch.unknown')
         else:
             end = ui_text('noticeui.not_ended') if notice.ended_at is None else moment(notice.ended_at)
@@ -173,7 +183,7 @@ def _toast(notice: NoticeView, recovered: bool) -> Toast:
     """Three short sentences from fixed texts only: no subject and no detail ever leaves the program."""
     if recovered:
         lines = [ui_text('notice.recovered').format(what_text(notice))]
-        if notice.code in (ENGINE_SILENT, NOTICES_STOPPED):
+        if notice.notice_id.startswith(_OWN):
             lines.append(ui_text('noticeui.silent_over'))
         return Toast(ui_text('noticeui.toast_title').format(ui_text('noticeui.ended')), '\n'.join(lines), False)
     lines = (what_text(notice), position_text(notice), action_text(notice.action_code))
@@ -244,12 +254,17 @@ class OwnNotice:
     def resume(self, notice: NoticeView | None) -> None:
         self.notice = notice
 
+    def repeat(self, wall: datetime) -> None:
+        """An urgent one that lasts is told again every ten minutes, as the engine does with its own."""
+        if self.notice is not None and self.notice.level == URGENT and wall - self.notice.notified_at >= REPEAT_EVERY:
+            self.notice = replace(self.notice, notified_at=wall)
+
     def notices(self) -> tuple[NoticeView, ...]:
         return (*self.over, *((self.notice,) if self.notice is not None else ()))
 
 
 class EngineWatch(OwnNotice):
-    """The notice the desktop makes itself when the engine does not answer for ``SILENT_SECONDS``.
+    """The notice the desktop makes itself when the engine does not answer for ``SILENT_SECONDS``, or refuses every read so long.
 
     Times of waiting are monotonic seconds; the notice carries the clock of the computer.
     """
@@ -259,6 +274,7 @@ class EngineWatch(OwnNotice):
         self._since: float | None = None  # when the first request left of those not answered yet
         self._on_the_way = False  # a request has left and is not answered
         self._failures = 0
+        self._refused: tuple[float, float] | None = None  # the first and the last refusal of an unbroken row
 
     @property
     def waiting(self) -> bool:
@@ -273,14 +289,35 @@ class EngineWatch(OwnNotice):
         self._on_the_way = False
         self._failures += 1
 
-    def pause(self) -> None:
-        """A change the owner asked for is under way (another account, closing the engine): waiting means nothing."""
+    def _heard(self) -> None:
         self._since, self._on_the_way = None, False
         self._failures = 0
 
+    def pause(self) -> None:
+        """A change the owner asked for is under way (another account, closing the engine): waiting means nothing."""
+        self._heard()
+        self._refused = None
+
     def answered(self, wall: datetime) -> None:
+        """The notices themselves were read."""
         self.pause()
         self._end(wall, superseded=False)
+
+    def alive(self, wall: datetime) -> None:
+        """It answered something else: not silent, and the notices are as unread as before."""
+        self._heard()
+        if self.notice is not None and self.notice.code == ENGINE_SILENT:
+            self._end(wall, superseded=False)
+
+    def refused(self, now: float, wall: datetime) -> None:
+        """``state_conflict``: an answer, but not the notices. Now and then it is ordinary; without end nobody watches."""
+        self._heard()
+        first, last = self._refused or (now, now)
+        if now - last > SILENT_SECONDS:  # nothing was asked in between: the computer slept
+            first = now
+        self._refused = first, now
+        if self.notice is None and now - first > SILENT_SECONDS:
+            self._begin(READS_REFUSED, 'CHECK_BROKER_POSITION', wall - timedelta(seconds=now - first), wall)
 
     def closed(self, wall: datetime) -> None:
         """The owner closed the engine: what was said about its silence is over, and nothing recovered."""
@@ -289,29 +326,22 @@ class EngineWatch(OwnNotice):
 
     def check(self, now: float, wall: datetime) -> None:
         if self.notice is not None:
-            if wall - self.notice.notified_at >= REPEAT_EVERY:
-                self.notice = replace(self.notice, notified_at=wall)
+            self.repeat(wall)
             return
         waited = 0.0 if self._since is None else now - self._since
         # A single failure long ago is not enough: the computer may just have slept before the next request left.
         if waited >= SILENT_SECONDS and (self._on_the_way or self._failures >= 2):
-            started = wall - timedelta(seconds=waited)
-            self.notice = NoticeView(
-                f'{_OWN}{ENGINE_SILENT}:{started.isoformat()}',
-                URGENT,
-                ENGINE_SILENT,
-                started,
-                wall,
-                position='UNKNOWN',
-                action_code='RESTART_AND_RECONCILE',
-            )
+            self._begin(ENGINE_SILENT, 'RESTART_AND_RECONCILE', wall - timedelta(seconds=waited), wall)
+
+    def _begin(self, code: str, action: str, started: datetime, wall: datetime) -> None:
+        self.notice = NoticeView(f'{_OWN}{code}:{started.isoformat()}', URGENT, code, started, wall, position='UNKNOWN', action_code=action)
 
 
 class HaltWatch(OwnNotice):
     """The notice that nobody watches any more, while the engine says so. Urgent unless surely nothing is held."""
 
     def check(self, state: str, code: str, position: str, wall: datetime) -> None:
-        if state in _WATCHING_STATES:
+        if state in WATCHING_STATES:
             self._end(wall, superseded=False)
         if state not in _HALTED_STATES:
             return
