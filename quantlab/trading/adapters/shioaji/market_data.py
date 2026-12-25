@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 from datetime import datetime, timedelta
-from decimal import Decimal
 from typing import Protocol
 
 from quantlab.trading.domain.models import InstrumentSpec, Quote
@@ -143,7 +142,8 @@ def latest(context: MarketDataContext, instrument_id: str) -> Quote | None:
 ONE_SIDED = 'quote without a bid or without an ask'  # a contract locked at its limit: nobody buys, or nobody sells
 
 
-def _prices(raw: object) -> tuple[Decimal, Decimal, Decimal]:
+def _prices(raw: object) -> tuple:
+    """Bid, ask and last."""
     bid = sdk_decimal(sdk_value(raw, 'buy_price'), 'bid')
     ask = sdk_decimal(sdk_value(raw, 'sell_price'), 'ask')
     last = sdk_decimal(sdk_value(raw, 'close'), 'last')
