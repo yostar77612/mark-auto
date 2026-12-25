@@ -305,6 +305,14 @@ class PerformancePageTests(unittest.TestCase):
         self.settle()
         self.assertNotIn('今天的收盤還在整理', self.words()[0])
         self.assertIn('最新收盤之後 1 個交易日沒有紀錄', self.words()[0])
+        # When recording has stopped, today is not being gathered.
+        panel = self.open((close('12-22', '1'), close('12-23', '2')), page=0)
+        self.facade.board = replace(self.facade.board, state='STOPPED')
+        panel.now = lambda: NOW.replace(day=24, hour=14, minute=0)
+        self.window.navigation.setCurrentRow(PAGE)
+        self.settle()
+        self.assertEqual(panel.status.text(), ui_text('ux2.performance.state_stopped'))
+        self.assertNotIn('今天的收盤還在整理', self.words()[0])
 
     def test_the_local_day_of_the_engine_tells_which_local_days_are_over(self):
         panel = self.open((close('12-08', '1', source='LOCAL'), close('12-09', '2', source='LOCAL')), page=0)
@@ -356,6 +364,12 @@ class PerformancePageTests(unittest.TestCase):
     def test_ordinary_strategy_codes_stay_whole_and_long_ones_avoid_every_known_code(self):
         same = '現股跨日策略'
         for name, rows, expected_cells, expected_choices in (
+            (
+                'strategy-12 without strategy-1 stays whole',
+                (('strategy-3', 1, same), ('strategy-12', 1, same)),
+                [f'{same}（strategy-3） v1', f'{same}（strategy-12） v1'],
+                {f'{same}（strategy-3）', f'{same}（strategy-12）'},
+            ),
             (
                 'strategy-1/3/12',
                 (('strategy-1', 1, 'ES10'), ('strategy-3', 1, same), ('strategy-12', 1, same)),

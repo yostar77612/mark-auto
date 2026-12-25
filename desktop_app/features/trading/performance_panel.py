@@ -26,7 +26,9 @@ logger = logging.getLogger(__name__)
 _TAIPEI = ZoneInfo('Asia/Taipei')
 _TIMEOUT_MS = 15_000  # the connection itself gives up after ten seconds
 DAY_CLOSE = time(13, 45)  # of the futures day session, the later one; a test compares it with the engine's
-CLOSE_DUE = time(14, 30)  # latest minute the engine writes the day's summary and close; a test compares it with SUMMARY_AT
+CLOSE_DUE = time(
+    14, 30
+)  # when the engine writes the summary even if the minutes are incomplete; closing points may still arrive later (compared with SUMMARY_AT)
 _STATES = ('WAITING', 'UNSAVED', 'STOPPED', 'OFFLINE')
 _ANSWERING = ('RECORDING', 'UNSAVED', 'STOPPED')  # their records are what there is; of the others nothing is known
 
@@ -286,6 +288,7 @@ class PerformancePanel(QWidget):
         self._render_choices(closes)
         source = self.source.currentData()
         now = self.now()
+        stopped = self.board is not None and self.board.state == 'STOPPED'
         self.curves = build_curves(
             closes,
             source,
@@ -294,7 +297,7 @@ class PerformancePanel(QWidget):
             now.date(),
             self.trading_days,
             today_closed=now.time() >= CLOSE_DUE,
-            today_pending=DAY_CLOSE <= now.time() < CLOSE_DUE,
+            today_pending=not stopped and DAY_CLOSE <= now.time() < CLOSE_DUE,
             local_day=self._local_day,
         )
         self._render_reading()

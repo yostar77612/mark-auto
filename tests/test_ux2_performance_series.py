@@ -145,12 +145,12 @@ class SeriesTests(unittest.TestCase):
 
     def test_today_between_close_and_summary_is_pending_without_hatching(self):
         pair = (close('12-22', '1'), close('12-23', '2'))
-        for name, rows, source, today, closed, pending, expected_pending, expected_after, expected_slots in (
-            ('trading day pending', pair, 'BROKER_SIMULATION', day('12-24'), False, True, True, (), 2),
-            ('already closed today', (*pair, close('12-24', '3')), 'BROKER_SIMULATION', day('12-24'), False, True, False, (), 3),
-            ('holiday is not pending', pair, 'BROKER_SIMULATION', day('12-25'), False, True, False, (day('12-24'),), 3),
-            ('weekend is not pending', (close('12-17', '1'), close('12-18', '2')), 'BROKER_SIMULATION', day('12-20'), False, True, False, (), 2),
-            ('after summary due', pair, 'BROKER_SIMULATION', day('12-24'), True, False, False, (day('12-24'),), 3),
+        for name, rows, source, today, closed, pending, local_day, expected_pending, expected_after, expected_slots in (
+            ('trading day pending', pair, 'BROKER_SIMULATION', day('12-24'), False, True, None, True, (), 2),
+            ('already closed today', (*pair, close('12-24', '3')), 'BROKER_SIMULATION', day('12-24'), False, True, None, False, (), 3),
+            ('holiday is not pending', pair, 'BROKER_SIMULATION', day('12-25'), False, True, None, False, (day('12-24'),), 3),
+            ('weekend is not pending', (close('12-17', '1'), close('12-18', '2')), 'BROKER_SIMULATION', day('12-20'), False, True, None, False, (), 2),
+            ('after summary due', pair, 'BROKER_SIMULATION', day('12-24'), True, False, None, False, (day('12-24'),), 3),
             (
                 'local simulation is never wall-clock pending',
                 (close('12-22', '1', source='LOCAL'), close('12-23', '2', source='LOCAL')),
@@ -158,13 +158,14 @@ class SeriesTests(unittest.TestCase):
                 day('12-24'),
                 False,
                 True,
+                day('12-25'),
                 False,
-                (),
-                2,
+                (day('12-24'),),
+                3,
             ),
         ):
             with self.subTest(name):
-                view = curves(rows, source=source, today=today, today_closed=closed, today_pending=pending)
+                view = curves(rows, source=source, today=today, today_closed=closed, today_pending=pending, local_day=local_day)
                 (line,) = view.lines
                 self.assertEqual((line.pending_today, line.after, len(view.slots)), (expected_pending, expected_after, expected_slots))
         replaced = curves((close('12-22', '1'), close('12-23', '2', version='2')), today=day('12-24'), today_pending=True)
