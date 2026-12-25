@@ -14,6 +14,9 @@ from quantlab.trading.domain.validation import DomainError, identity
 # warm-up needs (progress_sessions / progress_needed); READY: the models ran on the last closed session.
 BOARD_STRATEGY_IDS = (*STRATEGY_IDS, 'DS18')
 MODEL_SERIES = ('TAIFEX:TMFR1', 'TAIFEX:TXFR1')  # what the daily models can be run on
+# A day of such a series fetched again: after everything the user or the background waits for. It is not an optional download:
+# the parts of a series are fetched oldest first, so while it was held back the day's own bars would be as well.
+REFETCH_PRIORITY = 1_000
 STATES = ('OFFLINE', 'EMPTY', 'ACCUMULATING', 'READY')
 ACTIONS = ('NONE', 'ENTER', 'EXIT', 'HOLD')
 LEGS = ('', 'leg1', 'leg2', 'leg3', 'leg4', 'leg5')

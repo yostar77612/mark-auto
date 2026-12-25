@@ -71,7 +71,7 @@ def _resolve_calendar(bundle, fallback_calendar):
 
 
 def attach_research_strategies(bundle, *, now: Callable[[], datetime] | None = None) -> ResearchStrategyBoard:
-    """Attach the read-only ES10/ES18/DS18 board to ``bundle``; never touches any order or download path."""
+    """Attach the ES10/ES18/DS18 board to ``bundle``; no order path. It may ask for days of the series that are missing."""
     clock = now or (lambda: datetime.now(timezone.utc))
     bundled: frozenset[date] | None = None
     default_calendar = built_in_calendar()
@@ -91,12 +91,16 @@ def attach_research_strategies(bundle, *, now: Callable[[], datetime] | None = N
             return any(s.trade_date == day and s.kind == 'DAY' for s in calendar.sessions)
         return day.weekday() < 5
 
-    board = ResearchStrategyBoard(getattr(bundle, 'kline_store', None), settlement_days, clock, is_trading_day=is_trading_day)
+    terminal = getattr(bundle, 'market_terminal', None)
+
+    def download(ranges) -> bool:
+        return terminal is not None and terminal.download_background(ranges)
+
+    board = ResearchStrategyBoard(getattr(bundle, 'kline_store', None), settlement_days, clock, is_trading_day=is_trading_day, download=download)
     bundle.research_strategies = board
     engine = getattr(bundle, 'engine', None)
     if engine is not None and getattr(getattr(engine, 'configuration', None), 'environment', None) is Environment.BROKER_SIMULATION:
         engine.research_model_source = board
-    terminal = getattr(bundle, 'market_terminal', None)
     if terminal is not None:
         terminal.keep_synced((watch_future('TMFR1'),))
     return board
