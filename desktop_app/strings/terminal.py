@@ -29,7 +29,7 @@ ENTRIES = (
     (56, 2657, 'terminal.taiex', '加權指數'),
     (56, 2658, 'terminal.all_live', '行情即時'),
     (56, 2659, 'terminal.quota', '今日流量 {0}/{1}（{2}%）'),
-    (56, 2660, 'terminal.quota_paused', '今日行情流量將滿，已暫停歷史更新；08:00 後自動接續'),
+    (56, 2660, 'terminal.quota_paused', '今日行情流量將滿，已暫停歷史更新；額度恢復後自動接續，最晚 08:00'),
     (56, 2661, 'terminal.alerts_soon', '警示功能即將推出'),
     (56, 2662, 'terminal.source_local', '本機模擬'),
     (56, 2663, 'terminal.source_sim', '永豐模擬'),
