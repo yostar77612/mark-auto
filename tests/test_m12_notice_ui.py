@@ -47,8 +47,8 @@ from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contextnavigation import CompositeFacade
 from quantlab.trading.application.contracts import ContextOption, UiAction, UiCommand, UiReceipt
 from quantlab.trading.application.notice_contracts import DailySummaryView, NoticeBoard, NoticeQuery, NoticeView, SummaryFault, SummaryStrategy
-from quantlab.trading.application.sinopac_contracts import SinopacConnectionSettings
-from quantlab.trading.domain.models import Environment
+from quantlab.trading.application.sinopac_contracts import SinopacAccountView, SinopacConnectionSettings
+from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.notices import KINDS
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime import ipc
@@ -1212,7 +1212,8 @@ class HaltedWatchTests(DeskCase):
     def holding(self, quantity=0, verified=True):
         state = self.window.state
         lot = replace(state.positions[0], quantity=quantity)
-        self.window.state = replace(state, positions=(lot,), financial_facts_verified=verified)
+        sole = tuple(row for row in state.accounts if row.account_ref == state.account_ref)
+        self.window.state = replace(state, positions=(lot,), accounts=sole, financial_facts_verified=verified)
 
     def test_told_once_at_the_level_of_what_is_held_and_again_when_it_is_back(self):
         cases = (('STOPPED', 1000, True, True), ('STOPPED', 0, True, False), ('STOPPED', 0, False, True), ('OFFLINE', 0, True, False))
@@ -1657,15 +1658,33 @@ class Host(Facade):
         lot = replace(self.state.positions[0], quantity=1000)
         self.state = replace(self.state, positions=(lot,), financial_facts_verified=True)
 
+    def flat(self, *, accounts=None, connection_accounts=()):
+        names = (self.state.account_ref,) if accounts is None else accounts
+        views = tuple(replace(self.state.accounts[0], account_ref=name, environment=self.state.environment) for name in names)
+        connection = replace(self.state.sinopac_connection, accounts=connection_accounts)
+        self.state = replace(
+            self.state,
+            positions=(),
+            orders=(),
+            accounts=views,
+            financial_facts_verified=True,
+            reconciliation=(),
+            reconciliation_verified=True,
+            sinopac_connection=connection,
+        )
+
 
 class Ports:
     def __init__(self):
         self.books = {'a': Host('a'), 'b': Host('b')}
         self.hosts = {environment: Host(environment.value, environment) for environment in (Environment.BROKER_SIMULATION, Environment.LIVE)}
+        self.extra_accounts: dict[str, tuple[str, ...]] = {}
         self.restored = None
 
     def list_contexts(self):
-        return tuple(ContextOption(key, key, book.state.environment, (book.state.account_ref,)) for key, book in self.books.items())
+        return tuple(
+            ContextOption(key, key, book.state.environment, self.extra_accounts.get(key, (book.state.account_ref,))) for key, book in self.books.items()
+        )
 
     def open_context(self, context_id, account_ref):
         return self.books[context_id]
@@ -1906,6 +1925,145 @@ class AnsweringEngineTests(DeskCase):
         shown += [self.desk.dialog.state.text(), self.desk.dialog.problems.text(), *(toast.title + toast.body for toast in self.toaster.sent)]
         self.assertNotIn('private-', ''.join(shown))
         self.assertEqual([command.action for host in (self.a, self.b) for command in host.commands], [])
+
+    def _run_twenty_two_minutes(self):
+        for _ in range(44):
+            self.step(30)
+
+    def _assert_urgent_unknown_halt(self):
+        self.assertEqual([toast.urgent for toast in self.toaster.sent], [True, True, True])
+        for toast in self.toaster.sent:
+            lines = toast.body.splitlines()
+            self.assertIn(ui_text('notice.position.unknown'), lines)
+            self.assertNotIn(ui_text('notice.position.no'), lines)
+        self.assertEqual(self.desk.badge.property('tone'), 'danger')
+        self.desk.open()
+        (entry,) = self.texts()
+        lines = entry.splitlines()
+        self.assertIn(ui_text('notice.level.urgent'), entry)
+        self.assertIn(ui_text('noticeui.line_position').format(ui_text('notice.position.unknown')), lines)
+        self.assertNotIn(ui_text('noticeui.line_position').format(ui_text('notice.position.no')), lines)
+        self.desk.dialog.close()
+
+    def test_a_flat_screen_account_of_another_engine_never_downgrades_a_halt(self):
+        self.world()
+        self.a.flat()
+        self.simulation.hold()
+        self.connect()
+        self.steps()
+        self.simulation.board_state = 'STOPPED'
+        self._run_twenty_two_minutes()
+        self._assert_urgent_unknown_halt()
+
+    def test_a_flat_account_on_the_answering_host_is_unknown_when_that_host_has_another_account(self):
+        other = 'account-BROKER_SIMULATION-futures'
+        sim_accounts = (
+            SinopacAccountView('account-BROKER_SIMULATION', 'Stock *1234', Market.STOCK, True, True),
+            SinopacAccountView(other, 'Futures *5678', Market.INDEX_FUTURE, True, False),
+        )
+        for how in ('accounts', 'context', 'connection'):
+            with self.subTest(how=how):
+                self.world()
+                self.ports.books['sim'] = self.simulation
+                if how == 'accounts':
+                    self.simulation.flat(accounts=('account-BROKER_SIMULATION', other))
+                elif how == 'context':
+                    self.simulation.flat()
+                    self.ports.extra_accounts['sim'] = ('account-BROKER_SIMULATION', other)
+                else:
+                    self.simulation.flat(connection_accounts=sim_accounts)
+                self.connect()
+                self.switch('sim')
+                self.steps()
+                self.simulation.board_state = 'STOPPED'
+                self._run_twenty_two_minutes()
+                self._assert_urgent_unknown_halt()
+
+    def test_a_halt_is_a_single_warning_only_when_the_answering_engine_is_certainly_flat(self):
+        for broker in (False, True):
+            with self.subTest(broker=broker):
+                self.world()
+                if broker:
+                    self.ports.books['sim'] = self.simulation
+                    self.simulation.flat()
+                    self.connect()
+                    self.switch('sim')
+                    host = self.simulation
+                else:
+                    self.a.flat()
+                    self.show_state()
+                    host = self.a
+                self.steps()
+                host.board_state = 'STOPPED'
+                self._run_twenty_two_minutes()
+                self.assertEqual([toast.urgent for toast in self.toaster.sent], [False])
+                self.assertIn(ui_text('notice.position.no'), self.toaster.sent[0].body)
+                self.assertEqual(self.desk.badge.property('tone'), 'warning')
+                self.desk.open()
+                (entry,) = self.texts()
+                self.assertIn(ui_text('notice.level.warning'), entry)
+                self.assertIn(ui_text('notice.position.no'), entry)
+                self.desk.dialog.close()
+
+    def test_a_halt_with_a_visible_position_stays_urgent_with_yes(self):
+        for another_account in (False, True):
+            with self.subTest(another_account=another_account):
+                self.world()
+                self.a.hold()
+                if another_account:
+                    self.ports.extra_accounts['a'] = ('account-a', 'account-a-other')
+                self.show_state()
+                self.steps()
+                self.a.board_state = 'STOPPED'
+                self._run_twenty_two_minutes()
+                self.assertEqual([toast.urgent for toast in self.toaster.sent], [True, True, True])
+                for toast in self.toaster.sent:
+                    self.assertIn(ui_text('notice.position.yes'), toast.body)
+                self.desk.open()
+                (entry,) = self.texts()
+                self.assertIn(ui_text('notice.level.urgent'), entry)
+                self.assertIn(ui_text('notice.position.yes'), entry)
+                self.desk.dialog.close()
+
+    def test_an_acknowledged_desktop_notice_seen_going_on_again_returns_when_left_again(self):
+        for kind, what in (
+            ('halted', 'notice.state.stopped'),
+            ('silent', 'notice.what.engine_silent'),
+            ('refused', 'noticeui.reads_refused'),
+        ):
+            with self.subTest(kind=kind):
+                self.world()
+                if kind == 'halted':
+                    self.a.hold()
+                    self.show_state()
+                    self.a.board_state = 'STOPPED'
+                    self.steps()
+                elif kind == 'silent':
+                    self.a.broken = True
+                    self.steps(8)
+                else:
+
+                    def refuse(_query):
+                        raise DomainError('state_conflict', 'context changed during read')
+
+                    self.a.notices = refuse
+                    for _ in range(20):
+                        self.step(1)
+                self.switch('b')
+                self.steps()
+                self.assert_apart(what, 'noticeui.left_state')
+                self.desk.open()
+                self.click(self.desk.dialog.left.button)
+                self.desk.dialog.close()
+                self.assertFalse(self.desk.badge.isVisible())
+                self.switch('a')
+                if kind == 'refused':
+                    self.step(1)
+                else:
+                    self.steps()
+                self.switch('b')
+                self.steps()
+                self.assert_apart(what, 'noticeui.left_state')
 
 
 class IpcIdentityTests(unittest.TestCase):

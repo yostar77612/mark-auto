@@ -26,7 +26,7 @@ START_GRACE = timedelta(seconds=15)
 ENGINE_SILENT = 'ENGINE_SILENT'
 NOTICES_STOPPED = 'NOTICES_STOPPED'  # the engine answers, and says that nobody keeps the notices
 READS_REFUSED = 'READS_REFUSED'  # it answers, and refuses every read because the account or the connection keeps changing
-_HALTED_STATES = ('STOPPED', 'OFFLINE')
+HALTED_STATES = ('STOPPED', 'OFFLINE')
 WATCHING_STATES = ('RECORDING', 'UNSAVED')  # WAITING decides nothing
 _OWN = 'desktop:'  # the identities of what the desktop says itself
 OWN_CODES = (ENGINE_SILENT, NOTICES_STOPPED, READS_REFUSED)
@@ -265,12 +265,30 @@ class ToastQueue:
         return replace(chief, body='\n'.join(lines))
 
 
-def position_of(state, reachable: bool) -> str:
-    """Whether a position is at stake, from the state on screen: YES, NO, or UNKNOWN."""
+def _only_account(state) -> bool:
+    """Whether the state on screen names one account alone for this engine."""
+    account = state.account_ref
+    if not account or {row.account_ref for row in state.accounts} != {account}:
+        return False
+    if state.contexts:
+        option = next((item for item in state.contexts if item.context_id == state.context_id), None)
+        if option is None or set(option.account_refs) != {account}:
+            return False
+    connection = state.sinopac_connection.accounts
+    return not connection or {row.alias for row in connection} == {account}
+
+
+def position_of(state, reachable: bool, *, same_engine: bool = False) -> str:
+    """Whether a position is at stake, from the state on screen: YES, NO, or UNKNOWN.
+
+    NO only when the account on screen is verified flat, belongs to the answering engine, and is its sole account.
+    """
     if not reachable:
         return 'UNKNOWN'
     if any(lot.quantity for lot in state.positions):
         return 'YES'
+    if not same_engine or not _only_account(state):
+        return 'UNKNOWN'
     broker = state.environment is not Environment.LOCAL  # the local engine has no broker book to reconcile
     doubtful = not state.financial_facts_verified or state.reconciliation or broker and not state.reconciliation_verified
     return 'UNKNOWN' if doubtful or any(row.state == 'UNKNOWN' for row in state.orders) else 'NO'
@@ -381,6 +399,10 @@ class EngineWatch(OwnNotice):
         self.pause()
         self._end(wall, superseded=True)
 
+    def still_silent(self, now: float) -> bool:
+        """Whether a resumed silence notice has again gone unanswered for ``SILENT_SECONDS``."""
+        return self.notice is not None and self._since is not None and now - self._since >= SILENT_SECONDS
+
     def check(self, now: float, wall: datetime) -> None:
         if self.notice is not None:
             self.repeat(wall)
@@ -400,7 +422,7 @@ class HaltWatch(OwnNotice):
     def check(self, state: str, code: str, position: str, wall: datetime) -> None:
         if state in WATCHING_STATES:
             self._end(wall, superseded=False)
-        if state not in _HALTED_STATES:
+        if state not in HALTED_STATES:
             return
         level = WARNING if position == 'NO' else URGENT
         action = 'RESTART_WHEN_FLAT' if level == WARNING else 'RESTART_AND_RECONCILE'

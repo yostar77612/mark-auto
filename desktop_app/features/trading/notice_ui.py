@@ -29,6 +29,7 @@ from desktop_app.features.trading.market_watch import PendingRequests, _Result, 
 from desktop_app.features.trading.notice_feed import (
     ACTION_PAGES,
     ENGINE_SILENT,
+    HALTED_STATES,
     NOTICES_STOPPED,
     READS_REFUSED,
     TAIPEI,
@@ -334,6 +335,21 @@ class NoticeDesk:
     def _source(self) -> str:
         return self.window.facade.notice_source() if self.supported else ''
 
+    def _screen_engine(self) -> str:
+        """Identity of the engine whose book is on screen, or '' when it cannot be confirmed."""
+        facade, state = self.window.facade, self.window.state
+        current = getattr(facade, '_current', None)
+        if current is not None:
+            if getattr(facade, '_context_id', '') != state.context_id or getattr(facade, '_epoch', None) != state.context_epoch:
+                return ''
+            facade = current
+        source = getattr(facade, 'notice_source', None)
+        return source() if callable(source) else ''
+
+    def _seen_own(self, notice: NoticeView | None) -> None:
+        if notice is not None:
+            self._acknowledged.discard(notice.notice_id)
+
     def _book_key(self) -> tuple:
         state = self.window.state
         return state.context_id, state.environment, state.account_ref
@@ -408,6 +424,8 @@ class NoticeDesk:
             if self._engine in self._busy:
                 self.watch.asked(now)
             self.watch.check(now, wall)
+            if self.watch.still_silent(now):
+                self._seen_own(self.watch.notice)
             self.halt.repeat(wall)
             self._read_due(now)
         self._announce(now)
@@ -447,6 +465,7 @@ class NoticeDesk:
             if getattr(error, 'code', '') == 'state_conflict':
                 self._next[kind] = self.clock()  # at the next tick, after what has waited longer
                 self.watch.refused(self.clock(), self.now(), notices=kind == 'CURRENT')
+                self._seen_own(self.watch.notice)
                 return
             if error is not None:
                 logger.warning('notices not read (%s, %s)', kind, type(error).__name__)
@@ -455,6 +474,7 @@ class NoticeDesk:
                     self.watch.alive(self.now())
                 else:
                     self.watch.failed()
+                    self._seen_own(self.watch.notice)
                 self._announce(self.clock())
             done(value, error)
             if not self._stopped and not self.engine_closed():
@@ -468,11 +488,16 @@ class NoticeDesk:
         if error is not None:
             self.failed = True
             self.watch.failed()
+            self._seen_own(self.watch.notice)
         else:
             self.board, self.failed, self.read_at = board, False, self.now()
             self.watch.answered(self.read_at)
             if not self.engine_closed():
-                self.halt.check(board.state, board.code, position_of(self.window.state, self.window._engine_reachable), self.read_at)
+                same = bool(board.engine) and board.engine == self._screen_engine()
+                position = position_of(self.window.state, self.window._engine_reachable, same_engine=same)
+                self.halt.check(board.state, board.code, position, self.read_at)
+                if board.state in HALTED_STATES:
+                    self._seen_own(self.halt.notice)
                 self._follow(board)
         self._announce(self.clock())
         self.render()
