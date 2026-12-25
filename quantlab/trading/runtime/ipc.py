@@ -273,6 +273,10 @@ class IpcFacade:
         """Which engine this facade asks: the same for every account of it, whatever facade asks."""
         return self._engine
 
+    def book_source(self, context_id: str, context_epoch: int) -> str:
+        """This facade has one engine, whatever the context."""
+        return self._engine
+
     def _run(self) -> str:
         session = read_session(self.root)  # written at every start, with an address and a process of its own
         return _token(f'{session.address} {session.process_id}')

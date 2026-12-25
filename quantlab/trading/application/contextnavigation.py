@@ -176,6 +176,11 @@ class CompositeFacade:
         """Which engine answers for the notices now. It asks no engine and takes no lock: the window calls it on its own thread."""
         return (self._connection or self._current).notice_source()
 
+    def book_source(self, context_id: str, context_epoch: int) -> str:
+        """Which engine keeps the book of this context, or '' when it is no longer the selected one. Lock-free like notice_source."""
+        current = self._current  # read first: a switch replaces it before the epoch counts up
+        return current.notice_source() if (context_id, context_epoch) == (self._context_id, self._epoch) and current is self._current else ''
+
     def notices(self, query):
         return self._read(lambda facade: facade.notices(query))
 

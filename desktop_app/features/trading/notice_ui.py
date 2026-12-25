@@ -337,14 +337,8 @@ class NoticeDesk:
 
     def _screen_engine(self) -> str:
         """Identity of the engine whose book is on screen, or '' when it cannot be confirmed."""
-        facade, state = self.window.facade, self.window.state
-        current = getattr(facade, '_current', None)
-        if current is not None:
-            if getattr(facade, '_context_id', '') != state.context_id or getattr(facade, '_epoch', None) != state.context_epoch:
-                return ''
-            facade = current
-        source = getattr(facade, 'notice_source', None)
-        return source() if callable(source) else ''
+        state = self.window.state
+        return self.window.facade.book_source(state.context_id, state.context_epoch) if self.supported else ''
 
     def _seen_own(self, notice: NoticeView | None) -> None:
         if notice is not None:

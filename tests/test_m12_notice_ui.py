@@ -394,6 +394,9 @@ class Facade(support.RecordingFacade):
     def notice_source(self):
         return self.engine
 
+    def book_source(self, context_id, context_epoch):
+        return self.engine
+
     def notices(self, query):
         self.queries.append(query)
         if self.broken or query.kind in self.broken_kinds:
