@@ -256,10 +256,10 @@ class TradingWindow(QMainWindow):
             environment = self.state.environment
             account_ref = self.state.account_ref
         if self.state.environment is Environment.LIVE and action in LIVE_ORDER_ACTIONS:
-            self._feedback(ui_text('m2t.orders_disabled'), stop_title=self.stop_title(action, manual_order))
+            self._feedback(ui_text('m2t.orders_disabled'))
             return
         if action in MANUAL_ACTIONS and self.state.environment is not Environment.BROKER_SIMULATION:
-            self._feedback(ui_text('m2m.simulation_only'), stop_title=self.stop_title(action, manual_order))
+            self._feedback(ui_text('m2m.simulation_only'))
             return
         self._run(
             UiCommand(
