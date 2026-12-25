@@ -493,15 +493,17 @@ class ManualRuntime:
                     if monotonic() >= deadline:
                         raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
                     observations.append(adapter.observe_manual(ref, cursors.get(ref, 0)))
-                for instrument_id in instruments:
-                    if monotonic() >= deadline:
-                        raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
-                    try:
-                        quote = adapter.latest(instrument_id)
-                        if quote is not None:
-                            quotes.append(quote)
-                    except DomainError as error:
-                        self._quote_refused(instrument_id, error)
+                if monotonic() >= deadline:
+                    raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
+                try:
+                    answers = adapter.latest_many(instruments)
+                except DomainError as error:
+                    answers = dict.fromkeys(instruments, error)
+                for instrument_id, answer in answers.items():
+                    if isinstance(answer, DomainError):
+                        self._quote_refused(instrument_id, answer)
+                    elif answer is not None:
+                        quotes.append(answer)
             current, current_selected, current_shared = self._accepted()
             if stamp != (current.generation, current.revision, current_selected, current_shared):
                 raise DomainError('state_conflict', 'observation belongs to an obsolete owner')
@@ -523,7 +525,11 @@ class ManualRuntime:
                     engine.manual_protective_observations = {}
                     return  # A command committed after collection began; refresh again.
                 for quote in quotes:
-                    if engine.quotes.get(quote.instrument_id) != quote:
+                    prior = engine.quotes.get(quote.instrument_id)
+                    if prior is not None and quote.source_at < prior.source_at:
+                        # The newer one stays with its own times and ages as before. Any other refusal still halts.
+                        self._quote_refused(quote.instrument_id, DomainError('stale_quote', 'older than the quote before it'))
+                    elif prior != quote:
                         engine.quote(quote)
                 try:
                     service.adopt(tuple(observations))

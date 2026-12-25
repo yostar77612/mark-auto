@@ -10,7 +10,7 @@ from time import monotonic, sleep
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from quantlab.trading.domain.market_quota import Purpose, traffic_day
+from quantlab.trading.domain.market_quota import QUERIES_PER_TEN_SECONDS, Purpose, traffic_day
 from quantlab.trading.domain.validation import DomainError, aware, decimal_value, integer
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.watch import WatchInstrument
@@ -464,7 +464,7 @@ class HistorySync:
         now = self.clock()
         while self._requests and now - self._requests[0] >= 10:
             self._requests.popleft()
-        if len(self._requests) >= 40:
+        if len(self._requests) >= QUERIES_PER_TEN_SECONDS:
             self.wait(max(0, 10 - (now - self._requests[0])))
             now = self.clock()
             while self._requests and now - self._requests[0] >= 10:

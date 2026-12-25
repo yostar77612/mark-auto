@@ -546,6 +546,9 @@ class ShioajiAdapter:
     def latest(self, instrument_id: str) -> Quote | None:
         return market_data.latest(self, instrument_id)
 
+    def latest_many(self, instrument_ids: tuple[str, ...]) -> dict[str, Quote | DomainError | None]:
+        return market_data.latest_many(self, instrument_ids)
+
     def drain_ticks(self, max_items: int) -> tuple[Tick, ...]:
         return market_data.drain_ticks(self, max_items)
 

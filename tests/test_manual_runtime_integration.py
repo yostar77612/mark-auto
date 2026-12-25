@@ -123,14 +123,15 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
 
         def snapshots(contracts, timeout=30000, cb=None):
             self.native._record('snapshots', contracts, timeout=timeout)
-            stock = contracts[0].code == '0050'
             return [
                 SimpleNamespace(
+                    code=item.code,
                     ts=wall_ns(self.clock.now()),
-                    buy_price=19.99 if stock else 24999,
-                    sell_price=20 if stock else 25000,
-                    close=20 if stock else 25000,
+                    buy_price=19.99 if item.code == '0050' else 24999,
+                    sell_price=20 if item.code == '0050' else 25000,
+                    close=20 if item.code == '0050' else 25000,
                 )
+                for item in contracts
             ]
 
         self.native.snapshots = snapshots
@@ -231,7 +232,9 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
         self.ready()
         before = self.bundle.engine.quotes[self.spec.instrument_id]
         good = self.native.snapshots
-        self.native.snapshots = lambda contracts, **_: [SimpleNamespace(ts=wall_ns(self.clock.now()), buy_price=24999, sell_price=0, close=25000)]
+        self.native.snapshots = lambda contracts, **_: [
+            SimpleNamespace(code=item.code, ts=wall_ns(self.clock.now()), buy_price=24999, sell_price=0, close=25000) for item in contracts
+        ]
         with self.assertLogs('quantlab.trading.runtime.manual_trading', 'WARNING') as logs:
             for _ in range(3):
                 self.bundle.poll_ports()
@@ -240,6 +243,67 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(self.bundle.manual_runtime.error, '')
         self.assertEqual(self.bundle.engine.quotes[self.spec.instrument_id], before)  # it ages and is refused as stale
         self.native.snapshots = good
+
+    def test_an_older_snapshot_is_skipped_and_neither_halts_nor_renews_the_newer_quote(self):
+        self.ready()
+        self.clock.value += timedelta(seconds=5)  # the session of the fixture opens at its first moment
+        self.bundle.poll_ports()
+        key, engine, good, start = self.spec.instrument_id, self.bundle.engine, self.native.snapshots, self.clock.now()
+        before, version = engine.quotes[key], engine.state.version
+        self.assertEqual(before.source_at, start)
+        # The broker answers with the trade of half a second before it, for longer than a quote may be used.
+        self.native.snapshots = lambda contracts, **_: [
+            SimpleNamespace(code=item.code, ts=wall_ns(start - timedelta(milliseconds=500)), buy_price=24000, sell_price=24001, close=24000)
+            for item in contracts
+        ]
+        with self.assertLogs('quantlab.trading.runtime.manual_trading', 'WARNING') as logs:
+            for _ in range(5):
+                self.clock.value += timedelta(seconds=8)
+                self.bundle.poll_ports()
+        self.assertEqual(self.bundle.manual_runtime.error, '')
+        self.assertTrue(engine.state.reconciled)
+        self.assertFalse(any(row.halted for row in engine.state.manual_books))
+        self.assertEqual(engine.state.version, version)
+        self.assertEqual(engine.quotes[key], before)  # source and receipt are 40 seconds old: refused by the 30 second rule
+        self.assertEqual(len([line for line in logs.output if f'{key} stale_quote (older than the quote before it)' in line]), 1)
+        self.native.snapshots = good
+        self.bundle.poll_ports()
+        self.assertEqual(engine.quotes[key].source_at, self.clock.now())
+
+    def test_only_the_older_time_is_skipped_any_other_refusal_of_the_engine_still_halts(self):
+        self.ready()
+        self.clock.value += timedelta(seconds=1)
+        with patch.object(self.bundle.engine, 'quote', side_effect=DomainError('stale_quote', 'another source')):
+            self.bundle.poll_ports()
+        self.assertEqual(self.bundle.manual_runtime.error, 'stale_quote')
+        self.assertTrue(all(row.halted for row in self.bundle.engine.state.manual_books))
+
+    def test_a_round_asks_once_for_all_instruments_and_a_failure_keeps_the_facts_of_the_broker(self):
+        items = {'TMFL6': self.native.item}
+        specs, bindings = [self.spec], list(self.resources.bindings)
+        for index, code in enumerate(('TMFA7', 'TMFB7', 'TMFC7', 'TMFD7')):
+            items[code] = SimpleNamespace(**{**vars(self.native.info), 'code': code})
+            specs.append(replace(self.spec, instrument_id=f'TMF:OTHER{index}'))
+            bindings.append(InstrumentBinding(specs[-1], code))
+        self.native._contracts = SimpleNamespace(get=lambda code: items[code], info=lambda item: self.native.info if item.code == 'TMFL6' else item)
+        self.resources = replace(self.resources, catalog=Catalog(tuple(specs)), bindings=tuple(bindings))
+        self.ready()
+        self.native._seen.clear()
+        for _ in range(3):
+            self.clock.value += timedelta(seconds=1)
+            self.bundle.poll_ports()
+        asked = [row for row in self.native._seen if row[0] == 'snapshots']
+        self.assertEqual(len(asked), 3)
+        self.assertEqual({key: quote.source_at for key, quote in self.bundle.engine.quotes.items()}, {spec.instrument_id: self.clock.now() for spec in specs})
+        before = dict(self.bundle.engine.quotes)
+        with (
+            patch.object(self.native, 'snapshots', side_effect=TimeoutError('private')) as failed,
+            self.assertLogs('quantlab.trading.runtime.manual_trading', 'WARNING') as logs,
+        ):
+            self.clock.value += timedelta(seconds=1)
+            self.bundle.poll_ports()
+        self.assertEqual((failed.call_count, len(logs.output), self.bundle.manual_runtime.error), (1, 5, ''))
+        self.assertEqual(self.bundle.engine.quotes, before)
 
     def test_cached_aliases_cannot_materialize_after_key_loss_on_valid_empty_ledger(self):
         from quantlab.trading.adapters.storage.ledger import Ledger
