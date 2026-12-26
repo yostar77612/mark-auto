@@ -1,0 +1,474 @@
+"""Guarded full-day E2E rehearsal combining notices, shadow record and next-morning recovery.
+
+Uses the real RuntimeBundle, AutomaticRuntime, ManualRuntime, TradingEngine, SQLite Ledger,
+KlineStore, MarketTerminalService, HistorySync, NoticeRuntime/NoticeReader and ShadowRuntime/ShadowStore
+with synthetic market ticks, synthetic official history download and a fake broker/clock.
+No shared rehearsal helper or production file is modified; all observations go through real runtime bridges.
+"""
+
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+import unittest
+
+import full_day_rehearsal as rehearsal
+from quantlab.trading.application.contracts import UiAction
+from quantlab.trading.application.manual_contracts import ManualBookForm
+from quantlab.trading.application.notice_contracts import NoticeQuery
+from quantlab.trading.application.shadow_contracts import ShadowQuery
+from quantlab.trading.domain.live_bars import LiveBar
+from quantlab.trading.domain.models import OrderStatus
+from quantlab.trading.domain.research_strategies import TAIPEI
+from quantlab.trading.domain.shadow_events import INSTRUMENT_ID, session_end, session_open
+from quantlab.trading.domain.ticks import Tick
+from quantlab.trading.domain.watch import watch_future
+from quantlab.trading.runtime.protocol import Operation, Request
+from quantlab.trading.runtime.shadow import attach_shadow
+
+D = Decimal
+DAY = rehearsal.TODAY  # 2026-10-23 (Friday)
+NEXT_DAY = date(2026, 10, 27)  # 2026-10-26 is a holiday
+FOLLOWING_DAY = date(2026, 10, 28)
+OPEN_OUTCOME = (OrderStatus.UNKNOWN, OrderStatus.SUBMITTING, OrderStatus.CANCEL_PENDING)
+FUTURE_WATCH = watch_future('TMFR1')
+
+
+def _synthetic_day_bars(trade_day: date, path: tuple[tuple[int, int, int, int], ...]) -> tuple[LiveBar, ...]:
+    """Synthetic official 1-minute bars returned by the fake DisplayFeed history session (never seeded directly)."""
+    rows = []
+    for index, (open_px, high_px, low_px, close_px) in enumerate(path):
+        start = rehearsal.minute_start(trade_day, index)
+        rows.append(
+            LiveBar(
+                INSTRUMENT_ID,
+                start,
+                start + timedelta(minutes=1),
+                trade_day,
+                'DAY',
+                D(open_px),
+                D(high_px),
+                D(low_px),
+                D(close_px),
+                4,
+                final=True,
+            )
+        )
+    return tuple(rows)
+
+
+class _CombinedDisplayFeed(rehearsal.DisplayFeed):
+    """Fake DisplayFeed that also serves synthetic official history through the real HistorySync path."""
+
+    def __init__(self, official_by_day: dict[date, tuple[LiveBar, ...]]):
+        super().__init__()
+        self._official_by_day = official_by_day
+
+    def history(self, instrument, start, end):
+        if instrument.instrument_id != INSTRUMENT_ID:
+            return ()
+        selected = []
+        for rows in self._official_by_day.values():
+            for bar in rows:
+                if start <= bar.start < end:
+                    selected.append(bar)
+        return tuple(selected)
+
+
+class _CombinedRehearsal(rehearsal.Rehearsal):
+    """Scenario-local Rehearsal subclass wiring synthetic clock/ticks to real shadow + notice runtimes."""
+
+    def __init__(self, case, *, root, now: datetime, shadow_enabled: bool, official_by_day: dict[date, tuple[LiveBar, ...]]):
+        super().__init__(case, root=root, now=now, notices=True)
+        self._shadow_enabled = shadow_enabled
+        self._official_by_day = official_by_day
+
+    def start(self):
+        super().start()
+        owner = self.bundle.sinopac_connection
+        feed = _CombinedDisplayFeed(self._official_by_day)
+        feed.trading = True
+        self.feed = owner.session = feed
+        # Close the wall-clock shadow runtime started during build_runtime before Rehearsal.start()
+        # updated bundle.market_terminal.now to the synthetic clock, then re-attach cleanly with
+        # the exact production attach_shadow() helper (or leave absent for the no-shadow control).
+        previous_shadow = getattr(self.bundle, 'shadow', None)
+        if previous_shadow is not None:
+            previous_shadow.close()
+            self.bundle.shadow = None
+        self.bundle.market_connection.on_disconnected = self.bundle.market_terminal.disconnected
+        self.bundle.market_terminal.observed = None
+        self.bundle.market_terminal._observed_live = False
+        self.bundle.market_terminal.on_observed_tick = lambda *_: None
+        self.bundle.market_terminal.on_observed_bars = lambda *_: None
+        self.bundle.market_terminal.on_observed_late = lambda *_: None
+        self.bundle.market_terminal.on_observed_round = lambda: None
+        self.bundle.market_terminal.on_observed_loss = lambda *_: None
+        if self._shadow_enabled:
+            attach_shadow(self.bundle, autostart=False)
+            self.bundle.market_terminal.connected()
+            self.drain_shadow()
+        else:
+            self.bundle.market_terminal.connected()
+
+    def drain_shadow(self):
+        shadow = getattr(self.bundle, 'shadow', None)
+        if shadow is None:
+            return
+        while shadow.recorder.step(0.0):
+            pass
+        shadow.recorder.periodic()
+
+    def sync_official_history(self, trade_day: date):
+        """Download synthetic official bars through the real HistorySync -> KlineStore pipeline."""
+        start, end = session_open(trade_day), session_end(trade_day, False)
+        self.bundle.market_history.request(FUTURE_WATCH, start, end, force=True)
+        for _ in range(8):
+            if not self.bundle.market_history.run_next():
+                break
+
+    def tick(self, price: int):
+        self.broker.price = price
+        if self.broker.offline:
+            return
+        now = self.clock.now()
+        if 'fop' in self.broker.callbacks:
+            trial = now.astimezone(TAIPEI).time() < time(8, 45)
+            self.broker.callbacks['fop'](
+                'TAIFEX', rehearsal.SimpleNamespace(code=rehearsal.CODE, datetime=rehearsal.wall_clock(now), close=price, volume=1, simtrade=trial)
+            )
+        if self.feed.trading and self.feed.connected:
+            local = now.astimezone(TAIPEI)
+            trade_day = local.date()
+            for shown in sorted(self.feed.subscribed):
+                if shown == INSTRUMENT_ID:
+                    if time(8, 45) <= local.time() < time(13, 45):
+                        self.feed.ticks.append(Tick(shown, D(price), 1, now, now, trade_day, source='SHIOAJI'))
+                elif local.time() >= time(9, 0):
+                    self.feed.ticks.append(Tick(shown, D(price), 1, now, now, trade_day, source='SHIOAJI'))
+
+    def cycle(self):
+        super().cycle()
+        self.drain_shadow()
+
+    def minute(self, trade_day: date, index: int, ohlc):
+        super().minute(trade_day, index, ohlc)
+        if self._shadow_enabled:
+            self.bundle.market_terminal.poll()
+            self.drain_shadow()
+
+    def close_of_day(self, trade_day: date):
+        super().close_of_day(trade_day)
+        if self._shadow_enabled:
+            self.bundle.market_terminal.poll()
+            self.drain_shadow()
+
+    def dispatch_notices(self, kind: str = 'CURRENT'):
+        request = Request(
+            'notice-' + kind.lower(),
+            rehearsal.SIM,
+            self.alias,
+            datetime.now(rehearsal.UTC) + timedelta(seconds=20),
+            Operation.NOTICES,
+            notices=NoticeQuery(kind),
+        )
+        return rehearsal.loads(rehearsal.dumps(rehearsal.server._dispatch(self.bundle, request))).notices
+
+    def dispatch_shadow(self, strategy_id: str = 'DS18'):
+        request = Request(
+            'shadow-' + strategy_id.lower(),
+            rehearsal.SIM,
+            self.alias,
+            datetime.now(rehearsal.UTC) + timedelta(seconds=20),
+            Operation.SHADOW_RECORD,
+            shadow=ShadowQuery(strategy_id),
+        )
+        return rehearsal.loads(rehearsal.dumps(rehearsal.server._dispatch(self.bundle, request))).shadow
+
+    def broker_trace(self):
+        """Frozen observable broker state for shadow-enabled vs shadow-absent control comparison."""
+        return {
+            'orders': self.orders(),
+            'requests': self.broker.requests,
+            'net': self.broker.net(),
+            'arrived': [(when, action, qty, int(price), trade.status.status) for when, action, qty, price, trade in self.broker.arrived],
+            'open_outcomes': [order.status.value for order in self.engine.state.orders if order.status in OPEN_OUTCOME],
+            'state_conflicts': [code for code in (*self.engine.state.issues, *self.automatic().reasons) if code == 'state_conflict'],
+        }
+
+
+def _install_combined(case, *, shadow_enabled: bool, official_by_day: dict[date, tuple[LiveBar, ...]]) -> _CombinedRehearsal:
+    """Install yesterday's baseline exactly like full_day_rehearsal.installed(), without editing shared helpers."""
+    app = _CombinedRehearsal(
+        case,
+        root=rehearsal.temporary_root(case),
+        now=rehearsal.taipei(rehearsal.YESTERDAY, 10),
+        shadow_enabled=shadow_enabled,
+        official_by_day=official_by_day,
+    )
+    app.start()
+    app.tick(20000)
+    app.query()
+    app.enable_book()
+    app.diagnostic()
+    app.deploy_ds18()
+    app.close_of_day(rehearsal.YESTERDAY)
+    return app
+
+
+class FullDayNoticeShadowRecoveryTests(unittest.TestCase):
+    def test_full_observed_day_with_notices_shadow_restart_and_next_morning_recovery_matches_no_shadow_control(self):
+        path = rehearsal.day_path()
+        official_by_day = {DAY: _synthetic_day_bars(DAY, path), NEXT_DAY: _synthetic_day_bars(NEXT_DAY, path)}
+
+        def run_scenario(shadow_enabled: bool):
+            app = _install_combined(self, shadow_enabled=shadow_enabled, official_by_day=official_by_day)
+            checkpoints = {}
+
+            app.open_running(DAY, path)
+            checkpoints['after_open'] = app.broker_trace()
+
+            app.run(DAY, path, 1, 50)
+            checkpoints['after_morning_entry'] = app.broker_trace()
+
+            app.run(DAY, path, 50, 145)
+            checkpoints['after_morning_exit'] = app.broker_trace()
+
+            app.run(DAY, path, 145, 205)
+            checkpoints['after_afternoon_stop'] = app.broker_trace()
+
+            app.run(DAY, path, 205, rehearsal.MINUTES)
+            self.assertNotIn(DAY, {row.trade_date for row in app.dispatch_notices('CLOSES').closes})
+            app.close_of_day(DAY)
+            checkpoints['after_close'] = app.broker_trace()
+
+            # Official history flows through the real HistorySync -> KlineStore path after market close.
+            # Two periodic turns (6s apart) drain the backlog: yesterday's partial install day, then TODAY.
+            app.clock.value = rehearsal.taipei(DAY, 14, 31, 0)
+            app.sync_official_history(DAY)
+            app.cycle()
+            app.clock.value = rehearsal.taipei(DAY, 14, 31, 6)
+            app.cycle()
+            app.clock.value = rehearsal.taipei(DAY, 14, 32, 0)
+            app.look()
+            checkpoints['after_summary_finalize'] = app.broker_trace()
+
+            board_current = app.dispatch_notices('CURRENT')
+            board_summary = app.dispatch_notices('SUMMARY')
+            board_closes = app.dispatch_notices('CLOSES')
+            shadow_before_restart = app.dispatch_shadow('DS18')
+
+            # Restart on the next trading morning using the exact same persistent directory and fake broker.
+            app.restart(rehearsal.taipei(NEXT_DAY, 8, 30))
+            app.look()
+            checkpoints['after_restart_pre_recovery'] = app.broker_trace()
+
+            board_after_restart = app.dispatch_notices('CURRENT')
+            closes_after_restart = app.dispatch_notices('CLOSES')
+            shadow_after_restart = app.dispatch_shadow('DS18')
+
+            # Original synthetic next-morning recovery path: reconcile, manual resume, test order, preflight, auto resume.
+            first_minute = app.open_after_restart(NEXT_DAY, path)
+            self.assertEqual(first_minute, 16)
+            self.assertFalse(app.automatic().auto_paused, app.automatic().reasons)
+            checkpoints['after_next_morning_recovery'] = app.broker_trace()
+
+            # Continue next morning past the morning long entry to verify post-recovery execution & continuity.
+            app.run(NEXT_DAY, path, first_minute, 50)
+            checkpoints['after_next_day_entry'] = app.broker_trace()
+
+            return {
+                'app': app,
+                'checkpoints': checkpoints,
+                'board_current': board_current,
+                'board_summary': board_summary,
+                'board_closes': board_closes,
+                'board_after_restart': board_after_restart,
+                'closes_after_restart': closes_after_restart,
+                'shadow_before_restart': shadow_before_restart,
+                'shadow_after_restart': shadow_after_restart,
+            }
+
+        with_shadow = run_scenario(shadow_enabled=True)
+        without_shadow = run_scenario(shadow_enabled=False)
+
+        # 1. Shadow observation produces zero extra mutation or order divergence at every frozen checkpoint.
+        self.assertEqual(with_shadow['checkpoints'], without_shadow['checkpoints'])
+        self.assertEqual(with_shadow['checkpoints']['after_close']['orders'], rehearsal.model_orders(DAY, path))
+        self.assertEqual(with_shadow['checkpoints']['after_close']['net'], 0)
+        for name, trace in with_shadow['checkpoints'].items():
+            with self.subTest(checkpoint=name):
+                self.assertEqual(trace['open_outcomes'], [])
+                self.assertEqual(trace['state_conflicts'], [])
+
+        # 2. Notices: accurate fills, summary, daily closes equity/costs, timestamps and zero false alarms.
+        non_info = [row for row in with_shadow['board_current'].notices if row.level != 'INFO']
+        self.assertEqual(non_info, [])
+        fills = [row.code for row in reversed(with_shadow['board_current'].notices) if row.code.startswith('SIMULATED_')]
+        self.assertEqual(fills, ['SIMULATED_ENTRY', 'SIMULATED_EXIT'] * 2)
+        summary = with_shadow['board_summary'].summary
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary.trade_date, DAY)
+        sim_closes_with = [row for row in with_shadow['board_closes'].closes if row.source == 'BROKER_SIMULATION']
+        sim_closes_without = [row for row in without_shadow['board_closes'].closes if row.source == 'BROKER_SIMULATION']
+        self.assertEqual(sim_closes_with, sim_closes_without)
+        day_close = next(row for row in sim_closes_with if row.trade_date == DAY)
+        self.assertEqual((day_close.source, day_close.unrealized), ('BROKER_SIMULATION', 0))
+        shadow_closes = [row for row in with_shadow['board_closes'].closes if row.source == 'SHADOW']
+        self.assertEqual(len(shadow_closes), 1)
+        self.assertEqual((shadow_closes[0].trade_date, shadow_closes[0].strategy_id), (DAY, 'DS18'))
+        self.assertEqual([row for row in without_shadow['board_closes'].closes if row.source == 'SHADOW'], [])
+
+        # 3. Shadow record on disk: DS18 full day observed cleanly with both round-trips recorded and matched in timing.
+        shadow_path = with_shadow['app'].root / 'market' / 'shadow_record.sqlite3'
+        self.assertTrue(shadow_path.is_file())
+        before_view = with_shadow['shadow_before_restart']
+        self.assertEqual(before_view.strategy_id, 'DS18')
+        self.assertEqual(before_view.state, 'WAITING')
+        self.assertEqual(before_view.code, '')
+        self.assertEqual(before_view.observed_days, 1)
+        self.assertEqual(before_view.trade_count, 2)
+        self.assertEqual(len(before_view.comparisons), 2)
+        self.assertEqual([row.trade_date for row in before_view.comparisons], [DAY, DAY])
+        self.assertEqual(
+            [(row.leg, row.side, row.reason, row.model_entry_minute, row.model_exit_minute) for row in before_view.comparisons],
+            [('ds18_aft_S', -1, 'stop', 151, 200), ('ds18_morn_L', 1, 'time_exit', 46, 141)],
+        )
+        self.assertEqual(
+            [(row.shadow_entry_minute, row.shadow_exit_minute) for row in before_view.comparisons],
+            [(151, 200), (46, 141)],
+        )
+        self.assertTrue(all(row.result in ('MATCH', 'PRICE') for row in before_view.comparisons), before_view.comparisons)
+        self.assertEqual(shadow_closes[0].realized, sum(row.shadow_net_pnl for row in before_view.comparisons))
+        self.assertEqual(without_shadow['shadow_before_restart'].state, 'OFFLINE')
+
+        # 4. Restart continuity on disk: no duplicate shadow rows, no duplicate close points, no stale owner.
+        after_view = with_shadow['shadow_after_restart']
+        self.assertEqual(after_view.observed_days, 1)
+        self.assertEqual(after_view.trade_count, 2)
+        self.assertEqual(after_view.comparisons, before_view.comparisons)
+        self.assertEqual(with_shadow['closes_after_restart'].closes, with_shadow['board_closes'].closes)
+        non_info_after = [row for row in with_shadow['board_after_restart'].notices if row.level != 'INFO']
+        self.assertEqual(non_info_after, [])
+
+    def test_midday_fault_and_pre_close_restart_refuse_false_recovery_and_preserve_shadow_and_notice_truth(self):
+        path = rehearsal.day_path()
+        official_by_day = {
+            DAY: _synthetic_day_bars(DAY, path),
+            NEXT_DAY: _synthetic_day_bars(NEXT_DAY, path),
+            FOLLOWING_DAY: _synthetic_day_bars(FOLLOWING_DAY, path),
+        }
+        app = _install_combined(self, shadow_enabled=True, official_by_day=official_by_day)
+        app.open_running(DAY, path)
+        app.run(DAY, path, 1, 50)
+        self.assertEqual(app.broker.net(), 4)
+
+        # Mid-day broker outage while holding a position -> URGENT RECONCILE_INTERRUPTED + AUTOMATIC_PAUSED.
+        app.broker.offline = True
+        app.run(DAY, path, 50, 53)
+        told = {row.code: row for row in reversed(app.dispatch_notices('CURRENT').notices) if row.level != 'INFO'}
+        self.assertEqual(told['RECONCILE_INTERRUPTED'].level, 'URGENT')
+        self.assertEqual(told['RECONCILE_INTERRUPTED'].position, 'YES')
+        self.assertIsNone(told['RECONCILE_INTERRUPTED'].ended_at)
+        self.assertIsNotNone(told['RECONCILE_INTERRUPTED'].notified_at)
+        self.assertIn('AUTOMATIC_PAUSED', told)
+        self.assertIsNone(told['AUTOMATIC_PAUSED'].ended_at)
+
+        # Reconnect broker -> outage ends truthfully, but AUTOMATIC_PAUSED must NOT falsely clear itself.
+        app.broker.offline = False
+        app.run(DAY, path, 53, 56)
+        told_after = {row.code: row for row in reversed(app.dispatch_notices('CURRENT').notices) if row.level != 'INFO'}
+        self.assertIsNotNone(told_after['RECONCILE_INTERRUPTED'].ended_at)
+        self.assertGreaterEqual(told_after['RECONCILE_INTERRUPTED'].ended_at, told['RECONCILE_INTERRUPTED'].notified_at)
+        self.assertIsNone(told_after['AUTOMATIC_PAUSED'].ended_at)
+        self.assertTrue(app.automatic().auto_paused)
+
+        # Let the protective/forced exit close the position, then restart BEFORE 13:45 close (no daily close verified).
+        app.silence(DAY, 56, 285)
+        app.broker.quotes_down = False
+        app.run(DAY, path, 285, rehearsal.MINUTES)  # stops at 13:44, deliberately skipping close_of_day()
+        self.assertEqual(app.broker.net(), 0)
+
+        # Next morning after missing 13:45 close: fail closed, refuse false recovery, zero extra broker orders.
+        app.restart(rehearsal.taipei(NEXT_DAY, 8, 30))
+        app.before_open(NEXT_DAY)
+        app.run(NEXT_DAY, path, 0, 16)
+        app.query()
+        self.assertEqual(app.do(UiAction.AUTO_RECONCILE).code, 'daily_close_unverified')
+        app.query()
+        book = ManualBookForm(app.state().manual.scope, app.engine.state.manual_books[0].capital, True)
+        self.assertEqual(app.do(UiAction.RESUME, manual_book=book).code, 'account_daily_baseline_required')
+        app.query()
+        app.do(UiAction.CHECK_PREFLIGHT)
+        refused = app.do(UiAction.AUTO_RESUME)
+        self.assertEqual((refused.accepted, refused.code), (False, 'preflight_permission'))
+        self.assertTrue(app.automatic().auto_paused)
+
+        requests_before_rest = app.broker.requests
+        app.silence(NEXT_DAY, 16, 285)
+        app.broker.quotes_down = False
+        app.run(NEXT_DAY, path, 285, rehearsal.MINUTES)
+        app.close_of_day(NEXT_DAY)  # properly stay open across 13:45 this time
+        self.assertEqual(app.broker.requests, requests_before_rest)
+
+        # Sync official history and judge the earlier interrupted DAY: shadow must NOT falsely claim DAY was OBSERVED.
+        app.clock.value = rehearsal.taipei(NEXT_DAY, 14, 31, 0)
+        app.sync_official_history(DAY)
+        app.sync_official_history(NEXT_DAY)
+        app.cycle()
+        app.clock.value = rehearsal.taipei(NEXT_DAY, 14, 31, 6)
+        app.cycle()
+        app.clock.value = rehearsal.taipei(NEXT_DAY, 14, 31, 12)
+        app.cycle()
+        shadow_view = app.dispatch_shadow('DS18')
+        self.assertEqual(shadow_view.observed_days, 0)
+
+        # Following morning cleanly recovers through the original synthetic recovery path.
+        app.restart(rehearsal.taipei(FOLLOWING_DAY, 8, 30))
+        first = app.open_after_restart(FOLLOWING_DAY, path)
+        self.assertEqual(first, 16)
+        self.assertFalse(app.automatic().auto_paused, app.automatic().reasons)
+        self.assertEqual([order.status for order in app.engine.state.orders if order.status in OPEN_OUTCOME], [])
+        self.assertNotIn('state_conflict', (*app.engine.state.issues, *app.automatic().reasons))
+
+    def test_repeated_notice_and_shadow_reads_across_restart_never_duplicate_records_or_mutate_broker(self):
+        path = rehearsal.day_path()
+        official_by_day = {DAY: _synthetic_day_bars(DAY, path)}
+        app = _install_combined(self, shadow_enabled=True, official_by_day=official_by_day)
+        app.open_running(DAY, path)
+        app.run(DAY, path, 1, rehearsal.MINUTES)
+        app.close_of_day(DAY)
+        app.clock.value = rehearsal.taipei(DAY, 14, 31, 0)
+        app.sync_official_history(DAY)
+        app.cycle()
+        app.clock.value = rehearsal.taipei(DAY, 14, 31, 6)
+        app.cycle()
+        app.clock.value = rehearsal.taipei(DAY, 14, 32, 0)
+        app.look()
+
+        trace_before = app.broker_trace()
+        first_shadow = app.dispatch_shadow('DS18')
+        first_notices = app.dispatch_notices('CURRENT')
+        first_closes = app.dispatch_notices('CLOSES')
+        self.assertEqual(first_shadow.observed_days, 1)
+        self.assertEqual(first_shadow.trade_count, 2)
+        self.assertEqual(len(first_shadow.comparisons), 2)
+
+        for _ in range(3):
+            self.assertEqual(app.dispatch_shadow('DS18').comparisons, first_shadow.comparisons)
+            self.assertEqual(app.dispatch_notices('CURRENT').notices, first_notices.notices)
+            self.assertEqual(app.dispatch_notices('CLOSES').closes, first_closes.closes)
+        self.assertEqual(app.broker_trace(), trace_before)
+
+        app.restart(rehearsal.taipei(NEXT_DAY, 8, 30))
+        app.look()
+        trace_after_restart = app.broker_trace()
+        self.assertEqual(trace_after_restart, trace_before)
+        for _ in range(3):
+            reloaded_shadow = app.dispatch_shadow('DS18')
+            self.assertEqual(reloaded_shadow.observed_days, 1)
+            self.assertEqual(reloaded_shadow.comparisons, first_shadow.comparisons)
+            self.assertEqual(app.dispatch_notices('CLOSES').closes, first_closes.closes)
+        self.assertEqual(app.broker_trace(), trace_before)
+
+
+if __name__ == '__main__':
+    unittest.main()

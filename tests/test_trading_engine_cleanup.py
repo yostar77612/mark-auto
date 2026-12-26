@@ -275,6 +275,135 @@ class OwnedEngineBoundaryTests(unittest.TestCase):
         first.terminate.assert_not_called()
         second.terminate.assert_not_called()
 
+    def test_eof_after_verified_own_pid_passes_only_on_verified_zero_exit(self):
+        for phase in ('snapshot', 'execute'):
+            with self.subTest(phase=phase):
+                process = Mock(pid=123)
+                process.poll.return_value = None
+                process.wait.return_value = 0
+                launch = RuntimeLaunch(Path.cwd() / ('eof-clean-' + phase))
+                owner = OwnedEngineProcesses()
+                owner.owned = [(process, launch)]
+                facade = Mock()
+                facade.snapshot.return_value = SimpleNamespace(engine_state='READY', version=1)
+
+                def peer_eof(*_):
+                    process.poll.return_value = 0
+                    raise EOFError('peer closed pipe after verified zero exit')
+
+                getattr(facade, phase).side_effect = peer_eof
+                with (
+                    patch('tools.owned_trading_engine.read_session', return_value=SimpleNamespace(process_id=123)),
+                    patch.object(context_client, 'ContextIpcFacade', return_value=facade),
+                ):
+                    owner.close()
+                process.wait.assert_called_once_with(timeout=15)
+                process.terminate.assert_not_called()
+                self.assertEqual(owner.closed[0]['shutdown'], 'ALREADY_EXITED')
+                self.assertEqual(owner.closed[0]['exit_code'], 0)
+                if phase == 'snapshot':
+                    facade.execute.assert_not_called()
+                else:
+                    self.assertEqual(facade.execute.call_args.args[0].action, UiAction.SHUTDOWN_ENGINE)
+
+    def test_eof_after_verified_own_pid_fails_closed_when_live_timeout_or_nonzero(self):
+        for phase in ('snapshot', 'execute'):
+            for failure in ('still-live', 'nonzero-exit'):
+                with self.subTest(phase=phase, failure=failure):
+                    process = Mock(pid=123)
+                    after_poll = None if failure == 'still-live' else 3
+                    process.poll.side_effect = [None, after_poll, after_poll]
+                    process.wait.side_effect = [subprocess.TimeoutExpired('owned-fixture', 15), 0] if failure == 'still-live' else [3, 3]
+                    owner = OwnedEngineProcesses()
+                    owner.owned = [(process, RuntimeLaunch(Path.cwd() / (phase + '-' + failure)))]
+                    facade = Mock()
+                    facade.snapshot.return_value = SimpleNamespace(engine_state='READY', version=1)
+                    getattr(facade, phase).side_effect = EOFError('pipe closed unexpectedly')
+                    with (
+                        patch('tools.owned_trading_engine.read_session', return_value=SimpleNamespace(process_id=123)),
+                        patch.object(context_client, 'ContextIpcFacade', return_value=facade),
+                        self.assertRaisesRegex(RuntimeError, 'owned engine cleanup failed'),
+                    ):
+                        owner.close()
+                    self.assertEqual(owner.closed[0]['shutdown'], 'FAILED')
+                    self.assertEqual(process.wait.call_args_list[0].kwargs, {'timeout': 15})
+                    if failure == 'still-live':
+                        process.terminate.assert_called_once_with()
+                        self.assertEqual(process.wait.call_args_list[1].kwargs, {'timeout': 5})
+                    else:
+                        process.terminate.assert_not_called()
+
+    def test_already_exited_process_requires_verified_zero_exit_and_rejects_nonzero(self):
+        # Verified zero exit when retained process already exited before endpoint poll.
+        clean = Mock(pid=321)
+        clean.poll.return_value = 0
+        clean.wait.return_value = 0
+        owner = OwnedEngineProcesses()
+        owner.owned = [(clean, RuntimeLaunch(Path.cwd() / 'already-exited-zero'))]
+        with patch('tools.owned_trading_engine.read_session') as read_meta, patch.object(context_client, 'ContextIpcFacade') as facade_cls:
+            owner.close()
+        read_meta.assert_not_called()
+        facade_cls.assert_not_called()
+        clean.wait.assert_called_once_with(timeout=15)
+        clean.terminate.assert_not_called()
+        self.assertEqual(owner.closed[0]['shutdown'], 'ALREADY_EXITED')
+        self.assertEqual(owner.closed[0]['exit_code'], 0)
+
+        # Pre-exited nonzero (e.g. wait=3) must fail closed and never report ALREADY_EXITED.
+        crashed = Mock(pid=654)
+        crashed.poll.return_value = 3
+        crashed.wait.return_value = 3
+        failed_owner = OwnedEngineProcesses()
+        failed_owner.owned = [(crashed, RuntimeLaunch(Path.cwd() / 'already-exited-nonzero'))]
+        with (
+            patch('tools.owned_trading_engine.read_session') as read_meta,
+            patch.object(context_client, 'ContextIpcFacade') as facade_cls,
+            self.assertRaisesRegex(RuntimeError, 'owned engine cleanup failed'),
+        ):
+            failed_owner.close()
+        read_meta.assert_not_called()
+        facade_cls.assert_not_called()
+        crashed.terminate.assert_not_called()
+        self.assertEqual(crashed.wait.call_args_list[0].kwargs, {'timeout': 15})
+        self.assertEqual(failed_owner.closed[0]['shutdown'], 'FAILED')
+        self.assertEqual(failed_owner.closed[0]['exit_code'], 3)
+
+    def test_unauthenticated_or_foreign_endpoint_never_passes_via_eof_or_receives_command(self):
+        # Different PID (even sharing the same workspace root/name): no facade, no shutdown command.
+        foreign = Mock(pid=123)
+        foreign.poll.return_value = None
+        foreign.wait.return_value = 0
+        owner = OwnedEngineProcesses()
+        owner.owned = [(foreign, RuntimeLaunch(Path.cwd() / 'foreign-owner'))]
+        with (
+            patch('tools.owned_trading_engine.read_session', return_value=SimpleNamespace(process_id=999)),
+            patch.object(context_client, 'ContextIpcFacade') as facade_cls,
+            self.assertRaisesRegex(RuntimeError, 'owned engine cleanup failed'),
+        ):
+            owner.close()
+        facade_cls.assert_not_called()
+        foreign.terminate.assert_called_once_with()
+        self.assertEqual(owner.closed[0]['shutdown'], 'FAILED')
+
+        # Unauthenticated/rejected endpoint error is not misclassified as clean EOF even if process later exits 0.
+        for error in (DomainError('authentication_failed', 'bad auth key'), PermissionError('unauthenticated pipe')):
+            with self.subTest(error=type(error).__name__):
+                process = Mock(pid=123)
+                process.poll.side_effect = [None, 0, 0]
+                process.wait.return_value = 0
+                owner = OwnedEngineProcesses()
+                owner.owned = [(process, RuntimeLaunch(Path.cwd() / 'unauth-endpoint'))]
+                facade = Mock()
+                facade.snapshot.side_effect = error
+                with (
+                    patch('tools.owned_trading_engine.read_session', return_value=SimpleNamespace(process_id=123)),
+                    patch.object(context_client, 'ContextIpcFacade', return_value=facade),
+                    self.assertRaisesRegex(RuntimeError, 'owned engine cleanup failed'),
+                ):
+                    owner.close()
+                facade.execute.assert_not_called()
+                self.assertEqual(owner.closed[0]['shutdown'], 'FAILED')
+
 
 if __name__ == '__main__':
     unittest.main()
