@@ -10,7 +10,7 @@ import json
 import gc
 from pathlib import Path
 from threading import local
-from time import perf_counter
+from time import perf_counter, sleep
 import unittest
 from unittest.mock import patch
 
@@ -75,6 +75,15 @@ class MeasuredLock:
 
 
 class OfficialDailyLargePumpTests(unittest.TestCase):
+    def pump_until_prepared(self, bundle):
+        """The rounds go on beside the full verification; the one that finds it done decides."""
+        end = perf_counter() + 120
+        bundle.pump()
+        while bundle.automatic_runtime.sources._waiting_since is not None:
+            self.assertLess(perf_counter(), end)
+            sleep(0.05)
+            bundle.pump()
+
     def test_real_sqlite_large_cold_work_is_outside_locks_hot_pump_is_inert_and_revision_revalidates(self):
         fixture = native.ConnectedOfficialFixture(self, calendar_data=six_year_calendar())
         started = perf_counter()
@@ -171,7 +180,7 @@ class OfficialDailyLargePumpTests(unittest.TestCase):
         ):
             started = perf_counter()
             measured.phase = 'cold_pump'
-            fixture.bundle.pump()
+            self.pump_until_prepared(fixture.bundle)
             cold_seconds = perf_counter() - started
             cold = {
                 'daily_parses': daily_parser.call_count,
@@ -219,7 +228,7 @@ class OfficialDailyLargePumpTests(unittest.TestCase):
             measured.phase = 'query_adopt'
             fixture.refresh(native.OPEN + timedelta(seconds=1))
             measured.phase = 'revision_pump'
-            fixture.bundle.pump()
+            self.pump_until_prepared(fixture.bundle)
             revision = {
                 'daily_parses': daily_parser.call_count - cold['daily_parses'],
                 'sha_calls': digest.call_count - cold['sha_calls'],

@@ -110,7 +110,8 @@ _ACTION_SHARES = {
 _SHARES = {'safety': 8, 'snapshot': 8, 'command': 4, 'research': 4, 'read': 8}
 _UNREAD = 4  # more connections than all shares together: what a new one asks can always be read, and be answered
 _FULL_SECONDS = 1.0
-_MARKET_POLL_SECONDS = 0.5  # how long a trading round waits for the market poll before it
+# A round starts after 0.5 s and can also wait for daily sources. Leave time for both waits and the protective checks.
+_MARKET_POLL_SECONDS = 0.1
 
 
 def _share(request: Request) -> str:
