@@ -5,6 +5,7 @@ cancels what still waits at the broker, and closes the position last. Each case 
 price stays below the stop, and starts the program again afterwards: the broker holds nothing at the end, and never the opposite.
 """
 
+from dataclasses import replace
 from datetime import timedelta
 import re
 from unittest.mock import patch
@@ -12,13 +13,20 @@ import unittest
 
 import full_day_rehearsal as rehearsal
 from test_trading_full_day_notice_matrix import DAY, FALLING, START, STATES, TEXTS, InFlightTests, SentExitTests
-from quantlab.trading.application.contracts import UiAction
+from quantlab.trading.application.contextnavigation import CompositeFacade
+from quantlab.trading.application.contracts import ContextNavigationRequest, ContextOption, UiAction, UiCommand
 from quantlab.trading.application.manual_contracts import ManualBookForm
+from quantlab.trading.application.notice_contracts import NoticeQuery
+from quantlab.trading.domain.models import Environment, HoldingKind
 from quantlab.trading.domain.notices import KINDS
+from quantlab.trading.runtime.bootstrap import build_runtime
+from quantlab.trading.runtime.config import RuntimeLaunch
+from quantlab.trading.runtime.protocol import Operation, Request
 
-NEXT = rehearsal.date(2026, 10, 26)
+NEXT = rehearsal.date(2026, 10, 27)  # 2026-10-26 is a holiday in built_in_calendar()
 WORKING = ('Submitted', 'PartFilled')
-CLOSE_ENGINE, CANCEL, FLATTEN = '檢查並關閉引擎', '到券商端取消還沒成交的委託', ('把部位平到 0', '最後才平倉')
+SELECT_SIM, CLOSE_ENGINE, ENGINE_CLOSED = '券商模擬', '檢查並關閉引擎', '引擎：已關閉'
+CANCEL, FLATTEN = '到券商端取消還沒成交的委託', ('把部位平到 0', '最後才平倉')
 
 
 class ByHand(InFlightTests, SentExitTests):
@@ -141,7 +149,48 @@ class AdviceTests(ByHand):
         app.before_open(NEXT)
         for index in range(20):
             app.minute(NEXT, index, FALLING)
+        self.assertEqual(app.engine.state.trading_day, NEXT)
         self.assertEqual((app.broker.requests, app.broker.net()), (sent, 0))
+
+    def test_a_position_left_open_over_night_sends_an_exit_on_the_next_session(self):
+        """Positive control for NEXT: 2026-10-26 is a holiday; on 2026-10-27 an unclosed swing position gets an exit order."""
+        for flattened in (False, True):
+            with self.subTest(flattened=flattened):
+                self.held('running')
+                app = self.app
+                engine, lot = app.engine, self.lot()
+                swing = replace(lot.policy, kind=HoldingKind.SWING, min_days=1, max_days=60)
+                with engine.lock:
+                    engine._persist(
+                        'rehearsal',
+                        replace(engine.state, positions=tuple(replace(row, policy=swing) if row is lot else row for row in engine.state.positions)),
+                    )
+                self.assertNotIn(rehearsal.date(2026, 10, 26), engine.calendar.days)
+                self.assertIn(NEXT, engine.calendar.days)
+                app.broker.hold = True
+                app.silence(DAY, START, 285)
+                app.broker.quotes_down = False
+                for index in range(296, 300):
+                    app.minute(DAY, index, FALLING)
+                for second in (0, 6, 12, 20, 40, 60):
+                    app.clock.value = rehearsal.taipei(DAY, 13, 45) + timedelta(seconds=second)
+                    app.cycle()
+                self.assertEqual(self.told()['EXIT_LEFT_OPEN'].action_code, 'WATCH_NEXT_SESSION')
+                self.assertTrue(app.do(UiAction.SHUTDOWN_ENGINE).accepted)
+                app.close()
+                self.cancel()
+                if flattened:
+                    self.flatten()
+                app.broker.hold = False
+                sent = app.broker.requests
+                app.clock.value = rehearsal.taipei(NEXT, 8, 20)
+                app.start()
+                app.before_open(NEXT)
+                for index in range(8):
+                    app.minute(NEXT, index, FALLING)
+                self.assertEqual(app.engine.state.trading_day, NEXT)
+                self.assertEqual((app.broker.requests - sent, app.broker.net()), (0 if flattened else 1, 0))
+                app.close()
 
     def test_a_position_left_over_night_is_closed_by_hand_before_the_program_starts(self):
         """The last urgent notice of the day; the owner acts at the next open."""
@@ -166,6 +215,7 @@ class AdviceTests(ByHand):
                 app.start()
                 for index in range(5, 15):
                     app.minute(NEXT, index, FALLING)
+                self.assertEqual(app.engine.state.trading_day, NEXT)
                 self.assertEqual((app.broker.requests, app.broker.net()), (sent, 0))
                 app.close()
 
@@ -228,7 +278,10 @@ class AdviceTests(ByHand):
             with self.subTest(action):
                 last = max(text.find(words) for words in FLATTEN) if action != 'RESTART_AND_RECONCILE' else text.index('把部位平到 0')
                 self.assertGreater(last, text.index(CANCEL))
+                self.assertGreater(text.index(CLOSE_ENGINE), text.index(SELECT_SIM))
                 if action != 'RESTART_AND_RECONCILE':  # that engine is locked
+                    self.assertGreater(text.index(ENGINE_CLOSED), text.index(CLOSE_ENGINE))
+                    self.assertGreater(text.index(CANCEL), text.index(ENGINE_CLOSED))
                     self.assertGreater(text.index(CANCEL), text.index(CLOSE_ENGINE))
 
 
@@ -304,9 +357,133 @@ class MismatchTests(ByHand):
             self.assertIn('POSITION_MISMATCH', self.urgent())
 
 
-for case in (ByHand, AdviceTests, WhyTests, MismatchTests):  # the tests of the borrowed cases run where they are written
+class _BrokerHost:
+    """How CompositeFacade talks to the rehearsed broker simulation engine."""
+
+    def __init__(self, app):
+        self.app = app
+
+    def snapshot(self):
+        return self.app.state()
+
+    def execute(self, command):
+        return self.app.request(Operation.COMMAND, command).receipt
+
+    def notices(self, query):
+        app = self.app
+        request = Request(
+            'q',
+            rehearsal.SIM,
+            app.alias,
+            rehearsal.datetime.now(rehearsal.UTC) + timedelta(seconds=20),
+            Operation.NOTICES,
+            notices=query,
+        )
+        return rehearsal.loads(rehearsal.dumps(rehearsal.server._dispatch(app.bundle, request))).notices
+
+
+class _DualEnginePort:
+    """Two engines behind real CompositeFacade: local selected first, broker simulation connected."""
+
+    def __init__(self, local, broker, broker_account):
+        local_accounts = tuple(row.account_ref for row in local.snapshot().accounts) or ('local-stock',)
+        self.options = (
+            ContextOption('local', '', Environment.LOCAL, local_accounts),
+            ContextOption('broker', 'rehearsal', rehearsal.SIM, (broker_account,)),
+        )
+        self.facades = {'local': local, 'broker': broker}
+        self.selected = ('local', local_accounts[0])
+
+    def list_contexts(self):
+        return self.options
+
+    def current_sinopac(self):
+        return self.facades['broker']
+
+    def open_context(self, context_id, account_ref):
+        return self.facades[context_id]
+
+    def persist_selection(self, context_id, account_ref):
+        self.selected = context_id, account_ref
+
+
+class SelectedEnvironmentTests(ByHand):
+    """B1: notices come from the broker engine, while SHUTDOWN_ENGINE targets the selected environment."""
+
+    def dual_engines(self):
+        self.held('running')
+        self.resting()
+        local = build_runtime(RuntimeLaunch(rehearsal.temporary_root(self)))
+        self.addCleanup(local.close)
+        host = _BrokerHost(self.app)
+        port = _DualEnginePort(local, host, self.app.alias)
+        facade = CompositeFacade(port, 'local', local)
+        return facade, local, host, port
+
+    def test_selecting_broker_simulation_before_shutdown_prevents_reversal(self):
+        facade, local, host, port = self.dual_engines()
+        app = self.app
+        before = facade.snapshot()
+        self.assertEqual((before.environment, before.positions), (Environment.LOCAL, ()))
+        urgent = {row.code: row for row in facade.notices(NoticeQuery('CURRENT')).notices if row.level == 'URGENT' and row.ended_at is None}
+        self.assertEqual(urgent['EXIT_UNFILLED'].action_code, 'CHECK_EXIT_ORDER')
+        switched = facade.navigate_context(ContextNavigationRequest('local', before.context_epoch, 'broker', rehearsal.SIM, app.alias))
+        self.assertTrue(switched.accepted, switched)
+        selected = facade.snapshot()
+        self.assertEqual((selected.environment, selected.account_ref, port.selected), (rehearsal.SIM, app.alias, ('broker', app.alias)))
+        self.assertNotEqual(selected.engine_state, 'CLOSED')
+        self.assertEqual(len(selected.positions), 1)
+        receipt = facade.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, selected.version, context_id=selected.context_id, context_epoch=selected.context_epoch))
+        self.assertTrue(receipt.accepted, receipt)
+        self.assertEqual((facade.snapshot().engine_state, host.snapshot().engine_state), ('CLOSED', 'CLOSED'))
+        self.assertTrue(app.engine.state.engine_closed)
+        self.assertNotEqual(local.snapshot().engine_state, 'CLOSED')
+        # Even without closing the program (or with a leftover broker engine process), cancelling and flattening cannot reverse.
+        sent = app.broker.requests
+        self.seconds(10)
+        self.cancel()
+        self.seconds(10)
+        self.assertEqual(app.broker.requests, sent)
+        self.flatten()
+        app.broker.hold = False
+        app.broker.fill_working()
+        self.seconds(30)
+        self.assertEqual((app.broker.requests, app.broker.net()), (sent, 0))
+        app.close()
+        app.start()
+        self.seconds(30)
+        self.assertEqual((app.broker.requests, app.broker.net()), (sent, 0))
+        self.assertFalse(app.engine.state.reconciled)
+        app.close()
+
+    def test_shutting_down_while_local_is_selected_leaves_the_broker_engine_running_and_reverses(self):
+        facade, local, host, _port = self.dual_engines()
+        app = self.app
+        before = facade.snapshot()
+        self.assertEqual(before.environment, Environment.LOCAL)
+        urgent = {row.code: row for row in facade.notices(NoticeQuery('CURRENT')).notices if row.level == 'URGENT' and row.ended_at is None}
+        self.assertEqual(urgent['EXIT_UNFILLED'].action_code, 'CHECK_EXIT_ORDER')
+        receipt = facade.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, before.version, context_id=before.context_id, context_epoch=before.context_epoch))
+        self.assertTrue(receipt.accepted, receipt)
+        self.assertEqual((facade.snapshot().engine_state, local.snapshot().engine_state), ('CLOSED', 'CLOSED'))
+        self.assertFalse(app.engine.state.engine_closed)
+        self.assertNotEqual(host.snapshot().engine_state, 'CLOSED')
+        sent = app.broker.requests
+        self.cancel()
+        self.seconds(6)
+        self.assertEqual(app.broker.requests, sent + 1)
+        self.flatten()
+        app.broker.hold = False
+        app.broker.fill_working()
+        self.seconds(30)
+        self.assertEqual((app.broker.net(), sum(lot.quantity for lot in app.engine.state.positions)), (-4, 0))
+        self.assertIn('POSITION_MISMATCH', self.urgent())
+        app.close()
+
+
+for case in (ByHand, AdviceTests, WhyTests, MismatchTests, SelectedEnvironmentTests):  # the tests of the borrowed cases run where they are written
     for name in dir(case):
-        if name.startswith('test_') and not any(name in vars(own) for own in (AdviceTests, WhyTests, MismatchTests)):
+        if name.startswith('test_') and not any(name in vars(own) for own in (AdviceTests, WhyTests, MismatchTests, SelectedEnvironmentTests)):
             setattr(case, name, None)
 del ByHand, InFlightTests, SentExitTests, case
 

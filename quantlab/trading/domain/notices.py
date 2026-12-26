@@ -58,6 +58,8 @@ KINDS: Mapping[str, Kind] = {
     'RECONCILE_INTERRUPTED': Kind(URGENT, 'CHECK_BROKER_POSITION', session=True),
     # More than the ledger holds, or the other way round. A fill is at the broker a moment before it is in the ledger.
     'POSITION_MISMATCH': Kind(URGENT, 'CLOSE_AT_BROKER', timedelta(seconds=10), session=True),
+    # Of a contract the program does not know: it may well be the owner's own, but nothing is reconciled while it is there.
+    'POSITION_UNRECOGNIZED': Kind(WARNING, 'CLOSE_AT_BROKER', timedelta(seconds=10), session=True),
     'QUOTE_INTERRUPTED': Kind(URGENT, 'CHECK_BROKER_POSITION', timedelta(seconds=10), 'QUOTE', session=True),
     'QUOTE_LIMIT_LOCKED': Kind(URGENT, 'WATCH_PRICE', timedelta(seconds=10), 'QUOTE', session=True),
     'QUOTE_UNTRADED': Kind(WARNING, 'WATCH_PRICE', timedelta(seconds=10), 'QUOTE', FLAPPING_FOR, session=True, once=True),
@@ -78,12 +80,13 @@ KINDS: Mapping[str, Kind] = {
 }
 # They happen; they do not last.
 EVENTS = frozenset(code for code, kind in KINDS.items() if kind.level == INFO)
+LATE_REPORT = KINDS['POSITION_MISMATCH'].confirm  # a delayed fill report has the same confirmation window
 SENDING = timedelta(seconds=10)  # an order handed to the broker for so long without an answer is in doubt as well
 _LOCKS = {'STALLED': 'ENGINE_STALLED', 'LEDGER': 'LEDGER_FAILED', 'FAULT': 'ENGINE_FAULT'}
 # Whether a position is affected follows from the trouble itself, not from what the book holds now.
 _EXITS = tuple(code for code, kind in KINDS.items() if kind.family == 'EXIT')
 QUOTES = tuple(code for code, kind in KINDS.items() if kind.family == 'QUOTE')
-_OWN_POSITION = frozenset((*_EXITS, *QUOTES, 'ORDER_UNKNOWN', 'POSITION_MISMATCH', 'SHADOW_STOPPED', 'BACKUP_FAILED'))
+_OWN_POSITION = frozenset((*_EXITS, *QUOTES, 'ORDER_UNKNOWN', 'POSITION_MISMATCH', 'POSITION_UNRECOGNIZED', 'SHADOW_STOPPED', 'BACKUP_FAILED'))
 
 
 def _about(subject: str) -> str:
@@ -120,7 +123,9 @@ class Snapshot:
     locked: tuple[tuple[str, bool], ...] = ()  # the same of contracts that have no buyer or no seller: they are at their limit
     untraded: tuple[str, ...] = ()  # open positions whose quote is answered but too old to judge their stop by: nothing traded
     unjudged: frozenset[tuple[str, str]] = frozenset()  # (code, instrument) that this moment says nothing about, as an auction
-    mismatched: tuple[str, ...] | None = None  # instruments of which the broker holds more than the ledger, or the opposite
+    # Instruments of which the broker holds more than the ledger, or the opposite; False: a report under way would explain it.
+    mismatched: tuple[tuple[str, bool], ...] | None = None
+    unrecognized: bool | None = None  # the broker holds a contract that is not in the catalog
     ended: tuple[tuple[str, str, datetime], ...] = ()  # (code, instrument) that ended with a session of the instrument, and when
     book: bool = True  # False: there never was a ledger, so there is no position of the program
     broker: str = ''
@@ -201,8 +206,12 @@ def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str
     if facts.mismatched is None or not facts.in_session:
         undecided.add('POSITION_MISMATCH')
     else:
-        for subject in facts.mismatched:
-            add('POSITION_MISMATCH', subject, position=YES)
+        for subject, plain in facts.mismatched:
+            add('POSITION_MISMATCH', subject, position=YES, confirm=None if plain else LATE_REPORT)
+    if facts.unrecognized is None or not facts.in_session:
+        undecided.add('POSITION_UNRECOGNIZED')
+    elif facts.unrecognized:
+        add('POSITION_UNRECOGNIZED', position=YES)
 
     # Between two sessions nothing can be closed: a connection lost at night waits for the next opening.
     for code, part, detail in (

@@ -473,6 +473,17 @@ class StockQuoteTests(Day):
                     self.assertIsNotNone(self.quotes()[0].ended_at)
                     self.app.close()
 
+    def test_a_one_sided_quote_without_a_last_price_is_an_interruption_not_a_limit(self):
+        for name, answer in (('ask only without last', (0, 18000, 0)), ('bid only without last', (22000, 0, 0))):
+            with self.subTest(name):
+                self.begin()
+                self.watch((10, 0), (10, 2))
+                self.answers(*answer)
+                self.watch((10, 2), (10, 4))
+                (row,) = self.quotes()
+                self.assertEqual((row.code, row.level, row.position, row.ended_at), ('QUOTE_INTERRUPTED', 'URGENT', 'YES', None))
+                self.app.close()
+
     def test_the_closing_auction_without_a_buyer_is_no_limit(self):
         self.begin()
         self.watch((13, 20), (13, 25))

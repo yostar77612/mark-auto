@@ -1,11 +1,13 @@
 """Authenticated local IPC; bytes only, no pickle, no network listener."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 from multiprocessing.connection import Client
 from pathlib import Path
 import os
+from threading import local
 from uuid import uuid4
 
 from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
@@ -42,6 +44,46 @@ class Session:
     process_id: int
 
 
+@dataclass(frozen=True)
+class _SessionIdentity:
+    process_id: int
+    family: str
+    address: str
+
+
+_SESSION_CAPTURE = local()
+
+
+def _session_identity(session: object) -> _SessionIdentity | None:
+    process_id = getattr(session, 'process_id', None)
+    family = getattr(session, 'family', None)
+    address = getattr(session, 'address', None)
+    expected_family = 'AF_PIPE' if os.name == 'nt' else 'AF_UNIX'
+    if type(process_id) is not int or process_id <= 0:
+        return None
+    if family != expected_family or type(address) is not str or not address:
+        return None
+    if os.name == 'nt' and not address.startswith('\\\\.\\pipe\\markauto-v2-'):
+        return None
+    if os.name != 'nt' and not Path(address).is_absolute():
+        return None
+    return _SessionIdentity(process_id, family, address)
+
+
+@contextmanager
+def _capture_authenticated_session(target: 'IpcFacade'):
+    stack = getattr(_SESSION_CAPTURE, 'stack', None)
+    if stack is None:
+        stack = []
+        _SESSION_CAPTURE.stack = stack
+    slot: list[tuple[Response, _SessionIdentity | None]] = []
+    stack.append((target, slot))
+    try:
+        yield slot
+    finally:
+        stack.pop()
+
+
 def read_session(root: Path) -> Session:
     path = root / 'engine-session-v2.json'
     if path.is_symlink() or path.stat().st_size > 8192:
@@ -63,6 +105,8 @@ def read_session(root: Path) -> Session:
 
 
 class IpcFacade:
+    _use_instance_closed_cache = True
+
     def __init__(self, root: Path, *, environment: Environment = Environment.LOCAL, account_ref: str = 'local-stock'):
         initialize()
         from quantlab.trading.domain.validation import identity
@@ -122,6 +166,11 @@ class IpcFacade:
             raise DomainError('validation_failed', 'response identity mismatch')
         if response.code:
             raise DomainError(response.code, 'engine rejected request')
+        stack = getattr(_SESSION_CAPTURE, 'stack', None)
+        if stack:
+            owner, slot = stack[-1]
+            if owner is self:
+                slot.append((response, _session_identity(session)))
         return response
 
     def candidates(self):
@@ -215,7 +264,7 @@ class IpcFacade:
         return response.alerts
 
     def snapshot(self) -> UiState:
-        if self.closed_state is not None:
+        if self._use_instance_closed_cache and self.closed_state is not None:
             return self.closed_state
         response = self.request(Operation.SNAPSHOT)
         if not isinstance(response.state, UiState):

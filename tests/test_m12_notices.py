@@ -43,6 +43,7 @@ def well(now, **values):
         unknown_orders=(),
         quotes=(),
         mismatched=(),
+        unrecognized=False,
         broker=UP,
         reconciliation=UP,
         market=UP,
@@ -72,7 +73,8 @@ WRONG = {
     'RECONCILE_INTERRUPTED': (dict(reconciliation=DOWN), ''),
     'QUOTE_INTERRUPTED': (dict(quotes=(('TMF', True),)), 'TMF'),
     'QUOTE_LIMIT_LOCKED': (dict(locked=(('TMF', True),)), 'TMF'),
-    'POSITION_MISMATCH': (dict(mismatched=('TMF',)), 'TMF'),
+    'POSITION_MISMATCH': (dict(mismatched=(('TMF', True),)), 'TMF'),
+    'POSITION_UNRECOGNIZED': (dict(unrecognized=True), ''),
     'QUOTE_UNTRADED': (dict(untraded=('TMF',)), 'TMF'),
     'MARKET_INTERRUPTED': (dict(market=DOWN), ''),
     'AUTOMATIC_PAUSED': (dict(automatic='HALTED', automatic_code='automatic_market_gap'), ''),
@@ -174,6 +176,22 @@ class RuleTests(Folder):
         for now in (at(hour=20), at(hour=8, minute=30), at(date(2026, 12, 26)), at(date(2026, 12, 25))):  # night, before the open, Saturday, a holiday
             facts = well(now, broker=DOWN, reconciliation=DOWN, market=DOWN, exits=(('TMF', 'EXIT_UNKNOWN'),))
             self.assertEqual([row.code for row in judge(facts).raised], ['EXIT_UNKNOWN'], now)
+
+    def test_outside_the_session_a_position_mismatch_is_undecided_and_ends_at_the_close(self):
+        wrong = dict(mismatched=(('TMF', True),))
+        self.assertEqual([row.code for row in judge(well(at(hour=10), **wrong)).raised], ['POSITION_MISMATCH'])
+        for now in (at(hour=13, minute=45), at(hour=20), at(hour=8, minute=30), at(date(2026, 12, 26)), at(date(2026, 12, 25))):
+            judgement = judge(well(now, **wrong))
+            self.assertEqual(judgement.raised, (), now)
+            self.assertIn('POSITION_MISMATCH', judgement.undecided, now)
+        self.run_from(at(FRIDAY, 13, 44), 30, **wrong)
+        self.run_from(at(FRIDAY, 13, 46), 60 * 60 * 20, 600, **wrong)
+        (row,) = self.shown()
+        self.assertEqual((row.code, row.ended_at, row.unresolved, row.superseded), ('POSITION_MISMATCH', at(FRIDAY, 13, 45), True, True))
+        self.run_from(at(MONDAY, 8, 30), 60, **wrong)
+        self.assertEqual([row for row in self.shown() if not row.ended_at], [])
+        self.run_from(at(MONDAY, 8, 45), 20, **wrong)
+        self.assertEqual([row.started_at >= at(MONDAY, 8, 45) for row in self.shown() if not row.ended_at], [True])
 
     def test_what_lasts_at_the_close_ends_with_it_unresolved_and_is_judged_anew(self):
         for code in ('BROKER_DISCONNECTED', 'RECONCILE_INTERRUPTED', 'QUOTE_INTERRUPTED', 'MARKET_INTERRUPTED'):
@@ -761,7 +779,7 @@ class ContractTests(Folder):
         for position in (YES, NO, UNKNOWN):
             self.assertIn('notice.position.' + position.lower(), texts)
         numbers = [order for _phase, order, _key, _value in ENTRIES]
-        self.assertEqual(numbers, [*range(3830, 3898), 4341, 4342])
+        self.assertEqual(numbers, [*range(3830, 3898), 4341, 4342, 4343])
         self.assertNotIn('行情查詢正常', ''.join(texts.values()))  # nobody checked that
         self.assertNotIn('網路', texts['notice.what.quote_limit_locked'] + texts['notice.action.watch_price'])
 

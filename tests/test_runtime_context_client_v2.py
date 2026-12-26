@@ -4,11 +4,15 @@ These cases exercise the standard configuration/client path. They do not log
 in to an SDK, resolve credentials, submit orders or establish broker readiness.
 """
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from hashlib import sha256
 import json
 import multiprocessing
+from multiprocessing import AuthenticationError
+import os
 from pathlib import Path
 import tempfile
+from threading import Event, Lock, Thread
 import time
 from types import SimpleNamespace
 import unittest
@@ -23,12 +27,13 @@ from desktop_app.strings.catalog import ui_text
 from desktop_app.features.trading import TradingWindow
 from desktop_app.features.trading.wizard import StrategyWizard
 from quantlab.trading.application.contextnavigation import CompositeFacade
-from quantlab.trading.application.contracts import UiAction, UiCommand, UiReceipt
-from quantlab.trading.domain.models import Environment, HoldingKind
+from quantlab.trading.application.contracts import AccountView, UiAction, UiCommand, UiReceipt, UiState
+from quantlab.trading.domain.models import Environment, HoldingKind, Market
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime.config import RuntimeLaunch, load_profile
+from quantlab.trading.runtime import context_client
 from quantlab.trading.runtime.context_client import ContextIpcFacade, RuntimeContextManager, ensure_engine
-from quantlab.trading.runtime.ipc import read_session
+from quantlab.trading.runtime.ipc import IpcFacade, Session, read_session
 from test_trading_runtime_context import close_owned_test_context, close_owned_test_process, profile_fixture, serve_fixture
 from tools.owned_trading_engine import OwnedEngineProcesses
 from datetime import date, datetime, timedelta, timezone
@@ -62,7 +67,7 @@ from quantlab.trading.domain.sector import QuoteRow
 from quantlab.trading.domain.watch import WatchInstrument, WatchKind
 from quantlab.trading.runtime.market_terminal_settings import MarketTerminalSettings
 from quantlab.trading.domain.sector_alerts import MinuteStat, SectorAlertParams
-from quantlab.trading.runtime.protocol import Operation
+from quantlab.trading.runtime.protocol import Operation, Request, Response
 from quantlab.trading.runtime.sector_settings import SectorAlertSettings
 from quantlab.trading.runtime.server import _dispatch
 
@@ -642,6 +647,1245 @@ class ResearchStrategyTransportTests(unittest.TestCase):
         view, sent = self.call(ResearchStrategyQuery('TAIFEX:TXFR1'))
         self.assertEqual(sent.operation, Operation.RESEARCH_STRATEGIES)
         self.assertEqual((view.instrument_id, view.state, view.rows), ('TAIFEX:TXFR1', 'OFFLINE', ()))
+
+
+@dataclass(frozen=True)
+class _FakeUiState:
+    engine_state: str
+    environment: Environment = Environment.LOCAL
+    account_ref: str = 'local-stock'
+    configuration_id: str = 'cfg-local'
+    context_id: str = 'local'
+    version: int = 1
+    accounts: tuple[AccountView, ...] = (
+        AccountView('local-stock', Environment.LOCAL, Market.STOCK, Decimal('60000'), 'READY'),
+        AccountView('local-futures', Environment.LOCAL, Market.INDEX_FUTURE, Decimal('40000'), 'READY'),
+    )
+    financial_facts_verified: bool = True
+
+
+class ContextIpcClosedCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.launch = RuntimeLaunch(Path(self.temp.name).resolve() / 'local', Environment.LOCAL, account_ref='local-stock')
+        self.root_key = self.launch.root.resolve()
+        self.addCleanup(self._cleanup_root)
+
+    def _cleanup_root(self):
+        with context_client._STATE_LOCK:
+            context_client._CLOSED.pop(self.root_key, None)
+            context_client._CLOSED_IDENTITY.pop(self.root_key, None)
+            context_client._STARTED.pop(self.root_key, None)
+            context_client._CLOSE_EPOCH.pop(self.root_key, None)
+            context_client._LAUNCH_EPOCH.pop(self.root_key, None)
+            context_client._OBSERVED_LIVE.pop(self.root_key, None)
+
+    def _session(self, pid: int) -> Session:
+        return _make_session(self.root_key, pid, f'closed-cache-{pid}')
+
+    def record_shutdown(self, facade, closed_state, *, pid=4100, drop_session=False):
+        session = self._session(pid)
+        current_session = [session]
+        sent_request_id = ['']
+
+        def fake_read_session(_path):
+            if current_session[0] is None:
+                raise FileNotFoundError('session removed')
+            return current_session[0]
+
+        class _Wire:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def send_bytes(self, raw):
+                sent_request_id[0] = loads(raw.decode('utf-8')).request_id
+
+            def poll(self, timeout):
+                if timeout != 10:
+                    raise AssertionError(f'unexpected timeout {timeout!r}')
+                return True
+
+            def recv_bytes(self, _max_bytes):
+                if drop_session:
+                    current_session[0] = None
+                return b'authenticated-closed-reply'
+
+        def fake_client(address, *, family=None, authkey=None):
+            if (address, family, authkey) != (session.address, session.family, session.key):
+                raise AuthenticationError('session auth mismatch')
+            return _Wire()
+
+        def fake_loads(_raw):
+            return Response(sent_request_id[0], state=closed_state, receipt=UiReceipt(True, 'completed', ''))
+
+        with (
+            patch('quantlab.trading.runtime.ipc.read_session', side_effect=fake_read_session),
+            patch('quantlab.trading.runtime.context_client.read_session', side_effect=fake_read_session),
+            patch('quantlab.trading.runtime.ipc.Client', side_effect=fake_client),
+            patch('quantlab.trading.runtime.ipc.loads', side_effect=fake_loads),
+        ):
+            receipt = facade.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 1))
+        self.assertTrue(receipt.accepted)
+        self.assertIsNone(facade.closed_state)
+        return receipt
+
+    def test_authenticated_shutdown_cached_by_pid_and_falls_back_when_dead_or_missing(self):
+        facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+        facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+        closed = _FakeUiState('CLOSED', version=4)
+        self.record_shutdown(facade1, closed, pid=4100, drop_session=True)
+        self.assertEqual(context_client._CLOSED.get(self.root_key), (closed, 4100))
+
+        with (
+            patch('quantlab.trading.runtime.context_client.read_session', side_effect=FileNotFoundError('missing')),
+            patch('quantlab.trading.runtime.context_client._alive', return_value=False),
+            patch.object(IpcFacade, 'snapshot', side_effect=OSError('closed')) as snap,
+        ):
+            self.assertEqual(facade2.snapshot(), closed)
+            self.assertEqual(facade1.snapshot(), closed)
+            self.assertEqual(snap.call_count, 2)
+
+        with (
+            patch('quantlab.trading.runtime.context_client.read_session', return_value=self._session(4100)),
+            patch('quantlab.trading.runtime.context_client._alive', return_value=False),
+            patch.object(IpcFacade, 'snapshot', side_effect=EOFError('eof')) as snap,
+        ):
+            self.assertEqual(facade2.snapshot(), closed)
+            self.assertEqual(facade1.snapshot(), closed)
+            self.assertEqual(snap.call_count, 2)
+
+    def test_same_live_pid_refuses_fallback_and_preserves_cache_until_dead(self):
+        facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+        facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+        closed = _FakeUiState('CLOSED', version=4)
+        self.record_shutdown(facade1, closed, pid=4100)
+
+        for error in (OSError('busy'), EOFError('partial')):
+            with (
+                patch('quantlab.trading.runtime.context_client.read_session', return_value=self._session(4100)),
+                patch('quantlab.trading.runtime.context_client._alive', return_value=True),
+                patch.object(IpcFacade, 'snapshot', side_effect=error) as snap,
+            ):
+                with self.assertRaises(type(error)):
+                    facade2.snapshot()
+                with self.assertRaises(type(error)):
+                    facade1.snapshot()
+                self.assertEqual(snap.call_count, 2)
+            self.assertEqual(context_client._CLOSED.get(self.root_key), (closed, 4100))
+
+        with (
+            patch('quantlab.trading.runtime.context_client.read_session', return_value=self._session(4100)),
+            patch('quantlab.trading.runtime.context_client._alive', return_value=False),
+            patch.object(IpcFacade, 'snapshot', side_effect=OSError('closed')) as snap,
+        ):
+            self.assertEqual(facade2.snapshot(), closed)
+            self.assertEqual(facade1.snapshot(), closed)
+            self.assertEqual(snap.call_count, 2)
+
+    def test_new_session_pid_rejects_and_discards_prior_closure(self):
+        facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+        facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+        closed = _FakeUiState('CLOSED', version=4)
+        self.record_shutdown(facade1, closed, pid=4100)
+
+        with (
+            patch('quantlab.trading.runtime.context_client.read_session', return_value=self._session(4200)),
+            patch('quantlab.trading.runtime.context_client._alive', return_value=True),
+            patch.object(IpcFacade, 'snapshot', side_effect=EOFError('restart read failure')) as snap,
+        ):
+            with self.assertRaises(EOFError):
+                facade2.snapshot()
+            snap.assert_called_once()
+        self.assertNotIn(self.root_key, context_client._CLOSED)
+
+        with (
+            patch('quantlab.trading.runtime.context_client.read_session', side_effect=FileNotFoundError('missing')),
+            patch('quantlab.trading.runtime.context_client._alive', return_value=False),
+            patch.object(IpcFacade, 'snapshot', side_effect=OSError('down')) as snap,
+        ):
+            with self.assertRaises(OSError):
+                facade1.snapshot()
+            with self.assertRaises(OSError):
+                facade2.snapshot()
+            self.assertEqual(snap.call_count, 2)
+
+    def test_successful_open_snapshot_invalidates_prior_closure_across_facades(self):
+        for seen_by in ('second_facade', 'original_facade'):
+            with self.subTest(seen_by=seen_by):
+                context_client._CLOSED.pop(self.root_key, None)
+                facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+                facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+                closed = _FakeUiState('CLOSED', version=4)
+                opened = _FakeUiState('STOPPED', version=1)
+                self.record_shutdown(facade1, closed, pid=4100)
+
+                probe = facade2 if seen_by == 'second_facade' else facade1
+                with patch.object(IpcFacade, 'snapshot', return_value=opened) as snap:
+                    self.assertEqual(probe.snapshot(), opened)
+                    snap.assert_called_once()
+                self.assertNotIn(self.root_key, context_client._CLOSED)
+
+                with (
+                    patch('quantlab.trading.runtime.context_client.read_session', side_effect=FileNotFoundError('missing')),
+                    patch('quantlab.trading.runtime.context_client._alive', return_value=False),
+                    patch.object(IpcFacade, 'snapshot', side_effect=OSError('read failed after restart')) as snap,
+                ):
+                    with self.assertRaises(OSError):
+                        facade2.snapshot()
+                    with self.assertRaises(OSError):
+                        facade1.snapshot()
+                    self.assertEqual(snap.call_count, 2)
+
+    def test_live_started_process_and_configuration_mismatch_reject_fallback(self):
+        facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+        facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+        closed = _FakeUiState('CLOSED', version=4)
+        self.record_shutdown(facade1, closed, pid=4100)
+
+        fake_proc = Mock(pid=7777)
+        fake_proc.poll.return_value = None
+        with (
+            patch.dict(context_client._STARTED, {self.root_key: fake_proc}),
+            patch('quantlab.trading.runtime.context_client.read_session', side_effect=FileNotFoundError('missing')),
+            patch('quantlab.trading.runtime.context_client._alive', side_effect=lambda pid: pid == 7777),
+            patch.object(IpcFacade, 'snapshot', side_effect=OSError('starting')) as snap,
+        ):
+            with self.assertRaises(OSError):
+                facade2.snapshot()
+            with self.assertRaises(OSError):
+                facade1.snapshot()
+            self.assertEqual(snap.call_count, 2)
+
+        mismatched = (
+            ('configuration_id', ContextIpcFacade(self.launch, 'cfg-other')),
+            ('environment', ContextIpcFacade(replace(self.launch, environment=Environment.BROKER_SIMULATION, account_ref='sinopac-test'), 'cfg-local')),
+        )
+        for label, other in mismatched:
+            with self.subTest(mismatch=label):
+                self.record_shutdown(facade1, closed, pid=4100)
+                with (
+                    patch('quantlab.trading.runtime.context_client.read_session', side_effect=FileNotFoundError('missing')),
+                    patch('quantlab.trading.runtime.context_client._alive', return_value=False),
+                    patch.object(IpcFacade, 'snapshot', side_effect=OSError('down')) as snap,
+                ):
+                    with self.assertRaises((OSError, DomainError)):
+                        other.snapshot()
+                    snap.assert_called_once()
+
+
+def _make_ui_state(
+    engine_state: str = 'STOPPED',
+    *,
+    environment: Environment = Environment.LOCAL,
+    account_ref: str = 'local-stock',
+    configuration_id: str = 'cfg-local',
+    context_id: str = 'local',
+    version: int = 1,
+    accounts: tuple[AccountView, ...] | None = None,
+) -> UiState:
+    if accounts is None:
+        if environment is Environment.LOCAL:
+            accounts = (
+                AccountView('local-stock', Environment.LOCAL, Market.STOCK, Decimal('60000'), 'READY'),
+                AccountView('local-futures', Environment.LOCAL, Market.INDEX_FUTURE, Decimal('40000'), 'READY'),
+            )
+        else:
+            accounts = (AccountView(account_ref, environment, Market.STOCK, Decimal('60000'), 'READY'),)
+    return UiState(
+        environment=environment,
+        account_ref=account_ref,
+        engine_state=engine_state,
+        policy_label='local',
+        allocated_cash=Decimal('100000'),
+        daily_pnl=Decimal('0'),
+        remaining_risk=Decimal('2000'),
+        quote_status='LIVE',
+        version=version,
+        trading_day='2026-10-27',
+        synthetic_data=True,
+        accounts=accounts,
+        context_id=context_id,
+        configuration_id=configuration_id,
+    )
+
+
+def _make_session(root: Path, pid: int, tag: str, *, family: str | None = None, address: str | None = None) -> Session:
+    actual_family = family or ('AF_PIPE' if os.name == 'nt' else 'AF_UNIX')
+    if address is not None:
+        actual_address = address
+    elif actual_family == 'AF_PIPE':
+        actual_address = f'\\\\.\\pipe\\markauto-v2-{tag}'
+    else:
+        actual_address = str(root / f'engine-{tag}.sock')
+    key = sha256(f'auth-{tag}-{pid}'.encode('utf-8')).digest()
+    return Session(actual_address, actual_family, key, pid)
+
+
+@dataclass
+class _MockEngine:
+    tag: str
+    session: Session
+    state: UiState
+    listening: bool = True
+    market_selected: str = 'TWSE:2330'
+
+
+class _MockAuthenticatedConnection:
+    def __init__(self, bus: '_AuthenticatedMockBus', engine: _MockEngine):
+        self._bus = bus
+        self._engine = engine
+        self._request: Request | None = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def send_bytes(self, payload: bytes) -> None:
+        decoded = loads(payload.decode('utf-8'))
+        if not isinstance(decoded, Request):
+            raise AssertionError(f'expected typed Request, got {type(decoded)!r}')
+        self._request = decoded
+
+    def poll(self, timeout: float) -> bool:
+        if timeout != 10:
+            raise AssertionError(f'expected 10s local IPC poll deadline, got {timeout!r}')
+        return True
+
+    def recv_bytes(self, _maxlength: int) -> bytes:
+        assert self._request is not None
+        request = self._request
+        hook = self._bus.before_reply
+        if hook is not None:
+            hook(self._engine, request)
+        with self._bus.lock:
+            action = request.command.action if request.command is not None else None
+            self._bus.request_log.append((self._engine.tag, request.operation, action))
+            if request.operation is Operation.SNAPSHOT:
+                response = Response(request.request_id, state=self._engine.state)
+            elif request.operation is Operation.MARKET_PREFERENCES:
+                response = Response(request.request_id, market_selected=self._engine.market_selected)
+            elif request.operation is Operation.COMMAND and request.command is not None and request.command.action is UiAction.SHUTDOWN_ENGINE:
+                closed = replace(self._engine.state, engine_state='CLOSED', version=self._engine.state.version + 1)
+                self._engine.state = closed
+                response = Response(request.request_id, state=closed, receipt=UiReceipt(True, 'completed', ''))
+            else:
+                raise AssertionError(f'unexpected operation in mock bus: {request.operation!r}')
+        return dumps(response).encode('utf-8')
+
+
+class _AuthenticatedMockBus:
+    def __init__(self):
+        self.lock = Lock()
+        self.engines_by_address: dict[str, _MockEngine] = {}
+        self.active_session: Session | None = None
+        self.session_error: Exception | None = None
+        self.alive_pids: set[int] = set()
+        self.request_log: list[tuple[str, Operation, UiAction | None]] = []
+        self.before_reply = None
+        self.on_context_read_session = None
+        self.on_ipc_read_session = None
+
+    def start(self, engine: _MockEngine) -> _MockEngine:
+        with self.lock:
+            engine.listening = True
+            self.engines_by_address[engine.session.address] = engine
+            self.active_session = engine.session
+            self.session_error = None
+            if engine.session.process_id > 0:
+                self.alive_pids.add(engine.session.process_id)
+        return engine
+
+    def stop(self, engine: _MockEngine, *, remove_session: bool = True) -> None:
+        with self.lock:
+            engine.listening = False
+            self.alive_pids.discard(engine.session.process_id)
+            if remove_session and self.active_session == engine.session:
+                self.active_session = None
+
+    def set_metadata_missing(self, error: Exception | None = None) -> None:
+        with self.lock:
+            self.active_session = None
+            self.session_error = error
+
+    def restore_metadata(self, engine: _MockEngine) -> None:
+        with self.lock:
+            self.active_session = engine.session
+            self.session_error = None
+
+    def _read_session(self, root: Path, hook) -> Session:
+        if hook is not None:
+            overridden = hook(root)
+            if overridden is not None:
+                return overridden
+        with self.lock:
+            if self.session_error is not None:
+                raise self.session_error
+            if self.active_session is None:
+                raise FileNotFoundError(root / 'engine-session-v2.json')
+            return self.active_session
+
+    def read_session_for_context(self, root: Path) -> Session:
+        return self._read_session(root, self.on_context_read_session)
+
+    def read_session_for_ipc(self, root: Path) -> Session:
+        return self._read_session(root, self.on_ipc_read_session)
+
+    def client(self, address: str, *, family: str | None = None, authkey: bytes | None = None) -> _MockAuthenticatedConnection:
+        with self.lock:
+            engine = self.engines_by_address.get(address)
+            if engine is None or not engine.listening:
+                raise ConnectionRefusedError(f'no mock engine listening at {address}')
+            if family != engine.session.family:
+                raise OSError(f'endpoint family mismatch: {family!r} != {engine.session.family!r}')
+            if authkey != engine.session.key:
+                raise AuthenticationError('mock local IPC authkey mismatch')
+        return _MockAuthenticatedConnection(self, engine)
+
+    def alive(self, process_id: int) -> bool:
+        if process_id <= 0:
+            return True
+        with self.lock:
+            return process_id in self.alive_pids
+
+
+class ContextIpcAuthenticatedRaceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve() / 'local'
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.launch = RuntimeLaunch(self.root, Environment.LOCAL, account_ref='local-stock')
+        self.root_key = self.root.resolve()
+        self._clear_root_state()
+        self.addCleanup(self._clear_root_state)
+
+    def _clear_root_state(self):
+        with context_client._STATE_LOCK:
+            context_client._CLOSED.pop(self.root_key, None)
+            context_client._STARTED.pop(self.root_key, None)
+            context_client._CLOSE_EPOCH.pop(self.root_key, None)
+            context_client._LAUNCH_EPOCH.pop(self.root_key, None)
+            for attr in ('_CLOSED_IDENTITY', '_OBSERVED_LIVE'):
+                mapping = getattr(context_client, attr, None)
+                if isinstance(mapping, dict):
+                    mapping.pop(self.root_key, None)
+
+    def _patch_bus(self, bus: _AuthenticatedMockBus):
+        return (
+            patch('quantlab.trading.runtime.ipc.read_session', side_effect=bus.read_session_for_ipc),
+            patch('quantlab.trading.runtime.context_client.read_session', side_effect=bus.read_session_for_context),
+            patch('quantlab.trading.runtime.ipc.Client', side_effect=bus.client),
+            patch('quantlab.trading.runtime.context_client._alive', side_effect=bus.alive),
+        )
+
+    def _run_delayed_p_shutdown_with_external_q(self, observer_mode: str):
+        bus = _AuthenticatedMockBus()
+        engine_p = bus.start(_MockEngine('P', _make_session(self.root, 5101, 'p-old'), _make_ui_state('STOPPED', version=3)))
+        facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+        facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+        self.assertNotIn(self.root_key, context_client._CLOSED)
+
+        p_closed_ready = Event()
+        release_p_writeback = Event()
+        worker_errors: list[BaseException] = []
+        orig_ipc_execute = IpcFacade.execute
+
+        def paused_ipc_execute(target, command):
+            receipt = orig_ipc_execute(target, command)
+            if target is facade1 and command.action is UiAction.SHUTDOWN_ENGINE:
+                self.assertIsNotNone(target.closed_state)
+                self.assertEqual(target.closed_state.engine_state, 'CLOSED')
+                p_closed_ready.set()
+                self.assertTrue(release_p_writeback.wait(timeout=5), 'timed out waiting for release_p_writeback')
+            return receipt
+
+        p1, p2, p3, p4 = self._patch_bus(bus)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch.object(IpcFacade, 'execute', paused_ipc_execute),
+            patch('quantlab.trading.runtime.context_client.subprocess.Popen', side_effect=AssertionError('external Q must not spawn via Popen')),
+            patch('quantlab.trading.runtime.context_client._mark_launch', side_effect=AssertionError('external Q must not call _mark_launch')),
+        ):
+
+            def run_shutdown():
+                try:
+                    receipt = facade1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 3))
+                    self.assertTrue(receipt.accepted)
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            worker = Thread(target=run_shutdown, daemon=True)
+            worker.start()
+            self.assertTrue(p_closed_ready.wait(timeout=5), 'timed out waiting for P authenticated CLOSED reply')
+            self.assertNotIn(self.root_key, context_client._CLOSED)
+
+            # P exits cleanly and external Q starts on the same root without _mark_launch.
+            bus.stop(engine_p, remove_session=True)
+            engine_q = bus.start(_MockEngine('Q', _make_session(self.root, 5202, 'q-ext'), _make_ui_state('STOPPED', version=1)))
+
+            if observer_mode == 'ensure_engine':
+                discovered = ensure_engine(self.root, launch=self.launch, configuration_id='cfg-local')
+                self.assertEqual(discovered.snapshot().engine_state, 'STOPPED')
+                observer = discovered
+            elif observer_mode == 'snapshot':
+                self.assertEqual(facade2.snapshot().engine_state, 'STOPPED')
+                observer = facade2
+            elif observer_mode == 'stateless':
+                self.assertEqual(facade2.market_preferences(), 'TWSE:2330')
+                observer = facade2
+            else:
+                self.fail(f'unknown observer_mode {observer_mode}')
+
+            # Release delayed P writeback; it must NOT recreate stale CLOSED for P.
+            release_p_writeback.set()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive(), 'shutdown worker thread did not finish')
+            if worker_errors:
+                raise worker_errors[0]
+
+            # Q remains alive, but session metadata temporarily fails with FileNotFoundError.
+            bus.set_metadata_missing()
+            for client in (facade1, facade2, observer):
+                with self.assertRaises((OSError, EOFError)):
+                    client.snapshot()
+            self.assertNotIn(self.root_key, context_client._CLOSED)
+
+            # Restoring metadata allows authenticated reads of Q with no re-sent shutdown command.
+            bus.restore_metadata(engine_q)
+            self.assertEqual(facade1.snapshot().engine_state, 'STOPPED')
+            self.assertEqual(facade2.snapshot().engine_state, 'STOPPED')
+            q_commands = [entry for entry in bus.request_log if entry[0] == 'Q' and entry[1] is Operation.COMMAND]
+            self.assertEqual(q_commands, [])
+
+    def test_delayed_p_shutdown_cannot_poison_external_q_discovered_by_ensure_engine_probe(self):
+        self._run_delayed_p_shutdown_with_external_q('ensure_engine')
+
+    def test_delayed_p_shutdown_cannot_poison_external_q_observed_by_snapshot(self):
+        self._run_delayed_p_shutdown_with_external_q('snapshot')
+
+    def test_delayed_p_shutdown_cannot_poison_external_q_observed_by_stateless_response(self):
+        self._run_delayed_p_shutdown_with_external_q('stateless')
+
+    def test_delayed_p_shutdown_cannot_poison_external_q_with_mismatched_context(self):
+        cases = (
+            (
+                'environment',
+                _make_ui_state('STOPPED', environment=Environment.BROKER_SIMULATION, account_ref='sim-stock', configuration_id='cfg-local'),
+                'capability_missing',
+            ),
+            (
+                'configuration_id',
+                _make_ui_state('STOPPED', environment=Environment.LOCAL, account_ref='local-stock', configuration_id='cfg-other'),
+                'startup_workspace_incompatible',
+            ),
+            (
+                'account',
+                _make_ui_state(
+                    'STOPPED',
+                    environment=Environment.LOCAL,
+                    account_ref='other-account',
+                    configuration_id='cfg-local',
+                    accounts=(AccountView('other-account', Environment.LOCAL, Market.STOCK, Decimal('60000'), 'READY'),),
+                ),
+                'capability_missing',
+            ),
+        )
+        for label, wrong_state, expected_code in cases:
+            with self.subTest(mismatch=label):
+                self._clear_root_state()
+                bus = _AuthenticatedMockBus()
+                engine_p = bus.start(_MockEngine('P', _make_session(self.root, 5101, f'p-{label}'), _make_ui_state('STOPPED', version=3)))
+                facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+                facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+
+                p_closed_ready = Event()
+                release_p_writeback = Event()
+                worker_errors: list[BaseException] = []
+                orig_ipc_execute = IpcFacade.execute
+
+                def paused_ipc_execute(target, command):
+                    receipt = orig_ipc_execute(target, command)
+                    if target is facade1 and command.action is UiAction.SHUTDOWN_ENGINE:
+                        p_closed_ready.set()
+                        self.assertTrue(release_p_writeback.wait(timeout=5))
+                    return receipt
+
+                p1, p2, p3, p4 = self._patch_bus(bus)
+                with p1, p2, p3, p4, patch.object(IpcFacade, 'execute', paused_ipc_execute):
+
+                    def run_shutdown():
+                        try:
+                            self.assertTrue(facade1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 3)).accepted)
+                        except BaseException as exc:
+                            worker_errors.append(exc)
+
+                    worker = Thread(target=run_shutdown, daemon=True)
+                    worker.start()
+                    self.assertTrue(p_closed_ready.wait(timeout=5))
+
+                    bus.stop(engine_p, remove_session=True)
+                    bus.start(_MockEngine('Q', _make_session(self.root, 5202, f'q-{label}'), wrong_state))
+
+                    with self.assertRaises(DomainError) as raised:
+                        facade2.snapshot()
+                    self.assertEqual(raised.exception.code, expected_code)
+
+                    release_p_writeback.set()
+                    worker.join(timeout=5)
+                    self.assertFalse(worker.is_alive())
+                    if worker_errors:
+                        raise worker_errors[0]
+
+                    bus.set_metadata_missing()
+                    with self.assertRaises((OSError, EOFError)):
+                        facade1.snapshot()
+                    with self.assertRaises((OSError, EOFError)):
+                        facade2.snapshot()
+                    self.assertNotIn(self.root_key, context_client._CLOSED)
+
+    def test_shutdown_binds_actual_authenticated_session_when_metadata_switches_before_request(self):
+        bus = _AuthenticatedMockBus()
+        engine_p = bus.start(_MockEngine('P', _make_session(self.root, 5101, 'p-pre'), _make_ui_state('STOPPED', version=3)))
+        engine_q = _MockEngine('Q', _make_session(self.root, 5202, 'q-auth'), _make_ui_state('STOPPED', version=7))
+        with bus.lock:
+            bus.engines_by_address[engine_q.session.address] = engine_q
+            bus.alive_pids.add(engine_q.session.process_id)
+
+        # Simulate P -> Q switch between any independent context_client.read_session pre-read and the authenticated IPC request.
+        def context_preread_then_switch(_root):
+            with bus.lock:
+                bus.active_session = engine_q.session
+            return engine_p.session
+
+        bus.on_context_read_session = context_preread_then_switch
+        bus.on_ipc_read_session = lambda _root: engine_q.session
+
+        facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+        facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+
+        p1, p2, p3, p4 = self._patch_bus(bus)
+        with p1, p2, p3, p4:
+            receipt = facade1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 7))
+            self.assertTrue(receipt.accepted)
+            self.assertIsNone(facade1.closed_state)
+            # Only Q received SHUTDOWN_ENGINE; cache must bind strictly to Q (5202), never P (5101).
+            self.assertEqual(bus.request_log, [('Q', Operation.COMMAND, UiAction.SHUTDOWN_ENGINE)])
+            cached = context_client._CLOSED.get(self.root_key)
+            self.assertIsNotNone(cached)
+            self.assertEqual(cached[1], 5202)
+            # Secret auth keys must never be stored in cache entries.
+            self.assertNotIn(engine_p.session.key.hex(), repr(cached))
+            self.assertNotIn(engine_q.session.key.hex(), repr(cached))
+            ident_map = getattr(context_client, '_CLOSED_IDENTITY', {})
+            self.assertNotIn(engine_q.session.key.hex(), repr(ident_map))
+
+            # Clear switch hooks and verify Q lifecycle against the cached Q identity.
+            bus.on_context_read_session = None
+            bus.on_ipc_read_session = None
+            bus.restore_metadata(engine_q)
+            engine_q.listening = False  # Q is still alive while shutting down -> must refuse fallback and keep Q cache.
+            with self.assertRaises(OSError):
+                facade2.snapshot()
+            self.assertEqual(context_client._CLOSED.get(self.root_key)[1], 5202)
+
+            # Once Q exits (even if Q's session file remains on disk), both facades see Q's CLOSED.
+            bus.stop(engine_q, remove_session=False)
+            self.assertEqual(facade1.snapshot().engine_state, 'CLOSED')
+            self.assertEqual(facade2.snapshot().engine_state, 'CLOSED')
+            self.assertEqual(facade2.snapshot().version, 8)
+
+    def test_unprovable_or_unsupported_session_identity_refuses_closed_fallback(self):
+        # (a) invalid/unknown PID <= 0 and (b) unsupported endpoint family/address
+        bad_sessions = (
+            ('zero_pid', _make_session(self.root, 0, 'bad-zero')),
+            ('unsupported_inet', _make_session(self.root, 5301, 'bad-inet', family='AF_INET', address='127.0.0.1:19999')),
+        )
+        for label, bad_session in bad_sessions:
+            with self.subTest(case=label):
+                self._clear_root_state()
+                bus = _AuthenticatedMockBus()
+                engine = bus.start(_MockEngine('BAD', bad_session, _make_ui_state('STOPPED', version=2)))
+                facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+                facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+                p1, p2, p3, p4 = self._patch_bus(bus)
+                with p1, p2, p3, p4:
+                    receipt = facade1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 2))
+                    self.assertTrue(receipt.accepted)
+                    self.assertNotIn(self.root_key, context_client._CLOSED)
+                    bus.stop(engine, remove_session=True)
+                    with self.assertRaises((OSError, EOFError)):
+                        facade1.snapshot()
+                    with self.assertRaises((OSError, EOFError)):
+                        facade2.snapshot()
+
+        # (c) unauthenticated bypass mock that sets closed_state without running authenticated IPC
+        with self.subTest(case='unauthenticated_bypass'):
+            self._clear_root_state()
+            facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+            facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+            closed = _make_ui_state('CLOSED', version=4)
+
+            def fake_execute(target, _command):
+                target.closed_state = closed
+                return UiReceipt(True, 'completed', '')
+
+            with (
+                patch('quantlab.trading.runtime.context_client.read_session', return_value=_make_session(self.root, 5302, 'bypass')),
+                patch.object(IpcFacade, 'execute', fake_execute),
+            ):
+                receipt = facade1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 3))
+            self.assertTrue(receipt.accepted)
+            self.assertNotIn(self.root_key, context_client._CLOSED)
+            with (
+                patch('quantlab.trading.runtime.context_client.read_session', side_effect=FileNotFoundError('missing')),
+                patch('quantlab.trading.runtime.context_client._alive', return_value=False),
+                patch.object(IpcFacade, 'snapshot', side_effect=OSError('down')),
+            ):
+                with self.assertRaises(OSError):
+                    facade2.snapshot()
+
+    def test_same_pid_different_endpoint_distinguishes_replacement_q_from_p(self):
+        # Subtest 1: delayed P writeback after Q (same PID 5101, new endpoint) observed live
+        with self.subTest(case='delayed_writeback_same_pid_new_endpoint'):
+            self._clear_root_state()
+            bus = _AuthenticatedMockBus()
+            engine_p = bus.start(_MockEngine('P', _make_session(self.root, 5101, 'pipe-p-1'), _make_ui_state('STOPPED', version=3)))
+            facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+            facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+
+            p_closed_ready = Event()
+            release_p_writeback = Event()
+            worker_errors: list[BaseException] = []
+            orig_ipc_execute = IpcFacade.execute
+
+            def paused_ipc_execute(target, command):
+                receipt = orig_ipc_execute(target, command)
+                if target is facade1 and command.action is UiAction.SHUTDOWN_ENGINE:
+                    p_closed_ready.set()
+                    self.assertTrue(release_p_writeback.wait(timeout=5))
+                return receipt
+
+            p1, p2, p3, p4 = self._patch_bus(bus)
+            with p1, p2, p3, p4, patch.object(IpcFacade, 'execute', paused_ipc_execute):
+
+                def run_shutdown():
+                    try:
+                        self.assertTrue(facade1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 3)).accepted)
+                    except BaseException as exc:
+                        worker_errors.append(exc)
+
+                worker = Thread(target=run_shutdown, daemon=True)
+                worker.start()
+                self.assertTrue(p_closed_ready.wait(timeout=5))
+
+                bus.stop(engine_p, remove_session=True)
+                engine_q = bus.start(_MockEngine('Q', _make_session(self.root, 5101, 'pipe-q-2'), _make_ui_state('STOPPED', version=1)))
+                self.assertEqual(facade2.snapshot().engine_state, 'STOPPED')
+
+                release_p_writeback.set()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+                if worker_errors:
+                    raise worker_errors[0]
+
+                bus.set_metadata_missing()
+                with self.assertRaises((OSError, EOFError)):
+                    facade1.snapshot()
+                with self.assertRaises((OSError, EOFError)):
+                    facade2.snapshot()
+                self.assertNotIn(self.root_key, context_client._CLOSED)
+
+                bus.restore_metadata(engine_q)
+                self.assertEqual(facade2.snapshot().engine_state, 'STOPPED')
+
+        # Subtest 2: P cached CLOSED, then Q (same PID 5101, new endpoint) appears in metadata while IPC fails
+        with self.subTest(case='fallback_detects_same_pid_new_endpoint'):
+            self._clear_root_state()
+            bus = _AuthenticatedMockBus()
+            engine_p = bus.start(_MockEngine('P', _make_session(self.root, 5101, 'pipe-p-3'), _make_ui_state('STOPPED', version=3)))
+            facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+            facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+            p1, p2, p3, p4 = self._patch_bus(bus)
+            with p1, p2, p3, p4:
+                self.assertTrue(facade1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 3)).accepted)
+                bus.stop(engine_p, remove_session=True)
+                self.assertEqual(facade2.snapshot().engine_state, 'CLOSED')
+
+                engine_q = bus.start(_MockEngine('Q', _make_session(self.root, 5101, 'pipe-q-4'), _make_ui_state('STOPPED', version=1)))
+                engine_q.listening = False
+                bus.alive_pids.discard(5101)  # even if PID probe says not alive, endpoint differs!
+                with self.assertRaises(OSError):
+                    facade2.snapshot()
+                self.assertNotIn(self.root_key, context_client._CLOSED)
+
+    def test_controls_normal_p_close_concurrent_same_p_read_alive_and_metadata_errors(self):
+        # Positive control 1: normal authenticated P close with no Q -> both facades see CLOSED
+        bus = _AuthenticatedMockBus()
+        engine_p = bus.start(_MockEngine('P', _make_session(self.root, 5101, 'p-norm'), _make_ui_state('STOPPED', version=3)))
+        facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+        facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+        p1, p2, p3, p4 = self._patch_bus(bus)
+        with p1, p2, p3, p4:
+            self.assertTrue(facade1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 3)).accepted)
+            # Same PID still alive -> refuses fallback, preserves cache
+            engine_p.listening = False
+            with self.assertRaises(OSError):
+                facade1.snapshot()
+            with self.assertRaises(OSError):
+                facade2.snapshot()
+            self.assertIn(self.root_key, context_client._CLOSED)
+
+            # Metadata errors -> refuse fallback
+            for err in (DomainError('validation_failed', 'corrupt'), ValueError('bad json'), PermissionError('locked')):
+                with self.subTest(metadata_error=type(err).__name__):
+                    bus.set_metadata_missing(err)
+                    with self.assertRaises(type(err)):
+                        facade2.snapshot()
+
+            # P exits cleanly -> both facades see CLOSED (with dead P session on disk and after session removal)
+            bus.restore_metadata(engine_p)
+            bus.stop(engine_p, remove_session=False)
+            self.assertEqual(facade1.snapshot().engine_state, 'CLOSED')
+            self.assertEqual(facade2.snapshot().engine_state, 'CLOSED')
+            bus.set_metadata_missing()
+            self.assertEqual(facade1.snapshot().engine_state, 'CLOSED')
+            self.assertEqual(facade2.snapshot().engine_state, 'CLOSED')
+
+            # Unknown PID (process_id=0) in metadata -> must refuse fallback
+            bus.active_session = _make_session(self.root, 0, 'unknown-pid')
+            bus.session_error = None
+            with self.assertRaises((OSError, EOFError)):
+                facade2.snapshot()
+
+        # Positive control 2: concurrent read to SAME P while P's shutdown is paused must NOT break normal P close
+        self._clear_root_state()
+        bus2 = _AuthenticatedMockBus()
+        engine_p2 = bus2.start(_MockEngine('P', _make_session(self.root, 5102, 'p-same-read'), _make_ui_state('STOPPED', version=5)))
+        f1 = ContextIpcFacade(self.launch, 'cfg-local')
+        f2 = ContextIpcFacade(self.launch, 'cfg-local')
+        p_ready = Event()
+        release_p = Event()
+        worker_errors: list[BaseException] = []
+        orig_ipc_execute = IpcFacade.execute
+
+        def paused_ipc_execute(target, command):
+            receipt = orig_ipc_execute(target, command)
+            if target is f1 and command.action is UiAction.SHUTDOWN_ENGINE:
+                p_ready.set()
+                self.assertTrue(release_p.wait(timeout=5))
+            return receipt
+
+        p1, p2, p3, p4 = self._patch_bus(bus2)
+        with p1, p2, p3, p4, patch.object(IpcFacade, 'execute', paused_ipc_execute):
+
+            def run_shutdown():
+                try:
+                    self.assertTrue(f1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 5)).accepted)
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            worker = Thread(target=run_shutdown, daemon=True)
+            worker.start()
+            self.assertTrue(p_ready.wait(timeout=5))
+            # A concurrent stateless request authenticated by the SAME P completes while P's writeback is paused.
+            self.assertEqual(f2.market_preferences(), 'TWSE:2330')
+            release_p.set()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+            if worker_errors:
+                raise worker_errors[0]
+            bus2.stop(engine_p2, remove_session=True)
+            self.assertEqual(f1.snapshot().engine_state, 'CLOSED')
+            self.assertEqual(f2.snapshot().engine_state, 'CLOSED')
+
+    def test_controls_inflight_p_open_before_fresh_p_close_and_concurrent_mark_launch(self):
+        # Negative control 1: in-flight P OPEN before fresh P close must NOT clear P's fresh CLOSED cache
+        bus = _AuthenticatedMockBus()
+        engine_p = bus.start(_MockEngine('P', _make_session(self.root, 5103, 'p-inflight'), _make_ui_state('STOPPED', version=2)))
+        facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+        facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+        snap_in_flight = Event()
+        release_snap = Event()
+        snap_results: list[UiState] = []
+        snap_errors: list[BaseException] = []
+        first_snapshot = [True]
+
+        p1, p2, p3, p4 = self._patch_bus(bus)
+        with p1, p2, p3, p4:
+            orig_stopped = engine_p.state
+
+            def run_inflight_open():
+                try:
+                    snap_results.append(facade2.snapshot())
+                except BaseException as exc:
+                    snap_errors.append(exc)
+
+            orig_ipc_request = IpcFacade.request
+
+            def pause_after_stopped_response(target, operation, *, command=None, quotes=None, **fields):
+                response = orig_ipc_request(target, operation, command=command, quotes=quotes, **fields)
+                if target is facade2 and operation is Operation.SNAPSHOT and first_snapshot[0]:
+                    first_snapshot[0] = False
+                    self.assertEqual(response.state.engine_state, 'STOPPED')
+                    snap_in_flight.set()
+                    self.assertTrue(release_snap.wait(timeout=5))
+                return response
+
+            with patch.object(IpcFacade, 'request', pause_after_stopped_response):
+                t = Thread(target=run_inflight_open, daemon=True)
+                t.start()
+                self.assertTrue(snap_in_flight.wait(timeout=5))
+                self.assertTrue(facade1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 2)).accepted)
+                bus.stop(engine_p, remove_session=True)
+                release_snap.set()
+                t.join(timeout=5)
+                self.assertFalse(t.is_alive())
+                if snap_errors:
+                    raise snap_errors[0]
+                self.assertEqual(snap_results[0].engine_state, orig_stopped.engine_state)
+
+            self.assertIn(self.root_key, context_client._CLOSED)
+            self.assertEqual(facade1.snapshot().engine_state, 'CLOSED')
+            self.assertEqual(facade2.snapshot().engine_state, 'CLOSED')
+
+        # Negative control 2: in-process _mark_launch concurrent with paused P shutdown blocks stale P writeback
+        self._clear_root_state()
+        bus2 = _AuthenticatedMockBus()
+        engine_p2 = bus2.start(_MockEngine('P', _make_session(self.root, 5104, 'p-mark'), _make_ui_state('STOPPED', version=2)))
+        f1 = ContextIpcFacade(self.launch, 'cfg-local')
+        f2 = ContextIpcFacade(self.launch, 'cfg-local')
+        p_ready = Event()
+        release_p = Event()
+        worker_errors: list[BaseException] = []
+        orig_ipc_execute = IpcFacade.execute
+
+        def paused_ipc_execute(target, command):
+            receipt = orig_ipc_execute(target, command)
+            if target is f1 and command.action is UiAction.SHUTDOWN_ENGINE:
+                p_ready.set()
+                self.assertTrue(release_p.wait(timeout=5))
+            return receipt
+
+        p1, p2, p3, p4 = self._patch_bus(bus2)
+        with p1, p2, p3, p4, patch.object(IpcFacade, 'execute', paused_ipc_execute):
+
+            def run_shutdown():
+                try:
+                    self.assertTrue(f1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 2)).accepted)
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            worker = Thread(target=run_shutdown, daemon=True)
+            worker.start()
+            self.assertTrue(p_ready.wait(timeout=5))
+            bus2.stop(engine_p2, remove_session=True)
+            context_client._mark_launch(self.root_key)
+            release_p.set()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+            if worker_errors:
+                raise worker_errors[0]
+            self.assertNotIn(self.root_key, context_client._CLOSED)
+            with self.assertRaises(OSError):
+                f2.snapshot()
+
+    def test_concurrent_requests_on_same_facade_do_not_pollute_session_identity(self):
+        # Subtest 1: P shutdown paused on shared_facade while Q snapshot runs on the SAME facade -> P writeback rejected
+        with self.subTest(case='same_facade_q_blocks_stale_p_writeback'):
+            self._clear_root_state()
+            bus = _AuthenticatedMockBus()
+            engine_p = bus.start(_MockEngine('P', _make_session(self.root, 5105, 'p-shared'), _make_ui_state('STOPPED', version=4)))
+            engine_q = _MockEngine('Q', _make_session(self.root, 5205, 'q-shared'), _make_ui_state('STOPPED', version=1))
+            with bus.lock:
+                bus.engines_by_address[engine_q.session.address] = engine_q
+                bus.alive_pids.add(engine_q.session.process_id)
+            shared_facade = ContextIpcFacade(self.launch, 'cfg-local')
+
+            shutdown_ready = Event()
+            release_shutdown = Event()
+            worker_errors: list[BaseException] = []
+            orig_ipc_execute = IpcFacade.execute
+
+            def paused_ipc_execute(target, command):
+                receipt = orig_ipc_execute(target, command)
+                if target is shared_facade and command.action is UiAction.SHUTDOWN_ENGINE:
+                    shutdown_ready.set()
+                    self.assertTrue(release_shutdown.wait(timeout=5))
+                return receipt
+
+            p1, p2, p3, p4 = self._patch_bus(bus)
+            with p1, p2, p3, p4, patch.object(IpcFacade, 'execute', paused_ipc_execute):
+
+                def run_shutdown():
+                    try:
+                        self.assertTrue(shared_facade.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 4)).accepted)
+                    except BaseException as exc:
+                        worker_errors.append(exc)
+
+                worker = Thread(target=run_shutdown, daemon=True)
+                worker.start()
+                self.assertTrue(shutdown_ready.wait(timeout=5))
+
+                bus.stop(engine_p, remove_session=True)
+                bus.restore_metadata(engine_q)
+                self.assertEqual(shared_facade.request(Operation.SNAPSHOT).state.engine_state, 'STOPPED')
+
+                release_shutdown.set()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+                if worker_errors:
+                    raise worker_errors[0]
+
+                bus.set_metadata_missing()
+                with self.assertRaises((OSError, EOFError)):
+                    shared_facade.snapshot()
+                self.assertNotIn(self.root_key, context_client._CLOSED)
+
+        # Subtest 2: Q shutdown paused on shared_facade while another request on the SAME facade hits Q -> identity stays Q (no pollution)
+        with self.subTest(case='same_facade_concurrent_request_preserves_shutdown_owner'):
+            self._clear_root_state()
+            bus = _AuthenticatedMockBus()
+            engine_q = bus.start(_MockEngine('Q', _make_session(self.root, 5206, 'q-own'), _make_ui_state('STOPPED', version=4)))
+            shared_facade = ContextIpcFacade(self.launch, 'cfg-local')
+            facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+
+            shutdown_ready = Event()
+            release_shutdown = Event()
+            worker_errors: list[BaseException] = []
+            orig_ipc_execute = IpcFacade.execute
+
+            def paused_ipc_execute(target, command):
+                receipt = orig_ipc_execute(target, command)
+                if target is shared_facade and command.action is UiAction.SHUTDOWN_ENGINE:
+                    shutdown_ready.set()
+                    self.assertTrue(release_shutdown.wait(timeout=5))
+                return receipt
+
+            p1, p2, p3, p4 = self._patch_bus(bus)
+            with p1, p2, p3, p4, patch.object(IpcFacade, 'execute', paused_ipc_execute):
+
+                def run_shutdown():
+                    try:
+                        self.assertTrue(shared_facade.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 4)).accepted)
+                    except BaseException as exc:
+                        worker_errors.append(exc)
+
+                worker = Thread(target=run_shutdown, daemon=True)
+                worker.start()
+                self.assertTrue(shutdown_ready.wait(timeout=5))
+
+                # Concurrent stateless request to SAME Q on the SAME facade must not wipe or corrupt Q's bound identity.
+                self.assertEqual(shared_facade.market_preferences(), 'TWSE:2330')
+
+                release_shutdown.set()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+                if worker_errors:
+                    raise worker_errors[0]
+
+                bus.stop(engine_q, remove_session=False)
+                self.assertEqual(context_client._CLOSED.get(self.root_key)[1], 5206)
+                self.assertEqual(shared_facade.snapshot().engine_state, 'CLOSED')
+                self.assertEqual(facade2.snapshot().engine_state, 'CLOSED')
+
+    def test_public_snapshot_during_pending_p_shutdown_reads_live_q_not_stale_p_closed(self):
+        bus = _AuthenticatedMockBus()
+        engine_p = bus.start(_MockEngine('P', _make_session(self.root, 5111, 'p-public-a'), _make_ui_state('STOPPED', version=3)))
+        facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+        facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+        self.assertNotIn(self.root_key, context_client._CLOSED)
+
+        p_closed_ready = Event()
+        release_p_writeback = Event()
+        worker_errors: list[BaseException] = []
+        orig_ipc_execute = IpcFacade.execute
+
+        def paused_ipc_execute(target, command):
+            receipt = orig_ipc_execute(target, command)
+            if target is facade1 and command.action is UiAction.SHUTDOWN_ENGINE:
+                p_closed_ready.set()
+                if not release_p_writeback.wait(timeout=5):
+                    raise TimeoutError('framework timeout waiting for release_p_writeback')
+            return receipt
+
+        p1, p2, p3, p4 = self._patch_bus(bus)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch.object(IpcFacade, 'execute', paused_ipc_execute),
+            patch('quantlab.trading.runtime.context_client.subprocess.Popen', side_effect=AssertionError('external Q must not spawn via Popen')),
+            patch('quantlab.trading.runtime.context_client._mark_launch', side_effect=AssertionError('external Q must not call _mark_launch')),
+        ):
+
+            def run_shutdown():
+                try:
+                    receipt = facade1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 3))
+                    self.assertTrue(receipt.accepted)
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            worker = Thread(target=run_shutdown, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(p_closed_ready.wait(timeout=5), 'framework timeout waiting for P shutdown reply')
+                self.assertEqual(bus.request_log, [('P', Operation.COMMAND, UiAction.SHUTDOWN_ENGINE)])
+                self.assertNotIn(self.root_key, context_client._CLOSED)
+
+                bus.stop(engine_p, remove_session=True)
+                engine_q = bus.start(_MockEngine('Q', _make_session(self.root, 5211, 'q-public-a'), _make_ui_state('STOPPED', version=11)))
+                self.assertFalse(bus.alive(engine_p.session.process_id))
+                self.assertFalse(engine_p.listening)
+                self.assertTrue(bus.alive(engine_q.session.process_id))
+                self.assertTrue(engine_q.listening)
+
+                observed_q = facade2.snapshot()
+                self.assertEqual(
+                    (observed_q.engine_state, observed_q.version, observed_q.environment, observed_q.account_ref, observed_q.configuration_id),
+                    ('STOPPED', 11, Environment.LOCAL, 'local-stock', 'cfg-local'),
+                )
+                self.assertEqual([entry for entry in bus.request_log if entry == ('Q', Operation.SNAPSHOT, None)], [('Q', Operation.SNAPSHOT, None)])
+
+                self.assertTrue(worker.is_alive(), 'framework error: P shutdown worker exited before public snapshot window')
+                f1_state = facade1.snapshot()
+                self.assertNotEqual(
+                    f1_state.engine_state,
+                    'CLOSED',
+                    f'stale P CLOSED false positive from facade1.snapshot() while Q is live (version={f1_state.version})',
+                )
+                self.assertEqual(
+                    (f1_state.engine_state, f1_state.version, f1_state.environment, f1_state.account_ref, f1_state.configuration_id),
+                    ('STOPPED', 11, Environment.LOCAL, 'local-stock', 'cfg-local'),
+                )
+                self.assertEqual(len([entry for entry in bus.request_log if entry == ('Q', Operation.SNAPSHOT, None)]), 2)
+
+                release_p_writeback.set()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive(), 'framework timeout: shutdown worker did not finish')
+                if worker_errors:
+                    raise worker_errors[0]
+
+                self.assertNotIn(self.root_key, context_client._CLOSED)
+                post_f1 = facade1.snapshot()
+                post_f2 = facade2.snapshot()
+                self.assertEqual((post_f1.engine_state, post_f1.version), ('STOPPED', 11))
+                self.assertEqual((post_f2.engine_state, post_f2.version), ('STOPPED', 11))
+                self.assertEqual([entry for entry in bus.request_log if entry[0] == 'Q' and entry[1] is Operation.COMMAND], [])
+            finally:
+                release_p_writeback.set()
+                worker.join(timeout=5)
+
+    def test_public_snapshot_during_pending_p_shutdown_fails_closed_when_q_metadata_missing(self):
+        bus = _AuthenticatedMockBus()
+        engine_p = bus.start(_MockEngine('P', _make_session(self.root, 5112, 'p-public-b'), _make_ui_state('STOPPED', version=3)))
+        facade1 = ContextIpcFacade(self.launch, 'cfg-local')
+        facade2 = ContextIpcFacade(self.launch, 'cfg-local')
+        self.assertNotIn(self.root_key, context_client._CLOSED)
+
+        p_closed_ready = Event()
+        release_p_writeback = Event()
+        worker_errors: list[BaseException] = []
+        orig_ipc_execute = IpcFacade.execute
+
+        def paused_ipc_execute(target, command):
+            receipt = orig_ipc_execute(target, command)
+            if target is facade1 and command.action is UiAction.SHUTDOWN_ENGINE:
+                p_closed_ready.set()
+                if not release_p_writeback.wait(timeout=5):
+                    raise TimeoutError('framework timeout waiting for release_p_writeback')
+            return receipt
+
+        p1, p2, p3, p4 = self._patch_bus(bus)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch.object(IpcFacade, 'execute', paused_ipc_execute),
+            patch('quantlab.trading.runtime.context_client.subprocess.Popen', side_effect=AssertionError('external Q must not spawn via Popen')),
+            patch('quantlab.trading.runtime.context_client._mark_launch', side_effect=AssertionError('external Q must not call _mark_launch')),
+        ):
+
+            def run_shutdown():
+                try:
+                    receipt = facade1.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 3))
+                    self.assertTrue(receipt.accepted)
+                except BaseException as exc:
+                    worker_errors.append(exc)
+
+            worker = Thread(target=run_shutdown, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(p_closed_ready.wait(timeout=5), 'framework timeout waiting for P shutdown reply')
+                self.assertEqual(bus.request_log, [('P', Operation.COMMAND, UiAction.SHUTDOWN_ENGINE)])
+                self.assertNotIn(self.root_key, context_client._CLOSED)
+
+                bus.stop(engine_p, remove_session=True)
+                engine_q = bus.start(_MockEngine('Q', _make_session(self.root, 5212, 'q-public-b'), _make_ui_state('STOPPED', version=12)))
+                self.assertFalse(bus.alive(engine_p.session.process_id))
+                self.assertFalse(engine_p.listening)
+                self.assertTrue(bus.alive(engine_q.session.process_id))
+                self.assertTrue(engine_q.listening)
+
+                observed_q = facade2.snapshot()
+                self.assertEqual(
+                    (observed_q.engine_state, observed_q.version, observed_q.environment, observed_q.account_ref, observed_q.configuration_id),
+                    ('STOPPED', 12, Environment.LOCAL, 'local-stock', 'cfg-local'),
+                )
+                self.assertEqual([entry for entry in bus.request_log if entry == ('Q', Operation.SNAPSHOT, None)], [('Q', Operation.SNAPSHOT, None)])
+
+                bus.set_metadata_missing()
+                self.assertTrue(worker.is_alive(), 'framework error: P shutdown worker exited before missing-metadata window')
+                for name, client in (('facade2', facade2), ('facade1', facade1)):
+                    try:
+                        unexpected = client.snapshot()
+                    except (FileNotFoundError, OSError, EOFError):
+                        pass
+                    else:
+                        if unexpected.engine_state == 'CLOSED':
+                            self.fail(
+                                f'stale P CLOSED false positive from {name}.snapshot() while Q metadata missing '
+                                f'(engine_state={unexpected.engine_state!r}, version={unexpected.version!r})'
+                            )
+                        self.fail(
+                            f'fake open state returned from {name}.snapshot() while Q metadata missing '
+                            f'(engine_state={unexpected.engine_state!r}, version={unexpected.version!r})'
+                        )
+
+                bus.restore_metadata(engine_q)
+                q_f1 = facade1.snapshot()
+                q_f2 = facade2.snapshot()
+                self.assertEqual((q_f1.engine_state, q_f1.version), ('STOPPED', 12))
+                self.assertEqual((q_f2.engine_state, q_f2.version), ('STOPPED', 12))
+
+                release_p_writeback.set()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive(), 'framework timeout: shutdown worker did not finish')
+                if worker_errors:
+                    raise worker_errors[0]
+
+                self.assertNotIn(self.root_key, context_client._CLOSED)
+                bus.set_metadata_missing()
+                for client in (facade1, facade2):
+                    with self.assertRaises((FileNotFoundError, OSError, EOFError)):
+                        client.snapshot()
+                bus.restore_metadata(engine_q)
+                self.assertEqual((facade1.snapshot().engine_state, facade1.snapshot().version), ('STOPPED', 12))
+                self.assertEqual((facade2.snapshot().engine_state, facade2.snapshot().version), ('STOPPED', 12))
+                self.assertEqual([entry for entry in bus.request_log if entry[0] == 'Q' and entry[1] is Operation.COMMAND], [])
+            finally:
+                release_p_writeback.set()
+                worker.join(timeout=5)
 
 
 if __name__ == '__main__':

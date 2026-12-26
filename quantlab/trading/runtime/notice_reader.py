@@ -22,7 +22,7 @@ from quantlab.trading.application.shadow_record import compose_view
 from quantlab.trading.domain.auto_cycle import QUOTE_VALID_FOR, quote_usable
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
 from quantlab.trading.domain.models import Environment, OrderStatus, Side
-from quantlab.trading.domain.notices import DOWN, LIMIT_LOCKED, NO, QUOTES, UNKNOWN, UP, YES, Snapshot, Strategy
+from quantlab.trading.domain.notices import DOWN, LATE_REPORT, LIMIT_LOCKED, NO, QUOTES, UNKNOWN, UP, YES, Snapshot, Strategy
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.shadow_events import session_end, session_open, strategy_version
 from . import notice_exits
@@ -39,6 +39,7 @@ _CLOSES_EVERY = 30.0
 _DAYS_EVERY = 30.0
 _DATES_EVERY = 60.0
 _IN_DOUBT = frozenset((OrderStatus.UNKNOWN, OrderStatus.SUBMITTING))
+_OPEN = _IN_DOUBT | {OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED, OrderStatus.CANCEL_PENDING}
 _OPENING = timedelta(minutes=5)  # a contract may well wait so long for its first trade
 _UNFILLED = frozenset((notice_exits.UNFILLED, notice_exits.PARTLY, notice_exits.LEFT_OPEN))  # as far as the broker has told
 _ZERO = Decimal('0')
@@ -63,6 +64,7 @@ class NoticeReader:
         self._broker_since: datetime | None = None  # the connection there is now
         self._unreconciled: datetime | None = None  # since when a connected broker has not answered once
         self._watch = notice_exits.ExitWatch(bundle.kline_store, lambda: self._settlements or frozenset())
+        self._books: dict[tuple[str, str], tuple[int, int, datetime]] = {}  # (account, instrument) -> what the ledger holds, held before, and since when
         self._counts: dict[str, int] = {}
         self._due: dict[str, datetime] = {}  # when each was last asked
         self._settlements: frozenset[date] | None = None
@@ -130,6 +132,7 @@ class NoticeReader:
                 unknown_orders=entries,
                 sending=(*sending, *on_the_way),
                 mismatched=self._part('positions of the broker', lambda: self._mismatched(engine, state), None) if broker == UP else None,
+                unrecognized=self._part('positions of the broker', self._unrecognized, None) if broker == UP else None,
                 ended=self._part('sessions', lambda: self._ended(engine, state), ()),
                 **(self._part('quotes', lambda: self._quotes(engine, state), {}) if reconciliation == UP else {}),
                 strategies=self._part('strategies', lambda: self._strategies(state), None),
@@ -224,31 +227,53 @@ class NoticeReader:
                     found.append((f'{lot.instrument_id} {left}'.rstrip(), code))
         return tuple(dict.fromkeys(found)), tuple(dict.fromkeys(sending)), known
 
-    def _mismatched(self, engine, state) -> tuple[str, ...] | None:
+    def _mismatched(self, engine, state) -> tuple[tuple[str, bool], ...] | None:
         """Instruments of which the broker holds more than the ledger can explain, or the opposite; None while it has not answered.
 
         The engine takes no such answer over: it sends nothing any more, and its ledger may well say that there is no position.
-        Less than the ledger holds is an interrupted reconciliation, which has its own notice."""
+        Less than the ledger holds is an interrupted reconciliation, which has its own notice. False beside an instrument: the
+        order that is still working there, or a recent fill, would explain it, so its report may only be late."""
         if state.environment is not Environment.BROKER_SIMULATION or self.bundle.manual_runtime is None:
             return None
-        now, since, found = engine.clock.now(), self._broker_since, []
+        now, since, found = engine.clock.now(), self._broker_since, {}
         rows = [row for row in getattr(self.bundle.manual_runtime, 'observed', ()) if row.as_of >= since]
         rows = [row for row in rows if timedelta(0) <= now - row.as_of <= timedelta(seconds=OBSERVED_SECONDS)]
         for row in rows:
             for position in row.positions:
-                key = position.instrument_id
-                low = high = sum(
+                key = row.account_ref, position.instrument_id
+                held = sum(
                     lot.quantity * (1 if lot.direction is Side.BUY else -1)
                     for lot in state.positions
-                    if (lot.account_ref, lot.instrument_id) == (row.account_ref, key)
+                    if lot.quantity and (lot.account_ref, lot.instrument_id) == key
                 )
-                for order in state.orders:  # one whose result is unknown has a notice of its own
-                    if order.status in _IN_DOUBT and (order.plan.account_ref, order.plan.instrument_id) == (row.account_ref, key):
-                        left = order.plan.quantity - order.filled
-                        low, high = (low, high + left) if order.plan.side is Side.BUY else (low - left, high)
+                before, moved = self._booked(key, held, now)
+                low = high = held
+                working = [held, before] if now - moved <= LATE_REPORT else [held]
+                for order in state.orders:
+                    if (order.plan.account_ref, order.plan.instrument_id) != key or order.status not in _OPEN:
+                        continue
+                    left = (order.plan.quantity - order.filled) * (1 if order.plan.side is Side.BUY else -1)
+                    if order.status in _IN_DOUBT:  # its unknown result has a notice of its own
+                        low, high = min(low, low + left), max(high, high + left)
+                    working.append(held + left)
                 if position.quantity > max(high, 0) or position.quantity < min(low, 0):
-                    found.append(key)
-        return tuple(dict.fromkeys(found)) if found or {row.account_ref for row in rows} >= set(engine.gateways) else None
+                    late = min(low, *working) <= position.quantity <= max(high, *working)
+                    found[position.instrument_id] = found.get(position.instrument_id, False) or not late
+        return tuple(found.items()) if found or {row.account_ref for row in rows} >= set(engine.gateways) else None
+
+    def _booked(self, key: tuple[str, str], held: int, now: datetime) -> tuple[int, datetime]:
+        """What the ledger held of it before it last changed, and when it did."""
+        last, before, moved = self._books.get(key, (held, held, now - 2 * LATE_REPORT))
+        if held != last:
+            before, moved = last, now
+        self._books[key] = held, before, moved
+        return before, moved
+
+    def _unrecognized(self) -> bool | None:
+        runtime = self.bundle.manual_runtime
+        if runtime is None or runtime.error and not runtime.unrecognized and runtime.error != 'reconciliation_required':
+            return None  # another trouble hides it
+        return runtime.unrecognized
 
     @staticmethod
     def _held(engine, state) -> list[tuple]:

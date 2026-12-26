@@ -196,6 +196,84 @@ class ReaderTests(Program):
         rows['a'] = SimpleNamespace(as_of=MORNING + timedelta(seconds=401))
         self.assertEqual(asked(402), 'UP')
 
+    def _mismatch_fixture(self):
+        self.bundle.sinopac_connection = owner()
+        self.bundle.manual_runtime = SimpleNamespace(observed=())
+        engine = SimpleNamespace(clock=SimpleNamespace(now=lambda: self.now), gateways={'a': None})
+        state = SimpleNamespace(environment=Environment.BROKER_SIMULATION, positions=(), orders=())
+        return engine, state
+
+    def test_a_position_mismatch_ignores_observations_from_a_former_connection(self):
+        engine, state = self._mismatch_fixture()
+        reader = self.reader
+        reader._started = MORNING
+
+        def connect(seconds, connected=True):
+            self.now = reader._now = MORNING + timedelta(seconds=seconds)
+            self.bundle.sinopac_connection.session.connected = connected
+            reader._broker(state, 'YES')
+
+        connect(0, True)
+        connect(50, False)
+        connect(60, True)
+        self.now = MORNING + timedelta(seconds=65)
+        position = (SimpleNamespace(instrument_id='TMF', quantity=4),)
+        for seconds in (55, 59):  # fresh within 30 s, yet from before the reconnect at +60 s
+            self.bundle.manual_runtime.observed = (SimpleNamespace(account_ref='a', as_of=MORNING + timedelta(seconds=seconds), positions=position),)
+            self.assertIsNone(reader._mismatched(engine, state), seconds)
+        self.bundle.manual_runtime.observed = (SimpleNamespace(account_ref='a', as_of=MORNING + timedelta(seconds=60), positions=position),)
+        self.assertEqual(reader._mismatched(engine, state), (('TMF', True),))
+
+    def test_a_position_mismatch_ignores_observations_older_than_thirty_seconds(self):
+        engine, state = self._mismatch_fixture()
+        reader = self.reader
+        self.now = reader._now = reader._started = MORNING
+        reader._broker(state, 'YES')
+        observed_at = MORNING + timedelta(seconds=10)
+        position = (SimpleNamespace(instrument_id='TMF', quantity=4),)
+        self.bundle.manual_runtime.observed = (SimpleNamespace(account_ref='a', as_of=observed_at, positions=position),)
+        self.now = observed_at + timedelta(seconds=30)
+        self.assertEqual(reader._mismatched(engine, state), (('TMF', True),))
+        for offset in (31, -1):  # past the 30 s freshness limit, or ahead of the engine clock
+            self.now = observed_at + timedelta(seconds=offset)
+            self.assertIsNone(reader._mismatched(engine, state), offset)
+
+    def test_a_position_mismatch_allows_for_orders_whose_result_is_in_doubt(self):
+        def order(side, status, quantity=4, filled=0):
+            return SimpleNamespace(
+                status=status,
+                filled=filled,
+                plan=SimpleNamespace(account_ref='a', instrument_id='TMF', quantity=quantity, side=side),
+            )
+
+        for status in (OrderStatus.UNKNOWN, OrderStatus.SUBMITTING):
+            with self.subTest(status=status):
+                self.setUp()
+                engine, base = self._mismatch_fixture()
+                reader = self.reader
+                self.now = reader._now = reader._started = MORNING
+                reader._broker(base, 'YES')
+
+                def ask(broker_qty, *, held=(), orders=()):
+                    self.bundle.manual_runtime.observed = (
+                        SimpleNamespace(account_ref='a', as_of=self.now, positions=(SimpleNamespace(instrument_id='TMF', quantity=broker_qty),)),
+                    )
+                    current = SimpleNamespace(environment=Environment.BROKER_SIMULATION, positions=held, orders=orders)
+                    return reader._mismatched(engine, current)
+
+                buy = (order(Side.BUY, status),)
+                self.assertEqual(ask(4, orders=buy), ())
+                self.assertEqual(ask(5, orders=buy), (('TMF', True),))
+                self.assertEqual(ask(-1, orders=buy), (('TMF', True),))
+                sell = (order(Side.SELL, status),)
+                self.assertEqual(ask(-4, orders=sell), ())
+                self.assertEqual(ask(-5, orders=sell), (('TMF', True),))
+                self.assertEqual(ask(1, orders=sell), (('TMF', True),))
+                lot = (SimpleNamespace(account_ref='a', instrument_id='TMF', quantity=1, direction=Side.BUY),)
+                partial = (order(Side.BUY, status, quantity=4, filled=1),)
+                self.assertEqual(ask(4, held=lot, orders=partial), ())
+                self.assertEqual(ask(5, held=lot, orders=partial), (('TMF', True),))
+
     def test_the_loops_tell_an_exception_once_met_and_a_backup_until_a_whole_copy(self):
         faults = self.bundle.loop_faults
         self.look()

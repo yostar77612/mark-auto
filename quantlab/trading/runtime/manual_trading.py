@@ -13,7 +13,7 @@ from time import monotonic
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from quantlab.trading.adapters.shioaji.gateway import PENDING_PREFIX, ShioajiAdapter
+from quantlab.trading.adapters.shioaji.gateway import PENDING_PREFIX, UNRESOLVED_POSITION, ShioajiAdapter
 from quantlab.trading.adapters.shioaji.market_data import OneSidedQuote
 from quantlab.trading.adapters.shioaji.sdk import SDK_VERSION
 from quantlab.trading.adapters.storage.ledger import Ledger
@@ -123,6 +123,7 @@ class ManualRuntime:
         self.protective_stamp = None
         self.quote_refusals: dict[str, str] = {}  # why the last round took no quote of an instrument, for the notices
         self.observed: tuple[ManualAccountObservation, ...] = ()  # what the broker answered last, adopted or not, for the notices
+        self.unrecognized = False  # the last round met a position of a contract that is not in the catalog; for the notices too
         self.last_scopes = {}
         self.refresh_lock = Lock()
         self.port_lock = Lock()
@@ -508,7 +509,7 @@ class ManualRuntime:
                     except DomainError as error:
                         refusals[instrument_id] = LIMIT_LOCKED if isinstance(error, OneSidedQuote) else error.code
                         self._quote_refused(instrument_id, error)
-            self.quote_refusals, self.observed = refusals, tuple(observations)
+            self.quote_refusals, self.observed, self.unrecognized = refusals, tuple(observations), False
             current, current_selected, current_shared = self._accepted()
             if stamp != (current.generation, current.revision, current_selected, current_shared):
                 raise DomainError('state_conflict', 'observation belongs to an obsolete owner')
@@ -541,6 +542,7 @@ class ManualRuntime:
             self.protective_stamp = None
             self.error = ''
         except DomainError as error:
+            self.unrecognized = error.detail == UNRESOLVED_POSITION
             if monotonic() - self.logged.get(error.code, float('-inf')) >= _REPEATED_REFUSAL_LOG_SECONDS:  # this runs twice a second
                 self.logged[error.code] = monotonic()
                 # The detail of the other codes may name an account.
