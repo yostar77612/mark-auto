@@ -19,6 +19,7 @@ def reason_text(code):
         'account_sign_unknown': ui_text('m2.connection.sign_unknown'),
         'account_query_unavailable': ui_text('m2.connection.account_unavailable'),
         'account_query_failed': ui_text('m2.connection.account_unavailable'),
+        'account_query_capacity': ui_text('m2.connection.account_query_capacity'),
         'accounts_unavailable': ui_text('m2.connection.account_unavailable'),
         'callback_failed': ui_text('m2.connection.outcome_unknown'),
         'permission_denied': ui_text('m2.connection.permission_denied'),

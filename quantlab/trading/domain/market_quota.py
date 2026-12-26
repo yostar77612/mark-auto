@@ -28,6 +28,10 @@ SMALLEST_LIMIT = 500_000_000
 # Measured 2026-12-24: 612 rounds of 1,998 stocks and no K-line query used up the day's allowance, some 430 bytes a stock.
 SNAPSHOT_ROW_BYTES = 450
 DEAREST_ROW_BYTES = 2 * SNAPSHOT_ROW_BYTES  # growth of the reading beyond this comes from something else than our rounds
+# The trading engine asks in every round of half a second for what it holds, every two seconds for its other contracts, and
+# out of the day sessions hardly at all (application/quote_rounds.py). Two held contracts are assumed at least.
+ENGINE_START, ENGINE_END = time(8, 40), time(13, 50)
+ENGINE_HELD, ENGINE_CONTRACTS = 2, 5
 KLINE_BAR_BYTES = 120  # some 65 stock years of 1-minute bars fill 500 MB
 PACES = (60, 120, 180, 300, 600)
 FASTEST = PACES[0]
@@ -73,6 +77,17 @@ def session_seconds_left(now: datetime) -> int:
         return 0
     start = max(local, datetime.combine(local.date(), SESSION_START, _TAIPEI))
     return int((datetime.combine(local.date(), SESSION_END, _TAIPEI) - start).total_seconds())
+
+
+def engine_bytes_ahead(now: datetime, contracts: int, held: int) -> int:
+    """What the quotes of the trading engine will still take of this allowance; it returns before the next session."""
+    local = now.astimezone(_TAIPEI)
+    if local.weekday() >= 5 or not RESET <= local.time() < ENGINE_END:
+        return 0
+    start = max(local, datetime.combine(local.date(), ENGINE_START, _TAIPEI))
+    seconds = int((datetime.combine(local.date(), ENGINE_END, _TAIPEI) - start).total_seconds())
+    held = max(held, ENGINE_HELD)
+    return seconds * (4 * held + max(contracts, ENGINE_CONTRACTS) - held) // 2 * SNAPSHOT_ROW_BYTES
 
 
 def queries_counted(now: datetime) -> bool:

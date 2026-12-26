@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from quantlab.trading.adapters.shioaji.account_discovery import DiscoveredAccount
 from quantlab.trading.adapters.shioaji.sdk import InstrumentBinding
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.contracts import UiAction, UiCommand, UiReceipt
@@ -32,10 +33,11 @@ class ManualRuntimePureTests(unittest.TestCase):
         self.shared = SimpleNamespace(callback_errors=0)
         self.owner = SimpleNamespace(
             snapshot=lambda: self.view,
+            configuration=self.view.settings,
             selected=('future-alias',),
             query_ready=True,
             shared=self.shared,
-            accounts=(SimpleNamespace(alias='future-alias', signed=True),),
+            accounts=(DiscoveredAccount('future-alias', 'SIM-***001', Market.INDEX_FUTURE, True, object()),),
             preferences=SimpleNamespace(check_selection=lambda selected: None),
         )
         self.bundle = SimpleNamespace(

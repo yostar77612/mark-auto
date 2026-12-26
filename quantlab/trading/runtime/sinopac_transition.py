@@ -10,7 +10,8 @@ from quantlab.trading.adapters.shioaji.sdk_facade import ShioajiSDKFacade
 from quantlab.trading.adapters.shioaji.sdk_loader import SdkUnavailable
 from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.application.sinopac_contracts import SinopacAccountView, SinopacReadiness
-from quantlab.trading.domain.models import Environment
+from quantlab.trading.domain.account_quota import MAX_SIM_FUTURES_ACCOUNTS
+from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.validation import DomainError
 from .sinopac_calendar import built_in_calendar
 
@@ -18,11 +19,14 @@ from .sinopac_calendar import built_in_calendar
 def readiness(owner):
     connected = owner.session is not None and owner.session.connected
     selected = tuple(account for account in owner.accounts if account.alias in owner.selected)
+    over_capacity = selection_over_capacity(owner, owner.selected)
     account_reason = (
         'not_connected'
         if not connected
         else 'accounts_unavailable'
         if not owner.accounts
+        else 'account_query_capacity'
+        if over_capacity
         else 'ready'
         if owner.query_ready and selected
         else 'accounts_not_selected'
@@ -34,6 +38,8 @@ def readiness(owner):
         if owner.configuration.environment is Environment.LIVE
         else 'accounts_not_selected'
         if not selected
+        else 'account_query_capacity'
+        if connected and over_capacity
         else 'account_not_signed'
         if any(account.signed is False for account in selected)
         else 'account_sign_unknown'
@@ -90,14 +96,24 @@ def dispose(owner):
         owner._resources.clear()
 
 
+def selection_over_capacity(owner, aliases) -> bool:
+    if owner.configuration.environment is not Environment.BROKER_SIMULATION or not isinstance(aliases, (tuple, list, set, frozenset)):
+        return False
+    futures = sum(account.alias in aliases and account.market is Market.INDEX_FUTURE for account in owner.accounts)
+    return futures > MAX_SIM_FUTURES_ACCOUNTS
+
+
 def select_accounts(owner, aliases, ticket):
     owner.preferences.check_selection(aliases)
     if type(aliases) is not tuple or len(set(aliases)) != len(aliases) or not set(aliases) <= {account.alias for account in owner.accounts}:
         raise DomainError('validation_failed', 'explicit discovered account selection required')
+    if selection_over_capacity(owner, aliases):
+        raise DomainError('account_query_capacity', 'selected futures accounts cannot be observed within the daily allowance')
     for account in owner.accounts:
         if account.alias in aliases:
             if monotonic() >= owner.deadline:
                 raise DomainError('outcome_unknown', 'account query deadline')
+            owner.on_account_query(account.market)
             owner.shared.facade.list_positions(account=account.native, unit='Common')
     with owner.lock:
         if owner.closed or ticket != owner.ticket or monotonic() >= owner.deadline:
@@ -114,15 +130,24 @@ def accept_candidate(owner, candidate, market, accounts, ticket):
             raise DomainError('outcome_unknown', 'late connection candidate')
         owner.shared, owner.session, owner.accounts = candidate, market, accounts
         owner.selected = tuple(alias for alias in owner.selected if alias in {account.alias for account in accounts})
-    if owner.selected:
-        select_accounts(owner, owner.selected, ticket)
+        selected = owner.selected
+        over_capacity = selection_over_capacity(owner, selected)
+        if over_capacity:
+            owner.query_ready = False
+    if selected and not over_capacity:
+        select_accounts(owner, selected, ticket)
     owner.preferences.save_accounts(accounts, owner.configuration.environment)
-    owner.preferences.save(owner.configuration, owner.selected)
+    owner.preferences.save(owner.configuration, selected)
     owner.on_connected(market)
     with owner.lock:
         if owner.closed or ticket != owner.ticket or monotonic() >= owner.deadline:
             raise DomainError('outcome_unknown', 'connection superseded')
-        owner.publish(phase='CONNECTED', accounts=account_views(owner), readiness=readiness(owner), error_code='')
+        owner.publish(
+            phase='CONNECTED',
+            accounts=account_views(owner),
+            readiness=readiness(owner),
+            error_code='account_query_capacity' if over_capacity else '',
+        )
 
 
 def discard_candidate(owner, candidate, market, authenticated=True):
@@ -217,6 +242,8 @@ def transition(owner, command, ticket):
             if isinstance(error, DomainError) and error.code == 'credential_unavailable'
             else 'broker_initialization_failed'
             if isinstance(error, DomainError) and error.code == 'broker_initialization_failed'
+            else 'account_query_capacity'
+            if isinstance(error, DomainError) and error.code == 'account_query_capacity'
             else 'account_query_failed'
             if command.action is UiAction.SELECT_SINOPAC_ACCOUNTS
             else 'certificate_failed'
@@ -225,7 +252,9 @@ def transition(owner, command, ticket):
         )
         with owner.lock:
             if ticket == owner.ticket:
-                if command.action is not UiAction.ACTIVATE_SINOPAC_CA:
+                if command.action is not UiAction.ACTIVATE_SINOPAC_CA and not (
+                    command.action is UiAction.SELECT_SINOPAC_ACCOUNTS and public == 'account_query_capacity'
+                ):
                     owner.query_ready = False
                 owner.publish(
                     phase='DISCONNECTED' if command.action in (UiAction.SAVE_AND_CONNECT_SINOPAC, UiAction.DISCONNECT_SINOPAC) else owner._view.phase,

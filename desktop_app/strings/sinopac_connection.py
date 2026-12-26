@@ -84,4 +84,5 @@ ENTRIES = (
     (62, 2876, 'm2.connection.login_failed', '無法登入，請檢查金鑰引用與連線環境。'),
     (62, 2877, 'm2.connection.sign_unknown', '尚未確認 API 約定書，請核對簽署狀態。'),
     (78, 3632, 'm2.connection.settings_unavailable', '設定檔暫時無法讀取或寫入，請確認檔案沒有損壞或被其他程式佔用。'),
+    (78, 3903, 'm2.connection.account_query_capacity', '期貨帳務每日共用 3,000 次查詢額度。請最多勾選 4 個期貨帳戶，股票帳戶不受此限制。'),
 )

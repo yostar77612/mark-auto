@@ -75,6 +75,7 @@ class SinopacConnection:
         )
         self._view = SinopacConnectionView(settings=self.configuration, revision=self.preferences.advance_revision(), accounts=historical)
         self.on_connected, self.on_disconnected = lambda session: None, lambda: None
+        self.on_account_query = lambda market: None  # called before each one of the connection itself
         self.resource_factory, self._resources = resource_factory, {}
         self.classifications = {}  # the last stock classification that was read, by code and exchange
 
@@ -187,6 +188,11 @@ class SinopacConnection:
                 wait = True
             elif view.phase != 'CONNECTED':
                 return UiReceipt(False, 'state_conflict', '')
+            if command.action is UiAction.SELECT_SINOPAC_ACCOUNTS:
+                from .sinopac_transition import selection_over_capacity
+
+                if selection_over_capacity(self, command.sinopac_accounts):
+                    return UiReceipt(False, 'account_query_capacity', '')
             self.ticket, self.deadline = uuid4().hex, monotonic() + self.timeout
             self.done.clear()
             self.worker = Thread(target=transition, args=(self, command, self.ticket), name='markauto-sinopac-owner', daemon=True)

@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import Callable
 
 from quantlab.trading.domain.arithmetic import decimal_operation
 from quantlab.trading.domain.execution_policy import orders_enabled
@@ -97,6 +98,9 @@ class ShioajiAdapter:
         self.subscription_counter = 0
         self.waiting_quotes: dict[str, Quote] = {}
         self.quote_times: dict[str, str] = {}
+        self.quotes_empty = False  # the last quote query brought no row at all
+        self.positions_read: dict[str, tuple[tuple[BrokerPosition, ...], datetime]] = {}  # by account, with the time of the read
+        self.read_positions: Callable[[str, datetime | None, object], bool] = lambda *facts: True
         # Legacy injected account-only clients keep their original surface.
         # The pinned facade is the explicit capability for SDK tick callbacks.
         self.tick_stream = (
@@ -508,10 +512,17 @@ class ShioajiAdapter:
 
         No account_balance, trading_limits or margin values are fabricated or
         requested here. A missing working order remains missing for the caller.
+        read_positions gets the time of the last read and the present orders. When
+        it declines, the last positions stand and the observation is as old as they.
         """
         integer(after_sequence, 'event cursor')
         orders, unmapped = self._refresh_orders(account_ref, require_healthy=True)
-        positions = self.list(account_ref, manual=True)
+        kept = self.positions_read.get(account_ref)
+        remote = tuple((order.local_order_id, order.status, order.cumulative_quantity) for order in orders), unmapped
+        if self.read_positions(account_ref, kept[1] if kept else None, remote) or kept is None:
+            self.positions_read.pop(account_ref, None)  # a failed query leaves nothing to go by
+            kept = self.positions_read[account_ref] = self.list(account_ref, manual=True), self.clock.now()
+        positions, as_of = kept
         own = {order.local_order_id for order in self.orders.values() if order.plan.account_ref == account_ref}
         events = tuple(event for event in self.event_log if event.sequence > after_sequence and event.local_order_id in own)
         amended = []
@@ -524,9 +535,7 @@ class ShioajiAdapter:
                 price = sdk_decimal(raw, 'observed modified price')
                 if price > 0:
                     amended.append((order.local_order_id, price))
-        return ManualAccountObservation(
-            account_ref, self.environment, orders, positions, events, self.clock.now(), amended_prices=tuple(amended), unmapped=unmapped
-        )
+        return ManualAccountObservation(account_ref, self.environment, orders, positions, events, as_of, amended_prices=tuple(amended), unmapped=unmapped)
 
     def events(self, account_ref: str, after_sequence: int = 0) -> tuple[OrderEvent, ...]:
         integer(after_sequence, 'event cursor')
