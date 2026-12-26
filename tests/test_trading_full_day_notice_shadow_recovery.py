@@ -8,6 +8,8 @@ No shared rehearsal helper or production file is modified; all observations go t
 
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from threading import Event
+from time import monotonic
 import unittest
 
 import full_day_rehearsal as rehearsal
@@ -18,9 +20,11 @@ from quantlab.trading.application.shadow_contracts import ShadowQuery
 from quantlab.trading.domain.live_bars import LiveBar
 from quantlab.trading.domain.models import OrderStatus
 from quantlab.trading.domain.research_strategies import TAIPEI
-from quantlab.trading.domain.shadow_events import INSTRUMENT_ID, session_end, session_open
+from quantlab.trading.domain.shadow_events import INSTRUMENT_ID, minute_index, session_end, session_open, strategy_version
 from quantlab.trading.domain.ticks import Tick
+from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import watch_future
+from quantlab.trading.ports.history import StoreUnavailable
 from quantlab.trading.runtime.protocol import Operation, Request
 from quantlab.trading.runtime.shadow import attach_shadow
 
@@ -30,6 +34,35 @@ NEXT_DAY = date(2026, 10, 27)  # 2026-10-26 is a holiday
 FOLLOWING_DAY = date(2026, 10, 28)
 OPEN_OUTCOME = (OrderStatus.UNKNOWN, OrderStatus.SUBMITTING, OrderStatus.CANCEL_PENDING)
 FUTURE_WATCH = watch_future('TMFR1')
+OFFICIAL_READY_TIMEOUT_SECONDS = 10.0
+OFFICIAL_READY_MAX_STEPS = 32
+POST_CLOSE_TURNS: tuple[tuple[int, int, str], ...] = (
+    (32, 0, 'shadow'),
+    (32, 6, 'shadow'),
+    (32, 12, 'shadow'),
+    (32, 18, 'shadow'),
+    (32, 48, 'notice'),
+)
+
+
+def _bar_facts(bars: tuple[LiveBar, ...]) -> tuple:
+    return tuple(
+        (
+            bar.instrument_id,
+            bar.start.astimezone(rehearsal.UTC),
+            bar.end.astimezone(rehearsal.UTC),
+            bar.trade_date,
+            bar.session,
+            bar.open,
+            bar.high,
+            bar.low,
+            bar.close,
+            bar.volume,
+            bar.final,
+            bar.incomplete,
+        )
+        for bar in bars
+    )
 
 
 def _synthetic_day_bars(trade_day: date, path: tuple[tuple[int, int, int, int], ...]) -> tuple[LiveBar, ...]:
@@ -117,13 +150,128 @@ class _CombinedRehearsal(rehearsal.Rehearsal):
             pass
         shadow.recorder.periodic()
 
-    def sync_official_history(self, trade_day: date):
-        """Download synthetic official bars through the real HistorySync -> KlineStore pipeline."""
+    def official_history_ready(self, trade_day: date, expected_bars: tuple[LiveBar, ...] | None = None) -> tuple[bool, str]:
+        """Read-only official readiness predicate for a settled DAY session in KlineStore."""
+        expected = self._official_by_day.get(trade_day) if expected_bars is None else expected_bars
+        start, end = session_open(trade_day), session_end(trade_day, False)
+        if not expected or len(expected) != rehearsal.MINUTES:
+            return False, f'{trade_day.isoformat()}: expected {rehearsal.MINUTES} official bars, got {0 if not expected else len(expected)}'
+        expected_indices = {minute_index(bar, frozenset()) for bar in expected}
+        if expected_indices != set(range(rehearsal.MINUTES)) or any(
+            bar.instrument_id != INSTRUMENT_ID or bar.trade_date != trade_day or bar.session != 'DAY' or not start <= bar.start < end or bar.end > end
+            for bar in expected
+        ):
+            return False, f'{trade_day.isoformat()}: invalid expected official bar range'
+        store = self.bundle.kline_store
+        if getattr(store, 'warning_code', '') == 'kline_store_checking':
+            return False, f'{trade_day.isoformat()}: kline_store_checking'
+        try:
+            missing = store.missing_ranges(INSTRUMENT_ID, start, end)
+            if missing:
+                return False, f'{trade_day.isoformat()}: missing_ranges={len(missing)}'
+            if not store.history_downloaded(INSTRUMENT_ID, start, end):
+                return False, f'{trade_day.isoformat()}: live-source bars still present'
+            stored = store.read(INSTRUMENT_ID, start, end)
+        except StoreUnavailable as exc:
+            return False, f'{trade_day.isoformat()}: {exc}'
+        except DomainError as exc:
+            if exc.code in ('kline_store_checking', 'kline_store_unavailable'):
+                return False, f'{trade_day.isoformat()}: {exc.code}'
+            raise
+        if len(stored) != rehearsal.MINUTES:
+            return False, f'{trade_day.isoformat()}: stored {len(stored)} bars, expected {rehearsal.MINUTES}'
+        stored_indices = [minute_index(bar, frozenset()) for bar in stored]
+        if None in stored_indices or set(stored_indices) != set(range(rehearsal.MINUTES)):
+            return False, f'{trade_day.isoformat()}: incomplete official minute index set'
+        if _bar_facts(stored) != _bar_facts(expected):
+            return False, f'{trade_day.isoformat()}: stored official OHLCV/range mismatch'
+        return True, 'ready'
+
+    def wait_official_history_ready(
+        self,
+        trade_day: date,
+        *,
+        expected_bars: tuple[LiveBar, ...] | None = None,
+        timeout: float = OFFICIAL_READY_TIMEOUT_SECONDS,
+        max_steps: int = OFFICIAL_READY_MAX_STEPS,
+    ) -> None:
+        """Bounded read-only readiness barrier coordinated with the real HistorySync worker."""
+        history = self.bundle.market_history
+        previous_on_complete = history.on_complete
+        woke = Event()
+
+        def on_complete(instrument_id: str) -> None:
+            try:
+                previous_on_complete(instrument_id)
+            finally:
+                if instrument_id == INSTRUMENT_ID:
+                    woke.set()
+
+        history.on_complete = on_complete
+        deadline = monotonic() + timeout
+        steps = 0
+        try:
+            while True:
+                ready, reason = self.official_history_ready(trade_day, expected_bars=expected_bars)
+                if ready:
+                    return
+                state = history.state()
+                errors = dict(state.history_error)
+                checking = getattr(self.bundle.kline_store, 'warning_code', '') == 'kline_store_checking'
+                pending = history.is_backfilling(INSTRUMENT_ID)
+                if INSTRUMENT_ID in errors and not pending:
+                    raise AssertionError(f'official history sync failed for {trade_day.isoformat()}: {errors[INSTRUMENT_ID]} ({reason})')
+                if state.paused and not checking:
+                    raise AssertionError(f'official history sync paused for {trade_day.isoformat()}: {reason}')
+                if not pending and not checking:
+                    ready, reason = self.official_history_ready(trade_day, expected_bars=expected_bars)
+                    if ready:
+                        return
+                    raise AssertionError(f'official history not ready for {trade_day.isoformat()}: {reason}')
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise AssertionError(f'timed out waiting for official history {trade_day.isoformat()}: {reason}')
+                worker = getattr(history, '_thread', None)
+                if worker is not None and worker.is_alive():
+                    woke.wait(min(0.05, remaining))
+                    woke.clear()
+                else:
+                    if steps >= max_steps:
+                        raise AssertionError(f'exceeded max_steps={max_steps} waiting for official history {trade_day.isoformat()}: {reason}')
+                    steps += 1
+                    if not history.run_next() and checking:
+                        woke.wait(min(0.05, remaining))
+                        woke.clear()
+        finally:
+            history.on_complete = previous_on_complete
+
+    def sync_official_history(
+        self,
+        trade_day: date,
+        *,
+        timeout: float = OFFICIAL_READY_TIMEOUT_SECONDS,
+        max_steps: int = OFFICIAL_READY_MAX_STEPS,
+    ) -> None:
+        """Download synthetic official bars through real HistorySync -> KlineStore and verify readiness."""
         start, end = session_open(trade_day), session_end(trade_day, False)
         self.bundle.market_history.request(FUTURE_WATCH, start, end, force=True)
-        for _ in range(8):
-            if not self.bundle.market_history.run_next():
-                break
+        self.wait_official_history_ready(trade_day, timeout=timeout, max_steps=max_steps)
+
+    def run_post_close_schedule(self, trade_day: date) -> None:
+        """Run fixed bounded post-close shadow/notice turns before 14:33 without trading or broker mutations."""
+        for minute, second, kind in POST_CLOSE_TURNS:
+            self.clock.value = rehearsal.taipei(trade_day, 14, minute, second)
+            if kind == 'shadow':
+                self.drain_shadow()
+            else:
+                self.look()
+
+    def shadow_day_verdicts(self, strategy_id: str = 'DS18') -> dict[date, tuple[str, str]]:
+        """Read-only judged day verdicts {trade_date: (status, reason_code)} from ShadowStore."""
+        shadow = getattr(self.bundle, 'shadow', None)
+        if shadow is None:
+            return {}
+        return shadow.recorder.store.days(strategy_id, strategy_version(strategy_id))
 
     def tick(self, price: int):
         self.broker.price = price
@@ -241,7 +389,8 @@ class FullDayNoticeShadowRecoveryTests(unittest.TestCase):
             checkpoints['after_close'] = app.broker_trace()
 
             # Official history flows through the real HistorySync -> KlineStore path after market close.
-            # Two periodic turns (6s apart) drain the backlog: yesterday's partial install day, then TODAY.
+            # Preserve the nominal 14:31:00 / 14:31:06 cycles and 14:32:00 look, then run fixed bounded
+            # post-close shadow/notice due turns before 14:33 without touching broker state.
             app.clock.value = rehearsal.taipei(DAY, 14, 31, 0)
             app.sync_official_history(DAY)
             app.cycle()
@@ -249,6 +398,8 @@ class FullDayNoticeShadowRecoveryTests(unittest.TestCase):
             app.cycle()
             app.clock.value = rehearsal.taipei(DAY, 14, 32, 0)
             app.look()
+            app.run_post_close_schedule(DAY)
+            self.assertEqual(app.official_history_ready(DAY), (True, 'ready'))
             checkpoints['after_summary_finalize'] = app.broker_trace()
 
             board_current = app.dispatch_notices('CURRENT')
@@ -320,6 +471,7 @@ class FullDayNoticeShadowRecoveryTests(unittest.TestCase):
         # 3. Shadow record on disk: DS18 full day observed cleanly with both round-trips recorded and matched in timing.
         shadow_path = with_shadow['app'].root / 'market' / 'shadow_record.sqlite3'
         self.assertTrue(shadow_path.is_file())
+        self.assertEqual(with_shadow['app'].shadow_day_verdicts('DS18').get(DAY), ('OBSERVED', ''))
         before_view = with_shadow['shadow_before_restart']
         self.assertEqual(before_view.strategy_id, 'DS18')
         self.assertEqual(before_view.state, 'WAITING')
@@ -409,17 +561,32 @@ class FullDayNoticeShadowRecoveryTests(unittest.TestCase):
         app.close_of_day(NEXT_DAY)  # properly stay open across 13:45 this time
         self.assertEqual(app.broker.requests, requests_before_rest)
 
-        # Sync official history and judge the earlier interrupted DAY: shadow must NOT falsely claim DAY was OBSERVED.
+        # Sync official history and judge the earlier interrupted DAY and NEXT_DAY: require complete official
+        # history readiness and genuine judged terminal UNOBSERVED verdicts (never pass while pending).
         app.clock.value = rehearsal.taipei(NEXT_DAY, 14, 31, 0)
         app.sync_official_history(DAY)
         app.sync_official_history(NEXT_DAY)
+        self.assertEqual(app.official_history_ready(DAY), (True, 'ready'))
+        self.assertEqual(app.official_history_ready(NEXT_DAY), (True, 'ready'))
         app.cycle()
         app.clock.value = rehearsal.taipei(NEXT_DAY, 14, 31, 6)
         app.cycle()
         app.clock.value = rehearsal.taipei(NEXT_DAY, 14, 31, 12)
         app.cycle()
+        app.clock.value = rehearsal.taipei(NEXT_DAY, 14, 32, 0)
+        app.look()
+        app.run_post_close_schedule(NEXT_DAY)
+        verdicts = app.shadow_day_verdicts('DS18')
+        for interrupted_day in (DAY, NEXT_DAY):
+            self.assertIn(interrupted_day, verdicts, f'shadow failed to finalize interrupted {interrupted_day.isoformat()}')
+            status, reason = verdicts[interrupted_day]
+            self.assertEqual(status, 'UNOBSERVED', f'{interrupted_day.isoformat()} verdict={verdicts[interrupted_day]!r}')
+            self.assertTrue(reason, f'expected non-empty UNOBSERVED reason for {interrupted_day.isoformat()}')
         shadow_view = app.dispatch_shadow('DS18')
         self.assertEqual(shadow_view.observed_days, 0)
+        self.assertGreaterEqual(shadow_view.unobserved_days, 2)
+        self.assertEqual([row for row in shadow_view.comparisons if row.trade_date in (DAY, NEXT_DAY) and row.result != 'UNOBSERVED'], [])
+        self.assertEqual([row for row in app.dispatch_notices('CLOSES').closes if row.source == 'SHADOW' and row.trade_date in (DAY, NEXT_DAY)], [])
 
         # Following morning cleanly recovers through the original synthetic recovery path.
         app.restart(rehearsal.taipei(FOLLOWING_DAY, 8, 30))
@@ -443,6 +610,9 @@ class FullDayNoticeShadowRecoveryTests(unittest.TestCase):
         app.cycle()
         app.clock.value = rehearsal.taipei(DAY, 14, 32, 0)
         app.look()
+        app.run_post_close_schedule(DAY)
+        self.assertEqual(app.official_history_ready(DAY), (True, 'ready'))
+        self.assertEqual(app.shadow_day_verdicts('DS18').get(DAY), ('OBSERVED', ''))
 
         trace_before = app.broker_trace()
         first_shadow = app.dispatch_shadow('DS18')
@@ -451,6 +621,9 @@ class FullDayNoticeShadowRecoveryTests(unittest.TestCase):
         self.assertEqual(first_shadow.observed_days, 1)
         self.assertEqual(first_shadow.trade_count, 2)
         self.assertEqual(len(first_shadow.comparisons), 2)
+        first_shadow_closes = [row for row in first_closes.closes if row.source == 'SHADOW']
+        self.assertEqual(len(first_shadow_closes), 1)
+        self.assertEqual((first_shadow_closes[0].trade_date, first_shadow_closes[0].strategy_id), (DAY, 'DS18'))
 
         for _ in range(3):
             self.assertEqual(app.dispatch_shadow('DS18').comparisons, first_shadow.comparisons)
