@@ -136,6 +136,8 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
         self.clock = clock
         self.price = 20000
         self.quotes_down = self.offline = False
+        self.quote_fault: BaseException | None = None  # raised instead of a snapshot while everything else answers
+        self.last_trade: datetime | None = None  # the time of the snapshots, when it is not now
         self.hold = False  # accepted orders rest at the broker without a fill
         self.fill_quantity: int | None = None  # no order fills further than this
         self.elsewhere = 0  # contracts the position was changed by outside this application, without an order to show for it
@@ -167,9 +169,11 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
 
     def snapshots(self, contracts, timeout=30000, cb=None):
         self._reachable()
+        if self.quote_fault is not None:
+            raise self.quote_fault
         if self.quotes_down:
             return []
-        stamp = wall_ns(self.clock.now())
+        stamp = wall_ns(self.last_trade or self.clock.now())
         return [SimpleNamespace(code=item.code, ts=stamp, buy_price=self.price - 1, sell_price=self.price + 1, close=self.price) for item in contracts]
 
     def place_order(self, contract, order, timeout=30000, cb=None):
@@ -232,6 +236,7 @@ class DisplayFeed:
         self.trading = False  # charts and alerts cost most of a round; a scenario about them turns the trades on
         self.ticks: deque[Tick] = deque()
         self.subscribed: set[str] = set()
+        self.subscriptions: dict[str, object] = {}  # what the bridge renews before the open
         self.fault: BaseException | None = None
 
     def subscribe(self, instrument):
@@ -239,6 +244,12 @@ class DisplayFeed:
 
     def unsubscribe(self, instrument_id):
         self.subscribed.discard(instrument_id)
+
+    def renew(self, instrument):
+        self.subscribe(instrument)
+
+    def forget(self, instrument_id):
+        self.unsubscribe(instrument_id)
 
     def drain_ticks(self, limit):
         if self.fault is not None:
@@ -414,8 +425,9 @@ class LeaseClock:
 class Rehearsal:
     """One data directory and one broker; the application on top of them is started and stopped as often as needed."""
 
-    def __init__(self, case, *, root: Path, now: datetime):
+    def __init__(self, case, *, root: Path, now: datetime, notices: bool = False):
         self.case, self.root = case, root
+        self.notices = notices  # the notice thread looks once after every cycle
         self.clock = Clock(now)
         self.spec = rehearsal_spec()
         self.broker = RehearsalBroker(self.spec, self.clock)
@@ -480,6 +492,8 @@ class Rehearsal:
             'trade': Gate('coordinator', server._coordinate, bundle),
             'beat': Gate('heartbeat', server._heartbeat, bundle),
         }
+        if self.notices:
+            self.gates['notices'] = Gate('notices', server._watch_notices, bundle)
         self.query()
         self._follow_the_fake_clock()
         self.trade_and_fill()  # the first round moves the ledger to today
@@ -539,6 +553,11 @@ class Rehearsal:
             self.beat()
         self.query()
         self.trade_and_fill()
+        self.look()
+
+    def look(self):
+        if self.notices:
+            self._round('notices')
 
     # -------------------------------------------------- the market
 
@@ -753,10 +772,10 @@ def temporary_root(case) -> Path:
     return Path(directory.name)
 
 
-def installed(case, *, on: date = YESTERDAY) -> Rehearsal:
+def installed(case, *, on: date = YESTERDAY, notices: bool = False) -> Rehearsal:
     """During the session of ``on`` the owner enabled the book, proved the key and deployed DS18. The application stayed
     open over the 13:45 close and is still running."""
-    app = Rehearsal(case, root=temporary_root(case), now=taipei(on, 10))
+    app = Rehearsal(case, root=temporary_root(case), now=taipei(on, 10), notices=notices)
     app.start()
     app.tick(20000)
     app.query()

@@ -53,6 +53,9 @@ def order_tag(local_order_id: str) -> str:
     return local_order_id[:6]
 
 
+UNRESOLVED_POSITION = 'external position has unresolved instrument'
+
+
 class ShioajiAdapter:
     def __init__(
         self,
@@ -277,7 +280,7 @@ class ShioajiAdapter:
             code = sdk_text(sdk_value(raw, 'code'))
             matches = [binding for binding in self.bindings.values() if binding.sdk_code == code]
             if len(matches) != 1:
-                raise DomainError('reconciliation_required', 'external position has unresolved instrument')
+                raise DomainError('reconciliation_required', UNRESOLVED_POSITION)
             binding = matches[0]
             sellable = None
             if binding.spec.market is Market.STOCK:

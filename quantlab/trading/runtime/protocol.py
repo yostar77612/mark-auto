@@ -33,6 +33,15 @@ from quantlab.trading.application.research_strategy_contracts import (
     ResearchStrategyView,
     ResearchTradeView,
 )
+from quantlab.trading.application.notice_contracts import (
+    ClosingPoint,
+    DailySummaryView,
+    NoticeBoard,
+    NoticeQuery,
+    NoticeView,
+    SummaryFault,
+    SummaryStrategy,
+)
 from quantlab.trading.application.preparation_contracts import PreparationConfirm, PreparationItem, PreparationView, StuckExitView
 from quantlab.trading.application.shadow_contracts import ShadowComparison, ShadowMinuteDifference, ShadowQuery, ShadowView
 from quantlab.trading.domain.screener import ScreenerParams
@@ -69,6 +78,7 @@ class Operation(str, Enum):
     SCREENER_SETTINGS = 'SCREENER_SETTINGS'
     RESEARCH_STRATEGIES = 'RESEARCH_STRATEGIES'
     SHADOW_RECORD = 'SHADOW_RECORD'
+    NOTICES = 'NOTICES'
 
 
 @dataclass(frozen=True)
@@ -91,6 +101,7 @@ class Request:
     screener_params: ScreenerParams | None = None
     research_strategy: ResearchStrategyQuery | None = None
     shadow: ShadowQuery | None = None
+    notices: NoticeQuery | None = None
 
     def __post_init__(self) -> None:
         identity(self.request_id)
@@ -118,6 +129,8 @@ class Request:
             raise DomainError('validation_failed', 'missing research strategy query')
         if self.operation is Operation.SHADOW_RECORD and not isinstance(self.shadow, ShadowQuery):
             raise DomainError('validation_failed', 'missing shadow query')
+        if self.operation is Operation.NOTICES and not isinstance(self.notices, NoticeQuery):
+            raise DomainError('validation_failed', 'missing notice query')
 
 
 @dataclass(frozen=True)
@@ -153,6 +166,7 @@ class Response:
     screener_params: ScreenerParams | None = None
     research_strategy: ResearchStrategyView | None = None
     shadow: ShadowView | None = None
+    notices: NoticeBoard | None = None
 
 
 register(Operation, Request, Response, Metrics, QuoteBatch)
@@ -163,5 +177,6 @@ register(SectorGroupsCommand, SectorGroupsView, GroupEditView, SectorAlert, Sect
 register(SectorHistoryQuery, SectorHistoryView, HistoryRow)
 register(ScreenerQuery, ScreenerView, ScreenerRowView, DownloadedRowView, ScreenerParams)
 register(ShadowQuery, ShadowView, ShadowComparison, ShadowMinuteDifference)
+register(NoticeQuery, NoticeBoard, NoticeView, DailySummaryView, SummaryStrategy, SummaryFault, ClosingPoint)
 register(PreparationConfirm, PreparationView, PreparationItem, StuckExitView)
 register(ResearchStrategyQuery, ResearchStrategyView, ResearchStrategyRow, ResearchTradeView, Ds18ForwardView, Ds18TradeView)

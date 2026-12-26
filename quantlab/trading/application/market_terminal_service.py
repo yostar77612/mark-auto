@@ -981,6 +981,20 @@ class MarketTerminalService:
         )
         return tuple(replace(view, health=replace(view.health, freshness=freshness)) for view, freshness in zip(views, judged, strict=True))
 
+    def index_freshness(self) -> str:
+        """How fresh the newest index is, judged as in the quote table; for a reader that must not wait for the lock.
+
+        Before the first minute of a session is over the last trade is of the day before, which says nothing."""
+        found = [(tick, key) for key in (item.instrument_id for item in FIXED_INDICES) if (tick := self._ticks.get(key)) is not None]
+        if not found:
+            return 'UNKNOWN'
+        tick, key = max(found, key=lambda row: row[0].received_at)
+        now = self.now()
+        health = watch_view(key, tick, (), now, self.session.connected and key not in self._await_tick, self.settings, '', {}).health
+        earlier = now - timedelta(seconds=self.settings.stopped_seconds)
+        opened = watch_view(key, tick, (), earlier, True, self.settings, '', {}).health.freshness != 'CLOSED'
+        return health.freshness if opened or health.freshness != 'STOPPED' or tick.received_at >= earlier else 'UNKNOWN'
+
     @property
     def market_revision(self) -> int:
         try:

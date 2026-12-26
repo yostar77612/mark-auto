@@ -17,6 +17,7 @@ import test_context_navigation_v2 as navigation
 from quantlab.trading.application.alert_contracts import AlertCommand, AlertOperation
 from quantlab.trading.application.contracts import ContextNavigationRequest, MarketSeriesQuery, UiAction, UiCommand, UiReceipt
 from quantlab.trading.application.manual_contracts import ManualOrderForm, ManualScope
+from quantlab.trading.application.notice_contracts import NoticeBoard, NoticeQuery
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyQuery
 from quantlab.trading.application.screener_contracts import ScreenerQuery
 from quantlab.trading.application.sector_contracts import SectorGroupsCommand, SectorHistoryQuery, SectorQuery
@@ -29,6 +30,7 @@ from quantlab.trading.runtime import ipc, server
 from quantlab.trading.runtime.protocol import Operation, Response
 
 READS = {
+    'notices': (NoticeQuery(),),
     'shadow_record': (ShadowQuery(),),
     'research_strategies': (ResearchStrategyQuery(),),
     'symbol_directory': (),
@@ -125,6 +127,8 @@ class FacadeTests(unittest.TestCase):
 
     def test_after_a_switch_the_new_engine_answers_what_was_asked_of_the_old(self):
         for name in READS:
+            if name == 'notices':
+                continue
             for old in ('old', DomainError('operation_failed'), EOFError()):  # it is left: neither its answer nor its failure counts
                 with self.subTest(name, old=old):
                     self.setUp()
@@ -135,6 +139,25 @@ class FacadeTests(unittest.TestCase):
                     hanging.release.set()
                     thread.join(5)
                     self.assertEqual(result, ['new'])
+
+    def test_an_answer_of_the_engine_left_meanwhile_is_not_taken_for_one_of_the_new(self):
+        for old in ('old', DomainError('operation_failed'), EOFError()):
+            with self.subTest('notices', old=old):
+                self.setUp()
+                asked = self.port.facades['broker'].notices = Hanging('new')
+                hanging = Hanging(old)
+                thread, result = self.ask('notices', hanging)
+                receipt = self.client.execute(
+                    UiCommand(
+                        UiAction.SWITCH_CONTEXT, 90, environment=Environment.BROKER_SIMULATION, account_ref='test-stock', context_id='broker', context_epoch=0
+                    )
+                )
+                self.assertTrue(receipt.accepted, receipt)
+                hanging.release.set()
+                thread.join(5)
+                self.assertEqual((result, asked.entered.is_set()), (['state_conflict'], False))
+                self.port.facades['broker'].notices = lambda *_: 'new'
+                self.assertEqual(self.client.notices(NoticeQuery()), 'new')
 
     def test_another_selection_of_the_same_engine_object_is_another_engine_for_a_read(self):
         same = self.port.facades['broker'] = self.port.facades['local']
@@ -284,16 +307,30 @@ class FacadeTests(unittest.TestCase):
         thread.join(5)
         self.assertEqual((result, self.client.shadow_record(ShadowQuery())), (['new'], 'new'))
 
+    def test_an_answer_of_a_replaced_connection_is_not_taken_either(self):
+        self.client._connection = SimpleNamespace()
+        hanging = Hanging()
+        thread, result = self.ask('notices', hanging)
+        asked = Hanging('new')
+        with self.client._lock:
+            self.client._connection = SimpleNamespace(notices=asked)  # as _sinopac does it
+        hanging.release.set()
+        thread.join(5)
+        self.assertEqual((result, asked.entered.is_set()), (['state_conflict'], False))
+        with self.client._lock:
+            self.client._connection = SimpleNamespace(notices=lambda query: 'new')
+        self.assertEqual((result, self.client.notices(NoticeQuery())), (['state_conflict'], 'new'))
+
 
 class ClientTests(unittest.TestCase):
     """Each request has a connection of its own, and the engine a thread for each: nothing queues behind a slow one."""
 
-    def test_a_stop_reaches_the_engine_while_its_answer_to_a_read_hangs(self):
-        hanging, stopped = Hanging(ShadowView('ES10', 'OFFLINE')), []
+    def _assert_stop_beside_hanging_read(self, operation, field, expected, read):
+        hanging, stopped = Hanging(expected), []
 
         def dispatch(bundle, request, executed=None):
-            if request.operation is Operation.SHADOW_RECORD:
-                return Response(request.request_id, shadow=hanging())
+            if request.operation is operation:
+                return Response(request.request_id, **{field: hanging()})
             stopped.append(request.command.action)
             return Response(request.request_id, receipt=UiReceipt(True, 'completed', ''))
 
@@ -311,7 +348,7 @@ class ClientTests(unittest.TestCase):
             session = ipc.Session(address, family, key, os.getpid())
             with patch.object(server, '_dispatch', dispatch), patch.object(ipc, 'read_session', return_value=session):
                 facade, boards = ipc.IpcFacade(Path(folder)), []
-                reader = Thread(target=lambda: boards.append(facade.shadow_record(ShadowQuery())), daemon=True)
+                reader = Thread(target=lambda: boards.append(read(facade)), daemon=True)
                 reader.start()
                 self.assertTrue(hanging.entered.wait(5))
                 began = monotonic()
@@ -322,7 +359,15 @@ class ClientTests(unittest.TestCase):
                 reader.join(5)
                 handlers.join()
             listener.close()
-        self.assertEqual(boards, [ShadowView('ES10', 'OFFLINE')])
+        self.assertEqual(boards, [expected])
+
+    def test_a_stop_reaches_the_engine_while_its_answer_to_a_read_hangs(self):
+        self._assert_stop_beside_hanging_read(
+            Operation.SHADOW_RECORD, 'shadow', ShadowView('ES10', 'OFFLINE'), lambda facade: facade.shadow_record(ShadowQuery())
+        )
+
+    def test_a_stop_reaches_the_engine_while_its_answer_to_the_notices_hangs(self):
+        self._assert_stop_beside_hanging_read(Operation.NOTICES, 'notices', NoticeBoard('RECORDING'), lambda facade: facade.notices(NoticeQuery()))
 
 
 class OldHandlers(server._Handlers):
@@ -711,6 +756,212 @@ class RealResearchTests(unittest.TestCase):
         with self.assertRaises(DomainError) as raised:
             server._share(SimpleNamespace(operation=Operation.COMMAND, command=UiCommand('stop_new', 1)))
         self.assertEqual(raised.exception.code, 'validation_failed')
+
+
+class NoticeErrorStopAdmissionTests(unittest.TestCase):
+    """Transient error reporting must never run owner maintenance I/O or block STOP_NEW on owner/composition locks."""
+
+    def _start_offline_ipc(self, host):
+        family = 'AF_PIPE' if os.name == 'nt' else 'AF_UNIX'
+        address = '\\\\.\\pipe\\markauto-v2-' + uuid4().hex if os.name == 'nt' else str(Path(host.temp.name) / 's')
+        key = os.urandom(32)
+        listener = Listener(address, family=family, backlog=16)
+        handlers = server._Handlers(host.bundle, key)
+        closed = Event()
+
+        def accept():
+            while not closed.is_set():
+                try:
+                    connection = listener.accept()
+                except (OSError, EOFError):
+                    continue
+                if closed.is_set():
+                    connection.close()
+                    return
+                handlers.start(connection)
+
+        acceptor = Thread(target=accept, daemon=True)
+        acceptor.start()
+        session = ipc.Session(address, family, key, os.getpid())
+
+        def cleanup():
+            closed.set()
+            try:
+                with Client(address, family=family):
+                    pass
+            except (OSError, EOFError):
+                pass
+            acceptor.join(5)
+            handlers.join()
+            listener.close()
+
+        self.addCleanup(cleanup)
+        facade = ipc.IpcFacade(Path(host.temp.name), environment=Environment.BROKER_SIMULATION, account_ref=host.alias)
+        return session, facade
+
+    def test_stop_new_returns_immediately_when_transient_error_path_faces_slow_maintenance_or_held_owner_lock(self):
+        from datetime import timedelta
+        from threading import current_thread
+
+        import test_manual_runtime_integration as built
+        from quantlab.trading.runtime.notice_reader import NoticeReader
+
+        # 1. Genuine offline IPC STOP_NEW with a gated fake maintenance.pre_open latch on both transient error paths.
+        for mode in ('query_failed', 'refresh_transient_error'):
+            with self.subTest(mode=mode):
+                host = built.ManualRuntimeIntegrationTests()
+                self.addCleanup(host.doCleanups)
+                host.setUp()
+                host.ready()
+                host.bundle.market_terminal.now = host.clock.now
+                reader = NoticeReader(host.bundle)
+                host.bundle.notices.turn(reader)
+                session, facade = self._start_offline_ipc(host)
+
+                owner = host.bundle.sinopac_connection
+                manual = host.bundle.manual_runtime
+                original_pre_open = owner.maintenance.pre_open
+                original_failed = manual._failed
+                after_failed = Event()
+                maintenance_entered = Event()
+                error_done = Event()
+                reached = Event()
+                release = Event()
+                self.addCleanup(release.set)
+                error_thread_holder = []
+
+                def track_failed(*args, **kwargs):
+                    result = original_failed(*args, **kwargs)
+                    after_failed.set()
+                    return result
+
+                def gated_pre_open(*args, **kwargs):
+                    if error_thread_holder and current_thread() is error_thread_holder[0] and (mode == 'query_failed' or after_failed.is_set()):
+                        maintenance_entered.set()
+                        reached.set()
+                        release.wait(5.0)
+                    return original_pre_open(*args, **kwargs)
+
+                with (
+                    patch.object(ipc, 'read_session', return_value=session),
+                    patch.object(owner.maintenance, 'pre_open', side_effect=gated_pre_open),
+                    patch.object(manual, '_failed', side_effect=track_failed),
+                ):
+
+                    def run_error():
+                        try:
+                            if mode == 'query_failed':
+                                manual.query_failed()
+                            else:
+                                owner.query_ready = False
+                                host.clock.value += timedelta(seconds=16)
+                                manual.refresh()
+                        finally:
+                            error_done.set()
+                            reached.set()
+
+                    error_thread = Thread(target=run_error, daemon=True)
+                    error_thread_holder.append(error_thread)
+                    error_thread.start()
+                    self.assertTrue(reached.wait(5.0))
+
+                    receipts, stop_errors = [], []
+
+                    def send_stop():
+                        try:
+                            current = facade.snapshot()
+                            receipts.append(facade.execute(UiCommand(UiAction.STOP_NEW, current.version)))
+                        except Exception as exc:
+                            stop_errors.append(exc)
+
+                    began = monotonic()
+                    stopper = Thread(target=send_stop, daemon=True)
+                    stopper.start()
+                    stopper.join(1.0)
+                    elapsed = monotonic() - began
+                    stopped_in_time = not stopper.is_alive()
+                    release.set()
+                    stopper.join(5.0)
+                    error_thread.join(5.0)
+
+                self.assertTrue(
+                    stopped_in_time,
+                    f'{mode}: STOP_NEW over IPC did not finish within 1.0s (elapsed={elapsed:.3f}s, maintenance_entered={maintenance_entered.is_set()})',
+                )
+                self.assertEqual(stop_errors, [])
+                self.assertEqual(len(receipts), 1)
+                self.assertTrue(receipts[0].accepted, receipts[0])
+                self.assertLess(elapsed, 1.0)
+                self.assertFalse(maintenance_entered.is_set(), f'{mode}: error reporting called maintenance.pre_open')
+                self.assertTrue(error_done.is_set())
+                self.assertTrue(host.bundle.engine.state.stopped)
+                expected_code = 'operation_failed' if mode == 'query_failed' else 'manual_account_observation_required'
+                self.assertEqual(manual.notice_facts.error, expected_code)
+                self.assertEqual(dict(manual.notice_facts.adopted_as_of), {})
+                self.assertIsNone(reader._unrecognized())
+
+        # 2. Held owner.lock (slow owner maintenance/snapshot I/O elsewhere): error reporting must not wait on
+        # owner.lock while holding bundle.lock, and RuntimeBundle.execute(STOP_NEW) stays independent and fast.
+        with self.subTest(mode='held_owner_lock'):
+            host = built.ManualRuntimeIntegrationTests()
+            self.addCleanup(host.doCleanups)
+            host.setUp()
+            host.ready()
+            host.bundle.market_terminal.now = host.clock.now
+            reader = NoticeReader(host.bundle)
+            host.bundle.notices.turn(reader)
+            owner = host.bundle.sinopac_connection
+            manual = host.bundle.manual_runtime
+
+            owner_locked = Event()
+            release_owner = Event()
+            self.addCleanup(release_owner.set)
+
+            def hold_owner_lock():
+                with owner.lock:
+                    owner_locked.set()
+                    release_owner.wait(5.0)
+
+            holder = Thread(target=hold_owner_lock, daemon=True)
+            holder.start()
+            self.assertTrue(owner_locked.wait(5.0))
+
+            error_thread = Thread(target=manual.query_failed, daemon=True)
+            error_thread.start()
+            error_thread.join(0.25)
+            error_finished = not error_thread.is_alive()
+
+            receipts, stop_errors = [], []
+
+            def direct_stop():
+                try:
+                    current_version = host.bundle.engine.state.version + host.bundle.version_offset
+                    receipts.append(host.bundle.execute(UiCommand(UiAction.STOP_NEW, current_version)))
+                except Exception as exc:
+                    stop_errors.append(exc)
+
+            began = monotonic()
+            stopper = Thread(target=direct_stop, daemon=True)
+            stopper.start()
+            stopper.join(1.0)
+            elapsed = monotonic() - began
+            stopped_in_time = not stopper.is_alive()
+
+            release_owner.set()
+            stopper.join(5.0)
+            error_thread.join(5.0)
+            holder.join(5.0)
+
+            self.assertTrue(error_finished, 'query_failed blocked on held owner.lock')
+            self.assertTrue(stopped_in_time, f'RuntimeBundle.execute(STOP_NEW) blocked while owner.lock held (elapsed={elapsed:.3f}s)')
+            self.assertEqual(stop_errors, [])
+            self.assertEqual(len(receipts), 1)
+            self.assertTrue(receipts[0].accepted, receipts[0])
+            self.assertLess(elapsed, 1.0)
+            self.assertTrue(host.bundle.engine.state.stopped)
+            self.assertEqual(manual.notice_facts.error, 'operation_failed')
+            self.assertEqual(dict(manual.notice_facts.adopted_as_of), {})
+            self.assertIsNone(reader._unrecognized())
 
 
 if __name__ == '__main__':

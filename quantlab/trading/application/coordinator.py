@@ -13,6 +13,7 @@ from .events import poll_events, reconcile, validate_observation
 from .research import entry_signal, exit_signal
 from .sessions import assert_daily_baseline, resolve_session, synchronize_session
 from .state import ACTIVE
+from quantlab.trading.domain.auto_cycle import standing_exit
 from quantlab.trading.domain.models import HoldingKind, OrderPlan, Side
 from quantlab.trading.domain.arithmetic import decimal_operation
 from quantlab.trading.domain.validation import DomainError
@@ -85,15 +86,11 @@ def _exit_decision(
 ) -> None:
     spec = engine.catalog.resolve(lot.instrument_id)
     quote = engine.quotes.get(lot.instrument_id)
-    fresh = quote is not None and 0 <= (engine.clock.now() - quote.source_at).total_seconds() <= 30
     entry = next(o for o in engine.state.orders if o.order_id == lot.lot_id)
     stop = dict(engine.state.protection_stops).get(lot.lot_id, entry.plan.stop_price)
-    protective = fresh and (quote.last <= stop if lot.direction is Side.BUY else quote.last >= stop)
-    # A broker date on a holiday is reached a trading day later, when no order of the contract passes the risk check.
-    expiry = spec.expiry is not None and engine.state.trading_day >= spec.expiry
     intraday = intraday_timer and lot.policy.kind is HoldingKind.INTRADAY and _intraday_due(engine, lot)
     age = engine.calendar.age(lot.holding_origin, engine.state.trading_day)
-    deadline = lot.policy.kind is not HoldingKind.INTRADAY and age >= lot.policy.max_days
+    protective, expiry, deadline = standing_exit(lot, spec, stop, quote, engine.state.trading_day, age, engine.clock.now())
     record = engine.strategy(f'{lot.strategy_id}:{lot.strategy_version}')
     decision_at = as_of or engine.clock.now()
     bars = (

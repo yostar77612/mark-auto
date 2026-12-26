@@ -207,9 +207,7 @@ def _quote_from_row(context: MarketDataContext, instrument_id: str, raw: object)
     ahead = source_at > now
     quote = Quote(
         instrument_id,
-        sdk_decimal(sdk_value(raw, 'buy_price'), 'bid'),
-        sdk_decimal(sdk_value(raw, 'sell_price'), 'ask'),
-        sdk_decimal(sdk_value(raw, 'close'), 'last'),
+        *_prices(raw),
         source_at,
         source_at if ahead else now,
         trade_date,
@@ -223,3 +221,17 @@ def _quote_from_row(context: MarketDataContext, instrument_id: str, raw: object)
     due = waited is not None and waited.source_at <= now
     context.waiting_quotes[instrument_id] = quote if due or waited is None else waited
     return replace(waited, received_at=now) if due else None
+
+
+class OneSidedQuote(DomainError):
+    """No bid or no ask beside a last price: a contract locked at its limit, which nobody buys or nobody sells."""
+
+
+def _prices(raw: object) -> tuple:
+    """Bid, ask and last."""
+    bid = sdk_decimal(sdk_value(raw, 'buy_price'), 'bid')
+    ask = sdk_decimal(sdk_value(raw, 'sell_price'), 'ask')
+    last = sdk_decimal(sdk_value(raw, 'close'), 'last')
+    if last > 0 and min(bid, ask) == 0 < max(bid, ask):
+        raise OneSidedQuote('validation_failed', 'ask' if bid else 'bid')  # exactly as the quote itself would refuse it
+    return bid, ask, last

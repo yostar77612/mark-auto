@@ -172,6 +172,10 @@ class CompositeFacade:
     def shadow_record(self, query):
         return self._read(lambda facade: facade.shadow_record(query))
 
+    def notices(self, query):
+        # An in-flight notice read from a replaced engine or connection is rejected instead of retried on another.
+        return self._read(lambda facade: facade.notices(query), again=False)
+
     def market_preferences(self) -> str:
         return self._read(lambda facade: facade.market_preferences())
 

@@ -1,4 +1,4 @@
-"""One copy a day of what cannot be downloaded again: the ledgers, the settings and the shadow record.
+"""One copy a day of what cannot be downloaded again: the ledgers, the settings, the shadow record and the notices.
 
 The engine only makes the copies. Putting one back is a deliberate act of the owner with the program closed, because a
 ledger of yesterday knows nothing of the orders of today.
@@ -18,8 +18,8 @@ logger = logging.getLogger(__name__)
 FOLDER = 'backups'
 KEEP_DAYS = 30
 _SESSION = 'engine-session-v2.json'  # the address and key of the running engine
-_SHADOW = 'shadow_record.sqlite3'  # a record beside the ledgers: its fault must not cost them their copy
-_MARKET = (_SHADOW, 'sector_groups.json', 'alert_rules.json')  # the K lines beside them can be had again
+_RECORDS = ('shadow_record.sqlite3', 'notices.sqlite3')  # beside the ledgers: a fault of theirs must not cost those their copy
+_MARKET = (*_RECORDS, 'sector_groups.json', 'alert_rules.json')  # the K lines beside them can be had again
 
 
 def _sources(root: Path) -> list[Path]:
@@ -38,7 +38,7 @@ def _checked(source: Path, copy: Path) -> None:
 def copy_day(root: Path, day: date) -> Path | None:
     """The folder of the new copy, or None when the day already has one. It gets its name only once it is whole.
 
-    A shadow record that cannot be copied is left out; everything else is copied and the failure is raised afterwards,
+    A shadow record or a notice file that cannot be copied is left out; everything else is copied and the failure is raised afterwards,
     for the caller's log. Anything else that fails leaves no copy.
     """
     folder = root / FOLDER
@@ -51,12 +51,12 @@ def copy_day(root: Path, day: date) -> Path | None:
     for source in _sources(root):
         copy = partial / source.relative_to(root)
         copy.parent.mkdir(parents=True, exist_ok=True)
-        if source == root / 'market' / _SHADOW:
+        if source.parent == root / 'market' and source.name in _RECORDS:
             try:
                 _checked(source, copy)
             except (DomainError, sqlite3.Error, OSError) as error:
                 copy.unlink(missing_ok=True)
-                logger.error('the daily copy is made without the shadow record (%s)', type(error).__name__)
+                logger.error('the daily copy is made without %s (%s)', source.name, type(error).__name__)
                 left_out = error
         elif source.suffix.startswith('.sqlite'):
             _checked(source, copy)

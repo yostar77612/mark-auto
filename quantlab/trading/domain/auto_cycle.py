@@ -1,12 +1,14 @@
 """Pure completed-bar and forced-exit timing rules; no SDK, I/O or calendar inference."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from quantlab.trading.domain.calendar import TradingSession
 from quantlab.trading.domain.live_bars import LiveBar
-from quantlab.trading.domain.models import HoldingKind, Market
+from quantlab.trading.domain.models import HoldingKind, InstrumentSpec, Market, PositionLot, Quote, Side
 from quantlab.trading.domain.strategy import strategy_defaults
 from quantlab.trading.domain.validation import DomainError
 
@@ -14,6 +16,7 @@ MINUTE = timedelta(minutes=1)
 RETRY_INTERVAL = timedelta(seconds=30)
 RETRY_CLOSE_BUFFER = timedelta(minutes=2)
 EARLY_CLOSE_EXIT_BUFFER = timedelta(minutes=10)
+QUOTE_VALID_FOR = timedelta(seconds=30)
 TAIPEI = ZoneInfo('Asia/Taipei')
 
 
@@ -148,6 +151,27 @@ def force_exit_due(window: ForceExitWindow, now: datetime, last_attempt_at: date
     if not window.due_at <= now <= window.retry_cutoff:
         return False
     return last_attempt_at is None or now - last_attempt_at >= RETRY_INTERVAL
+
+
+def quote_usable(quote: Quote | None, now: datetime) -> bool:
+    """Whether a protective stop can be judged by this quote."""
+    return quote is not None and timedelta(0) <= now - quote.source_at <= QUOTE_VALID_FOR
+
+
+def standing_exit(
+    lot: PositionLot, spec: InstrumentSpec, stop: Decimal, quote: Quote | None, trading_day: date, age: int, now: datetime
+) -> tuple[bool, bool, bool]:
+    """What closes a position without any signal: its stop, the expiry of its contract, its longest holding time."""
+    stopped = quote_usable(quote, now) and (quote.last <= stop if lot.direction is Side.BUY else quote.last >= stop)
+    # A broker date on a holiday is reached a trading day later, when no order of the contract passes the risk check.
+    expiry = spec.expiry is not None and trading_day >= spec.expiry
+    return stopped, expiry, lot.policy.kind is not HoldingKind.INTRADAY and age >= lot.policy.max_days
+
+
+def held_bars_over(max_hold_bars: int, decided_at: datetime, bar_ends: Iterable[datetime], bar_end: datetime, *, from_open: bool) -> bool:
+    """The time exit of an intraday model at the close of a bar. Only without the first bars of the day the clock counts for them."""
+    held = sum(1 for end in bar_ends if decided_at < end <= bar_end)
+    return held >= max_hold_bars or not from_open and bar_end >= decided_at + timedelta(minutes=max_hold_bars)
 
 
 def position_overdue(window: ForceExitWindow, now: datetime, remaining_quantity: int) -> bool:
