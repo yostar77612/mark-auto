@@ -107,7 +107,9 @@ def refresh_context_header(window, state):
     if state.environment is Environment.LOCAL:
         details.append(ui_text('m1u.header').format(environment, simulated, pnl, risk, count))
     window.compact_context.setToolTip('\n'.join(details))
-    window.environment_badge.setToolTip('\n'.join((dates, state.account_ref)))
+    badge_details = '\n'.join((dates, state.account_ref))
+    window.environment_badge.setToolTip(badge_details)
+    window.environment_badge.setWhatsThis(badge_details)
     window.dashboard.show_pending(result.items)
     caption = ui_text(_ACTION_CAPTIONS[result.action]) if result.action else ''
     window.overview_conclusion.show_conclusion(result.kind, result.text, result.action, caption, prepare=result.prepare)

@@ -554,6 +554,41 @@ class SettingsTabTests(unittest.TestCase):
         self.assertEqual(defaults, [ui_text('v2.cancel')])
         self.assertEqual([command.action for command in self.facade.commands if command.action is UiAction.DISCONNECT_SINOPAC], [])
 
+    def test_environment_badge_exposes_live_scope_in_whats_this_while_backup_tab_hides_account_combos(self):
+        from PySide6.QtGui import QAccessible
+
+        badge = self.window.environment_badge
+        iface = QAccessible.queryAccessibleInterface(badge)
+        self.assertIsNotNone(iface)
+
+        # Open Settings -> 備份與更新: close controls are visible, account comboboxes stay on the hidden account tab,
+        # and the persistent header badge still exposes exact localized Name and two-line HelpText/whatsThis.
+        self.window.navigation.setCurrentRow(5)
+        self.show_tab('backup')
+        self.assertTrue(self.window.shutdown_button.isVisibleTo(self.window))
+        self.assertTrue(self.window.close_ui_button.isVisibleTo(self.window))
+        self.assertFalse(self.window.environment.isVisibleTo(self.window))
+        self.assertFalse(self.window.account.isVisibleTo(self.window))
+        self.assertTrue(badge.isVisibleTo(self.window))
+
+        cases = (
+            (Environment.LOCAL, 'local-stock', '環境：本機模擬'),
+            (Environment.BROKER_SIMULATION, 'sim-fut-1', '環境：券商模擬'),
+            (Environment.LIVE, 'live-stock', '環境：正式環境（預設停用）'),
+            (Environment.LOCAL, 'local-stock', '環境：本機模擬'),
+        )
+        for env, account_ref, expected_name in cases:
+            with self.subTest(environment=env.value, account_ref=account_ref):
+                self.apply(environment=env, account_ref=account_ref)
+                self.assertEqual(badge.accessibleName(), expected_name)
+                self.assertEqual(iface.text(QAccessible.Text.Name), expected_name)
+                self.assertEqual(badge.whatsThis(), badge.toolTip())
+                self.assertEqual(iface.text(QAccessible.Text.Help), badge.toolTip())
+                lines = badge.whatsThis().split('\n')
+                self.assertEqual(len(lines), 2)
+                self.assertTrue(lines[0].strip())
+                self.assertEqual(lines[1], account_ref)
+
 
 class LineFacade(sinopac.ConnectionFacade):
     """The connection answers like the real one; every other command gives `answer`, and one state read can be held."""

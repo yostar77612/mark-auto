@@ -4,6 +4,7 @@ These cases exercise the standard configuration/client path. They do not log
 in to an SDK, resolve credentials, submit orders or establish broker readiness.
 """
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
@@ -1891,6 +1892,7 @@ class ContextIpcAuthenticatedRaceTests(unittest.TestCase):
 class NoticeProvenanceIpcTests(unittest.TestCase):
     """Real synthetic local IPC controls proving notice engine/run provenance comes only from authenticated responses."""
 
+    @contextmanager
     def _start_server(self, folder: Path, dispatch):
         from multiprocessing.connection import Client, Listener
         from uuid import uuid4
@@ -1901,48 +1903,52 @@ class NoticeProvenanceIpcTests(unittest.TestCase):
         address = '\\\\.\\pipe\\markauto-v2-' + uuid4().hex if os.name == 'nt' else str(folder / f'sock-{uuid4().hex[:8]}')
         key = os.urandom(32)
         listener = Listener(address, family=family, backlog=16)
-        handlers = server._Handlers(SimpleNamespace(), key)
-        closed = Event()
+        try:
+            handlers = server._Handlers(SimpleNamespace(), key)
+            closed = Event()
 
-        def accept():
-            while not closed.is_set():
-                try:
-                    conn = listener.accept()
-                except (OSError, EOFError):
-                    continue
-                if closed.is_set():
-                    conn.close()
-                    return
-                handlers.start(conn)
+            def accept():
+                while not closed.is_set():
+                    try:
+                        conn = listener.accept()
+                    except (OSError, EOFError):
+                        continue
+                    if closed.is_set():
+                        conn.close()
+                        return
+                    handlers.start(conn)
 
-        acceptor = Thread(target=accept, daemon=True)
-        acceptor.start()
-
-        def cleanup():
-            closed.set()
+            acceptor = Thread(target=accept, daemon=True)
+            started = False
             try:
-                with Client(address, family=family):
-                    pass
-            except (OSError, EOFError):
-                pass
-            acceptor.join(5)
-            handlers.join()
+                acceptor.start()
+                started = True
+                yield Session(address, family, key, os.getpid()), dispatch
+            finally:
+                closed.set()
+                try:
+                    if started or acceptor.is_alive():
+                        try:
+                            with Client(address, family=family):
+                                pass
+                        except (OSError, EOFError):
+                            pass
+                        acceptor.join(5)
+                finally:
+                    handlers.join()
+        finally:
             listener.close()
-
-        self.addCleanup(cleanup)
-        return Session(address, family, key, os.getpid()), dispatch
 
     def test_base_and_nested_context_ipc_bind_run_to_authenticated_response_and_reject_stale_aba_or_unauth(self):
         from quantlab.trading.application.notice_contracts import NoticeBoard, NoticeQuery
         from quantlab.trading.runtime import ipc, server
 
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
             root = Path(folder)
             other = root / 'other'
             other.mkdir()
             entered = Event()
             release = Event()
-            self.addCleanup(release.set)
             hold_notice = [False]
 
             def dispatch(_bundle, request, _executed=None):
@@ -1953,8 +1959,9 @@ class NoticeProvenanceIpcTests(unittest.TestCase):
                     return Response(request.request_id, notices=NoticeBoard('RECORDING'))
                 return Response(request.request_id, receipt=UiReceipt(True, 'completed', ''))
 
-            session_a, _ = self._start_server(root, dispatch)
-            session_b, _ = self._start_server(root, dispatch)
+            session_a, _ = stack.enter_context(self._start_server(root, dispatch))
+            session_b, _ = stack.enter_context(self._start_server(root, dispatch))
+            stack.callback(release.set)
             same_pid_other_addr = session_b  # same os.getpid(), different endpoint address
             self.assertEqual(session_a.process_id, same_pid_other_addr.process_id)
             self.assertNotEqual(session_a.address, same_pid_other_addr.address)
@@ -2014,11 +2021,16 @@ class NoticeProvenanceIpcTests(unittest.TestCase):
                         errors.append(exc)
 
                 worker = Thread(target=ask, daemon=True)
-                worker.start()
-                self.assertTrue(entered.wait(5))
-                active_session[0] = same_pid_other_addr
-                release.set()
-                worker.join(5)
+                worker_started = False
+                try:
+                    worker.start()
+                    worker_started = True
+                    self.assertTrue(entered.wait(5))
+                    active_session[0] = same_pid_other_addr
+                finally:
+                    release.set()
+                    if worker_started or worker.is_alive():
+                        worker.join(5)
             self.assertEqual(len(errors), 1)
             self.assertIsInstance(errors[0], DomainError)
             self.assertEqual(errors[0].code, 'state_conflict')
@@ -2076,7 +2088,7 @@ class NoticeProvenanceIpcTests(unittest.TestCase):
             def register_profile(self, profile_ref, environment):
                 raise AssertionError('unused')
 
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
             root = Path(folder)
             base_state = _make_ui_state('RUNNING', version=17)
             closed_state = replace(base_state, engine_state='CLOSED')
@@ -2091,8 +2103,8 @@ class NoticeProvenanceIpcTests(unittest.TestCase):
                     return Response(request.request_id, receipt=UiReceipt(True, 'completed', ''), state=closed_state)
                 raise AssertionError(f'unexpected operation {request.operation}')
 
-            session_a, _ = self._start_server(root, dispatch)
-            session_b, _ = self._start_server(root, dispatch)
+            session_a, _ = stack.enter_context(self._start_server(root, dispatch))
+            session_b, _ = stack.enter_context(self._start_server(root, dispatch))
             self.assertEqual(session_a.process_id, session_b.process_id)
             self.assertNotEqual(session_a.address, session_b.address)
 
