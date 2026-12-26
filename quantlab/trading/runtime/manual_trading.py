@@ -34,6 +34,7 @@ from quantlab.trading.domain.strategy import index_future_product
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.contracts import BrokerOrder
 from .manual_resources import ManualResourceStore
+from .sinopac_transition import selection_over_capacity
 
 MANUAL_ACTIONS = frozenset(
     (
@@ -163,7 +164,11 @@ class ManualRuntime:
         view = self.owner.snapshot()
         if self.bundle.closing or self.bundle.resources_closed or view.phase != 'CONNECTED' or view.environment is not Environment.BROKER_SIMULATION:
             raise DomainError('production_orders_disabled' if view.environment is Environment.LIVE else 'not_connected')
-        if not self.owner.query_ready or self.owner.shared is None or self.owner.shared.callback_errors:
+        if self.owner.shared is None or self.owner.shared.callback_errors:
+            raise DomainError('manual_account_observation_required')
+        if selection_over_capacity(self.owner, self.owner.selected):
+            raise DomainError('account_query_capacity')
+        if not self.owner.query_ready:
             raise DomainError('manual_account_observation_required')
         selected = tuple(sorted(self.owner.selected))
         self.owner.preferences.check_selection(selected)
@@ -195,10 +200,11 @@ class ManualRuntime:
         scope = ManualScope('sinopac-simulation', 0, self.bundle.launch.environment, account_ref, view.generation, view.revision)
         if prior is not None and (prior.connection_generation, prior.connection_revision) == (view.generation, view.revision):
             scope = prior
+        error = 'account_query_capacity' if view.phase == 'CONNECTED' and selection_over_capacity(self.owner, self.owner.selected) else self.error
         if self.service is None or account_ref not in self.bundle.engine.gateways:
-            return ManualTradingView(scope, reasons=(self.error,))
+            return ManualTradingView(scope, reasons=(error,))
         result = self.service.snapshot(scope)
-        if self.error:
+        if error:
             return replace(
                 result,
                 halted=True,
@@ -207,7 +213,7 @@ class ManualRuntime:
                 can_submit=False,
                 can_test=False,
                 can_mutate=False,
-                reasons=tuple(sorted(set((*result.reasons, self.error)))),
+                reasons=tuple(sorted(set((*result.reasons, error)))),
             )
         return result
 
@@ -557,6 +563,7 @@ class ManualRuntime:
         if not self.refresh_lock.acquire(blocking=False):
             return
         validated_stamp = None
+        failed = False
         try:
             deadline = monotonic() + 8.0
             view, selected, shared = self._accepted()
@@ -582,16 +589,20 @@ class ManualRuntime:
                 held = self._begin_round(engine, instruments)
             # Every wait below runs outside the writer and composition locks.
             observations = []
+            observation_error = None
             with self.port_lock:
                 if automatic_futures and self.automatic_subscription != automatic_futures:
                     receipt = adapter.subscribe(automatic_futures)
                     if not receipt.active:
                         raise DomainError('market_data_not_connected')
                     self.automatic_subscription = automatic_futures
-                for ref in engine.gateways:
-                    if monotonic() >= deadline:
-                        raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
-                    observations.append(adapter.observe_manual(ref, cursors.get(ref, 0)))
+                try:
+                    for ref in engine.gateways:
+                        if monotonic() >= deadline:
+                            raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
+                        observations.append(adapter.observe_manual(ref, cursors.get(ref, 0)))
+                except DomainError as error:
+                    observation_error = error
                 if monotonic() >= deadline:
                     raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
                 quotes = self._ask_quotes(adapter, instruments, held)
@@ -600,9 +611,45 @@ class ManualRuntime:
                 raise DomainError('state_conflict', 'observation belongs to an obsolete owner')
             if monotonic() >= deadline:
                 raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
+            if observation_error is not None:
+                with self.bundle.lock:
+                    if self.bundle.closing:
+                        return
+                # Fail closed outside the bundle/engine/owner locks before touching market-only quote caches.
+                self._failed(observation_error.code)
+                failed = True
+                if quotes and monotonic() < deadline:
+                    with self.bundle.lock, engine.lock, self.owner.lock:
+                        if self.bundle.closing:
+                            return
+                        if monotonic() >= deadline:
+                            raise observation_error
+                        current, current_selected, current_shared = self._accepted()
+                        if (
+                            self.bundle.engine is not engine
+                            or self.bundle.sinopac_connection is not self.owner
+                            or service is not self.service
+                            or adapter is not self.adapter
+                            or stamp != (current.generation, current.revision, current_selected, current_shared)
+                        ):
+                            raise DomainError('state_conflict')
+                        for quote in quotes:
+                            if monotonic() >= deadline:
+                                raise observation_error
+                            prior = engine.quotes.get(quote.instrument_id)
+                            if prior is not None and quote.source_at < prior.source_at:
+                                # The newer one stays with its own times and ages as before. Any other refusal still halts.
+                                self._quote_refused(quote.instrument_id, DomainError('stale_quote', 'older than the quote before it'))
+                            elif prior != quote:
+                                if monotonic() >= deadline:
+                                    raise observation_error
+                                engine.remember_quote(quote)
+                raise observation_error
             with self.bundle.lock, engine.lock, self.owner.lock:
                 if self.bundle.closing:
                     return
+                if monotonic() >= deadline:
+                    raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
                 current, current_selected, current_shared = self._accepted()
                 if (
                     self.bundle.engine is not engine
@@ -616,11 +663,15 @@ class ManualRuntime:
                     engine.manual_protective_observations = {}
                     return  # A command committed after collection began; refresh again.
                 for quote in quotes:
+                    if monotonic() >= deadline:
+                        raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
                     prior = engine.quotes.get(quote.instrument_id)
                     if prior is not None and quote.source_at < prior.source_at:
                         # The newer one stays with its own times and ages as before. Any other refusal still halts.
                         self._quote_refused(quote.instrument_id, DomainError('stale_quote', 'older than the quote before it'))
                     elif prior != quote:
+                        if monotonic() >= deadline:
+                            raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
                         engine.quote(quote)
                 now = self.owner.clock.now()
                 if any((now - row.as_of).total_seconds() > _USABLE_SECONDS for row in observations):
@@ -643,7 +694,8 @@ class ManualRuntime:
                 self.logged[error.code] = monotonic()
                 # The detail of the other codes may name an account.
                 logger.warning('Broker facts refused: %s %s', error.code, error.detail if error.code == 'classification_unavailable' else '')
-            self._failed(error.code, validated_stamp=validated_stamp)
+            if not failed:
+                self._failed(error.code, validated_stamp=validated_stamp)
         except (OSError, sqlite3.Error):
             self._failed('journal_failed')
         finally:

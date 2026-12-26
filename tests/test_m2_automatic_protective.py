@@ -9,9 +9,12 @@ from unittest.mock import patch
 
 import test_m2_automatic_engine as fixtures
 import test_m2_automatic_runtime as runtime_fixtures
+from quantlab.trading.adapters.shioaji.account_discovery import DiscoveredAccount
 from quantlab.trading.application import automatic
 from quantlab.trading.application.events import cursor
 from quantlab.trading.application.manual_trading import ManualTradingService
+from quantlab.trading.application.sinopac_contracts import SinopacConnectionSettings
+from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import UnmappedBrokerOrder
 from quantlab.trading.runtime.manual_trading import ManualRuntime
@@ -26,8 +29,20 @@ class AutomaticProtectiveTests(unittest.TestCase):
         self.record, self.lot = case.open_and_fill()
         self.engine, self.bundle = case.engine, case.bundle
         self.bundle.lock = RLock()
-        self.bundle.sinopac_connection.clock = case.clock
-        self.bundle.sinopac_connection.resource_factory = object()
+        owner = self.bundle.sinopac_connection
+        owner.clock = case.clock
+        owner.configuration = SinopacConnectionSettings(environment=Environment.BROKER_SIMULATION)
+        owner.accounts = tuple(
+            DiscoveredAccount(
+                row.alias,
+                row.label,
+                row.market,
+                row.signed,
+                case.case.adapter.accounts[row.alias],
+            )
+            for row in case.owner_view.accounts
+        )
+        owner.resource_factory = object()
         runtime = self.manual = ManualRuntime(self.bundle)
         runtime.service, runtime.adapter = case.case.service, case.case.adapter
         runtime.stamp = self.bundle.manual_runtime.stamp

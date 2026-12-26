@@ -188,6 +188,11 @@ class SinopacConnection:
                 wait = True
             elif view.phase != 'CONNECTED':
                 return UiReceipt(False, 'state_conflict', '')
+            if command.action is UiAction.SELECT_SINOPAC_ACCOUNTS:
+                from .sinopac_transition import selection_over_capacity
+
+                if selection_over_capacity(self, command.sinopac_accounts):
+                    return UiReceipt(False, 'account_query_capacity', '')
             self.ticket, self.deadline = uuid4().hex, monotonic() + self.timeout
             self.done.clear()
             self.worker = Thread(target=transition, args=(self, command, self.ticket), name='markauto-sinopac-owner', daemon=True)

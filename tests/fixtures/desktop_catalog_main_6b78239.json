@@ -3903,7 +3903,8 @@
       "market_quota.rule": "依券商規定，全市場報價最快每 60 秒更新。",
       "market_quota.alert_delay": "族群警示在每分鐘結束後約 40–60 秒才會出現。",
       "market_quota.data_time": "資料時間 {0}",
-      "market_quota.no_burst": "目前沒有每分鐘的報價，爆量警示暫停判斷；恢復每 60 秒更新後自動繼續。"
+      "market_quota.no_burst": "目前沒有每分鐘的報價，爆量警示暫停判斷；恢復每 60 秒更新後自動繼續。",
+      "m2.connection.account_query_capacity": "期貨帳務每日共用 3,000 次查詢額度。請最多勾選 4 個期貨帳戶，股票帳戶不受此限制。"
     }
   },
   "aliases": {
@@ -9135,6 +9136,7 @@
       "market_quota.alert_delay": "族群警示在每分鐘結束後約 40–60 秒才會出現。",
       "market_quota.data_time": "資料時間 {0}",
       "market_quota.no_burst": "目前沒有每分鐘的報價，爆量警示暫停判斷；恢復每 60 秒更新後自動繼續。",
+      "m2.connection.account_query_capacity": "期貨帳務每日共用 3,000 次查詢額度。請最多勾選 4 個期貨帳戶，股票帳戶不受此限制。",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
       "ui.campaign_generator.text_1": "模型研究僅支援官方 ChatGPT 訂閱；不提供本機模型或付費 API 備援",
@@ -14362,7 +14364,8 @@
     "market_quota.rule",
     "market_quota.alert_delay",
     "market_quota.data_time",
-    "market_quota.no_burst"
+    "market_quota.no_burst",
+    "m2.connection.account_query_capacity"
   ],
   "alias_order": [
     "ui.research_controls.text_1",

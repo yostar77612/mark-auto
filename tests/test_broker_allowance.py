@@ -3,14 +3,21 @@
 from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from quantlab.trading.adapters.shioaji.account_discovery import discover_accounts
 from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.domain.account_quota import MOST
-from quantlab.trading.domain.models import OrderStatus
+from quantlab.trading.domain.models import Environment, OrderStatus
+from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.runtime import manual_trading as manual_runtime_module
+from quantlab.trading.runtime.sinopac_transition import select_accounts
 import test_manual_runtime_integration as integration
 from tests.market_time_fixtures import wall_ns
 
@@ -305,6 +312,259 @@ class AllowanceTests(unittest.TestCase):
             self.rounds(20)
         self.assertTrue(all(quote.source_at > start for quote in self.bundle.engine.quotes.values()))
         self.native.snapshots = joint
+
+    def _preference_files(self, preferences):
+        found = {}
+        queue = [preferences]
+        seen = set()
+        while queue:
+            current = queue.pop()
+            if id(current) in seen or current is None:
+                continue
+            seen.add(id(current))
+            if isinstance(current, Path):
+                if current.is_file():
+                    found[current] = current.read_bytes()
+                continue
+            mapping = getattr(current, '__dict__', None)
+            if not isinstance(mapping, dict):
+                continue
+            for value in mapping.values():
+                if isinstance(value, Path):
+                    if value.is_file():
+                        found[value] = value.read_bytes()
+                elif hasattr(value, '__dict__'):
+                    queue.append(value)
+        return found
+
+    def test_rate_limited_position_read_still_refreshes_held_quote_and_recovers_after_five_seconds(self):
+        self.case.ready()
+        self.order()
+        trade = self.native.trades[0]
+        self.native.fill(trade, trade.order.quantity, Decimal(str(trade.order.price)))
+        self.rounds(0.5)
+        specimen = self.case.spec.instrument_id
+        self.assertTrue(any(lot.instrument_id == specimen and lot.quantity for lot in self.bundle.engine.state.positions))
+        # The first post-fill round can reread because the observed lot changes the local fingerprint.
+        self.rounds(1)
+        position_time = self.manual.adapter.positions_read[self.case.alias][1]
+        wait = (position_time + timedelta(seconds=14.5) - self.clock.now()).total_seconds()
+        if wait > 0:
+            self.rounds(wait)
+        baseline_reasons = ('manual_test_required', 'manual_unprotected_position', 'outcome_unknown')
+        self.assertEqual(self.manual.adapter.positions_read[self.case.alias][1], position_time)
+        self.assertEqual(self.manual.error, '')
+        baseline_state = self.case.state().manual
+        self.assertEqual(tuple(baseline_state.reasons), baseline_reasons)
+        self.assertTrue(self.bundle.engine.state.stopped)
+        self.assertFalse(baseline_state.can_submit)
+
+        daily_before = self.manual.queries.tally.asked_today
+        positions_before = self.asked('list_positions')
+        snapshots_before = self.asked('snapshots')
+        placed_before = self.asked('place_order')
+        observed_before = self.observation().as_of
+        quote_before = self.bundle.engine.quotes[specimen]
+
+        for _ in range(25):
+            self.manual.queries.reserve(futures=False)
+        self.assertEqual(self.asked('list_positions'), positions_before)
+        self.assertEqual(self.manual.queries.tally.asked_today, daily_before)
+
+        self.rounds(0.5)
+        quote_after_fault = self.bundle.engine.quotes[specimen]
+        fault_state = self.case.state().manual
+        self.assertEqual(self.asked('list_positions'), positions_before)
+        self.assertEqual(self.asked('snapshots'), snapshots_before + 1)
+        self.assertEqual(self.asked('place_order'), placed_before)
+        self.assertEqual(len(self.native.trades), 1)
+        self.assertGreater(quote_after_fault.source_at, quote_before.source_at)
+        self.assertEqual(self.bundle.engine.manual_observations, {})
+        self.assertEqual(self.manual.adapter.positions_read[self.case.alias][1], observed_before)
+        self.assertFalse(self.bundle.engine.state.reconciled)
+        self.assertEqual(self.manual.error, 'rate_limited')
+        self.assertTrue(self.bundle.engine.state.stopped)
+        self.assertFalse(fault_state.can_submit)
+        self.assertTrue(fault_state.halted)
+        self.assertEqual(self.manual.queries.tally.asked_today, daily_before)
+        self.assertEqual(
+            tuple(fault_state.reasons),
+            ('manual_account_observation_required', 'manual_test_required', 'manual_unprotected_position', 'outcome_unknown', 'rate_limited'),
+        )
+        self.assertNotIn('stale_quote', fault_state.reasons)
+
+        self.clock.value += timedelta(seconds=4.5)
+        self.rounds(0.5)
+        recovered_state = self.case.state().manual
+        self.assertEqual(self.asked('list_positions'), positions_before + 1)
+        self.assertEqual(self.asked('snapshots'), snapshots_before + 2)
+        self.assertEqual(self.manual.error, '')
+        self.assertTrue(self.bundle.engine.state.reconciled)
+        self.assertGreater(self.observation().as_of, observed_before)
+        self.assertEqual(self.manual.adapter.positions_read[self.case.alias][1], self.observation().as_of)
+        self.assertGreater(self.bundle.engine.quotes[specimen].source_at, quote_after_fault.source_at)
+        self.assertGreater(self.manual.queries.tally.asked_today, daily_before)
+        self.assertNotIn('rate_limited', recovered_state.reasons)
+        self.assertNotIn('stale_quote', recovered_state.reasons)
+        self.assertEqual(
+            tuple(recovered_state.reasons),
+            ('manual_account_observation_required', 'manual_test_required', 'manual_unprotected_position', 'outcome_unknown'),
+        )
+        self.assertFalse(recovered_state.can_submit)
+        self.assertTrue(self.bundle.engine.state.stopped)
+        self.assertEqual(self.asked('place_order'), placed_before)
+        self.assertEqual(len(self.native.trades), 1)
+
+    def test_delayed_lock_past_original_deadline_refuses_market_only_quote_update(self):
+        self.case.ready()
+        self.order()
+        trade = self.native.trades[0]
+        self.native.fill(trade, trade.order.quantity, Decimal(str(trade.order.price)))
+        self.rounds(0.5)
+        specimen = self.case.spec.instrument_id
+        self.assertTrue(any(lot.instrument_id == specimen and lot.quantity for lot in self.bundle.engine.state.positions))
+        self.rounds(1)
+        position_time = self.manual.adapter.positions_read[self.case.alias][1]
+        wait = (position_time + timedelta(seconds=14.5) - self.clock.now()).total_seconds()
+        if wait > 0:
+            self.rounds(wait)
+        for _ in range(25):
+            self.manual.queries.reserve(futures=False)
+
+        positions_before = self.asked('list_positions')
+        snapshots_before = self.asked('snapshots')
+        placed_before = self.asked('place_order')
+        observed_before = self.observation().as_of
+        quote_before = self.bundle.engine.quotes[specimen]
+
+        self.clock.value += timedelta(seconds=0.5)
+        stamp = {'value': 100.0, 'after_fail_closed': False, 'late_on_lock': False}
+        original_lock = self.bundle.lock
+        original_failed = self.manual._failed
+
+        def fail_closed(*args, **kwargs):
+            result = original_failed(*args, **kwargs)
+            stamp['after_fail_closed'] = True
+            return result
+
+        class DelayOnceAfterFailClosed:
+            def __enter__(self):
+                original_lock.__enter__()
+                if stamp['after_fail_closed'] and not stamp['late_on_lock']:
+                    stamp['value'] = 109.0
+                    stamp['late_on_lock'] = True
+                return self
+
+            def __exit__(self, *exc):
+                return original_lock.__exit__(*exc)
+
+            def acquire(self, *args, **kwargs):
+                return original_lock.acquire(*args, **kwargs)
+
+            def release(self):
+                return original_lock.release()
+
+        self.bundle.lock = DelayOnceAfterFailClosed()
+        self.manual._failed = fail_closed
+        try:
+            with patch.object(manual_runtime_module, 'monotonic', lambda: stamp['value']):
+                self.manual.refresh()
+        finally:
+            self.bundle.lock = original_lock
+            self.manual._failed = original_failed
+
+        self.assertTrue(stamp['late_on_lock'])
+        self.assertEqual(stamp['value'], 109.0)
+        self.assertEqual(self.bundle.engine.quotes[specimen], quote_before)
+        self.assertEqual(self.bundle.engine.quotes[specimen].source_at, quote_before.source_at)
+        self.assertEqual(self.manual.error, 'rate_limited')
+        self.assertTrue(self.bundle.engine.state.stopped)
+        self.assertFalse(self.bundle.engine.state.reconciled)
+        self.assertEqual(self.bundle.engine.manual_observations, {})
+        self.assertEqual(self.manual.adapter.positions_read[self.case.alias][1], observed_before)
+        self.assertFalse(self.case.state().manual.can_submit)
+        self.assertEqual(self.asked('list_positions'), positions_before)
+        self.assertEqual(self.asked('snapshots'), snapshots_before + 1)
+        self.assertEqual(self.asked('place_order'), placed_before)
+        self.assertEqual(len(self.native.trades), 1)
+
+        # Normal pre-deadline market-only refresh still updates the quote while fail-closed.
+        self.clock.value += timedelta(seconds=0.5)
+        with patch.object(manual_runtime_module, 'monotonic', lambda: 100.0):
+            self.manual.refresh()
+        self.assertGreater(self.bundle.engine.quotes[specimen].source_at, quote_before.source_at)
+        self.assertEqual(self.manual.error, 'rate_limited')
+        self.assertTrue(self.bundle.engine.state.stopped)
+        self.assertEqual(self.bundle.engine.manual_observations, {})
+        self.assertFalse(self.case.state().manual.can_submit)
+        self.assertEqual(self.asked('list_positions'), positions_before)
+        self.assertEqual(self.asked('snapshots'), snapshots_before + 2)
+        self.assertEqual(self.asked('place_order'), placed_before)
+        self.assertEqual(len(self.native.trades), 1)
+
+    def test_selection_above_four_futures_accounts_refuses_before_queries_or_preference_changes(self):
+        owner = self.bundle.sinopac_connection
+        environment = Environment.BROKER_SIMULATION
+        futures_native = [SimpleNamespace(account_type='F', broker_id='SIM', account_id=f'FAKE{index}') for index in range(5)]
+        stock_native = [SimpleNamespace(account_type='S', broker_id='SIM', account_id='FAKES0')]
+        futures_accounts = discover_accounts(futures_native, environment, alias_key=owner.preferences.alias_key)
+        stock_accounts = discover_accounts(stock_native, environment, alias_key=owner.preferences.alias_key)
+        owner.accounts = discover_accounts([*futures_native, *stock_native], environment, alias_key=owner.preferences.alias_key)
+        owner.preferences.save_accounts(owner.accounts, environment)
+
+        futures_aliases = tuple(row.alias for row in futures_accounts)
+        stock_aliases = tuple(row.alias for row in stock_accounts)
+        self.assertEqual(len(futures_aliases), 5)
+        self.assertEqual(len(stock_aliases), 1)
+        self.assertEqual({row.alias for row in owner.accounts}, set(futures_aliases) | set(stock_aliases))
+
+        oversized = futures_aliases
+        within_cap = (*futures_aliases[:4], *stock_aliases)
+        selected_before = owner.selected
+        files_before = self._preference_files(owner.preferences)
+        positions_before = self.asked('list_positions')
+        owner.deadline = monotonic() + 10
+
+        pref_writes = []
+        patched = []
+        if hasattr(owner.preferences, '__dict__'):
+            had_in_dict = dict(owner.preferences.__dict__)
+            for name in dir(owner.preferences):
+                if name.startswith(('save', 'set_', 'write', 'update', 'clear', 'delete')):
+                    original = getattr(owner.preferences, name, None)
+                    if callable(original):
+
+                        def make_spy(method_name, target):
+                            def spy(*args, **kwargs):
+                                pref_writes.append(method_name)
+                                return target(*args, **kwargs)
+
+                            return spy
+
+                        setattr(owner.preferences, name, make_spy(name, original))
+                        patched.append((name, name in had_in_dict, had_in_dict.get(name)))
+        try:
+            with self.assertRaises(DomainError) as refused:
+                select_accounts(owner, oversized, owner.ticket)
+        finally:
+            for name, existed, prior in patched:
+                if existed:
+                    setattr(owner.preferences, name, prior)
+                else:
+                    delattr(owner.preferences, name)
+
+        self.assertEqual(refused.exception.code, 'account_query_capacity')
+        self.assertEqual(self.asked('list_positions'), positions_before)
+        self.assertEqual(owner.selected, selected_before)
+        self.assertEqual(pref_writes, [])
+        self.assertEqual(self._preference_files(owner.preferences), files_before)
+
+        owner.deadline = monotonic() + 10
+        select_accounts(owner, within_cap, owner.ticket)
+        self.assertEqual(owner.selected, within_cap)
+        queried = self.asked('list_positions') - positions_before
+        self.assertGreaterEqual(queried, 4)
+        self.assertLessEqual(queried, len(within_cap))
 
 
 if __name__ == '__main__':

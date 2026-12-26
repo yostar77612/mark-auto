@@ -21,6 +21,7 @@ WATCH_START, WATCH_END = time(8), time(14)
 BUSY_WATCH_START, BUSY_WATCH_END = time(8, 40), time(13, 50)
 PER_DAY = 3000
 BURST_LIMIT, BURST_SECONDS = 25, 5
+MAX_SIM_FUTURES_ACCOUNTS = 4  # five continuously observed accounts need the entire daily allowance just in the day session
 MOST = PER_DAY - 50  # the rest is left to the connection and to what was asked before a crash
 EVENTS = 300
 WATCH, SPARING, REST, SLOWEST = 15, 25, 60, 300  # seconds between two reads; SPARING still keeps the facts within 30
