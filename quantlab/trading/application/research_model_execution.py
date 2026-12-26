@@ -78,36 +78,45 @@ def _session_close_at(day: date, settlement: bool) -> datetime:
     return datetime.combine(day, time(13, 30) if settlement else time(13, 45), tzinfo=TAIPEI).astimezone(timezone.utc)
 
 
-def _today_session_complete(source, snapshot, today: date) -> bool:
+def _today_session_state(source, snapshot, today: date) -> tuple[bool, bool]:
     sessions = snapshot.sessions.sessions
     if len(sessions) <= WARMUP_SESSIONS:
-        return False
+        return False, False
     today_session = next((row for row in reversed(sessions) if row.trade_date == today), None)
     if today_session is None or not today_session.minutes or today_session.minutes[-1].index != today_session.expected - 1:
-        return False
+        return False, False
     if len(today_session.minutes) == today_session.expected:
-        return True
+        return True, False
     # A minute is missing. The official history has no bar for one without trades; a day that was joined late looks the same.
-    return _official_history_agrees(source, snapshot.cache_key[0], today_session)
+    return _official_history_state(source, snapshot.cache_key[0], today_session)
 
 
-def _official_history_agrees(source, instrument_id: str, session) -> bool:
-    """The whole session was downloaded, and the store holds no other minutes of it than the ones decided on."""
+def _today_session_complete(source, snapshot, today: date) -> bool:
+    return _today_session_state(source, snapshot, today)[0]
+
+
+def _official_history_state(source, instrument_id: str, session) -> tuple[bool, bool]:
+    """Return ``(agrees, uncovered_gap)`` for a retained partial session against official coverage."""
     query = getattr(getattr(source, 'store', None), 'missing_ranges', None)
     if query is None:
-        return False
+        return False, False
     opens = datetime.combine(session.trade_date, SESSION_OPEN, tzinfo=TAIPEI).astimezone(timezone.utc)
     closes = _session_close_at(session.trade_date, session.settlement)
     try:
         if query(instrument_id, opens, closes):
-            return False
+            return False, True
         stored = sum(bar.session.upper() == 'DAY' and bar.trade_date == session.trade_date for bar in source.store.read(instrument_id, opens, closes))
     except (DomainError, OSError):  # a store that cannot answer vouches for nothing
-        return False
+        return False, False
     if stored != len(session.minutes):
         source.forget_sessions()  # downloaded since they were read; the next round decides on the whole day
-        return False
-    return True
+        return False, False
+    return True, False
+
+
+def _official_history_agrees(source, instrument_id: str, session) -> bool:
+    """The whole session was downloaded, and the store holds no other minutes of it than the ones decided on."""
+    return _official_history_state(source, instrument_id, session)[0]
 
 
 def is_research_model_record(record: StrategyRecord | None) -> bool:
@@ -336,8 +345,15 @@ class ModelEvaluations:
     today: date
     now: datetime
     rows: dict[ModelKey, tuple[object, object, bool]]
+    revisions: dict[str, object]
 
-    def usable(self, keys, today: date, now: datetime) -> bool:
+    def usable(self, keys, today: date, now: datetime, source) -> bool:
+        try:
+            for instrument_id, expected in self.revisions.items():
+                if _model_revision(source, instrument_id, wait=False) != expected:
+                    return False
+        except DomainError:
+            return False
         return (
             today == self.today
             and all(key in self.rows for key in keys)
@@ -345,30 +361,64 @@ class ModelEvaluations:
         )
 
 
+def _model_revision(source, instrument_id: str | None = None, *, wait: bool):
+    read = getattr(source, 'model_revision', None)
+    if read is None:
+        return None
+    if instrument_id is None:
+        return read(wait=wait)
+    try:
+        return read(instrument_id, wait=wait)
+    except TypeError:
+        return read(wait=wait)
+
+
 def evaluate_models(source, keys, today: date, now: datetime, *, again: bool = False) -> ModelEvaluations | None:
     """Reads the store and runs the models, so never under a lock; None while new minutes come in between every time.
 
-    ``again``: the store has just failed, so what was evaluated before is good enough, once its days are found whole."""
+    A result is bound to the revision of each instrument it read, including the completeness checks."""
 
     def evaluated(key: ModelKey):
         known = source.cached_evaluation(key[0], key[1], risk_fraction=key[2], now=now) if again else None
         return source.evaluate_model(key[0], key[1], risk_fraction=key[2], now=now) if known is None else known
 
     for _ in range(3):
+        if not again:
+            pending_gap = getattr(source, 'pending_gap_snapshot', None)
+            check = pending_gap(now=now) if pending_gap is not None else None
+            if check is not None:
+                prior, rev_before = check
+                instrument_id = prior.cache_key[0]
+                prior_whole = source.history_whole(prior, today) and _today_session_complete(source, prior, today)
+                rev_after = _model_revision(source, instrument_id, wait=True)
+                if rev_after != rev_before:
+                    continue
+                if not prior_whole and getattr(source, 'gap_snapshot_cleared', lambda _snap: False)(prior):
+                    rows = {key: (None, prior, False) for key in keys}
+                    return ModelEvaluations(today, now, rows, {instrument_id: rev_after})
+                if prior_whole:
+                    source.forget_sessions()
         found = {key: evaluated(key) for key in keys}
         first = next(iter(found.values()))[1]
-        if all(snapshot is first or snapshot.sessions == first.sessions for _, snapshot in found.values()):
-            break
-    else:
-        return None
-    return ModelEvaluations(
-        today,
-        now,
-        {
-            key: (result, snapshot, source.history_whole(snapshot, today) and _today_session_complete(source, snapshot, today))
-            for key, (result, snapshot) in found.items()
-        },
-    )
+        if not all(snapshot is first or snapshot.sessions == first.sessions for _, snapshot in found.values()):
+            continue
+        rows = {}
+        ordinary_gap = None
+        for key, (result, snapshot) in found.items():
+            history_ok = source.history_whole(snapshot, today)
+            history_gap = (not history_ok) and getattr(source, '_last_history_gap', None) is snapshot
+            today_ok, today_gap = _today_session_state(source, snapshot, today) if history_ok else (False, False)
+            rows[key] = (result, snapshot, history_ok and today_ok)
+            if (history_gap or today_gap) and ordinary_gap is None:
+                ordinary_gap = snapshot
+        instruments = tuple(dict.fromkeys(snapshot.cache_key[0] for _, snapshot, _ in rows.values()))
+        revisions = {instrument_id: _model_revision(source, instrument_id, wait=True) for instrument_id in instruments}
+        if all(getattr(snapshot, 'revision', None) == revisions[snapshot.cache_key[0]] for _, snapshot, _ in rows.values()):
+            note_gap = getattr(source, 'note_incomplete_gap', None)
+            if not again and note_gap is not None:
+                note_gap(None if all(whole for _, _, whole in rows.values()) else ordinary_gap)
+            return ModelEvaluations(today, now, rows, revisions)
+    return None
 
 
 def model_key(record: StrategyRecord) -> ModelKey:
@@ -491,7 +541,7 @@ def observe_models(engine: 'TradingEngine', prepared: ModelEvaluations | DomainE
                 prepared = evaluate_models(source, keys, today, now)
         if isinstance(prepared, DomainError):
             raise prepared
-        if prepared is None or not prepared.usable(keys, today, now):
+        if prepared is None or not prepared.usable(keys, today, now, source):
             return
         if (
             engine.state.engine_closed
@@ -520,7 +570,7 @@ def observe_models(engine: 'TradingEngine', prepared: ModelEvaluations | DomainE
             next_day = next((row for row in calendar.sessions if row.kind == 'DAY' and row.trade_date > origin.trade_date), None)
             if next_day is None or not close_at <= now < next_day.opens_at:
                 continue
-            if model_result.last_date != today or not whole:
+            if not whole or model_result is None or model_result.last_date != today:
                 _set_signal(engine, current, 'research_model_data_missing')
                 continue
             planned, signal = _plan_record_actions(

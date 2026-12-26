@@ -21,7 +21,7 @@ from quantlab.trading.domain.validation import DomainError
 from .daily_automatic import _open
 
 logger = logging.getLogger(__name__)
-_WAIT_SECONDS = 0.3  # of a trading round for its preparation; what was prepared before takes a few milliseconds
+_WAIT_SECONDS = 0.15  # keep the combined market and daily-source waits within the protective exit budget
 _USABLE_SECONDS = 60.0  # after it began a preparation is no longer decided on, but made again
 _TELL_SECONDS = 10.0  # reading and computing everything anew takes about three
 PREPARING = 'daily_data_preparing'
@@ -143,7 +143,7 @@ def _prepare_models(needs: _Needs) -> ModelEvaluations | DomainError | None:
         return evaluate_models(needs.model_source, keys, needs.today, needs.now)
     except DomainError:
         pass
-    try:  # a read that failed does not pause the strategies as long as there is an earlier answer
+    try:
         return evaluate_models(needs.model_source, keys, needs.today, needs.now, again=True)
     except DomainError as error:
         return error
@@ -234,7 +234,7 @@ class DailySources:
             return False
         if not needs.models or isinstance(prepared.models, DomainError):
             return True
-        return prepared.models is not None and prepared.models.usable(needs.models, needs.today, needs.now)
+        return prepared.models is not None and prepared.models.usable(needs.models, needs.today, needs.now, needs.model_source)
 
     def tell(self, engine) -> None:
         """A round without its preparation is nothing special; many in a row are shown, as the daily signals wait for it."""
