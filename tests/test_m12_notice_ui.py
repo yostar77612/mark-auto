@@ -3770,6 +3770,255 @@ class NoticeCapabilityCompatibilityTests(unittest.TestCase):
         facade.book_source = lambda _ctx, _epoch: ''
         self.assertEqual(desk._screen_engine(), '')
 
+    def test_composite_wrapped_legacy_view_navigates_and_never_polls_or_fabricates_notice_state(self):
+        from tests import test_context_navigation_v2 as nav_support
+        from quantlab.trading.application.contextnavigation import CompositeFacade
+
+        port = nav_support.NavigationStub()
+        # Legacy inner views lack notice_source and notices, while outer CompositeFacade exposes both callables.
+        composite = CompositeFacade(port, 'local', port.facades['local'])
+        window = self._open_window(composite)
+        desk = window.notice_desk
+
+        # CompositeFacade keeps stable desk.supported=True for auth/receipt gates, while watch source is unknown ''.
+        self.assertTrue(desk.supported)
+        self.assertFalse(composite.notice_read_available())
+        self.assertEqual(desk._engine, '')
+        self.assertEqual(desk._source(), '')
+        self.assertEqual(desk._screen_engine(), '')
+        desk.timer.stop()
+
+        now_sec = 0.0
+        desk.clock = lambda: now_sec
+        desk.now = lambda: START + timedelta(seconds=now_sec)
+        for _ in range(10):
+            now_sec += 5.0
+            desk.tick()
+        self.app.processEvents()
+
+        self.assertIsNone(desk.board)
+        self.assertIsNone(desk.watch.notice)
+        self.assertIsNone(desk.halt.notice)
+        self.assertFalse(desk.engine_closed())
+        self.assertEqual(desk._left, {})
+        self.assertEqual(desk._busy, {})
+        self.assertEqual(desk.toaster.sent, [])
+        self.assertFalse(desk.badge.isVisible())
+        desk.open()
+        self.assertEqual(desk.dialog.state.text(), ui_text('noticeui.unknown_yet'))
+        self.assertEqual(desk.dialog.empty.text(), ui_text('noticeui.unknown_yet'))
+
+        # Read-only navigation and legacy command still route through CompositeFacade cleanly without AttributeError.
+        window.command(UiAction.SWITCH_CONTEXT, context_id='broker', environment=Environment.BROKER_SIMULATION, account_ref='test-stock')
+        if window._operation is not None:
+            window._operation.wait(5000)
+        self.app.processEvents()
+        self.assertEqual((window.state.context_id, window.state.context_epoch), ('broker', 1))
+        self.assertIs(window.state.environment, Environment.BROKER_SIMULATION)
+
+        window.command(UiAction.FLATTEN)
+        if window._operation is not None:
+            window._operation.wait(5000)
+        self.app.processEvents()
+        self.assertEqual([cmd.action for cmd in port.facades['broker'].commands], [UiAction.FLATTEN])
+
+    def test_composite_transition_a_to_unavailable_with_pending_read_to_b_to_a_preserves_warnings_and_fences_reads(self):
+        from threading import Event
+        from quantlab.trading.application.contextnavigation import CompositeFacade
+        from tests import test_context_navigation_v2 as nav_support
+
+        class _CapableInner(nav_support.ViewStub):
+            def __init__(self, environment, account, version, event, engine_name, run_name, active_notice):
+                super().__init__(environment, account, version, event)
+                self.engine_name = engine_name
+                self.run_name = run_name
+                self.active_notice = active_notice
+                self.queries = []
+                self.gate = None
+                self.entered = None
+                self.stale_override = None
+
+            def notice_source(self):
+                return self.engine_name
+
+            def notices(self, query):
+                self.queries.append(query)
+                if self.gate is not None:
+                    if self.entered is not None:
+                        self.entered.set()
+                    self.gate.wait(5.0)
+                if self.stale_override is not None and query.kind == 'CURRENT':
+                    return self.stale_override
+                if query.kind == 'SUMMARY':
+                    return NoticeBoard('RECORDING', checked_at=START, summary=summary(), summary_dates=(DAY,), engine=self.engine_name, run=self.run_name)
+                rows = (self.active_notice,) if self.active_notice is not None else ()
+                return NoticeBoard('RECORDING', checked_at=START, notices=rows, engine=self.engine_name, run=self.run_name)
+
+        class _PartialLegacyInner(nav_support.ViewStub):
+            def __init__(self, environment, account, version, event):
+                super().__init__(environment, account, version, event)
+                self.queries = []
+
+            def notices(self, query):
+                self.queries.append(query)
+                return NoticeBoard('RECORDING', checked_at=START, summary=summary(), summary_dates=(DAY,))
+
+        urgent_a = notice('EXIT_UNSENT', identity='urgent-engine-a', position='YES')
+        urgent_b = notice('ENGINE_FAULT', identity='urgent-engine-b', position='YES')
+        inner_a = _CapableInner(Environment.LOCAL, 'local-stock', 10, 'BOOK_A', 'engine-a', 'run-a-1', urgent_a)
+        inner_b = _CapableInner(Environment.BROKER_SIMULATION, 'test-stock', 20, 'BOOK_B', 'engine-b', 'run-b-1', urgent_b)
+        inner_partial = _PartialLegacyInner(Environment.LOCAL, 'local-stock', 11, 'BOOK_PARTIAL')
+
+        port = nav_support.NavigationStub()
+        port.facades['local'] = inner_a
+        port.facades['broker'] = inner_b
+        composite = CompositeFacade(port, 'local', inner_a)
+        window = self._open_window(composite)
+        desk = window.notice_desk
+        desk.timer.stop()
+
+        now_sec = 0.0
+        desk.clock = lambda: now_sec
+        desk.now = lambda: START + timedelta(seconds=now_sec)
+
+        # 1. Watch capable engine A: receives urgent_a and records run-a-1.
+        now_sec = 1.0
+        desk.tick()
+        StaleShutdownGenerationTests._pump_desk(self.app, desk)
+        self.assertEqual(desk._engine, 'engine-a')
+        self.assertEqual(desk.observed_run('engine-a'), 'run-a-1')
+        self.assertTrue(any(row.notice_id == 'urgent-engine-a' for row in desk.notices()))
+
+        # 2. Start a second in-flight read on A (which will return a stale "recovered/empty" board) and hold it.
+        gate, entered = Event(), Event()
+        inner_a.gate, inner_a.entered = gate, entered
+        inner_a.stale_override = NoticeBoard('RECORDING', checked_at=START + timedelta(seconds=10), notices=(), engine='engine-a', run='run-a-1')
+        now_sec = 5.0
+        desk.tick()
+        self.assertTrue(entered.wait(2.0))
+
+        # 3. Switch watched view to unavailable partial legacy view (has notices() for legacy summary, lacks notice_source).
+        composite._connection = inner_partial
+        self.assertFalse(composite.notice_read_available())
+        now_sec = 6.0
+        desk.tick()
+        self.assertEqual(desk._engine, '')
+        self.assertIn('engine-a', desk._left)
+        self.assertNotIn('', desk._left)
+        self.assertEqual(desk.observed_run('engine-a'), 'run-a-1')
+        left_urgent, gone_urgent = desk.left_notices()
+        self.assertIn('urgent-engine-a', {row.notice_id for row in (*left_urgent, *gone_urgent)})
+
+        # Release A's stale pending reply while unavailable: must be dropped without clearing A's left warning or polling partial.
+        gate.set()
+        StaleShutdownGenerationTests._pump_desk(self.app, desk)
+        inner_a.gate = inner_a.entered = inner_a.stale_override = None
+        for _ in range(8):
+            now_sec += 5.0
+            desk.tick()
+        self.app.processEvents()
+        self.assertEqual(inner_partial.queries, [])
+        self.assertIsNone(desk.watch.notice)
+        self.assertIsNone(desk.halt.notice)
+        self.assertFalse(desk.engine_closed())
+        self.assertNotIn('', desk._left)
+        left_urgent, gone_urgent = desk.left_notices()
+        self.assertIn('urgent-engine-a', {row.notice_id for row in (*left_urgent, *gone_urgent)})
+
+        # Independent legacy SUMMARY query directly on partial view still works.
+        self.assertEqual(inner_partial.notices(NoticeQuery('SUMMARY')).summary_dates, (DAY,))
+        self.assertEqual(len(inner_partial.queries), 1)
+
+        # 4. Callback-initiated _read_due fence: if watch source goes unavailable before _read_due runs, no read fires.
+        before_b_queries = len(inner_b.queries)
+        desk._read_due(now_sec + 60.0)
+        self.assertEqual(len(inner_b.queries), before_b_queries)
+        self.assertEqual(len(inner_partial.queries), 1)
+
+        # 5. Switch from unavailable '' to capable engine B: no phantom _left[''], B polls cleanly, A stays in _left.
+        composite._connection = inner_b
+        self.assertTrue(composite.notice_read_available())
+        now_sec += 5.0
+        desk.tick()
+        StaleShutdownGenerationTests._pump_desk(self.app, desk)
+        self.assertEqual(desk._engine, 'engine-b')
+        self.assertEqual(desk.observed_run('engine-b'), 'run-b-1')
+        self.assertTrue(any(row.notice_id == 'urgent-engine-b' for row in desk.notices()))
+        self.assertNotIn('', desk._left)
+        self.assertIn('engine-a', desk._left)
+
+        # 6. Return from B to A: restores A's warnings/run, saves B in _left, and resumes valid reads on A.
+        queries_a_before_return = len(inner_a.queries)
+        composite._connection = None
+        now_sec += 5.0
+        desk.tick()
+        self.assertEqual(desk._engine, 'engine-a')
+        self.assertEqual(desk.observed_run('engine-a'), 'run-a-1')
+        self.assertIn('engine-b', desk._left)
+        self.assertNotIn('', desk._left)
+        StaleShutdownGenerationTests._pump_desk(self.app, desk)
+        self.assertGreater(len(inner_a.queries), queries_a_before_return)
+        self.assertTrue(any(row.notice_id == 'urgent-engine-a' for row in desk.notices()))
+
+    def test_composite_with_lying_nested_predicate_and_missing_notices_or_source_never_polls(self):
+        from quantlab.trading.application.contextnavigation import CompositeFacade
+        from tests import test_context_navigation_v2 as nav_support
+
+        class _LyingMissingNotices(nav_support.ViewStub):
+            def notice_source(self):
+                return 'engine-lying-no-notices'
+
+            def notice_read_available(self):
+                return True
+
+        class _LyingMissingSource(nav_support.ViewStub):
+            def __init__(self, environment, account, version, event):
+                super().__init__(environment, account, version, event)
+                self.queries = []
+
+            def notices(self, query):
+                self.queries.append(query)
+                return NoticeBoard('RECORDING', checked_at=START, summary=summary(), summary_dates=(DAY,))
+
+            def notice_read_available(self):
+                return True
+
+        for label, inner, expected_truthful_source in (
+            ('missing_notices', _LyingMissingNotices(Environment.LOCAL, 'local-stock', 10, 'BOOK_L1'), 'engine-lying-no-notices'),
+            ('missing_source', _LyingMissingSource(Environment.LOCAL, 'local-stock', 10, 'BOOK_L2'), ''),
+        ):
+            with self.subTest(case=label):
+                port = nav_support.NavigationStub()
+                port.facades['local'] = inner
+                composite = CompositeFacade(port, 'local', inner)
+                self.assertFalse(composite.notice_read_available())
+                self.assertEqual(composite.notice_source(), expected_truthful_source)
+                self.assertEqual(composite.book_source('local', 0), expected_truthful_source)
+
+                window = self._open_window(composite)
+                desk = window.notice_desk
+                desk.timer.stop()
+                self.assertTrue(desk.supported)
+                self.assertEqual(desk._engine, '')
+                self.assertEqual(desk._source(), '')
+
+                now_sec = 0.0
+                desk.clock = lambda: now_sec
+                desk.now = lambda: START + timedelta(seconds=now_sec)
+                for _ in range(8):
+                    now_sec += 5.0
+                    desk.tick()
+                self.app.processEvents()
+
+                self.assertEqual(getattr(inner, 'queries', []), [])
+                self.assertIsNone(desk.board)
+                self.assertIsNone(desk.watch.notice)
+                self.assertIsNone(desk.halt.notice)
+                self.assertFalse(desk.engine_closed())
+                self.assertEqual(desk._left, {})
+                self.assertEqual(desk._busy, {})
+                self.assertFalse(desk.badge.isVisible())
+
 
 if __name__ == '__main__':
     unittest.main()

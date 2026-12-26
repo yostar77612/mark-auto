@@ -340,8 +340,12 @@ class NoticeDesk:
     def _source(self) -> str:
         if not self.supported:
             return ''
+        available = getattr(self.window.facade, 'notice_read_available', None)
+        if callable(available) and not available():
+            return ''
         source = getattr(self.window.facade, 'notice_source', None)
-        return source() if callable(source) else ''
+        value = source() if callable(source) else ''
+        return value if type(value) is str and value.strip() else ''
 
     _unconfirmed_screen = None
 
@@ -354,7 +358,8 @@ class NoticeDesk:
         if not self.supported:
             return ''
         book_source = getattr(self.window.facade, 'book_source', None)
-        return book_source(state.context_id, state.context_epoch) if callable(book_source) else ''
+        value = book_source(state.context_id, state.context_epoch) if callable(book_source) else ''
+        return value if type(value) is str and value.strip() else ''
 
     def _seen_own(self, notice: NoticeView | None) -> None:
         if notice is not None:
@@ -368,11 +373,12 @@ class NoticeDesk:
         """Another engine answers from now on. What was going on at the one that is left is not over; it is only out of sight."""
         own = (self.watch.release(), self.halt.release())
         going = {row.notice_id: row for row in (*self._returned.values(), *self._lasting.values(), *own) if row is not None}
-        self._left[self._engine] = _Left(self._book, self._run, tuple(going.values()), tuple(self._gone.values()), self._observed_run or self._run)
+        if self._engine:
+            self._left[self._engine] = _Left(self._book, self._run, tuple(going.values()), tuple(self._gone.values()), self._observed_run or self._run)
         self._generation += 1
         self._asked = ''  # the notices first
         self._forget()
-        known = self._left.pop(engine, None) or _Left((), '', (), ())
+        known = (self._left.pop(engine, None) if engine else None) or _Left((), '', (), ())
         self._engine, self._run = engine, known.run
         self._observed_run = known.observed_run or known.run
         self._closed_engine = None
@@ -417,6 +423,8 @@ class NoticeDesk:
         desk_run, shown_run = self._current_runs()
         if action is UiAction.SHUTDOWN_ENGINE:
             if self.supported:
+                if not self._engine:
+                    return
                 if source is not None and (not source or source != self._engine):
                     return
                 if run is not None:
@@ -500,7 +508,7 @@ class NoticeDesk:
             self.halt.closed(wall)
         elif changing is UiAction.SHUTDOWN_ENGINE:
             self.watch.pause()
-        elif self.supported:
+        elif self.supported and self._engine:
             if changing is not None:  # the engine still selected goes on telling; only its silence means nothing now
                 self.watch.pause()
             if self._engine in self._busy:
@@ -514,7 +522,7 @@ class NoticeDesk:
         self.render()
 
     def _read_due(self, now: float) -> None:
-        if self._engine in self._busy:
+        if not self._engine or self._source() != self._engine or self._engine in self._busy:
             return
         others = ['SUMMARY'] + ['HISTORY'] * (self.dialog.isVisible() and self.dialog.history.isChecked())
         waiting = sorted((kind for kind in others if now >= self._next[kind]), key=self._next.get)

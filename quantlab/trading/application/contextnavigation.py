@@ -17,6 +17,14 @@ from quantlab.trading.domain.validation import DomainError, identity
 from quantlab.trading.domain.models import Environment
 
 
+def _optional_source(facade) -> str:
+    getter = getattr(facade, 'notice_source', None)
+    if not callable(getter):
+        return ''
+    value = getter()
+    return value if type(value) is str and value.strip() else ''
+
+
 def _failure(code: str) -> UiReceipt:
     if code == 'engine_busy':  # refused before it began, so it may be pressed again
         return UiReceipt(False, code, '引擎忙碌，這次沒有執行；請稍後再按一次。')
@@ -181,12 +189,28 @@ class CompositeFacade:
 
     def notice_source(self) -> str:
         """Which engine answers for the notices now. It asks no engine and takes no lock: the window calls it on its own thread."""
-        return (self._connection or self._current).notice_source()
+        epoch = self._epoch
+        target = self._connection or self._current
+        source = _optional_source(target)
+        return source if epoch == self._epoch and target is (self._connection or self._current) else ''
+
+    def notice_read_available(self) -> bool:
+        """Whether the watched notice view supports both notice queries and source identity (no I/O, no lock)."""
+        epoch = self._epoch
+        target = self._connection or self._current
+        if not (callable(getattr(target, 'notices', None)) and callable(getattr(target, 'notice_source', None))):
+            return False
+        probe = getattr(target, 'notice_read_available', None)
+        available = bool(probe()) if callable(probe) else True
+        return available and epoch == self._epoch and target is (self._connection or self._current)
 
     def book_source(self, context_id: str, context_epoch: int) -> str:
         """Which engine keeps the book of this context, or '' when it is no longer the selected one. Lock-free like notice_source."""
         current = self._current  # read first: a switch replaces it before the epoch counts up
-        return current.notice_source() if (context_id, context_epoch) == (self._context_id, self._epoch) and current is self._current else ''
+        if (context_id, context_epoch) != (self._context_id, self._epoch) or current is not self._current:
+            return ''
+        source = _optional_source(current)
+        return source if (context_id, context_epoch) == (self._context_id, self._epoch) and current is self._current else ''
 
     def notices(self, query):
         # An in-flight notice read from a replaced engine or connection is rejected instead of retried on another.
