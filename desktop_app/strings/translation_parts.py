@@ -10,6 +10,7 @@ from .engine_busy import ENTRIES as _part_engine_busy
 from .market_quota import ENTRIES as _part_market_quota
 from .ux2_trading import ENTRIES as _part_ux2_trading
 from .ux2_settings import ENTRIES as _part_ux2_settings
+from .ux2_performance import ENTRIES as _part_ux2_performance
 from .alerts import ENTRIES as _part_alerts
 from .m2_trading import ENTRIES as _part_m2_trading
 from .sinopac_connection import ENTRIES as _part_sinopac_connection
@@ -231,4 +232,5 @@ PARTS = (
     _part_ux2_trading,
     _part_ux2_settings,
     _part_engine_busy,
+    _part_ux2_performance,
 )

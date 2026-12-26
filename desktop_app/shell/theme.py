@@ -391,6 +391,24 @@ QLabel#trading_environment_notice[engineWarning="true"] { background:@notificati
 """
 
 
+def _performance_qss(theme: str, window: str) -> str:
+    """The chart of the performance page takes the colours of the other charts through its Qt properties."""
+    colours = CHART_COLORS[theme]
+    lines = ''.join(f' qproperty-line{index}:{value};' for index, value in enumerate(colours['overlay'], 1))
+    checked = THEMES[theme]
+    return (
+        f"{window} QWidget#performance_chart {{ qproperty-gridColour:{colours['grid']}; qproperty-textColour:{colours['text']};"
+        f" qproperty-mutedColour:{colours['muted']};{lines} }}\n"
+        f'{window} QPushButton[periodChoice="true"]:checked {{ background:{checked["tab_selection"]}; color:{checked["header_text"]};'
+        f' border:2px solid {checked["neutral"]}; font-weight:600; }}\n'
+    )
+
+
+# Light is also what the window wears before the appearance of the user is known.
+_SHELL_QSS += _performance_qss('light', 'QMainWindow#multi_market_window')
+_SHELL_QSS += _performance_qss('dark', 'QMainWindow#multi_market_window[appearanceTheme="dark"]')
+
+
 def _expand(template, theme=DEFAULT_THEME, convention=DEFAULT_CONVENTION):
     result = template
     palette = dict(THEMES[theme])

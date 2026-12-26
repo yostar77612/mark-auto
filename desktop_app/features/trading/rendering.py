@@ -6,6 +6,8 @@ from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import UiState
 from desktop_app.features.trading.labels import policy_label, protection_label, state_label
 from desktop_app.features.trading.widgets import rows
+from desktop_app.features.trading.performance_names import StrategyNames
+from desktop_app.features.trading.workspace_performance import PERFORMANCE_NUMBERS, filter_performance_rows
 from desktop_app.features.trading.reconciliation_rows import reconciliation_cells
 from desktop_app.features.trading.trading_page import refresh_position_details, position_quantity, position_time
 from desktop_app.features.trading.strategy_controls import recent_signal_text
@@ -153,6 +155,8 @@ def _render_markets(self, state: UiState) -> None:
 
 
 def _render_performance(self, state: UiState) -> None:
+    names = StrategyNames(state.strategies, [item.strategy_id for item in state.performance])
+    unknown = ui_text('ux2.performance.unknown')
     self.performance.horizontalHeaderItem(5).setToolTip(ui_text('v2.performance_freshness_hint'))
     self.performance.horizontalHeaderItem(11).setToolTip(ui_text('v2.performance_freshness_hint'))
     rows(
@@ -161,24 +165,40 @@ def _render_performance(self, state: UiState) -> None:
             (
                 f'{item.strategy_id}:{item.version}',
                 (
-                    f'{item.strategy_id} · v{item.version}',
+                    names.title(item.strategy_id, str(item.version)),
                     self._market_label(item.market),
                     policy_label(item.policy_label),
                     self._environment_label(item.environment),
-                    str(item.net_pnl) if item.net_pnl is not None else ui_text('v2.valuation_unknown'),
-                    str(item.unrealized_pnl) if item.unrealized_pnl is not None else ui_text('v2.valuation_unknown'),
+                    str(item.net_pnl) if item.net_pnl is not None else unknown,
+                    str(item.unrealized_pnl) if item.unrealized_pnl is not None else unknown,
                     str(item.costs),
-                    str(item.attributed_pnl) if item.attributed_pnl is not None else ui_text('v2.drawdown_unknown'),
-                    str(item.drawdown) if item.drawdown is not None else ui_text('v2.drawdown_unknown'),
+                    str(item.attributed_pnl) if item.attributed_pnl is not None else unknown,
+                    str(item.drawdown) if item.drawdown is not None else unknown,
                     item.holding_days,
                     ui_text('v2.drawdown_complete' if item.drawdown_coverage == 'COMPLETE' else 'v2.drawdown_incomplete'),
                     item.drawdown_as_of or ui_text('v2.drawdown_not_recorded'),
+                    unknown,  # the engine keeps no number of trades of a version
                 ),
             )
             for item in state.performance
         ),
     )
-    self.performance_empty.setVisible(not state.performance)
+    for row, item in enumerate(state.performance):
+        reasons = {
+            0: f'{self.performance.item(row, 0).text()}\n{item.strategy_id}',
+            4: ui_text('v2.valuation_unknown') if item.net_pnl is None else '',
+            5: ui_text('v2.valuation_unknown') if item.unrealized_pnl is None else '',
+            7: ui_text('v2.drawdown_unknown') if item.attributed_pnl is None else '',
+            8: ui_text('v2.drawdown_unknown') if item.drawdown is None else '',
+            12: ui_text('ux2.performance.trades_hint'),
+        }
+        for column, reason in reasons.items():
+            self.performance.item(row, column).setToolTip(reason)
+        for column in PERFORMANCE_NUMBERS:
+            self.performance.item(row, column).setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    self.performance_title.setText(ui_text('ux2.performance.table_title').format(self._environment_label(state.environment)))
+    self.performance_panel.render_state(state)
+    filter_performance_rows(self)
 
 
 def _render_accounts(self, state: UiState) -> None:
