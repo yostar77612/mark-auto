@@ -634,11 +634,14 @@ class KvmExecutionWorkflowContractTests(unittest.TestCase):
                 ('core', 'overflow'),
                 ('core', 'overflow-2'),
                 ('core', 'rehearsal'),
+                ('core', 'rehearsal-daily'),
                 ('core', 'full-day'),
+                ('core', 'full-day-by-hand'),
+                ('core', 'full-day-matrix'),
                 ('research', ''),
             ],
         )
-        self.assertEqual(len(roles), 7)
+        self.assertEqual(len(roles), 10)
         self.assertIn('timeout-minutes: 15', ui_producers)
         self.assertIn(
             "run: python tools/ui_test_gate.py --group ${{ matrix.group }} ${{ matrix.core_slice && format('--core-slice {0}', matrix.core_slice) || '' }} --manifest dist/validation/ui-test-inventory.json",

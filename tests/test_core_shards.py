@@ -133,13 +133,32 @@ EXPECTED_TRADING_MODULES = frozenset(
         'test_page_services_r1',
     }
 )
-# core-modules-v9
+# core-modules-v10
 EXPECTED_REHEARSAL_PREFIXES = ('test_m12_', 'test_shadow_', 'test_ux2_')
 EXPECTED_FULL_DAY_PREFIX = 'test_trading_full_day_'
+EXPECTED_CORE_SHARD_OVERRIDES = {
+    'test_trading_full_day_by_hand': 'full-day-by-hand',
+    'test_trading_full_day_notice_matrix': 'full-day-matrix',
+    'test_m12_exit_before_daily_data': 'rehearsal-daily',
+    'test_m12_slow_store': 'rehearsal-daily',
+}
+EXPECTED_CORE_SHARDS = (
+    'desktop',
+    'paper',
+    'remaining',
+    'trading',
+    'rehearsal',
+    'rehearsal-daily',
+    'full-day',
+    'full-day-by-hand',
+    'full-day-matrix',
+)
 
 
 def _expected_shard(module):
     # Independent assertion of the versioned rule, not the production classifier.
+    if module in EXPECTED_CORE_SHARD_OVERRIDES:
+        return EXPECTED_CORE_SHARD_OVERRIDES[module]
     if module.startswith(EXPECTED_REHEARSAL_PREFIXES):
         return 'rehearsal'
     if module.startswith(EXPECTED_FULL_DAY_PREFIX):
@@ -157,21 +176,26 @@ class CoreShardAssignmentTests(unittest.TestCase):
             'test_analysis_recovery_ui',
             'test_core_future',
             'test_desktop_future',
+            'test_m12_exit_before_daily_data',
             'test_m12_future',
+            'test_m12_slow_store',
             'test_market_history_ui',
             'test_other_future',
             'test_paper',
             'test_paper_replay_wal',
+            'test_trading_full_day_by_hand',
             'test_trading_full_day_future',
+            'test_trading_full_day_notice_matrix',
             'test_trading_future',
         )
         return unittest.TestSuite(unittest.TestSuite(_fixture_cases(module)) for module in modules)
 
     def test_versioned_rule_and_future_modules(self):
-        self.assertEqual(group.CORE_SHARDS, ('desktop', 'paper', 'remaining', 'trading', 'rehearsal', 'full-day'))
-        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v9')
+        self.assertEqual(group.CORE_SHARDS, EXPECTED_CORE_SHARDS)
+        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v10')
         self.assertEqual(group.REHEARSAL_PREFIXES, EXPECTED_REHEARSAL_PREFIXES)
         self.assertEqual(group.FULL_DAY_PREFIX, EXPECTED_FULL_DAY_PREFIX)
+        self.assertEqual(group.CORE_SHARD_OVERRIDES, EXPECTED_CORE_SHARD_OVERRIDES)
         self.assertEqual(group.PAPER_MODULES, EXPECTED_PAPER_MODULES)
         self.assertEqual(group.BALANCE_MODULES, EXPECTED_BALANCE_MODULES)
         self.assertFalse(group.PAPER_MODULES & group.BALANCE_MODULES)
@@ -179,7 +203,9 @@ class CoreShardAssignmentTests(unittest.TestCase):
         self.assertEqual(group.OTHER_TRADING_MODULES, EXPECTED_TRADING_MODULES)
         real = {path.stem for path in (group.ROOT / 'tests').glob('test_*.py')}
         self.assertLessEqual(
-            EXPECTED_PAPER_SHARD_MODULES | EXPECTED_DESKTOP_MODULES | EXPECTED_TRADING_MODULES, real, 'a renamed module would fall back silently'
+            EXPECTED_PAPER_SHARD_MODULES | EXPECTED_DESKTOP_MODULES | EXPECTED_TRADING_MODULES | set(EXPECTED_CORE_SHARD_OVERRIDES),
+            real,
+            'a renamed module would fall back silently',
         )
         for module in (
             'test_desktop_future',
@@ -202,7 +228,15 @@ class CoreShardAssignmentTests(unittest.TestCase):
             'test_ui_redesign_data_results',
             'test_ui_unknown_future',
             'test_m12_future',
+            'test_m12_exit_before_daily_data',
+            'test_m12_exit_before_daily_data_future',
+            'test_m12_slow_store',
+            'test_m12_slow_store_future',
             'test_trading_full_day_future',
+            'test_trading_full_day_by_hand',
+            'test_trading_full_day_by_hand_future',
+            'test_trading_full_day_notice_matrix',
+            'test_trading_full_day_notice_matrix_future',
             'test_shadow_future',
             'test_ux2_future',
             'test_m12ish',
@@ -235,10 +269,18 @@ class CoreShardAssignmentTests(unittest.TestCase):
             self.assertEqual(owners, {_expected_shard(module)})
 
     def test_trading_modules_have_one_owner_and_preserve_legacy_module_rules(self):
-        rehearsal = {path.stem for path in (group.ROOT / 'tests').glob('test_*.py') if path.stem.startswith(EXPECTED_REHEARSAL_PREFIXES)}
+        overrides = set(EXPECTED_CORE_SHARD_OVERRIDES)
+        for module, label in sorted(EXPECTED_CORE_SHARD_OVERRIDES.items()):
+            with self.subTest(override=label, module=module):
+                self.assertEqual(group.core_shard_for_module(module), label)
+        rehearsal = {
+            path.stem for path in (group.ROOT / 'tests').glob('test_*.py') if path.stem not in overrides and path.stem.startswith(EXPECTED_REHEARSAL_PREFIXES)
+        }
         for module in ('test_m12_preparation', 'test_shadow_record', 'test_ux2_shell'):
             self.assertIn(module, rehearsal)
-        full_day = {path.stem for path in (group.ROOT / 'tests').glob('test_*.py') if path.stem.startswith(EXPECTED_FULL_DAY_PREFIX)}
+        full_day = {
+            path.stem for path in (group.ROOT / 'tests').glob('test_*.py') if path.stem not in overrides and path.stem.startswith(EXPECTED_FULL_DAY_PREFIX)
+        }
         self.assertIn('test_trading_full_day_normal', full_day)
         for label, family in (('rehearsal', rehearsal), ('full-day', full_day)):
             for module in sorted(family):
@@ -247,7 +289,7 @@ class CoreShardAssignmentTests(unittest.TestCase):
         trading = {
             path.stem
             for path in (group.ROOT / 'tests').glob('test_*.py')
-            if path.stem not in rehearsal | full_day
+            if path.stem not in overrides | rehearsal | full_day
             and (path.stem.startswith(('test_trading_', 'test_broker_', 'test_runtime_context_')) or path.stem in EXPECTED_TRADING_MODULES)
         }
         self.assertIn('test_trading_application', trading)
@@ -258,7 +300,7 @@ class CoreShardAssignmentTests(unittest.TestCase):
                 self.assertEqual(group.core_shard_for_module(module), 'trading')
         for path in (group.ROOT / 'tests').glob('test_*.py'):
             module = path.stem
-            if module in trading or module in rehearsal | full_day or module in group.RESEARCH_MODULES:
+            if module in trading or module in overrides | rehearsal | full_day or module in group.RESEARCH_MODULES:
                 continue
             legacy = (
                 'desktop'
@@ -288,13 +330,16 @@ class CoreShardAssignmentTests(unittest.TestCase):
             unittest.TestSuite(_fixture_cases('test_core_future')),
             unittest.TestSuite(_fixture_cases('test_paper')),
             unittest.TestSuite(_fixture_cases('test_m12_future')),
+            unittest.TestSuite(_fixture_cases('test_m12_exit_before_daily_data')),
             unittest.TestSuite(_fixture_cases('test_trading_full_day_future')),
+            unittest.TestSuite(_fixture_cases('test_trading_full_day_by_hand')),
+            unittest.TestSuite(_fixture_cases('test_trading_full_day_notice_matrix')),
         ]
         for suite in bad_suites:
             with self.subTest(ids=[case.id() for case in group.cases(suite)]):
                 with self.assertRaises(ValueError):
                     group.core_shard_assignments(suite)
-        for missing in ('desktop', 'paper', 'remaining', 'trading', 'rehearsal', 'full-day'):
+        for missing in EXPECTED_CORE_SHARDS:
             suite = unittest.TestSuite(case for case in group.cases(self.suite()) if _expected_shard(type(case).__module__) != missing)
             with self.subTest(missing=missing), self.assertRaises(ValueError):
                 group.core_shard_assignments(suite)
@@ -307,7 +352,7 @@ class CoreShardAssignmentTests(unittest.TestCase):
         events = []
         modules = {}
         original_cases = []
-        expected_by_shard = {name: [] for name in ('desktop', 'paper', 'remaining', 'trading', 'rehearsal', 'full-day')}
+        expected_by_shard = {name: [] for name in EXPECTED_CORE_SHARDS}
         for module_name in (
             'test_desktop_fixture_alpha',
             'test_future_fixture',
@@ -315,7 +360,11 @@ class CoreShardAssignmentTests(unittest.TestCase):
             'test_paper',
             'test_paper_replay_wal',
             'test_trading_fixture',
+            'test_m12_exit_before_daily_data',
+            'test_m12_slow_store',
             'test_trading_full_day_fixture',
+            'test_trading_full_day_by_hand',
+            'test_trading_full_day_notice_matrix',
             'test_ux2_fixture',
         ):
             module = types.ModuleType(module_name)
@@ -698,8 +747,14 @@ class CoreShardReportTests(unittest.TestCase):
             'test_trading_synthetic.Fixture.test_b',
             'test_m12_synthetic.Fixture.test_a',
             'test_m12_synthetic.Fixture.test_b',
+            'test_m12_exit_before_daily_data.Fixture.test_a',
+            'test_m12_slow_store.Fixture.test_b',
             'test_trading_full_day_synthetic.Fixture.test_a',
             'test_trading_full_day_synthetic.Fixture.test_b',
+            'test_trading_full_day_by_hand.Fixture.test_a',
+            'test_trading_full_day_by_hand.Fixture.test_b',
+            'test_trading_full_day_notice_matrix.Fixture.test_a',
+            'test_trading_full_day_notice_matrix.Fixture.test_b',
         ] + sorted(EXPECTED_WINDOWS_CORE_SKIPS)
         research = ['test_research.Fixture.test_a', 'test_walk_forward.Fixture.test_b']
         discovered = core[:2] + research[:1] + core[2:] + research[1:]
@@ -709,12 +764,9 @@ class CoreShardReportTests(unittest.TestCase):
         inventory = self.expected_inventory()
         discovered = inventory['discovered_ids']
         core, research = inventory['partitions']['core'], inventory['partitions']['research']
-        assignments = {
-            label: [test_id for test_id in core if _expected_shard(test_id.rsplit('.', 2)[0]) == label]
-            for label in ('desktop', 'paper', 'remaining', 'trading', 'rehearsal', 'full-day')
-        }
+        assignments = {label: [test_id for test_id in core if _expected_shard(test_id.rsplit('.', 2)[0]) == label] for label in EXPECTED_CORE_SHARDS}
         reports = []
-        for index, label in enumerate(('desktop', 'paper', 'remaining', 'trading', 'rehearsal', 'full-day')):
+        for index, label in enumerate(EXPECTED_CORE_SHARDS):
             selected = assignments[label]
             identity = {
                 'source_sha256': str(index + 1) * 64,
@@ -737,7 +789,7 @@ class CoreShardReportTests(unittest.TestCase):
                     'platform': 'win32',
                     'group': 'core',
                     'core_shard': label,
-                    'core_shard_plan': 'core-modules-v9',
+                    'core_shard_plan': 'core-modules-v10',
                     'core_shard_assignments': copy.deepcopy(assignments),
                     'shard_context': dict(self.CONTEXT),
                     'source_sha256_after': self.CONTEXT['source_sha256'],
@@ -773,8 +825,8 @@ class CoreShardReportTests(unittest.TestCase):
         self.assertEqual(result['coverage_scope'], 'original core only; research remains a separate mandatory gate')
         self.assertEqual(result['head_sha'], self.CONTEXT['head_sha'])
         self.assertEqual(result['python_profile'], self.CONTEXT['python_profile'])
-        self.assertEqual(result['core_shard_plan'], 'core-modules-v9')
-        self.assertEqual(result['shards'], 6)
+        self.assertEqual(result['core_shard_plan'], 'core-modules-v10')
+        self.assertEqual(result['shards'], 9)
         self.assertEqual(result['tests_run'], len(reports[0]['partitions']['core']))
         self.assertIs(result['successful'], True)
         self.assertEqual(result['core_ids'], reports[0]['partitions']['core'])
@@ -787,7 +839,19 @@ class CoreShardReportTests(unittest.TestCase):
         for bad in ([], self.reports()[:1], self.reports()[:2], self.reports() + self.reports()[:1], [None, {}], [{}, {}], [[], []]):
             with self.subTest(reports=bad), self.assertRaises(ValueError):
                 self.validate(bad)
-        for label in ('desktop', 'remaining', 'trading', 'rehearsal', 'full-day', 'unknown', None, True):
+        for label in (
+            'desktop',
+            'remaining',
+            'trading',
+            'rehearsal',
+            'rehearsal-daily',
+            'full-day',
+            'full-day-by-hand',
+            'full-day-matrix',
+            'unknown',
+            None,
+            True,
+        ):
             reports = self.reports()
             reports[1]['core_shard'] = label
             with self.subTest(label=label), self.assertRaises(ValueError):
@@ -798,7 +862,7 @@ class CoreShardReportTests(unittest.TestCase):
         trading = next(row for row in original if row['core_shard'] == 'trading')
         self.assertEqual(trading['selected_ids'], ['test_trading_synthetic.Fixture.test_a', 'test_trading_synthetic.Fixture.test_b'])
         self.assertEqual(trading['skipped'], [])
-        self.assertEqual(self.validate(original)['shards'], 6)
+        self.assertEqual(self.validate(original)['shards'], 9)
         with self.assertRaises(ValueError):
             self.validate([row for row in original if row['core_shard'] != 'trading'])
         for mode in ('duplicate', 'move', 'omit', 'skip', 'old-plan', 'wrong-attempt', 'wrong-source'):
@@ -823,12 +887,96 @@ class CoreShardReportTests(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 self.validate(reports)
 
+    def test_new_v10_override_shards_enforce_order_provenance_and_stale_v9_rejection(self):
+        original = self.reports()
+        expected_ids = {
+            'rehearsal-daily': ['test_m12_exit_before_daily_data.Fixture.test_a', 'test_m12_slow_store.Fixture.test_b'],
+            'full-day-by-hand': ['test_trading_full_day_by_hand.Fixture.test_a', 'test_trading_full_day_by_hand.Fixture.test_b'],
+            'full-day-matrix': ['test_trading_full_day_notice_matrix.Fixture.test_a', 'test_trading_full_day_notice_matrix.Fixture.test_b'],
+        }
+        fallback_target = {
+            'rehearsal-daily': 'rehearsal',
+            'full-day-by-hand': 'full-day',
+            'full-day-matrix': 'full-day',
+        }
+        for label, ids in expected_ids.items():
+            row = next(item for item in original if item['core_shard'] == label)
+            self.assertEqual(row['selected_ids'], ids)
+            self.assertEqual(row['started_ids'], ids)
+            self.assertEqual(row['stopped_ids'], ids)
+            self.assertEqual(row['skipped'], [])
+            for mode in (
+                'missing',
+                'duplicate',
+                'reordered-selected',
+                'reordered-started',
+                'reordered-stopped',
+                'wrong-sha',
+                'wrong-run-id',
+                'wrong-attempt',
+                'wrong-profile',
+                'wrong-producer',
+                'forged-digest',
+                'forged-after-digest',
+                'stale-v9',
+                'unexpected-skip',
+                'correlated-fallback',
+            ):
+                reports = self.reports()
+                target = next(item for item in reports if item['core_shard'] == label)
+                if mode == 'missing':
+                    reports.remove(target)
+                elif mode == 'duplicate':
+                    reports.append(copy.deepcopy(target))
+                elif mode == 'reordered-selected':
+                    target['selected_ids'] = list(reversed(target['selected_ids']))
+                elif mode == 'reordered-started':
+                    target['started_ids'] = list(reversed(target['started_ids']))
+                elif mode == 'reordered-stopped':
+                    target['stopped_ids'] = list(reversed(target['stopped_ids']))
+                elif mode == 'wrong-sha':
+                    target['head_sha'] = 'f' * 40
+                    target['shard_context']['head_sha'] = 'f' * 40
+                elif mode == 'wrong-run-id':
+                    target['shard_context']['run_id'] = '999999999'
+                elif mode == 'wrong-attempt':
+                    target['shard_context']['run_attempt'] = '1'
+                elif mode == 'wrong-profile':
+                    target['shard_context']['python_profile'] = '3.12'
+                elif mode == 'wrong-producer':
+                    target['core_shard'] = fallback_target[label]
+                elif mode == 'forged-digest':
+                    target['shard_context']['source_sha256'] = 'c' * 64
+                elif mode == 'forged-after-digest':
+                    target['source_sha256_after'] = 'c' * 64
+                elif mode == 'stale-v9':
+                    target['core_shard_plan'] = 'core-modules-v9'
+                elif mode == 'unexpected-skip':
+                    target['skipped'] = [{'id': target['selected_ids'][0], 'reason': 'temporarily disabled'}]
+                else:
+                    dest = fallback_target[label]
+                    for item in reports:
+                        moved = item['core_shard_assignments'][label].pop()
+                        item['core_shard_assignments'][dest].append(moved)
+                        chosen = item['core_shard_assignments'][item['core_shard']]
+                        for field in ('selected_ids', 'started_ids', 'stopped_ids'):
+                            item[field] = chosen[:]
+                        item['tests_run'] = len(chosen)
+                with self.subTest(shard=label, mode=mode), self.assertRaises(ValueError):
+                    self.validate(reports)
+
     def assert_each_of_three_shards_is_required_with_original_order_and_identity(self):
-        for label in ('desktop', 'paper', 'remaining', 'trading', 'rehearsal', 'full-day'):
+        for label in EXPECTED_CORE_SHARDS:
             reports = self.reports()
             with self.subTest(missing=label), self.assertRaises(ValueError):
                 self.validate([row for row in reports if row['core_shard'] != label])
-            for field, value in (('successful', False), ('run_completed', False), ('tests_run', 0), ('core_shard_plan', 'core-modules-v1')):
+            for field, value in (
+                ('successful', False),
+                ('run_completed', False),
+                ('tests_run', 0),
+                ('core_shard_plan', 'core-modules-v1'),
+                ('core_shard_plan', 'core-modules-v9'),
+            ):
                 changed = self.reports()
                 next(row for row in changed if row['core_shard'] == label)[field] = value
                 with self.subTest(shard=label, field=field), self.assertRaises(ValueError):
@@ -881,6 +1029,7 @@ class CoreShardReportTests(unittest.TestCase):
             ('python', '3.12.1'),
             ('platform', 'linux'),
             ('core_shard_plan', 'core-modules-v1'),
+            ('core_shard_plan', 'core-modules-v9'),
         ):
             reports = self.reports()
             for report in reports:
@@ -940,8 +1089,7 @@ class CoreShardReportTests(unittest.TestCase):
                     report['discovered_ids'].remove(omitted)
                 core = report['partitions']['core']
                 report['core_shard_assignments'] = {
-                    label: [test_id for test_id in core if _expected_shard(test_id.rsplit('.', 2)[0]) == label]
-                    for label in ('desktop', 'paper', 'remaining', 'trading', 'rehearsal', 'full-day')
+                    label: [test_id for test_id in core if _expected_shard(test_id.rsplit('.', 2)[0]) == label] for label in EXPECTED_CORE_SHARDS
                 }
                 selected = report['core_shard_assignments'][report['core_shard']]
                 for field in ('selected_ids', 'started_ids', 'stopped_ids'):
@@ -1168,7 +1316,11 @@ class CoreShardRunnerTests(unittest.TestCase):
             'test_future_synthetic',
             'test_paper',
             'test_trading_synthetic',
+            'test_m12_exit_before_daily_data',
+            'test_m12_slow_store',
             'test_m12_synthetic',
+            'test_trading_full_day_by_hand',
+            'test_trading_full_day_notice_matrix',
             'test_trading_full_day_synthetic',
             'test_research',
         ):
@@ -1223,21 +1375,24 @@ g.portable_source_identity = changing
             root = Path(temporary)
             self.write_suite(root)
             reports = []
-            for label, module in (
-                ('desktop', 'test_desktop_synthetic'),
-                ('paper', 'test_paper'),
-                ('remaining', 'test_future_synthetic'),
-                ('trading', 'test_trading_synthetic'),
-                ('rehearsal', 'test_m12_synthetic'),
-                ('full-day', 'test_trading_full_day_synthetic'),
+            for label, modules in (
+                ('desktop', ('test_desktop_synthetic',)),
+                ('paper', ('test_paper',)),
+                ('remaining', ('test_future_synthetic',)),
+                ('trading', ('test_trading_synthetic',)),
+                ('rehearsal', ('test_m12_synthetic',)),
+                ('rehearsal-daily', ('test_m12_exit_before_daily_data', 'test_m12_slow_store')),
+                ('full-day', ('test_trading_full_day_synthetic',)),
+                ('full-day-by-hand', ('test_trading_full_day_by_hand',)),
+                ('full-day-matrix', ('test_trading_full_day_notice_matrix',)),
             ):
                 result, report = self.run_shard(root, label)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                expected = [module + '.Fixture.test_a', module + '.Fixture.test_b']
+                expected = [module + '.Fixture.' + method for module in modules for method in ('test_a', 'test_b')]
                 self.assertEqual(report['selected_ids'], expected)
                 self.assertEqual(report['started_ids'], expected)
                 self.assertEqual(report['stopped_ids'], expected)
-                self.assertEqual(report['tests_run'], 2)
+                self.assertEqual(report['tests_run'], len(expected))
                 self.assertEqual(report['core_shard_assignments'][label], expected)
                 self.assertEqual(report['local_identity_before'], report['local_identity_after'])
                 self.assertEqual(report['source_sha256_after'], report['shard_context']['source_sha256'])
@@ -1245,12 +1400,13 @@ g.portable_source_identity = changing
                 self.assertEqual(report['shard_context']['run_id'], '123456789')
                 self.assertEqual(report['shard_context']['run_attempt'], '2')
                 for marker in ('MODULE_SETUP:', 'MODULE_TEARDOWN:', 'CLASS_SETUP:', 'CLASS_TEARDOWN:'):
-                    self.assertEqual(result.stdout.count(marker), 1, result.stdout)
-                    self.assertIn(marker + module, result.stdout)
+                    self.assertEqual(result.stdout.count(marker), len(modules), result.stdout)
+                    for module in modules:
+                        self.assertIn(marker + module, result.stdout)
                 self.assertEqual(report['discovery_errors'], [])
                 self.assertTrue(report['run_completed'])
                 self.assertTrue(report['successful'])
-                self.assertEqual(len(report['discovered_ids']), 14)
+                self.assertEqual(len(report['discovered_ids']), 22)
                 reports.append(report)
             for report in reports[1:]:
                 for key in ('discovered_ids', 'partitions', 'core_shard_assignments'):
@@ -1357,13 +1513,13 @@ class CoreShardReportFileTests(unittest.TestCase):
             code, summary = self.run_gate(root, downloads)
             self.assertEqual(code, 0)
             self.assertIs(summary['successful'], True)
-            self.assertEqual(summary['shards'], 6)
+            self.assertEqual(summary['shards'], 9)
             self.assertEqual(summary['coverage_scope'], 'original core only; research remains a separate mandatory gate')
             self.assertEqual(summary['run_id'], self.CONTEXT['run_id'])
             self.assertEqual(summary['run_attempt'], self.CONTEXT['run_attempt'])
 
     def assert_missing_or_wrong_attempt_for_any_of_three_artifacts_is_fatal(self):
-        for label in ('desktop', 'paper', 'remaining', 'trading', 'rehearsal', 'full-day'):
+        for label in EXPECTED_CORE_SHARDS:
             for mode in ('missing', 'wrong-attempt'):
                 with self.subTest(shard=label, mode=mode), tempfile.TemporaryDirectory() as temporary:
                     root = Path(temporary)
@@ -1500,7 +1656,7 @@ class CoreShardWorkflowTests(unittest.TestCase):
         expected = [('windows-latest', version, 'core', shard) for version in ('3.11', '3.12') for shard in group.CORE_SHARDS]
         expected += [('windows-latest', version, 'research', '') for version in ('3.11', '3.12')]
         self.assertCountEqual(rows, expected)
-        self.assertEqual(len(rows), 14)
+        self.assertEqual(len(rows), 20)
         self.assertEqual(len(rows), len(set(rows)))
         self.assertIn('timeout-minutes: 15', offline)
         self.assertIn('fail-fast: false', offline)
@@ -1509,11 +1665,21 @@ class CoreShardWorkflowTests(unittest.TestCase):
         self.assertIn("${{ matrix.shard && format('--core-shard {0}', matrix.shard) || '' }}", offline)
         linux, coverage = self.job('linux-tests'), self.job('linux-coverage')
         linux_rows = re.findall(r"^          - \{python: '([^']+)', group: ([^,}]+)(?:, core_slice: ([^}]+))?\}$", linux, re.MULTILINE)
-        slices = ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal', 'full-day')
+        slices = (
+            'desktop-trading',
+            'paper-remaining',
+            'overflow',
+            'overflow-2',
+            'rehearsal',
+            'rehearsal-daily',
+            'full-day',
+            'full-day-by-hand',
+            'full-day-matrix',
+        )
         linux_expected = [(version, 'core', name) for version in ('3.11', '3.12') for name in slices]
         linux_expected += [(version, 'research', '') for version in ('3.11', '3.12')]
         self.assertCountEqual(linux_rows, linux_expected)
-        self.assertEqual(len(linux_rows), 14)
+        self.assertEqual(len(linux_rows), 20)
         self.assertIn("format('--core-slice {0}', matrix.core_slice)", linux)
         self.assertIn('timeout-minutes: 15', linux)
         self.assertIn('fail-fast: false', linux)

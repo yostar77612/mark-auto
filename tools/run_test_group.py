@@ -110,10 +110,29 @@ BALANCE_MODULES = frozenset(
 # for all of the coming ones. Two whole modules of 'remaining' (about 135 s, new with the market allowance work) join
 # 'paper'; five of its costlier ones, the third such module and one desktop module (about 160 s together) join 'trading'.
 # At the module times of that run no shard then needs more than about 660 s. No test limit or timeout changes.
+# core-modules-v10: isolate the costliest whole modules in 'full-day' and 'rehearsal' via explicit overrides ahead of
+# existing family prefix defaults so every shard stays comfortably within the unchanged 900 s job cap without altering
+# any test limit, timeout, or other family routing.
 REHEARSAL_PREFIXES = ('test_m12_', 'test_shadow_', 'test_ux2_')
 FULL_DAY_PREFIX = 'test_trading_full_day_'
-CORE_SHARDS = ('desktop', 'paper', 'remaining', 'trading', 'rehearsal', 'full-day')
-CORE_SHARD_PLAN = 'core-modules-v9'
+CORE_SHARD_OVERRIDES = {
+    'test_trading_full_day_by_hand': 'full-day-by-hand',
+    'test_trading_full_day_notice_matrix': 'full-day-matrix',
+    'test_m12_exit_before_daily_data': 'rehearsal-daily',
+    'test_m12_slow_store': 'rehearsal-daily',
+}
+CORE_SHARDS = (
+    'desktop',
+    'paper',
+    'remaining',
+    'trading',
+    'rehearsal',
+    'rehearsal-daily',
+    'full-day',
+    'full-day-by-hand',
+    'full-day-matrix',
+)
+CORE_SHARD_PLAN = 'core-modules-v10'
 # c054 Windows remaining log: these two additional UI modules account for
 # approximately 118 seconds. Keep them whole and retain the fifteen-minute cap.
 LEGACY_DESKTOP_MODULES = frozenset(
@@ -143,8 +162,19 @@ OTHER_TRADING_MODULES = frozenset(
         'test_page_services_r1',
     }
 )
-LINUX_CORE_SLICES = ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal', 'full-day')
-LINUX_CORE_PLAN = 'linux-core-whole-modules-v6'
+LINUX_PASSTHROUGH_SHARDS = ('rehearsal', 'rehearsal-daily', 'full-day', 'full-day-by-hand', 'full-day-matrix')
+LINUX_CORE_SLICES = (
+    'desktop-trading',
+    'paper-remaining',
+    'overflow',
+    'overflow-2',
+    'rehearsal',
+    'rehearsal-daily',
+    'full-day',
+    'full-day-by-hand',
+    'full-day-matrix',
+)
+LINUX_CORE_PLAN = 'linux-core-whole-modules-v7'
 # With two Linux slices each job needed 8-10 minutes on a fast runner and more than 15 on a slow one (the same job
 # ranged from 8.8 to over 15 minutes across runs of identical code, and per-module times scaled together, so it is
 # the runner, not a test): paper-remaining and UI paper-remaining were cancelled by the unchanged 900 s job cap in most
@@ -164,6 +194,8 @@ LINUX_CORE_PLAN = 'linux-core-whole-modules-v6'
 # linux-core-whole-modules-v6: the full-day modules get the slice 'full-day', as on Windows, so neither half of the former
 # 'rehearsal' slice (482 s at 9d18a007) passes the cap when the coming tests arrive. 'UI paper-remaining' needed 722 s, so
 # its two costliest modules (about 120 s of tests) go to 'overflow'. No test limit or timeout changes.
+# linux-core-whole-modules-v7: explicitly pass through the three new Windows override roles ('rehearsal-daily',
+# 'full-day-by-hand', 'full-day-matrix') alongside 'rehearsal' and 'full-day'; all other slices remain unchanged.
 LINUX_OVERFLOW_MODULES = frozenset(
     {
         'test_analysis_recovery_ui',
@@ -214,6 +246,8 @@ LINUX_SECOND_OVERFLOW_MODULES = frozenset(
 def core_shard_for_module(module):
     if module in RESEARCH_MODULES:
         raise ValueError('Research modules cannot enter a core shard')
+    if module in CORE_SHARD_OVERRIDES:
+        return CORE_SHARD_OVERRIDES[module]
     if module.startswith(REHEARSAL_PREFIXES):
         return 'rehearsal'
     # Ahead of the trading prefixes: the full-day modules start with 'test_trading_' too.
@@ -230,7 +264,7 @@ def core_shard_for_module(module):
 
 def linux_core_slice_for_module(module):
     shard = core_shard_for_module(module)
-    if shard in ('rehearsal', 'full-day'):
+    if shard in LINUX_PASSTHROUGH_SHARDS:
         return shard
     if module in LINUX_OVERFLOW_MODULES:
         return 'overflow'

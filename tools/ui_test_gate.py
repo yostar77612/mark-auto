@@ -19,7 +19,17 @@ if str(ROOT) not in sys.path:
 PLAN = 'ui-original-partitions-v2'
 OFFLINE_PLAN = 'linux-offline-original-partitions-v2'
 GROUPS = ('core', 'research')
-CORE_SLICES = ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal', 'full-day')
+CORE_SLICES = (
+    'desktop-trading',
+    'paper-remaining',
+    'overflow',
+    'overflow-2',
+    'rehearsal',
+    'rehearsal-daily',
+    'full-day',
+    'full-day-by-hand',
+    'full-day-matrix',
+)
 PRODUCERS = (*CORE_SLICES, 'research')
 
 
