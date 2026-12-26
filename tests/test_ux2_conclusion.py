@@ -447,9 +447,9 @@ class NoticeMonitorConclusionTests(unittest.TestCase):
     def test_silent_halted_or_refused_notice_monitor_never_says_ready_or_closed(self):
         closed_market = state(market_health=health(('TWSE:2330', 'CLOSED')))
         for code, action_code, expected_impact in (
-            ('ENGINE_SILENT', 'RESTART_AND_RECONCILE', ui_text('notice.what.ENGINE_SILENT')),
-            ('NOTICES_STOPPED', 'RESTART_AND_RECONCILE', ui_text('notice.state.STOPPED')),
-            ('NOTICES_STOPPED', 'RESTART_WHEN_FLAT', ui_text('notice.state.STOPPED')),
+            ('ENGINE_SILENT', 'RESTART_AND_RECONCILE', ui_text('notice.what.engine_silent')),
+            ('NOTICES_STOPPED', 'RESTART_AND_RECONCILE', ui_text('notice.state.stopped')),
+            ('NOTICES_STOPPED', 'RESTART_WHEN_FLAT', ui_text('notice.state.stopped')),
             ('READS_REFUSED', 'CHECK_BROKER_POSITION', ui_text('noticeui.reads_refused')),
         ):
             active = (self._notice(code, action_code),)
@@ -473,7 +473,7 @@ class NoticeMonitorConclusionTests(unittest.TestCase):
         emergency_state = state(positions=(position(),), reconciliation_verified=False)
         emergency_res = conclusion.conclude(emergency_state, reachable=True, preflight=preflight(), texts=TEXTS, now=AT, notices=active)
         self.assertEqual((emergency_res.kind, emergency_res.action), ('emergency', 'positions'))
-        self.assertIn(ui_text('notice.what.ENGINE_SILENT'), impacts(emergency_res))
+        self.assertIn(ui_text('notice.what.engine_silent'), impacts(emergency_res))
 
         faulted_state = state(automatic=AutomaticView('PAUSED_WAITING_RESUME', (conclusion.ENGINE_FAULT,)))
         faulted_res = conclusion.conclude(faulted_state, reachable=True, preflight=preflight(), texts=TEXTS, now=AT, notices=active)

@@ -30,35 +30,35 @@ HALTED_STATES = ('STOPPED', 'OFFLINE')
 WATCHING_STATES = ('RECORDING', 'UNSAVED')  # WAITING decides nothing
 _OWN = 'desktop:'  # the identities of what the desktop says itself
 OWN_CODES = (ENGINE_SILENT, NOTICES_STOPPED, READS_REFUSED)
-_OWN_WORDS = {NOTICES_STOPPED: 'notice.state.STOPPED', READS_REFUSED: 'noticeui.reads_refused'}
+_OWN_WORDS = {NOTICES_STOPPED: 'notice.state.stopped', READS_REFUSED: 'noticeui.reads_refused'}
 
-# Exact canonical key tables matching desktop_app/strings/m12_notices.py (mixed-case by design).
+# Exact canonical lowercase key tables matching desktop_app/strings/m12_notices.py; domain codes stay unchanged.
 _WHAT_KEYS = {
-    'EXIT_UNSENT': 'notice.what.EXIT_UNSENT',
-    'EXIT_UNKNOWN': 'notice.what.EXIT_UNKNOWN',
-    'EXIT_OVERDUE': 'notice.what.EXIT_OVERDUE',
-    'ORDER_UNKNOWN': 'notice.what.ORDER_UNKNOWN',
-    'LEDGER_FAILED': 'notice.what.LEDGER_FAILED',
-    'ENGINE_FAULT': 'notice.what.ENGINE_FAULT',
-    'ENGINE_STALLED': 'notice.what.ENGINE_STALLED',
-    'BROKER_DISCONNECTED': 'notice.what.BROKER_DISCONNECTED',
-    'RECONCILE_INTERRUPTED': 'notice.what.RECONCILE_INTERRUPTED',
-    'MARKET_INTERRUPTED': 'notice.what.MARKET_INTERRUPTED',
-    'AUTOMATIC_PAUSED': 'notice.what.AUTOMATIC_PAUSED',
-    'STRATEGY_DISABLED': 'notice.what.STRATEGY_DISABLED',
-    'STRATEGY_EVIDENCE_EXPIRED': 'notice.what.STRATEGY_EVIDENCE_EXPIRED',
-    'SHADOW_STOPPED': 'notice.what.SHADOW_STOPPED',
-    'BACKUP_FAILED': 'notice.what.BACKUP_FAILED',
-    'BACKGROUND_FAULT': 'notice.what.BACKGROUND_FAULT',
-    'SHADOW_ENTRY': 'notice.what.SHADOW_ENTRY',
-    'SHADOW_EXIT': 'notice.what.SHADOW_EXIT',
-    'SIMULATED_ENTRY': 'notice.what.SIMULATED_ENTRY',
-    'SIMULATED_EXIT': 'notice.what.SIMULATED_EXIT',
-    'SUMMARY_READY': 'notice.what.SUMMARY_READY',
-    'SUMMARY_PARTIAL': 'notice.what.SUMMARY_PARTIAL',
-    'UNOBSERVED_SESSIONS': 'notice.what.UNOBSERVED_SESSIONS',
-    'ENGINE_SILENT': 'notice.what.ENGINE_SILENT',
-    'QUOTE_INTERRUPTED': 'notice.what.QUOTE_INTERRUPTED',
+    'EXIT_UNSENT': 'notice.what.exit_unsent',
+    'EXIT_UNKNOWN': 'notice.what.exit_unknown',
+    'EXIT_OVERDUE': 'notice.what.exit_overdue',
+    'ORDER_UNKNOWN': 'notice.what.order_unknown',
+    'LEDGER_FAILED': 'notice.what.ledger_failed',
+    'ENGINE_FAULT': 'notice.what.engine_fault',
+    'ENGINE_STALLED': 'notice.what.engine_stalled',
+    'BROKER_DISCONNECTED': 'notice.what.broker_disconnected',
+    'RECONCILE_INTERRUPTED': 'notice.what.reconcile_interrupted',
+    'MARKET_INTERRUPTED': 'notice.what.market_interrupted',
+    'AUTOMATIC_PAUSED': 'notice.what.automatic_paused',
+    'STRATEGY_DISABLED': 'notice.what.strategy_disabled',
+    'STRATEGY_EVIDENCE_EXPIRED': 'notice.what.strategy_evidence_expired',
+    'SHADOW_STOPPED': 'notice.what.shadow_stopped',
+    'BACKUP_FAILED': 'notice.what.backup_failed',
+    'BACKGROUND_FAULT': 'notice.what.background_fault',
+    'SHADOW_ENTRY': 'notice.what.shadow_entry',
+    'SHADOW_EXIT': 'notice.what.shadow_exit',
+    'SIMULATED_ENTRY': 'notice.what.simulated_entry',
+    'SIMULATED_EXIT': 'notice.what.simulated_exit',
+    'SUMMARY_READY': 'notice.what.summary_ready',
+    'SUMMARY_PARTIAL': 'notice.what.summary_partial',
+    'UNOBSERVED_SESSIONS': 'notice.what.unobserved_sessions',
+    'ENGINE_SILENT': 'notice.what.engine_silent',
+    'QUOTE_INTERRUPTED': 'notice.what.quote_interrupted',
     'QUOTE_UNTRADED': 'notice.what.quote_untraded',
     'EXIT_UNFILLED': 'notice.what.exit_unfilled',
     'EXIT_PARTLY_FILLED': 'notice.what.exit_partly_filled',
@@ -73,34 +73,34 @@ _ACTION_KEYS = {
     'RESTART_AND_RECONCILE': 'notice.action.restart_and_reconcile',
     'RECONNECT_BROKER': 'notice.action.reconnect_broker',
     'CHECK_BROKER_POSITION': 'notice.action.check_broker_position',
-    'CHECK_CONNECTION': 'notice.action.CHECK_CONNECTION',
-    'PREPARE_AND_RESUME': 'notice.action.PREPARE_AND_RESUME',
-    'CHECK_STRATEGY': 'notice.action.CHECK_STRATEGY',
-    'RERUN_RESEARCH': 'notice.action.RERUN_RESEARCH',
-    'CHECK_DISK': 'notice.action.CHECK_DISK',
-    'RESTART_WHEN_FLAT': 'notice.action.RESTART_WHEN_FLAT',
-    'READ_SUMMARY': 'notice.action.READ_SUMMARY',
-    'NOTHING': 'notice.action.NOTHING',
+    'CHECK_CONNECTION': 'notice.action.check_connection',
+    'PREPARE_AND_RESUME': 'notice.action.prepare_and_resume',
+    'CHECK_STRATEGY': 'notice.action.check_strategy',
+    'RERUN_RESEARCH': 'notice.action.rerun_research',
+    'CHECK_DISK': 'notice.action.check_disk',
+    'RESTART_WHEN_FLAT': 'notice.action.restart_when_flat',
+    'READ_SUMMARY': 'notice.action.read_summary',
+    'NOTHING': 'notice.action.nothing',
     'WATCH_PRICE': 'notice.action.watch_price',
     'CHECK_EXIT_ORDER': 'notice.action.check_exit_order',
     'WATCH_NEXT_SESSION': 'notice.action.watch_next_session',
 }
 _LEVEL_KEYS = {
-    'URGENT': 'notice.level.URGENT',
-    'WARNING': 'notice.level.WARNING',
-    'INFO': 'notice.level.INFO',
+    'URGENT': 'notice.level.urgent',
+    'WARNING': 'notice.level.warning',
+    'INFO': 'notice.level.info',
 }
 _POSITION_KEYS = {
-    'YES': 'notice.position.YES',
-    'NO': 'notice.position.NO',
-    'UNKNOWN': 'notice.position.UNKNOWN',
+    'YES': 'notice.position.yes',
+    'NO': 'notice.position.no',
+    'UNKNOWN': 'notice.position.unknown',
 }
 _STATE_KEYS = {
-    'WAITING': 'notice.state.WAITING',
-    'RECORDING': 'notice.state.RECORDING',
-    'UNSAVED': 'notice.state.UNSAVED',
-    'STOPPED': 'notice.state.STOPPED',
-    'OFFLINE': 'notice.state.OFFLINE',
+    'WAITING': 'notice.state.waiting',
+    'RECORDING': 'notice.state.recording',
+    'UNSAVED': 'notice.state.unsaved',
+    'STOPPED': 'notice.state.stopped',
+    'OFFLINE': 'notice.state.offline',
 }
 _REASON_KEYS = {
     'journal_failed': 'notice.reason.journal_failed',
@@ -108,13 +108,13 @@ _REASON_KEYS = {
     'notice_thread_stopped': 'notice.reason.notice_thread_stopped',
 }
 _TASK_KEYS = {
-    'MARKET': 'notice.task.MARKET',
-    'ALERTS': 'notice.task.ALERTS',
-    'TRADING': 'notice.task.TRADING',
-    'BROKER_QUERY': 'notice.task.BROKER_QUERY',
-    'HEARTBEAT': 'notice.task.HEARTBEAT',
-    'REQUEST': 'notice.task.REQUEST',
-    'NOTICES': 'notice.task.NOTICES',
+    'MARKET': 'notice.task.market',
+    'ALERTS': 'notice.task.alerts',
+    'TRADING': 'notice.task.trading',
+    'BROKER_QUERY': 'notice.task.broker_query',
+    'HEARTBEAT': 'notice.task.heartbeat',
+    'REQUEST': 'notice.task.request',
+    'NOTICES': 'notice.task.notices',
 }
 _PREFIX_KEYS = {
     'notice.what.': _WHAT_KEYS,
@@ -168,7 +168,7 @@ def what_text(notice: NoticeView) -> str:
 
 
 def position_text(notice: NoticeView) -> str:
-    return words('notice.position.', notice.position, 'notice.position.UNKNOWN')
+    return words('notice.position.', notice.position, 'notice.position.unknown')
 
 
 def action_text(code: str) -> str:

@@ -756,7 +756,7 @@ class NoticeDesk:
     def _state_text(self) -> str:
         """What the list can be trusted with. Anything but a running record is said outright."""
         if not self.supported:
-            return ui_text('notice.state.OFFLINE')
+            return ui_text('notice.state.offline')
         if self.engine_closed():
             return ui_text('noticeui.closed')
         if self.board is None or self.failed or self.watch.notice is not None:

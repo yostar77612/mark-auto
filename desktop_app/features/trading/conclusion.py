@@ -42,13 +42,13 @@ _UNKNOWN_RESULTS = ('outcome_unknown', 'order_result_unknown', 'entry_cancel_unk
 _UNSENT_EXIT_PHASES = ('EXPIRED', 'INVALIDATED', 'KNOWN_NO_ORDER')
 _SESSION_CHECKS = ('market', 'service')  # they cannot pass while the market is closed
 _MONITOR_IMPACT = {
-    'ENGINE_SILENT': 'notice.what.ENGINE_SILENT',
-    'NOTICES_STOPPED': 'notice.state.STOPPED',
+    'ENGINE_SILENT': 'notice.what.engine_silent',
+    'NOTICES_STOPPED': 'notice.state.stopped',
     'READS_REFUSED': 'noticeui.reads_refused',
 }
 _MONITOR_NEXT = {
     'RESTART_AND_RECONCILE': 'notice.action.restart_and_reconcile',
-    'RESTART_WHEN_FLAT': 'notice.action.RESTART_WHEN_FLAT',
+    'RESTART_WHEN_FLAT': 'notice.action.restart_when_flat',
     'CHECK_BROKER_POSITION': 'notice.action.check_broker_position',
 }
 _logged: set[tuple[str, str]] = set()  # the screen is redrawn every second; each unknown code is logged once

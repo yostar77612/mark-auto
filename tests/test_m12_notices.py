@@ -779,7 +779,7 @@ class ContractTests(Folder):
         for position in (YES, NO, UNKNOWN):
             self.assertIn('notice.position.' + position.lower(), texts)
         numbers = [order for _phase, order, _key, _value in ENTRIES]
-        self.assertEqual(numbers, [*range(3830, 3898), 4341, 4342, 4343])
+        self.assertEqual(numbers, list(range(3996, 4067)))
         self.assertNotIn('行情查詢正常', ''.join(texts.values()))  # nobody checked that
         self.assertNotIn('網路', texts['notice.what.quote_limit_locked'] + texts['notice.action.watch_price'])
 
