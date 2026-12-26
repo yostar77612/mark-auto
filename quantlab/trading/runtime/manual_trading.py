@@ -5,7 +5,7 @@ Snapshots and command scope validation never query the SDK or broker finances.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cached_property
@@ -137,10 +137,10 @@ class _NoticeFacts:
 
     stamp: object = None
     observed: tuple[ManualAccountObservation, ...] = ()
-    quote_refusals: Mapping[str, str] = _EMPTY_REFUSALS
+    quote_refusals: Mapping[str, str] = field(default_factory=lambda: _EMPTY_REFUSALS)
     unrecognized: bool = False
     error: str = ''
-    adopted_as_of: Mapping[str, datetime] = _EMPTY_ADOPTED
+    adopted_as_of: Mapping[str, datetime] = field(default_factory=lambda: _EMPTY_ADOPTED)
 
 
 class ManualRuntime:
