@@ -3,6 +3,7 @@
 No test sends a real Windows notification, connects a broker or starts an engine.
 """
 
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -2292,48 +2293,58 @@ class AnsweringEngineTests(DeskCase):
 class IpcIdentityTests(unittest.TestCase):
     """What the client of a real engine tells about it via authenticated local IPC."""
 
+    @contextmanager
     def _start_endpoint(self, folder: Path):
         from multiprocessing.connection import Client, Listener
-        import os
-        from threading import Event, Thread
+        from threading import Thread
         from uuid import uuid4
 
         from quantlab.trading.runtime import server
+        from quantlab.trading.runtime.unix_socket import unix_endpoint
 
         family = 'AF_PIPE' if os.name == 'nt' else 'AF_UNIX'
-        address = '\\\\.\\pipe\\markauto-v2-' + uuid4().hex if os.name == 'nt' else str(folder / f'sock-{uuid4().hex[:8]}')
-        key = os.urandom(32)
-        listener = Listener(address, family=family, backlog=16)
-        handlers = server._Handlers(SimpleNamespace(), key)
-        closed = Event()
-
-        def accept():
-            while not closed.is_set():
-                try:
-                    connection = listener.accept()
-                except (OSError, EOFError):
-                    continue
-                if closed.is_set():
-                    connection.close()
-                    return
-                handlers.start(connection)
-
-        acceptor = Thread(target=accept, daemon=True)
-        acceptor.start()
-
-        def cleanup():
-            closed.set()
+        endpoint_context = nullcontext() if os.name == 'nt' else unix_endpoint(folder)
+        with endpoint_context as endpoint:
+            address = '\\\\.\\pipe\\markauto-v2-' + uuid4().hex if os.name == 'nt' else endpoint.address
+            key = os.urandom(32)
+            listener = Listener(address, family=family, backlog=16)
             try:
-                with Client(address, family=family):
-                    pass
-            except (OSError, EOFError):
-                pass
-            acceptor.join(5)
-            handlers.join()
-            listener.close()
+                if endpoint is not None:
+                    endpoint.secure()
+                handlers = server._Handlers(SimpleNamespace(), key)
+                closed = Event()
 
-        self.addCleanup(cleanup)
-        return ipc.Session(address, family, key, os.getpid())
+                def accept():
+                    while not closed.is_set():
+                        try:
+                            connection = listener.accept()
+                        except (OSError, EOFError):
+                            continue
+                        if closed.is_set():
+                            connection.close()
+                            return
+                        handlers.start(connection)
+
+                acceptor = Thread(target=accept, daemon=True)
+                started = False
+                try:
+                    acceptor.start()
+                    started = True
+                    yield ipc.Session(address, family, key, os.getpid())
+                finally:
+                    closed.set()
+                    try:
+                        if started or acceptor.is_alive():
+                            try:
+                                with Client(address, family=family):
+                                    pass
+                            except (OSError, EOFError):
+                                pass
+                            acceptor.join(5)
+                    finally:
+                        handlers.join()
+            finally:
+                listener.close()
 
     def test_the_engine_is_the_same_for_every_facade_of_it_and_the_run_changes_with_every_start(self):
         from quantlab.trading.runtime import server
@@ -2343,46 +2354,45 @@ class IpcIdentityTests(unittest.TestCase):
         def dispatch(_bundle, request, _executed=None):
             return Response(request.request_id, notices=NoticeBoard('RECORDING'))
 
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder, patch.object(server, '_dispatch', dispatch), ExitStack() as endpoints:
             root = Path(folder)
             (root / 'other').mkdir()
             first, second = ipc.IpcFacade(root), ipc.IpcFacade(root / 'other' / '..', account_ref='local-futures')
             other = ipc.IpcFacade(root / 'other')
             ctx = ContextIpcFacade(RuntimeLaunch(root, Environment.LOCAL, account_ref='local-stock'))
-            started = self._start_endpoint(root)
-            again = self._start_endpoint(root)
+            started = endpoints.enter_context(self._start_endpoint(root))
+            again = endpoints.enter_context(self._start_endpoint(root))
             same_address = replace(started, process_id=started.process_id + 1)
 
-            with patch.object(server, '_dispatch', dispatch):
-                with patch.object(ipc, 'read_session', return_value=started):
-                    board = first.notices(NoticeQuery())
-                    self.assertEqual(board, second.notices(NoticeQuery()))
-                    self.assertEqual(board, ctx.notices(NoticeQuery()))
-                self.assertEqual((board.engine, first.notice_source()), (first.notice_source(), second.notice_source()))
-                self.assertNotEqual(first.notice_source(), other.notice_source())
+            with patch.object(ipc, 'read_session', return_value=started):
+                board = first.notices(NoticeQuery())
+                self.assertEqual(board, second.notices(NoticeQuery()))
+                self.assertEqual(board, ctx.notices(NoticeQuery()))
+            self.assertEqual((board.engine, first.notice_source()), (first.notice_source(), second.notice_source()))
+            self.assertNotEqual(first.notice_source(), other.notice_source())
 
-                runs = set()
-                for session in (started, again, same_address):
-                    with patch.object(ipc, 'read_session', return_value=session):
-                        runs.add(first.notices(NoticeQuery()).run)
-                self.assertEqual(len(runs), 3)
-                for private in (folder, root.name, started.address, str(started.process_id)):
-                    self.assertNotIn(private, board.engine)
-                    self.assertNotIn(private, board.run)
+            runs = set()
+            for session in (started, again, same_address):
+                with patch.object(ipc, 'read_session', return_value=session):
+                    runs.add(first.notices(NoticeQuery()).run)
+            self.assertEqual(len(runs), 3)
+            for private in (folder, root.name, started.address, str(started.process_id)):
+                self.assertNotIn(private, board.engine)
+                self.assertNotIn(private, board.run)
 
-                # Delayed replacement between authenticated request and post-check fails closed.
-                with patch.object(ipc, 'read_session', side_effect=[started, again]), self.assertRaises(DomainError) as refused:
-                    first.notices(NoticeQuery())
-                self.assertEqual(refused.exception.code, 'state_conflict')
+            # Delayed replacement between authenticated request and post-check fails closed.
+            with patch.object(ipc, 'read_session', side_effect=[started, again]), self.assertRaises(DomainError) as refused:
+                first.notices(NoticeQuery())
+            self.assertEqual(refused.exception.code, 'state_conflict')
 
-                # Metadata-only mocked request without authentic session capture fails closed.
-                with (
-                    patch.object(ipc, 'read_session', return_value=started),
-                    patch.object(ipc.IpcFacade, 'request', return_value=Response('r', notices=NoticeBoard('RECORDING'))),
-                    self.assertRaises(DomainError) as unauth,
-                ):
-                    first.notices(NoticeQuery())
-                self.assertEqual(unauth.exception.code, 'state_conflict')
+            # Metadata-only mocked request without authentic session capture fails closed.
+            with (
+                patch.object(ipc, 'read_session', return_value=started),
+                patch.object(ipc.IpcFacade, 'request', return_value=Response('r', notices=NoticeBoard('RECORDING'))),
+                self.assertRaises(DomainError) as unauth,
+            ):
+                first.notices(NoticeQuery())
+            self.assertEqual(unauth.exception.code, 'state_conflict')
 
 
 class ToastQueueTests(unittest.TestCase):
@@ -2664,6 +2674,7 @@ class StaleShutdownGenerationTests(unittest.TestCase):
 
     setUpClass = classmethod(support.TradingUiTests.setUpClass.__func__)
 
+    @contextmanager
     def _start_engine_pipe(self, root: Path, dispatch):
         import json
         from multiprocessing.connection import Client, Listener
@@ -2672,45 +2683,62 @@ class StaleShutdownGenerationTests(unittest.TestCase):
 
         from quantlab.trading.runtime import server
         from quantlab.trading.runtime.control_secret import protect
+        from quantlab.trading.runtime.unix_socket import unix_endpoint
 
         family = 'AF_PIPE' if os.name == 'nt' else 'AF_UNIX'
-        address = '\\\\.\\pipe\\markauto-v2-' + uuid4().hex if os.name == 'nt' else str(root / f'sock-{uuid4().hex[:8]}')
-        key = os.urandom(32)
-        listener = Listener(address, family=family, backlog=16)
-        handlers = server._Handlers(SimpleNamespace(dispatch=dispatch), key)
-        closed = Event()
-
-        def accept():
-            while not closed.is_set():
-                try:
-                    connection = listener.accept()
-                except (OSError, EOFError):
-                    continue
-                if closed.is_set():
-                    connection.close()
-                    return
-                handlers.start(connection)
-
-        acceptor = Thread(target=accept, daemon=True)
-        acceptor.start()
-        body = {'schema_version': 2, 'address': address, 'family': family, 'protected_key': protect(key).hex(), 'process_id': os.getpid()}
-        tmp = root / f'session-{uuid4().hex}.tmp'
-        tmp.write_text(json.dumps(body, sort_keys=True), encoding='utf-8')
-        tmp.replace(root / 'engine-session-v2.json')
-
-        def cleanup():
-            closed.set()
+        endpoint_context = nullcontext() if os.name == 'nt' else unix_endpoint(root)
+        with endpoint_context as endpoint:
+            address = '\\\\.\\pipe\\markauto-v2-' + uuid4().hex if os.name == 'nt' else endpoint.address
+            key = os.urandom(32)
+            listener = Listener(address, family=family, backlog=16)
             try:
-                with Client(address, family=family):
-                    pass
-            except (OSError, EOFError):
-                pass
-            acceptor.join(5)
-            handlers.join()
-            listener.close()
+                if endpoint is not None:
+                    endpoint.secure()
+                handlers = server._Handlers(SimpleNamespace(dispatch=dispatch), key)
+                closed = Event()
 
-        self.addCleanup(cleanup)
-        return address
+                def accept():
+                    while not closed.is_set():
+                        try:
+                            connection = listener.accept()
+                        except (OSError, EOFError):
+                            continue
+                        if closed.is_set():
+                            connection.close()
+                            return
+                        handlers.start(connection)
+
+                acceptor = Thread(target=accept, daemon=True)
+                started = False
+                try:
+                    acceptor.start()
+                    started = True
+                    body = {'schema_version': 2, 'address': address, 'family': family, 'protected_key': protect(key).hex(), 'process_id': os.getpid()}
+                    tmp = root / f'session-{uuid4().hex}.tmp'
+                    try:
+                        tmp.write_text(json.dumps(body, sort_keys=True), encoding='utf-8')
+                        tmp.replace(root / 'engine-session-v2.json')
+                    except BaseException:
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
+                    yield address
+                finally:
+                    closed.set()
+                    try:
+                        if started or acceptor.is_alive():
+                            try:
+                                with Client(address, family=family):
+                                    pass
+                            except (OSError, EOFError):
+                                pass
+                            acceptor.join(5)
+                    finally:
+                        handlers.join()
+            finally:
+                listener.close()
 
     @staticmethod
     def _pump_desk(app, desk: NoticeDesk) -> None:
@@ -2719,7 +2747,7 @@ class StaleShutdownGenerationTests(unittest.TestCase):
             app.processEvents()
             QTest.qWait(5)
 
-    def _make_window(self, facade, initial_state):
+    def _make_window(self, facade, initial_state, *, cleanup_stack=None):
         window = TradingWindow(facade, initial_state)
         window.setProperty('allow_close_for_tests', True)
         window.poll.stop()
@@ -2730,13 +2758,38 @@ class StaleShutdownGenerationTests(unittest.TestCase):
         window.notice_desk.rules = ToastRules(START)
 
         def cleanup():
-            if window._operation is not None:
-                window._operation.wait(5000)
-            window.close()
+            window.poll.stop()
+            window.notice_desk.timer.stop()
+
+            def busy() -> bool:
+                return (
+                    window._operation is not None
+                    or window._priority_operation is not None
+                    or bool(window.notice_desk._busy)
+                    or getattr(getattr(window, 'auto_strategies', None), 'worker', None) is not None
+                )
+
+            deadline = monotonic() + 5
+            while busy():
+                self.app.processEvents()
+                if not busy():
+                    break
+                remaining_ms = int((deadline - monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    break
+                QTest.qWait(min(5, remaining_ms))
+            self.app.processEvents()
+            if busy():
+                raise AssertionError('window cleanup timed out before background workers drained')
+            if not window.close():
+                raise AssertionError('window refused close during cleanup')
             window.deleteLater()
             self.app.processEvents()
 
-        self.addCleanup(cleanup)
+        if cleanup_stack is not None:
+            cleanup_stack.callback(cleanup)
+        else:
+            self.addCleanup(cleanup)
         return window
 
     def test_delayed_stale_shutdown_same_root_same_epoch_never_marks_b_closed_or_replaces_b_state(self):
@@ -2778,10 +2831,10 @@ class StaleShutdownGenerationTests(unittest.TestCase):
                 def router(bundle, request, _executed=None):
                     return bundle.dispatch(request)
 
-                with patch.object(server, '_dispatch', router):
-                    addr_a = self._start_engine_pipe(root, dispatch_a)
+                with patch.object(server, '_dispatch', router), ExitStack() as endpoints, ExitStack() as windows:
+                    addr_a = endpoints.enter_context(self._start_engine_pipe(root, dispatch_a))
                     facade = ContextIpcFacade(RuntimeLaunch(root, Environment.LOCAL, account_ref='local-stock'))
-                    window = self._make_window(facade, facade.snapshot())
+                    window = self._make_window(facade, facade.snapshot(), cleanup_stack=windows)
                     desk = window.notice_desk
 
                     if poll_a_first:
@@ -2819,7 +2872,7 @@ class StaleShutdownGenerationTests(unittest.TestCase):
                     self.assertTrue(receipt_a.accepted)
 
                     # Start engine B on the exact same root, same PID, same context/epoch, different AF_PIPE endpoint.
-                    addr_b = self._start_engine_pipe(root, dispatch_b)
+                    addr_b = endpoints.enter_context(self._start_engine_pipe(root, dispatch_b))
                     self.assertNotEqual(addr_a, addr_b)
 
                     # Desk learns B RECORDING with active urgent notice; window receives B's RUNNING state.
@@ -2885,10 +2938,14 @@ class StaleShutdownGenerationTests(unittest.TestCase):
                         return Response(request.request_id, notices=NoticeBoard('RECORDING', checked_at=START, notices=(urgent_b,)))
                     raise AssertionError(f'unexpected B operation {request.operation}')
 
-                with patch.object(server, '_dispatch', lambda bundle, request, _exec=None: bundle.dispatch(request)):
-                    self._start_engine_pipe(root, dispatch_b)
+                with (
+                    patch.object(server, '_dispatch', lambda bundle, request, _exec=None: bundle.dispatch(request)),
+                    ExitStack() as endpoints,
+                    ExitStack() as windows,
+                ):
+                    endpoints.enter_context(self._start_engine_pipe(root, dispatch_b))
                     facade = ContextIpcFacade(RuntimeLaunch(root, Environment.LOCAL, account_ref='local-stock'))
-                    window = self._make_window(facade, facade.snapshot())
+                    window = self._make_window(facade, facade.snapshot(), cleanup_stack=windows)
                     desk = window.notice_desk
                     desk.tick()
                     self._pump_desk(self.app, desk)
@@ -3107,12 +3164,16 @@ class StaleShutdownGenerationTests(unittest.TestCase):
                         return Response(request.request_id, notices=NoticeBoard('RECORDING', checked_at=START, notices=(urgent_b,)))
                     raise AssertionError(f'unexpected B operation {request.operation}')
 
-                with patch.object(server, '_dispatch', lambda bundle, request, _exec=None: bundle.dispatch(request)):
-                    addr_a = self._start_engine_pipe(root, dispatch_a)
+                with (
+                    patch.object(server, '_dispatch', lambda bundle, request, _exec=None: bundle.dispatch(request)),
+                    ExitStack() as endpoints,
+                    ExitStack() as windows,
+                ):
+                    addr_a = endpoints.enter_context(self._start_engine_pipe(root, dispatch_a))
                     ctx_facade = ContextIpcFacade(RuntimeLaunch(root, Environment.LOCAL, account_ref='local-stock'))
                     facade = CompositeFacade(_SingleContextPort(ctx_facade), 'local', ctx_facade) if use_composite else ctx_facade
                     initial = facade.snapshot() if initial_from_snapshot else replace(base_state, context_id='local', context_epoch=0)
-                    window = self._make_window(facade, initial)
+                    window = self._make_window(facade, initial, cleanup_stack=windows)
                     desk = window.notice_desk
 
                     # Crucial precondition: NO NoticeBoard has EVER been read yet!
@@ -3139,7 +3200,7 @@ class StaleShutdownGenerationTests(unittest.TestCase):
                     self.assertTrue(receipt_a.accepted)
 
                     # Replace endpoint on exact same root, same PID, same context/epoch, REUSING exact same facade object!
-                    addr_b = self._start_engine_pipe(root, dispatch_b)
+                    addr_b = endpoints.enter_context(self._start_engine_pipe(root, dispatch_b))
                     self.assertNotEqual(addr_a, addr_b)
 
                     # Display B's authentic RUNNING snapshot BEFORE any NoticeBoard has ever been observed.
@@ -3204,11 +3265,15 @@ class StaleShutdownGenerationTests(unittest.TestCase):
                         return Response(request.request_id, notices=NoticeBoard('RECORDING', checked_at=START, notices=(urgent_b,)))
                     raise AssertionError(f'unexpected B operation {request.operation}')
 
-                with patch.object(server, '_dispatch', lambda bundle, request, _exec=None: bundle.dispatch(request)):
-                    self._start_engine_pipe(root, dispatch_a)
+                with (
+                    patch.object(server, '_dispatch', lambda bundle, request, _exec=None: bundle.dispatch(request)),
+                    ExitStack() as endpoints,
+                    ExitStack() as windows,
+                ):
+                    endpoints.enter_context(self._start_engine_pipe(root, dispatch_a))
                     facade = ContextIpcFacade(RuntimeLaunch(root, Environment.LOCAL, account_ref='local-stock'))
                     initial = facade.snapshot() if initial_from_snapshot else base_state
-                    window = self._make_window(facade, initial)
+                    window = self._make_window(facade, initial, cleanup_stack=windows)
                     desk = window.notice_desk
                     self.assertIsNone(desk.board)
 
@@ -3240,7 +3305,7 @@ class StaleShutdownGenerationTests(unittest.TestCase):
 
                     # When replacement B later starts and shows its authentic snapshot (still before any NoticeBoard),
                     # A's old closed marker must no longer mark B closed.
-                    self._start_engine_pipe(root, dispatch_b)
+                    endpoints.enter_context(self._start_engine_pipe(root, dispatch_b))
                     state_b = facade.snapshot()
                     window.state = state_b
                     window._rendered_version = None
@@ -3369,12 +3434,16 @@ class SuccessorDeliveryAndCausalityTests(unittest.TestCase):
                         return Response(request.request_id, notices=NoticeBoard('RECORDING', checked_at=START, notices=(urgent_b,)))
                     raise AssertionError(f'unexpected B operation {request.operation}')
 
-                with patch.object(server, '_dispatch', lambda bundle, request, _exec=None: bundle.dispatch(request)):
-                    addr_a = self._start_engine_pipe(root, dispatch_a)
+                with (
+                    patch.object(server, '_dispatch', lambda bundle, request, _exec=None: bundle.dispatch(request)),
+                    ExitStack() as endpoints,
+                    ExitStack() as windows,
+                ):
+                    addr_a = endpoints.enter_context(self._start_engine_pipe(root, dispatch_a))
                     ctx_facade = ContextIpcFacade(RuntimeLaunch(root, Environment.LOCAL, account_ref='local-stock'))
                     facade = CompositeFacade(self._single_context_port(ctx_facade), 'local', ctx_facade) if use_composite else ctx_facade
                     initial_a = facade.snapshot()
-                    window = self._make_window(facade, initial_a)
+                    window = self._make_window(facade, initial_a, cleanup_stack=windows)
                     desk = window.notice_desk
                     self.assertIsNone(desk.board)
                     self.assertEqual((window.state.version, window.state.engine_state), (17, 'RUNNING'))
@@ -3408,7 +3477,7 @@ class SuccessorDeliveryAndCausalityTests(unittest.TestCase):
                     self.assertEqual((state_a_closed.engine_state, state_a_closed.version), ('CLOSED', 17))
 
                     # Replace endpoint on exact same root, same PID, same context/epoch; reuse exact same facade/composite!
-                    addr_b = self._start_engine_pipe(root, dispatch_b)
+                    addr_b = endpoints.enter_context(self._start_engine_pipe(root, dispatch_b))
                     self.assertNotEqual(addr_a, addr_b)
 
                     # Deliver B strictly through REAL UI path (NO direct window.state / _rendered_version assignment!).
@@ -3475,12 +3544,16 @@ class SuccessorDeliveryAndCausalityTests(unittest.TestCase):
                     return Response(request.request_id, state=state_other['current'])
                 raise AssertionError(f'unexpected other operation {request.operation}')
 
-            with patch.object(server, '_dispatch', lambda bundle, request, _exec=None: bundle.dispatch(request)):
-                self._start_engine_pipe(root_a, dispatch_a)
-                self._start_engine_pipe(root_other, dispatch_other)
+            with (
+                patch.object(server, '_dispatch', lambda bundle, request, _exec=None: bundle.dispatch(request)),
+                ExitStack() as endpoints,
+                ExitStack() as windows,
+            ):
+                endpoints.enter_context(self._start_engine_pipe(root_a, dispatch_a))
+                endpoints.enter_context(self._start_engine_pipe(root_other, dispatch_other))
                 facade_a = ContextIpcFacade(RuntimeLaunch(root_a, Environment.LOCAL, account_ref='local-stock'))
                 facade_other = ContextIpcFacade(RuntimeLaunch(root_other, Environment.LOCAL, account_ref='local-stock'))
-                window = self._make_window(facade_a, facade_a.snapshot())
+                window = self._make_window(facade_a, facade_a.snapshot(), cleanup_stack=windows)
                 self.assertEqual((window.state.version, window.state.engine_state), (17, 'RUNNING'))
 
                 # 1. Same-run older version (v=10 < v=17) MUST be rejected via both apply_state and real refresh.
@@ -3502,9 +3575,11 @@ class SuccessorDeliveryAndCausalityTests(unittest.TestCase):
 
                 # 4. Different-run CLOSED snapshot MUST NOT establish a successor reset.
                 closed_b_state = {'current': replace(state_a['current'], version=1, engine_state='CLOSED')}
-                self._start_engine_pipe(
-                    root_a,
-                    lambda req: Response(req.request_id, state=closed_b_state['current']) if req.operation is Operation.SNAPSHOT else None,
+                endpoints.enter_context(
+                    self._start_engine_pipe(
+                        root_a,
+                        lambda req: Response(req.request_id, state=closed_b_state['current']) if req.operation is Operation.SNAPSHOT else None,
+                    )
                 )
                 closed_b = facade_a.snapshot()
                 window.apply_state(closed_b)
@@ -3546,10 +3621,14 @@ class SuccessorDeliveryAndCausalityTests(unittest.TestCase):
                     return Response(request.request_id, notices=NoticeBoard('RECORDING', checked_at=START, notices=(urgent_b,)))
                 raise AssertionError(f'unexpected B operation {request.operation}')
 
-            with patch.object(server, '_dispatch', lambda bundle, request, _exec=None: bundle.dispatch(request)):
-                self._start_engine_pipe(root, dispatch_a)
+            with (
+                patch.object(server, '_dispatch', lambda bundle, request, _exec=None: bundle.dispatch(request)),
+                ExitStack() as endpoints,
+                ExitStack() as windows,
+            ):
+                endpoints.enter_context(self._start_engine_pipe(root, dispatch_a))
                 facade = ContextIpcFacade(RuntimeLaunch(root, Environment.LOCAL, account_ref='local-stock'))
-                window = self._make_window(facade, facade.snapshot())
+                window = self._make_window(facade, facade.snapshot(), cleanup_stack=windows)
                 desk = window.notice_desk
                 self.assertIsNone(desk.board)
 
@@ -3566,7 +3645,7 @@ class SuccessorDeliveryAndCausalityTests(unittest.TestCase):
                 self.assertTrue(desk.engine_closed())
 
                 # Replacement B starts with reset version=1; real window.refresh() establishes B (no window.state bypass!).
-                self._start_engine_pipe(root, dispatch_b)
+                endpoints.enter_context(self._start_engine_pipe(root, dispatch_b))
                 self._run_real_refresh(window)
                 self.assertEqual((window.state.engine_state, window.state.version), ('RUNNING', 1))
                 self.assertIn('b-after-a-close', window.diagnostics.text())
@@ -3587,8 +3666,10 @@ class SuccessorDeliveryAndCausalityTests(unittest.TestCase):
                         response_provenance(obj)
 
                 worker = Thread(target=churn, daemon=True)
-                worker.start()
+                worker_started = False
                 try:
+                    worker.start()
+                    worker_started = True
                     window._priority_stop()
                     deadline = monotonic() + 5
                     while window._priority_operation is not None and monotonic() < deadline:
@@ -3596,7 +3677,8 @@ class SuccessorDeliveryAndCausalityTests(unittest.TestCase):
                         QTest.qWait(5)
                 finally:
                     stop_churn.set()
-                    worker.join(5)
+                    if worker_started or worker.is_alive():
+                        worker.join(5)
                 self.assertEqual(b_state['stops'], 1)
                 self.assertEqual((window.state.engine_state, window.state.version), ('STOPPED', 2))
 
