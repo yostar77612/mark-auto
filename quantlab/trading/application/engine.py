@@ -254,17 +254,25 @@ class TradingEngine:
             mxf_fee_per_contract=self.mxf_fee_per_contract,
         )
 
+    def _remember_quote(self, quote: Quote) -> None:
+        self.catalog.resolve(quote.instrument_id)
+        prior = self.quotes.get(quote.instrument_id)
+        if prior and (quote.source_at < prior.source_at or quote.sequence is not None and prior.sequence is not None and quote.sequence <= prior.sequence):
+            raise DomainError('stale_quote', 'nonmonotone quote')
+        self.quotes[quote.instrument_id] = quote
+        self.quote_count += 1
+
+    def remember_quote(self, quote: Quote) -> None:
+        """Record verified market data without synchronizing a session or requesting an exit."""
+        with self.lock:
+            self._remember_quote(quote)
+
     def quote(self, quote: Quote) -> None:
         with self.lock:
             from .sessions import synchronize_session
 
             synchronize_session(self)
-            self.catalog.resolve(quote.instrument_id)
-            prior = self.quotes.get(quote.instrument_id)
-            if prior and (quote.source_at < prior.source_at or quote.sequence is not None and prior.sequence is not None and quote.sequence <= prior.sequence):
-                raise DomainError('stale_quote', 'nonmonotone quote')
-            self.quotes[quote.instrument_id] = quote
-            self.quote_count += 1
+            self._remember_quote(quote)
             if not self.state.engine_closed and not self.storage_failed:
                 for lot in tuple(self.state.positions):
                     if not lot.quantity or lot.instrument_id != quote.instrument_id:

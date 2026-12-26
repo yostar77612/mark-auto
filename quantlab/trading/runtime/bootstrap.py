@@ -162,6 +162,7 @@ class RuntimeBundle:
             from .automatic import AutomaticRuntime
 
             self.manual_runtime = ManualRuntime(self)
+            self.wake_facts = self.manual_runtime.wake_facts
             self.automatic_runtime = AutomaticRuntime(self)
         if self.engine is not None:
             self.watch_settings.restore(self.engine)
@@ -377,6 +378,10 @@ class RuntimeBundle:
     def closed(self) -> bool:
         return self.engine.state.engine_closed if self.engine is not None else self.facade.state.engine_closed
 
+    @staticmethod
+    def wake_facts() -> None:
+        """Before a command of the user that needs account facts of now; the manual runtime takes its place."""
+
     def execute(self, command: UiCommand) -> UiReceipt:
         from .automatic import PREPARATION_ACTIONS
         from .sinopac_connection import SINOPAC_ACTIONS
@@ -402,10 +407,12 @@ class RuntimeBundle:
         if self.automatic_runtime is not None and self.automatic_runtime.handles(command):
             if self.closing or self.closed or self.control_failed:
                 return UiReceipt(False, 'state_conflict', '')
+            self.wake_facts()
             return self.automatic_runtime.execute(command)
         if isinstance(command, UiCommand) and self.manual_runtime is not None and self.manual_runtime.handles(command):
             if self.closing or self.closed or self.control_failed:
                 return UiReceipt(False, 'state_conflict', '')
+            self.wake_facts()
             return self.manual_runtime.execute(command)
         if isinstance(command, UiCommand) and command.action is UiAction.PREVIEW_PREFLIGHT and self.sinopac_connection is not None:
             return preview_preflight_receipt(self, command)

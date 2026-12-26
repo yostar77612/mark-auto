@@ -1075,6 +1075,9 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `quantlab/trading/domain/market_quota.py` | 113 | domain | `quantlab/trading/domain/market_quota.py` | M12 batch 1 |
 | `quantlab/trading/domain/shadow_events.py` | 328 | domain | `quantlab/trading/domain/shadow_events.py` | M12 batch 1 |
 | `quantlab/trading/runtime/shadow.py` | 184 | composition | `quantlab/trading/runtime/shadow.py` | M12 batch 1 |
+| `quantlab/trading/application/account_queries.py` | 154 | application | `quantlab/trading/application/account_queries.py` | Broker simulation account and quote quotas |
+| `quantlab/trading/application/quote_rounds.py` | 67 | application | `quantlab/trading/application/quote_rounds.py` | Broker simulation account and quote quotas |
+| `quantlab/trading/domain/account_quota.py` | 73 | domain | `quantlab/trading/domain/account_quota.py` | Broker simulation account and quote quotas |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 
