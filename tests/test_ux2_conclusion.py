@@ -436,5 +436,50 @@ class StatusTextTests(unittest.TestCase):
         self.assertEqual(conclusion.next_action_text(stale), ui_text('watch.unknown'))
 
 
+class NoticeMonitorConclusionTests(unittest.TestCase):
+    """Halted, silent or refused notice monitoring must prevent false 'ready' without overriding urgent emergencies."""
+
+    def _notice(self, code: str, action_code: str, *, ended=None, level='URGENT'):
+        from quantlab.trading.application.notice_contracts import NoticeView
+
+        return NoticeView(f'desktop:{code}:1', level, code, AT, AT, ended_at=ended, position='UNKNOWN', action_code=action_code)
+
+    def test_silent_halted_or_refused_notice_monitor_never_says_ready_or_closed(self):
+        closed_market = state(market_health=health(('TWSE:2330', 'CLOSED')))
+        for code, action_code, expected_impact in (
+            ('ENGINE_SILENT', 'RESTART_AND_RECONCILE', ui_text('notice.what.ENGINE_SILENT')),
+            ('NOTICES_STOPPED', 'RESTART_AND_RECONCILE', ui_text('notice.state.STOPPED')),
+            ('NOTICES_STOPPED', 'RESTART_WHEN_FLAT', ui_text('notice.state.STOPPED')),
+            ('READS_REFUSED', 'CHECK_BROKER_POSITION', ui_text('noticeui.reads_refused')),
+        ):
+            active = (self._notice(code, action_code),)
+            with self.subTest(code=code, action=action_code):
+                ready_res = conclusion.conclude(state(), reachable=True, preflight=preflight(), texts=TEXTS, now=AT, notices=active)
+                self.assertEqual((ready_res.kind, ready_res.action), ('pending', 'pending'))
+                self.assertNotIn(ui_text('ux2.conclusion.ready'), ready_res.text)
+                self.assertIn(expected_impact, impacts(ready_res))
+                self.assertTrue(all(item.impact and item.next_step for item in ready_res.items))
+
+                closed_res = conclusion.conclude(closed_market, reachable=True, preflight=preflight(), texts=TEXTS, now=AT, notices=active)
+                self.assertEqual((closed_res.kind, closed_res.action), ('pending', 'pending'))
+                self.assertIn(expected_impact, impacts(closed_res))
+
+            ended = (self._notice(code, action_code, ended=AT),)
+            recovered = conclusion.conclude(state(), reachable=True, preflight=preflight(), texts=TEXTS, now=AT, notices=ended)
+            self.assertEqual(recovered.kind, 'ready')
+
+    def test_legitimate_urgent_emergency_and_engine_fault_outrank_notice_monitor_halt(self):
+        active = (self._notice('ENGINE_SILENT', 'RESTART_AND_RECONCILE'),)
+        emergency_state = state(positions=(position(),), reconciliation_verified=False)
+        emergency_res = conclusion.conclude(emergency_state, reachable=True, preflight=preflight(), texts=TEXTS, now=AT, notices=active)
+        self.assertEqual((emergency_res.kind, emergency_res.action), ('emergency', 'positions'))
+        self.assertIn(ui_text('notice.what.ENGINE_SILENT'), impacts(emergency_res))
+
+        faulted_state = state(automatic=AutomaticView('PAUSED_WAITING_RESUME', (conclusion.ENGINE_FAULT,)))
+        faulted_res = conclusion.conclude(faulted_state, reachable=True, preflight=preflight(), texts=TEXTS, now=AT, notices=active)
+        self.assertEqual(faulted_res.kind, 'pending')
+        self.assertEqual(faulted_res.text, ERROR_TABLE[conclusion.ENGINE_FAULT].explanation)
+
+
 if __name__ == '__main__':
     unittest.main()

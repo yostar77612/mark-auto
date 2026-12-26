@@ -208,6 +208,18 @@ class ContextNavigationTests(unittest.TestCase):
         self.assertEqual(self.client.snapshot().context_epoch, 1)
         self.assertEqual(self.port.opened, [('broker', 'test-stock')])
 
+    def test_the_engine_of_a_book_is_named_only_while_that_book_is_selected(self):
+        for name, facade in self.port.facades.items():
+            facade.notice_source = lambda name=name: name
+        self.assertEqual(self.client.book_source('local', 0), 'local')
+        self.assertEqual(self.client.book_source('broker', 0), '')
+        self.assertTrue(self.switch().accepted)
+        self.assertEqual(self.client.book_source('broker', 1), 'broker')
+        for stale in (('local', 0), ('local', 1), ('broker', 0)):
+            self.assertEqual(self.client.book_source(*stale), '', stale)
+        self.client._connection = self.port.facades['local']  # another engine answers for the notices by now
+        self.assertEqual((self.client.notice_source(), self.client.book_source('broker', 1)), ('local', 'broker'))
+
 
 if __name__ == '__main__':
     unittest.main()

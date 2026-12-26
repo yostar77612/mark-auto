@@ -388,6 +388,16 @@ QFrame#trading_feedback_bar QLabel { background:transparent; color:@notification
 QFrame#trading_feedback_bar QToolButton { background:transparent; color:@notification_text@; border:0; padding:2px 8px; }
 QFrame#trading_feedback_bar QToolButton:focus { border:2px solid @focus_border@; }
 QLabel#trading_environment_notice[engineWarning="true"] { background:@notification_error@; color:@danger@; border:2px solid @danger@; }
+QListWidget#notice_list { background:@input_background@; color:@text@; border:1px solid @button_border@; padding:4px; }
+QListWidget#notice_list:focus { border:1px solid @focus_border@; }
+QListWidget#notice_list::item { padding:6px 8px; border-radius:0; border-bottom:1px solid @table_grid@; }
+QListWidget#notice_list::item:selected { background:@market_selection@; color:@text@; }
+QLabel#notice_problems, QLabel#daily_summary_note, QLabel#daily_summary_no_strategies { color:@warning@; font-weight:600; }
+QLabel#notice_state[doubtful="true"] { color:@warning@; font-weight:600; }
+QListWidget#notice_left_list { background:@input_background@; color:@text@; border:1px solid @warning@; padding:4px; }
+QListWidget#notice_left_list:focus { border:1px solid @focus_border@; }
+QListWidget#notice_left_list::item { padding:6px 8px; border-radius:0; border-bottom:1px solid @table_grid@; }
+QLabel#notice_left_title { color:@warning@; font-weight:600; }
 """
 
 

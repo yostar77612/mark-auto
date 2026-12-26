@@ -359,7 +359,15 @@ class ClientTests(unittest.TestCase):
                 reader.join(5)
                 handlers.join()
             listener.close()
-        self.assertEqual(boards, [expected])
+        if isinstance(expected, NoticeBoard):
+            self.assertEqual(len(boards), 1)
+            self.assertEqual(replace(boards[0], engine='', run=''), expected)
+            self.assertEqual(boards[0].engine, facade.notice_source())
+            self.assertTrue(boards[0].engine)
+            self.assertEqual(boards[0].run, ipc._run_token(ipc._session_identity(session)))
+            self.assertTrue(boards[0].run)
+        else:
+            self.assertEqual(boards, [expected])
 
     def test_a_stop_reaches_the_engine_while_its_answer_to_a_read_hangs(self):
         self._assert_stop_beside_hanging_read(

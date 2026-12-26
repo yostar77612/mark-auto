@@ -1888,5 +1888,360 @@ class ContextIpcAuthenticatedRaceTests(unittest.TestCase):
                 worker.join(timeout=5)
 
 
+class NoticeProvenanceIpcTests(unittest.TestCase):
+    """Real synthetic local IPC controls proving notice engine/run provenance comes only from authenticated responses."""
+
+    def _start_server(self, folder: Path, dispatch):
+        from multiprocessing.connection import Client, Listener
+        from uuid import uuid4
+
+        from quantlab.trading.runtime import server
+
+        family = 'AF_PIPE' if os.name == 'nt' else 'AF_UNIX'
+        address = '\\\\.\\pipe\\markauto-v2-' + uuid4().hex if os.name == 'nt' else str(folder / f'sock-{uuid4().hex[:8]}')
+        key = os.urandom(32)
+        listener = Listener(address, family=family, backlog=16)
+        handlers = server._Handlers(SimpleNamespace(), key)
+        closed = Event()
+
+        def accept():
+            while not closed.is_set():
+                try:
+                    conn = listener.accept()
+                except (OSError, EOFError):
+                    continue
+                if closed.is_set():
+                    conn.close()
+                    return
+                handlers.start(conn)
+
+        acceptor = Thread(target=accept, daemon=True)
+        acceptor.start()
+
+        def cleanup():
+            closed.set()
+            try:
+                with Client(address, family=family):
+                    pass
+            except (OSError, EOFError):
+                pass
+            acceptor.join(5)
+            handlers.join()
+            listener.close()
+
+        self.addCleanup(cleanup)
+        return Session(address, family, key, os.getpid()), dispatch
+
+    def test_base_and_nested_context_ipc_bind_run_to_authenticated_response_and_reject_stale_aba_or_unauth(self):
+        from quantlab.trading.application.notice_contracts import NoticeBoard, NoticeQuery
+        from quantlab.trading.runtime import ipc, server
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            other = root / 'other'
+            other.mkdir()
+            entered = Event()
+            release = Event()
+            self.addCleanup(release.set)
+            hold_notice = [False]
+
+            def dispatch(_bundle, request, _executed=None):
+                if request.operation is Operation.NOTICES:
+                    if hold_notice[0]:
+                        entered.set()
+                        release.wait(5)
+                    return Response(request.request_id, notices=NoticeBoard('RECORDING'))
+                return Response(request.request_id, receipt=UiReceipt(True, 'completed', ''))
+
+            session_a, _ = self._start_server(root, dispatch)
+            session_b, _ = self._start_server(root, dispatch)
+            same_pid_other_addr = session_b  # same os.getpid(), different endpoint address
+            self.assertEqual(session_a.process_id, same_pid_other_addr.process_id)
+            self.assertNotEqual(session_a.address, same_pid_other_addr.address)
+
+            base_stock = IpcFacade(root, environment=Environment.LOCAL, account_ref='local-stock')
+            base_futures = IpcFacade(root / 'other' / '..', environment=Environment.LOCAL, account_ref='local-futures')
+            other_engine = IpcFacade(other, environment=Environment.LOCAL, account_ref='local-stock')
+            ctx_stock = ContextIpcFacade(RuntimeLaunch(root, Environment.LOCAL, account_ref='local-stock'))
+            ctx_futures = ContextIpcFacade(RuntimeLaunch(root, Environment.LOCAL, account_ref='local-futures'))
+
+            # 1. Positive: real base IpcFacade and nested ContextIpcFacade share canonical engine token and authentic run token.
+            with patch.object(server, '_dispatch', dispatch), patch.object(ipc, 'read_session', return_value=session_a):
+                board_base = base_stock.notices(NoticeQuery())
+                board_base2 = base_futures.notices(NoticeQuery())
+                board_ctx = ctx_stock.notices(NoticeQuery())
+                board_ctx2 = ctx_futures.notices(NoticeQuery())
+            self.assertEqual(board_base, board_base2)
+            self.assertEqual(board_base, board_ctx)
+            self.assertEqual(board_ctx, board_ctx2)
+            self.assertEqual(board_base.engine, base_stock.notice_source())
+            self.assertEqual(board_base.engine, ctx_stock.notice_source())
+            self.assertNotEqual(base_stock.notice_source(), other_engine.notice_source())
+            self.assertEqual(board_base.run, ipc._run_token(ipc._session_identity(session_a)))
+            for private in (folder, root.name, session_a.address, str(session_a.process_id)):
+                self.assertNotIn(private, board_base.engine)
+                self.assertNotIn(private, board_base.run)
+
+            # 2. Positive: same PID with different endpoint address yields a strictly distinct run token.
+            with patch.object(server, '_dispatch', dispatch), patch.object(ipc, 'read_session', return_value=same_pid_other_addr):
+                board_b = ctx_stock.notices(NoticeQuery())
+            self.assertEqual(board_b.engine, board_base.engine)
+            self.assertNotEqual(board_b.run, board_base.run)
+
+            # 3. Negative: unauthenticated / metadata-only mocked request without session capture fails closed.
+            fake_response = Response('req-unauth', notices=NoticeBoard('RECORDING'))
+            for client in (base_stock, ctx_stock):
+                with (
+                    patch.object(ipc, 'read_session', return_value=session_a),
+                    patch.object(IpcFacade, 'request', return_value=fake_response),
+                    self.assertRaises(DomainError) as unauth,
+                ):
+                    client.notices(NoticeQuery())
+                self.assertEqual(unauth.exception.code, 'state_conflict')
+
+            # 4. Negative: delayed replacement (same PID, different endpoint) while notice request is in-flight -> state_conflict.
+            active_session = [session_a]
+            hold_notice[0] = True
+            entered.clear()
+            release.clear()
+            errors: list[BaseException] = []
+            with patch.object(server, '_dispatch', dispatch), patch.object(ipc, 'read_session', side_effect=lambda _r: active_session[0]):
+
+                def ask():
+                    try:
+                        ctx_stock.notices(NoticeQuery())
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                worker = Thread(target=ask, daemon=True)
+                worker.start()
+                self.assertTrue(entered.wait(5))
+                active_session[0] = same_pid_other_addr
+                release.set()
+                worker.join(5)
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], DomainError)
+            self.assertEqual(errors[0].code, 'state_conflict')
+
+            # 5. Negative: ABA metadata race (authenticated against B while current metadata flipped back to A) -> state_conflict.
+            hold_notice[0] = False
+            aba_seq = iter([session_b, session_a])
+            with (
+                patch.object(server, '_dispatch', dispatch),
+                patch.object(ipc, 'read_session', side_effect=lambda _r: next(aba_seq)),
+                self.assertRaises(DomainError) as aba,
+            ):
+                ctx_stock.notices(NoticeQuery())
+            self.assertEqual(aba.exception.code, 'state_conflict')
+
+            # 6. Negative: missing or incompatible post-response metadata fails closed.
+            bad_session = Session('invalid-relative-pipe', session_a.family, session_a.key, session_a.process_id)
+            for after in (FileNotFoundError('gone'), DomainError('validation_failed', 'bad'), bad_session):
+                seq = [session_a, after]
+
+                def next_meta(_r, items=seq):
+                    item = items.pop(0)
+                    if isinstance(item, BaseException):
+                        raise item
+                    return item
+
+                with (
+                    self.subTest(after=type(after).__name__),
+                    patch.object(server, '_dispatch', dispatch),
+                    patch.object(ipc, 'read_session', side_effect=next_meta),
+                    self.assertRaises(DomainError) as bad,
+                ):
+                    ctx_stock.notices(NoticeQuery())
+                self.assertEqual(bad.exception.code, 'state_conflict')
+
+    def test_authenticated_snapshot_and_execute_provenance_propagates_through_nested_context_and_composite_facade(self):
+        from quantlab.trading.application.contextnavigation import CompositeFacade
+        from quantlab.trading.application.contracts import ContextOption
+        from quantlab.trading.runtime import ipc, server
+
+        class _Port:
+            def __init__(self, facade):
+                self._facade = facade
+                self._options = (ContextOption('local', '本機', Environment.LOCAL, ('local-stock', 'local-futures'), 'CONFIGURED'),)
+
+            def list_contexts(self):
+                return self._options
+
+            def open_context(self, context_id, account_ref):
+                return self._facade
+
+            def persist_selection(self, context_id, account_ref):
+                pass
+
+            def register_profile(self, profile_ref, environment):
+                raise AssertionError('unused')
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            base_state = _make_ui_state('RUNNING', version=17)
+            closed_state = replace(base_state, engine_state='CLOSED')
+            state_b_raw = replace(base_state, version=1, engine_state='RUNNING')
+            active = {'state': base_state}
+
+            def dispatch(_bundle, request, _executed=None):
+                if request.operation is Operation.SNAPSHOT:
+                    return Response(request.request_id, state=active['state'])
+                if request.operation is Operation.COMMAND and request.command is not None and request.command.action is UiAction.SHUTDOWN_ENGINE:
+                    active['state'] = closed_state
+                    return Response(request.request_id, receipt=UiReceipt(True, 'completed', ''), state=closed_state)
+                raise AssertionError(f'unexpected operation {request.operation}')
+
+            session_a, _ = self._start_server(root, dispatch)
+            session_b, _ = self._start_server(root, dispatch)
+            self.assertEqual(session_a.process_id, session_b.process_id)
+            self.assertNotEqual(session_a.address, session_b.address)
+
+            ctx_facade = ContextIpcFacade(RuntimeLaunch(root, Environment.LOCAL, account_ref='local-stock'))
+            with patch.object(server, '_dispatch', dispatch), patch.object(ipc, 'read_session', return_value=session_a):
+                composite = CompositeFacade(_Port(ctx_facade), 'local', ctx_facade)
+                snap_a_ctx = ctx_facade.snapshot()
+                snap_a_comp = composite.snapshot()
+                receipt_a = composite.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 17, context_id='local', context_epoch=0))
+
+            eng_a_ctx, run_a_ctx = ipc.response_provenance(snap_a_ctx)
+            eng_a_comp, run_a_comp = ipc.response_provenance(snap_a_comp)
+            eng_a_rec, run_a_rec = ipc.response_provenance(receipt_a)
+            expected_run_a = ipc._run_token(ipc._session_identity(session_a))
+            self.assertEqual((eng_a_ctx, run_a_ctx), (ctx_facade.notice_source(), expected_run_a))
+            self.assertEqual((eng_a_comp, run_a_comp), (ctx_facade.notice_source(), expected_run_a))
+            self.assertEqual((eng_a_rec, run_a_rec), (ctx_facade.notice_source(), expected_run_a))
+            for private in (folder, root.name, session_a.address, str(session_a.process_id)):
+                self.assertNotIn(private, eng_a_comp)
+                self.assertNotIn(private, run_a_comp)
+
+            # Reuse exact same ContextIpcFacade and CompositeFacade after same-PID endpoint replacement -> new run_B.
+            active['state'] = state_b_raw
+            with patch.object(server, '_dispatch', dispatch), patch.object(ipc, 'read_session', return_value=session_b):
+                snap_b_comp = composite.snapshot()
+            eng_b_comp, run_b_comp = ipc.response_provenance(snap_b_comp)
+            expected_run_b = ipc._run_token(ipc._session_identity(session_b))
+            self.assertEqual((eng_b_comp, run_b_comp), (ctx_facade.notice_source(), expected_run_b))
+            self.assertNotEqual(run_b_comp, run_a_comp)
+            # Earlier snap_a_comp retains its original run_A proof; never retrospectively overwritten by run_B.
+            self.assertEqual(ipc.response_provenance(snap_a_comp), (ctx_facade.notice_source(), expected_run_a))
+
+            # Unauthenticated mocked request binds NO provenance.
+            with (
+                patch.object(ipc, 'read_session', return_value=session_b),
+                patch.object(IpcFacade, 'request', return_value=Response('unauth', state=state_b_raw)),
+            ):
+                unauth_snap = ctx_facade.snapshot()
+            self.assertEqual(ipc.response_provenance(unauth_snap), ('', ''))
+
+            # R7 cached CLOSED snapshot fallback (after endpoint disappears) binds NO live run provenance.
+            with (
+                patch.object(server, '_dispatch', dispatch),
+                patch.object(ipc, 'read_session', return_value=session_a),
+            ):
+                active['state'] = base_state
+                self.assertTrue(ctx_facade.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, 17)).accepted)
+            with (
+                patch.object(ipc.IpcFacade, 'snapshot', side_effect=OSError('pipe gone')),
+                patch.object(context_client, 'read_session', side_effect=FileNotFoundError('session gone')),
+            ):
+                cached_closed = ctx_facade.snapshot()
+            self.assertEqual(cached_closed.engine_state, 'CLOSED')
+            self.assertEqual(ipc.response_provenance(cached_closed), ('', ''))
+
+    def test_provenance_table_is_lock_free_non_waiting_and_never_leaks_wire_or_private_fields(self):
+        from dataclasses import fields
+        import gc
+
+        from quantlab.trading.application import codec, contextnavigation
+
+        # No blocking mutex on the provenance read/bind fast path.
+        self.assertFalse(hasattr(contextnavigation, '_PROVENANCE_LOCK'))
+
+        a = _make_ui_state('RUNNING', version=1)
+        b = _make_ui_state('RUNNING', version=1)
+        self.assertEqual(a, b)
+        self.assertIsNot(a, b)
+        contextnavigation.bind_response_provenance(a, 'eng-1', 'run-a')
+        contextnavigation.bind_response_provenance(b, 'eng-1', 'run-b')
+        self.assertEqual(contextnavigation.response_provenance(a), ('eng-1', 'run-a'))
+        self.assertEqual(contextnavigation.response_provenance(b), ('eng-1', 'run-b'))
+
+        # Wire/schema serialization stays completely untouched with no private provenance attributes.
+        dumped_state = codec.dumps(a)
+        rec = UiReceipt(True, 'completed', '')
+        contextnavigation.bind_response_provenance(rec, 'eng-1', 'run-a')
+        dumped_receipt = codec.dumps(rec)
+        for token in ('eng-1', 'run-a', 'run-b', '_PROVENANCE'):
+            self.assertNotIn(token, dumped_state)
+            self.assertNotIn(token, dumped_receipt)
+        self.assertNotIn('run', {f.name for f in fields(UiState)})
+        self.assertNotIn('run', {f.name for f in fields(UiReceipt)})
+
+        # Concurrent multi-threaded bind/copy/read/GC completes without waiting or cross-identity corruption.
+        errors: list[BaseException] = []
+
+        def worker(tid: int) -> None:
+            try:
+                for idx in range(400):
+                    raw = _make_ui_state('RUNNING', version=idx % 3 + 1)
+                    copied = replace(raw, version=raw.version)
+                    contextnavigation.bind_response_provenance(raw, 'eng-t', f'run-{tid}-{idx}')
+                    contextnavigation.copy_response_provenance(raw, copied)
+                    if contextnavigation.response_provenance(copied) != ('eng-t', f'run-{tid}-{idx}'):
+                        raise AssertionError('provenance mismatch across replacement')
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [Thread(target=worker, args=(i,), daemon=True) for i in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(errors, [])
+        del a, b, rec
+        gc.collect()
+        self.assertEqual(contextnavigation.response_provenance(_make_ui_state('RUNNING', version=1)), ('', ''))
+
+    def test_public_notice_contracts_provenance_and_compatibility_aliases_share_single_lock_free_store(self):
+        from dataclasses import fields
+
+        from quantlab.trading.application import codec, contextnavigation, notice_contracts
+        from quantlab.trading.runtime import ipc
+
+        # Public notice_contracts owns the single implementation; contextnavigation and ipc expose exact aliases.
+        self.assertIs(notice_contracts.bind_response_provenance, contextnavigation.bind_response_provenance)
+        self.assertIs(notice_contracts.bind_response_provenance, ipc.bind_response_provenance)
+        self.assertIs(notice_contracts.response_provenance, contextnavigation.response_provenance)
+        self.assertIs(notice_contracts.response_provenance, ipc.response_provenance)
+        self.assertIs(notice_contracts.copy_response_provenance, contextnavigation.copy_response_provenance)
+        self.assertEqual(notice_contracts.bind_response_provenance.__module__, notice_contracts.__name__)
+        self.assertEqual(notice_contracts.response_provenance.__module__, notice_contracts.__name__)
+        self.assertEqual(notice_contracts.copy_response_provenance.__module__, notice_contracts.__name__)
+        self.assertFalse(hasattr(notice_contracts, '_PROVENANCE_LOCK'))
+        self.assertFalse(hasattr(contextnavigation, '_PROVENANCE_LOCK'))
+        self.assertFalse(hasattr(contextnavigation, '_PROVENANCE'))
+
+        # Binding through ipc/contextnavigation aliases is immediately visible through notice_contracts and propagates on copy.
+        state = _make_ui_state('RUNNING', version=5)
+        copied = replace(state, version=6)
+        receipt = UiReceipt(True, 'completed', '')
+        ipc.bind_response_provenance(state, 'eng-pub', 'run-pub-1')
+        contextnavigation.bind_response_provenance(receipt, 'eng-pub', 'run-pub-2')
+        self.assertEqual(notice_contracts.response_provenance(state), ('eng-pub', 'run-pub-1'))
+        self.assertEqual(notice_contracts.response_provenance(receipt), ('eng-pub', 'run-pub-2'))
+        notice_contracts.copy_response_provenance(state, copied)
+        self.assertEqual(contextnavigation.response_provenance(copied), ('eng-pub', 'run-pub-1'))
+        self.assertEqual(ipc.response_provenance(copied), ('eng-pub', 'run-pub-1'))
+
+        # Wire/dataclass schemas remain untouched with no private or serialized provenance fields.
+        dumped_state = codec.dumps(copied)
+        dumped_receipt = codec.dumps(receipt)
+        for token in ('eng-pub', 'run-pub-1', 'run-pub-2', '_PROVENANCE'):
+            self.assertNotIn(token, dumped_state)
+            self.assertNotIn(token, dumped_receipt)
+        self.assertNotIn('run', {f.name for f in fields(UiState)})
+        self.assertNotIn('run', {f.name for f in fields(UiReceipt)})
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -37,19 +37,23 @@ class TradingPresentationEntrypointTests(unittest.TestCase):
                     'save_strategy_columns',
                     'performance_columns',
                     'save_performance_columns',
+                    'windows_notices',
+                    'save_windows_notices',
                 },
             )
-            self.assertNotIn('windows_notices', first)
-            self.assertNotIn('save_windows_notices', first)
             self.assertIsNone(first['performance_columns'])
             self.assertTrue(callable(first['save_performance_columns']))
+            self.assertIsNone(first['windows_notices'])
+            self.assertTrue(callable(first['save_windows_notices']))
             self.assertEqual(first['position_columns'], seeded['position_columns'])
             self.assertEqual(first['order_columns'], seeded['order_columns'])
             self.assertEqual(first['strategy_columns'], seeded['strategy_columns'])
 
             first['save_performance_columns']((0, 1, 3, 6, 8))
+            first['save_windows_notices'](['off'])
             saved_after_perf = store.load()
             self.assertEqual(saved_after_perf['performance_columns'], [0, 1, 3, 6, 8])
+            self.assertEqual(saved_after_perf['windows_notices'], ['off'])
             self.assertEqual(saved_after_perf['position_columns'], seeded['position_columns'])
             self.assertEqual(saved_after_perf['order_columns'], seeded['order_columns'])
             self.assertEqual(saved_after_perf['strategy_columns'], seeded['strategy_columns'])
@@ -57,24 +61,34 @@ class TradingPresentationEntrypointTests(unittest.TestCase):
 
             reopened = trading_runtime._presentation_options(root)
             self.assertEqual(reopened['performance_columns'], [0, 1, 3, 6, 8])
+            self.assertEqual(reopened['windows_notices'], ['off'])
+            reopened['save_windows_notices']([])
             reopened['save_position_columns']([0, 1])
             reopened['save_order_columns']([0, 1, 4])
             reopened['save_strategy_columns']([0, 2])
             saved_after_others = store.load()
             self.assertEqual(saved_after_others['performance_columns'], [0, 1, 3, 6, 8])
+            self.assertEqual(saved_after_others['windows_notices'], [])
             self.assertEqual(saved_after_others['position_columns'], [0, 1])
             self.assertEqual(saved_after_others['order_columns'], [0, 1, 4])
             self.assertEqual(saved_after_others['strategy_columns'], [0, 2])
             self.assertEqual(saved_after_others['unknown_future_pref'], seeded['unknown_future_pref'])
 
-            # Corrupt settings file falls back cleanly without raising and keeps all four savers callable.
+            # Corrupt settings file falls back cleanly without raising and keeps all five savers callable.
             (root / 'trading-presentation-v1.json').write_text('{corrupt json', encoding='utf-8')
             fallback = trading_runtime._presentation_options(root)
             self.assertIsNone(fallback['position_columns'])
             self.assertIsNone(fallback['order_columns'])
             self.assertIsNone(fallback['strategy_columns'])
             self.assertIsNone(fallback['performance_columns'])
-            for key in ('save_position_columns', 'save_order_columns', 'save_strategy_columns', 'save_performance_columns'):
+            self.assertIsNone(fallback['windows_notices'])
+            for key in (
+                'save_position_columns',
+                'save_order_columns',
+                'save_strategy_columns',
+                'save_performance_columns',
+                'save_windows_notices',
+            ):
                 self.assertTrue(callable(fallback[key]), key)
 
     def test_run_window_wires_performance_columns_and_bundled_trading_days_to_trading_window(self):
@@ -117,6 +131,7 @@ class TradingPresentationEntrypointTests(unittest.TestCase):
                 'order_columns': [0, 1, 3],
                 'strategy_columns': [0, 1, 4],
                 'performance_columns': [0, 1, 2, 5, 7],
+                'windows_notices': ['off'],
                 'unknown_pref': {'preserved': 'yes'},
             }
             store.save(seeded)
@@ -131,6 +146,8 @@ class TradingPresentationEntrypointTests(unittest.TestCase):
 
             self.assertEqual(kwargs['performance_columns'], [0, 1, 2, 5, 7])
             self.assertTrue(callable(kwargs['save_performance_columns']))
+            self.assertEqual(kwargs['windows_notices'], ['off'])
+            self.assertTrue(callable(kwargs['save_windows_notices']))
             self.assertEqual(kwargs['position_columns'], [0, 1, 2])
             self.assertEqual(kwargs['order_columns'], [0, 1, 3])
             self.assertEqual(kwargs['strategy_columns'], [0, 1, 4])
@@ -146,21 +163,22 @@ class TradingPresentationEntrypointTests(unittest.TestCase):
             self.assertTrue(callable(kwargs['style_strategy_table']))
             self.assertTrue(callable(kwargs['style_automatic_controls']))
             self.assertIsNotNone(kwargs['research_status_factory'])
-            self.assertNotIn('windows_notices', kwargs)
-            self.assertNotIn('save_windows_notices', kwargs)
 
-            # Saving via the wired callback persists performance_columns without erasing prior or unknown keys.
+            # Saving via the wired callbacks persists performance_columns and windows_notices without erasing prior or unknown keys.
             kwargs['save_performance_columns']((0, 2, 4, 6))
+            kwargs['save_windows_notices']([])
             after_save = store.load()
             self.assertEqual(after_save['performance_columns'], [0, 2, 4, 6])
+            self.assertEqual(after_save['windows_notices'], [])
             self.assertEqual(after_save['position_columns'], [0, 1, 2])
             self.assertEqual(after_save['order_columns'], [0, 1, 3])
             self.assertEqual(after_save['strategy_columns'], [0, 1, 4])
             self.assertEqual(after_save['unknown_pref'], {'preserved': 'yes'})
 
-            # Reopening via _run_window reflects the newly saved performance_columns and exact bundled calendar.
+            # Reopening via _run_window reflects the newly saved preferences and exact bundled calendar.
             _args2, kwargs2, _terminal2, _board2 = drive_run_window(root)
             self.assertEqual(kwargs2['performance_columns'], [0, 2, 4, 6])
+            self.assertEqual(kwargs2['windows_notices'], [])
             self.assertEqual(kwargs2['trading_days'], expected_days)
 
 

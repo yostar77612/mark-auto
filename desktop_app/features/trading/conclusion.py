@@ -41,6 +41,16 @@ _URGENT_ISSUES = ('journal_failed', 'exit_unavailable')
 _UNKNOWN_RESULTS = ('outcome_unknown', 'order_result_unknown', 'entry_cancel_unknown')  # one fact, listed once
 _UNSENT_EXIT_PHASES = ('EXPIRED', 'INVALIDATED', 'KNOWN_NO_ORDER')
 _SESSION_CHECKS = ('market', 'service')  # they cannot pass while the market is closed
+_MONITOR_IMPACT = {
+    'ENGINE_SILENT': 'notice.what.ENGINE_SILENT',
+    'NOTICES_STOPPED': 'notice.state.STOPPED',
+    'READS_REFUSED': 'noticeui.reads_refused',
+}
+_MONITOR_NEXT = {
+    'RESTART_AND_RECONCILE': 'notice.action.restart_and_reconcile',
+    'RESTART_WHEN_FLAT': 'notice.action.RESTART_WHEN_FLAT',
+    'CHECK_BROKER_POSITION': 'notice.action.check_broker_position',
+}
 _logged: set[tuple[str, str]] = set()  # the screen is redrawn every second; each unknown code is logged once
 
 
@@ -147,7 +157,7 @@ def _moment_text(moment) -> str:
     return moment.astimezone(ZoneInfo('Asia/Taipei')).strftime('%m/%d %H:%M') if moment is not None else ui_text('watch.unknown')
 
 
-def conclude(state, *, reachable: bool, preflight, texts, now: datetime, previewing: bool = False) -> Conclusion:
+def conclude(state, *, reachable: bool, preflight, texts, now: datetime, previewing: bool = False, notices: tuple = ()) -> Conclusion:
     """`preflight` is today's checklist from the engine (recorded, or a current preview when `previewing`), None when
     there is none. `texts` maps an engine code to its (explanation, next step). `now` tells the session of each
     instrument that trades, and a next session that lies ahead from one that has passed.
@@ -165,6 +175,7 @@ def conclude(state, *, reachable: bool, preflight, texts, now: datetime, preview
     urgent = _urgent_items(state, texts)
     items = (
         _engine_items(state, reachable, texts)
+        + _notice_items(notices)
         + _result_items(state, texts)
         + _blocking_items(state, texts, paused=paused, waiting=waiting and not closed)
         + _market_items(state, texts, market)
@@ -254,6 +265,20 @@ def _exit_unsent(intents, held) -> bool:
         if row.action == 'EXIT' and row.lot_id in held:
             latest[row.lot_id] = row.phase
     return any(phase in _UNSENT_EXIT_PHASES for phase in latest.values())
+
+
+def _notice_items(notices) -> tuple[PendingItem, ...]:
+    """Active notice-monitor silence, halt or refusal: readiness is unproven while nobody is watching."""
+    items = []
+    for row in notices:
+        if getattr(row, 'ended_at', None) is not None:
+            continue
+        impact_key = _MONITOR_IMPACT.get(getattr(row, 'code', ''))
+        if impact_key is None:
+            continue
+        next_key = _MONITOR_NEXT.get(getattr(row, 'action_code', ''))
+        items.append(PendingItem(ui_text(impact_key), ui_text(next_key) if next_key else ui_text('ux2.item.stale_next')))
+    return tuple(items)
 
 
 def _engine_items(state, reachable: bool, texts) -> tuple[PendingItem, ...]:

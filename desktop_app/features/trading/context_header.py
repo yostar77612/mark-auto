@@ -65,6 +65,7 @@ def open_conclusion_action(window, action: str) -> None:
 
 def current_conclusion(window, state) -> Conclusion:
     preflight, previewing = window.automatic_controls.checklist(state)
+    desk = getattr(window, 'notice_desk', None)
     return conclude(
         state,
         reachable=window._engine_reachable,
@@ -72,6 +73,7 @@ def current_conclusion(window, state) -> Conclusion:
         texts=window.strategy_error_texts,
         now=datetime.now(timezone.utc),
         previewing=previewing,
+        notices=desk.notices() if desk is not None else (),
     )
 
 

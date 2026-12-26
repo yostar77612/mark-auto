@@ -8,6 +8,11 @@ from .contracts import ContextNavigationRequest, ContextPort, TradingFacade, UiA
 from .errors import ERROR_TABLE
 from .manual_contracts import ManualBookForm, ManualOrderForm, ManualMutationForm
 from .manual_routing import forward_refusal
+from .notice_contracts import (
+    bind_response_provenance as bind_response_provenance,
+    copy_response_provenance as copy_response_provenance,
+    response_provenance as response_provenance,
+)
 from quantlab.trading.domain.validation import DomainError, identity
 from quantlab.trading.domain.models import Environment
 
@@ -57,7 +62,7 @@ class CompositeFacade:
         with self._lock:
             facade, context_id, epoch = self._current, self._context_id, self._epoch
             connection, offset = self._connection, self._connection_offset
-        state = facade.snapshot()
+        book_state = state = facade.snapshot()
         self._verify(state, context_id)
         with self._lock:
             if (facade, context_id, epoch) != (self._current, self._context_id, self._epoch):
@@ -96,7 +101,9 @@ class CompositeFacade:
             # Owner CAS is native to the broker host. Presentation connection
             # offsets must never rebase an admitted preview or pending result.
             manual = replace(manual, scope=replace(manual.scope, context_id=context_id, context_epoch=epoch))
-        return replace(state, manual=manual, context_id=context_id, context_epoch=epoch, contexts=self.contexts.list_contexts())
+        stamped = replace(state, manual=manual, context_id=context_id, context_epoch=epoch, contexts=self.contexts.list_contexts())
+        copy_response_provenance(book_state, stamped)
+        return stamped
 
     def _read(self, ask, *, again=True):
         """Ask the engine without a lock: one that is slow to answer must not hold back a stop.
@@ -171,6 +178,15 @@ class CompositeFacade:
 
     def shadow_record(self, query):
         return self._read(lambda facade: facade.shadow_record(query))
+
+    def notice_source(self) -> str:
+        """Which engine answers for the notices now. It asks no engine and takes no lock: the window calls it on its own thread."""
+        return (self._connection or self._current).notice_source()
+
+    def book_source(self, context_id: str, context_epoch: int) -> str:
+        """Which engine keeps the book of this context, or '' when it is no longer the selected one. Lock-free like notice_source."""
+        current = self._current  # read first: a switch replaces it before the epoch counts up
+        return current.notice_source() if (context_id, context_epoch) == (self._context_id, self._epoch) and current is self._current else ''
 
     def notices(self, query):
         # An in-flight notice read from a replaced engine or connection is rejected instead of retried on another.

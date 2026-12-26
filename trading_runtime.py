@@ -479,6 +479,8 @@ def _presentation_options(root: Path) -> dict:
         'save_strategy_columns': lambda values: save('strategy_columns', values),
         'performance_columns': saved.get('performance_columns'),
         'save_performance_columns': lambda values: save('performance_columns', values),
+        'windows_notices': saved.get('windows_notices'),
+        'save_windows_notices': lambda values: save('windows_notices', values),
     }
 
 

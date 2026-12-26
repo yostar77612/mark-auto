@@ -83,8 +83,6 @@ def _account_tab(self, layout) -> None:
 
 
 def _notification_tab(self, layout) -> None:
-    layout.addWidget(label('ux2.settings.notifications_empty'))
-    # Where the notification settings of M12-B go; empty until then, so nothing here looks adjustable.
     container = QWidget()
     container.setObjectName('settings_notification_container')
     self.notification_settings_layout = QVBoxLayout(container)

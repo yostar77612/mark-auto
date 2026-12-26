@@ -2,6 +2,7 @@
 
 from .m2_maintenance import ENTRIES as _part_m2_maintenance
 from .m12_notices import ENTRIES as _part_m12_notices
+from .m12_notice_ui import ENTRIES as _part_m12_notice_ui
 from .m12_shadow import ENTRIES as _part_m12_shadow
 from .m12_recovery import ENTRIES as _part_m12_recovery
 from .ux2_shell import ENTRIES as _part_ux2_shell
@@ -225,6 +226,7 @@ PARTS = (
     _part_dashboard,
     _part_m12_shadow,
     _part_m12_notices,
+    _part_m12_notice_ui,
     _part_m12_recovery,
     _part_ux2_shell,
     _part_ux2_pages,

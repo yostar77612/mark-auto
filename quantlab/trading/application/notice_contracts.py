@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+import weakref
 
 from quantlab.trading.domain.validation import DomainError
 
@@ -98,3 +99,64 @@ class NoticeBoard:
     closes: tuple[ClosingPoint, ...] = ()
     checked_at: datetime | None = None  # when the program was last looked at
     unobserved: tuple[tuple[datetime, datetime], ...] = ()  # the sessions missed since the program was last open
+    engine: str = ''  # which engine answered, the same for all of its accounts; the facade of the desktop fills it in
+    run: str = ''  # and which start of it. Neither is ever shown
+
+
+class _IdentityRef(weakref.ref):
+    """Exact object-identity weak key for lock-free, value-collision-free provenance lookup."""
+
+    __slots__ = ('_hash',)
+
+    def __new__(cls, obj: object, callback=None):
+        self = super().__new__(cls, obj, callback)
+        self._hash = id(obj)
+        return self
+
+    def __hash__(self) -> int:
+        return self._hash
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, _IdentityRef):
+            return False
+        me = self()
+        return me is not None and me is other()
+
+
+_PROVENANCE: dict[_IdentityRef, tuple[str, str]] = {}
+
+
+def _drop_provenance(ref: _IdentityRef, _table: dict[_IdentityRef, tuple[str, str]] = _PROVENANCE) -> None:
+    if ref() is None:
+        _table.pop(ref, None)
+
+
+def bind_response_provenance(obj: object, engine: str, run: str) -> None:
+    """Bind opaque authenticated (engine, run) proof to an exact response or state object identity (lock-free)."""
+    if obj is None or not engine or not run:
+        return
+    try:
+        ref = _IdentityRef(obj, _drop_provenance)
+    except TypeError:
+        return
+    _PROVENANCE[ref] = (engine, run)
+
+
+def response_provenance(obj: object) -> tuple[str, str]:
+    """Return opaque authenticated (engine, run) proof for this exact object identity, or ('', '') (lock-free)."""
+    if obj is None:
+        return '', ''
+    try:
+        probe = _IdentityRef(obj)
+    except TypeError:
+        return '', ''
+    return _PROVENANCE.get(probe, ('', ''))
+
+
+def copy_response_provenance(source: object, target: object) -> None:
+    """Propagate exact authenticated proof when a boundary replaces or stamps a state object."""
+    engine, run = response_provenance(source)
+    if engine and run:
+        bind_response_provenance(target, engine, run)

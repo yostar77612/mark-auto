@@ -124,11 +124,32 @@ class SettingsTabTests(unittest.TestCase):
         self.assertFalse(panel.fee_group.isCheckable())
 
     def test_the_notification_tab_states_its_status_and_offers_no_control(self):
+        from desktop_app.features.trading.notification_settings import NotificationSettings
+
         page = self.tabs.widget.widget(KEYS.index('notifications'))
-        self.assertEqual(page.findChildren(QAbstractButton) + page.findChildren(QLineEdit) + page.findChildren(QComboBox), [])
         container = page.findChild(QWidget, 'settings_notification_container')
         self.assertIs(container.layout(), self.window.notification_settings_layout)
-        self.assertEqual(self.window.notification_settings_layout.count(), 0)
+        self.assertEqual(self.window.notification_settings_layout.count(), 1)
+        sections = page.findChildren(NotificationSettings)
+        self.assertEqual(len(sections), 1)
+        section = sections[0]
+        self.assertIs(section, self.window.notification_settings)
+        self.assertFalse(any(lbl.text() == ui_text('ux2.settings.notifications_empty') for lbl in page.findChildren(QLabel)))
+        self.assertEqual(page.findChildren(QAbstractButton), [section.windows])
+        self.assertEqual(page.findChildren(QLineEdit) + page.findChildren(QComboBox), [])
+        self.show_tab('notifications')
+        self.assertTrue(section.windows.isVisibleTo(self.window))
+        self.assertTrue(section.windows.isChecked())
+        saved: list[list[str]] = []
+        self.window.notice_desk._save = lambda values: saved.append(list(values))
+        section.windows.setChecked(False)
+        self.assertFalse(self.window.notice_desk.windows_enabled)
+        self.assertEqual(saved, [['off']])
+        self.assertEqual(section.status.text(), '')
+        section.windows.setChecked(True)
+        self.assertTrue(self.window.notice_desk.windows_enabled)
+        self.assertEqual(saved, [['off'], []])
+        self.assertEqual(section.status.text(), '')
 
     def test_marks_follow_exactly_the_tabs_whose_fields_differ_from_what_is_saved(self):
         self.assertEqual((self.marked(), self.tabs.unsaved()), ((), ()))

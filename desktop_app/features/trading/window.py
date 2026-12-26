@@ -8,6 +8,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QComboBox, QFileDialog, QInputDialog, QMainWindow, QMessageBox, QVBoxLayout
 
 from desktop_app.strings.catalog import ui_text
+from quantlab.trading.application.notice_contracts import copy_response_provenance, response_provenance
 from quantlab.trading.application.contracts import (
     BrokerSettings,
     ContextNavigationPort,
@@ -31,6 +32,8 @@ from desktop_app.features.trading.wizard import StrategyWizard, value_index
 from desktop_app.features.trading.research_model_dialog import ResearchModelDialog
 from desktop_app.features.trading.research_model_view import is_research_model_view, research_model_simulation_tooltip
 from desktop_app.features.trading.context_header import install_context_header, refresh_context_header
+from desktop_app.features.trading.notice_ui import NoticeDesk
+from desktop_app.features.trading.notification_settings import add_notification_settings
 from desktop_app.features.trading.trading_page import LIVE_ORDER_ACTIONS, position_quantity, refresh_trading_environment
 from desktop_app.features.trading.shell_parts import STOP_TITLES, StopTitle
 from desktop_app.features.trading.manual_intents import MANUAL_ACTIONS
@@ -54,6 +57,10 @@ class _Operation(QThread):
         self.refresh_before = refresh_before
         self.quiet = False
         self.stop_title: StopTitle | None = None  # names a stop, a cancel or a close, whose failure stays on screen
+        self.source: str = ''  # lock-free originating book engine captured when the command was pressed
+        self.origin_run: str = ''  # lock-free originating authenticated run observed on NoticeDesk when pressed
+        self.origin_context: tuple[str, int] | None = None  # originating (context_id, context_epoch) when pressed
+        self.origin_seq: int | None = None  # causal run sequence observed on TradingWindow when pressed
 
     def run(self) -> None:
         try:
@@ -132,6 +139,8 @@ class TradingWindow(QMainWindow):
         research_status_factory=None,
         startup_preferences=None,
         auto_preflight=False,
+        windows_notices=None,
+        save_windows_notices=None,
     ):
         super().__init__(parent)
         self.facade = facade
@@ -150,6 +159,10 @@ class TradingWindow(QMainWindow):
         self._operation: _Operation | None = None
         self._priority_operation: _Operation | None = None
         self._rendered_version: tuple[int, int, int] | None = None
+        self._closed_state_origin: tuple[str, str] | None = None
+        self._current_runs: dict[str, str] = {}
+        self._retired_runs: dict[str, set[str]] = {}
+        self._run_seq: int = 0
         self._context_rendering = False
         self._settings_dirty = False
         self._quiet_next = False  # the next command is the checklist previewing itself: no 'working' or result line
@@ -170,6 +183,8 @@ class TradingWindow(QMainWindow):
         build(self)
         install_context_header(self)
         self.feedback_bar.close_button.clicked.connect(self._show_notice)
+        self.notice_desk = NoticeDesk(self, windows_notices=windows_notices, save_windows_notices=save_windows_notices)
+        self.notification_settings = add_notification_settings(self, self.notification_settings_layout)
         self.apply_state(initial_state)
         self.auto_connect = AutoConnect(startup_preferences)
         self.auto_connect.attach(self)
@@ -354,6 +369,7 @@ class TradingWindow(QMainWindow):
         # the selected context epoch. Actual book mutations retain the exact
         # version the user reviewed and are never silently refreshed/retried.
         operation = _Operation(self.facade, command, self, refresh_before=command is not None and command.action is UiAction.SWITCH_CONTEXT)
+        self._stamp_origin(operation)
         operation.quiet, self._quiet_next = self._quiet_next, False
         self._begin_stop(operation, title)
         self._not_sent = ''
@@ -371,6 +387,156 @@ class TradingWindow(QMainWindow):
             self.strategy_controls.research_feedback.started(command, operation)
         self.auto_strategies.started(command)
         operation.start()
+
+    def _render_connection(self, state: UiState) -> UiState:
+        previous = self.state
+        rendered = render_connection(self, state)
+        copy_response_provenance(state, rendered)
+        if self.state is not previous:
+            copy_response_provenance(previous, self.state)
+        return rendered
+
+    def _shown_proof(self) -> tuple[str, str]:
+        return response_provenance(self.state)
+
+    def _stamp_origin(self, operation: _Operation) -> None:
+        """Pin already-available book engine, authenticated run and context without I/O or locks."""
+        book_source = getattr(self.facade, 'book_source', None)
+        operation.source = book_source(self.state.context_id, self.state.context_epoch) if callable(book_source) else ''
+        shown_engine, shown_run = self._shown_proof()
+        desk_run = self.notice_desk.observed_run(operation.source) if operation.source else ''
+        operation.origin_run = (
+            (shown_run if shown_engine == operation.source and shown_run else '')
+            or (self._current_runs.get(operation.source, '') if operation.source else '')
+            or desk_run
+        )
+        operation.origin_context = (self.state.context_id, self.state.context_epoch)
+        operation.origin_seq = self._run_seq
+
+    def _retire_run(self, engine: str, run: str) -> None:
+        if engine and run:
+            self._retired_runs.setdefault(engine, set()).add(run)
+
+    def _is_retired(self, engine: str, run: str) -> bool:
+        return bool(engine and run and run in self._retired_runs.get(engine, ()))
+
+    def _classify_state(
+        self,
+        state: UiState,
+        *,
+        operation: _Operation | None = None,
+        receipt: UiReceipt | None = None,
+        action: UiAction | None = None,
+    ) -> str:
+        """Classify incoming UiState as 'reject', 'successor', or 'normal'."""
+        if not self.notice_desk.supported:
+            return 'normal'
+        state_engine, state_run = response_provenance(state)
+        if not state_engine or not state_run:
+            if operation is not None and action not in (UiAction.SWITCH_CONTEXT, UiAction.ADD_CONTEXT):
+                origin_seq = getattr(operation, 'origin_seq', None)
+                if origin_seq is not None and origin_seq < self._run_seq:
+                    return 'reject'
+            return 'normal'
+        if self._is_retired(state_engine, state_run):
+            return 'reject'
+        book_source = getattr(self.facade, 'book_source', None)
+        current_book = book_source(self.state.context_id, self.state.context_epoch) if callable(book_source) else ''
+        same_context = (state.context_id, state.context_epoch) == (self.state.context_id, self.state.context_epoch)
+        if not same_context:
+            return 'normal'
+        if not current_book or state_engine != current_book:
+            return 'reject'
+        shown_engine, shown_run = self._shown_proof()
+        known_run = (shown_run if shown_engine == current_book and shown_run else '') or self._current_runs.get(current_book, '')
+        if state_run == known_run:
+            return 'normal'
+        if state.engine_state == 'CLOSED':
+            return 'reject' if known_run else 'normal'
+        if operation is not None:
+            origin_seq = getattr(operation, 'origin_seq', None)
+            if origin_seq is not None and origin_seq < self._run_seq:
+                return 'reject'
+            origin_engine = getattr(operation, 'source', '')
+            if origin_engine and origin_engine != current_book:
+                return 'reject'
+            origin_context = getattr(operation, 'origin_context', None)
+            if origin_context is not None and origin_context != (self.state.context_id, self.state.context_epoch):
+                return 'reject'
+            if action is UiAction.SHUTDOWN_ENGINE:
+                return 'reject' if known_run else 'normal'
+            if action is not None and action not in (UiAction.SWITCH_CONTEXT, UiAction.ADD_CONTEXT):
+                receipt_engine, receipt_run = response_provenance(receipt)
+                if not receipt_engine or (receipt_engine, receipt_run) != (state_engine, state_run):
+                    return 'reject'
+        return 'successor'
+
+    @staticmethod
+    def _effective_run(state: UiState, receipt: UiReceipt | None, operation: _Operation | None) -> tuple[str, bool]:
+        """Return (effective_run, conflict) combining pinned origin and actual authenticated response proof."""
+        origin_engine = getattr(operation, 'source', '') if operation is not None else ''
+        origin_run = getattr(operation, 'origin_run', '') if operation is not None else ''
+        receipt_engine, receipt_run = response_provenance(receipt)
+        state_engine, state_run = response_provenance(state)
+        if receipt_engine and state_engine and (receipt_engine, receipt_run) != (state_engine, state_run):
+            return '', True
+        if origin_engine:
+            if receipt_engine and receipt_engine != origin_engine:
+                return '', True
+            if state_engine and state_engine != origin_engine:
+                return '', True
+        if origin_run:
+            if receipt_run and receipt_run != origin_run:
+                return '', True
+            if state_run and state_run != origin_run:
+                return '', True
+        return receipt_run or state_run or origin_run, False
+
+    def _stale_generation(self, state: UiState, receipt: UiReceipt | None, action: UiAction | None, operation: _Operation | None) -> tuple[bool, str]:
+        """Return (stale, effective_run) comparing origin and authenticated response proof to what is active."""
+        if operation is None or not self.notice_desk.supported:
+            return False, ''
+        origin_engine = getattr(operation, 'source', None)
+        origin_run = getattr(operation, 'origin_run', None)
+        if origin_engine is None and origin_run is None:
+            return False, ''
+        origin_engine = origin_engine or ''
+        origin_run = origin_run or ''
+        if action in (UiAction.SWITCH_CONTEXT, UiAction.ADD_CONTEXT):
+            return False, ''
+        closing = action is UiAction.SHUTDOWN_ENGINE or state.engine_state == 'CLOSED'
+        book_source = getattr(self.facade, 'book_source', None)
+        current_book = book_source(self.state.context_id, self.state.context_epoch) if callable(book_source) else ''
+        shown_engine, shown_run = self._shown_proof()
+        if shown_engine != current_book:
+            shown_run = ''
+        known_run = shown_run or (self._current_runs.get(current_book, '') if current_book else '')
+        desk_run = self.notice_desk.observed_run(current_book) if current_book else ''
+        origin_seq = getattr(operation, 'origin_seq', None)
+        if not closing:
+            _re, receipt_run = response_provenance(receipt)
+            state_engine, state_run = response_provenance(state)
+            if state_engine and state_run and self._is_retired(state_engine, state_run):
+                return True, ''
+            result_run = receipt_run or state_run or origin_run
+            if origin_seq is not None and origin_seq < self._run_seq and (not state_run or state_run != known_run):
+                return True, ''
+            if origin_run and result_run == origin_run and ((known_run and result_run != known_run) or (desk_run and result_run != desk_run)):
+                return True, ''
+            return False, result_run
+        if not origin_engine or not current_book or origin_engine != current_book:
+            return True, ''
+        origin_context = getattr(operation, 'origin_context', None)
+        if origin_context is not None and (self.state.context_id, self.state.context_epoch) != origin_context:
+            return True, ''
+        if (state.context_id, state.context_epoch) != (self.state.context_id, self.state.context_epoch):
+            return True, ''
+        effective_run, conflict = self._effective_run(state, receipt, operation)
+        if conflict or not effective_run or self._is_retired(origin_engine, effective_run):
+            return True, ''
+        if (known_run and effective_run != known_run) or (desk_run and effective_run != desk_run):
+            return True, ''
+        return False, effective_run
 
     def _begin_stop(self, operation: _Operation, title: StopTitle | None) -> None:
         """The same thing sent again answers for itself: what became of the last one is over. A preview sends nothing yet."""
@@ -390,6 +556,7 @@ class TradingWindow(QMainWindow):
             self,
             refresh_before=True,
         )
+        self._stamp_origin(operation)
         self._priority_operation = operation
         self._begin_stop(operation, self.stop_title(UiAction.STOP_NEW))
         self._not_sent = ''  # the answer of a stop speaks of the stop only
@@ -414,7 +581,29 @@ class TradingWindow(QMainWindow):
         command = operation.command if operation is not None else None
         action = command.action if command is not None else None
         own = command is not None and self.feedback_bar.owner is operation.pressed  # the line still says that this one is being worked on
-        state = render_connection(self, state)
+        stale, effective_run = self._stale_generation(state, receipt, action, operation)
+        disposition = 'reject' if stale else self._classify_state(state, operation=operation, receipt=receipt, action=action)
+        if stale or disposition == 'reject':
+            failed = operation.stop_title if operation is not None and receipt is not None and not receipt.accepted else None
+            if failed:
+                self._feedback(self._refusal(action, receipt), command, failed)
+            if not own:
+                return
+            if receipt is not None and not operation.quiet:
+                message = (receipt.message or ui_text('v2.completed')) if receipt.accepted else ('' if failed else self._refusal(action, receipt))
+                self._feedback(message, command)
+                self.notice.setAccessibleName(receipt.code)
+                refused = '' if action is UiAction.STOP_NEW else self._not_sent
+                self.feedback_bar.show_message(' '.join(part for part in (message, refused) if part), command)
+            return
+        state = self._render_connection(state)
+        self.notice_desk.command_answered(
+            action,
+            receipt,
+            source=getattr(operation, 'source', None) if operation is not None else None,
+            run=(effective_run if action is UiAction.SHUTDOWN_ENGINE else effective_run or None) if operation is not None else None,
+            state=state,
+        )
         if complete_connection(self, state, receipt, action):
             if own:
                 self._connection_answered(command, receipt)
@@ -430,7 +619,7 @@ class TradingWindow(QMainWindow):
             self._feedback(self._refusal(action, receipt), command, failed)
         if receipt is not None and receipt.accepted and action is UiAction.SAVE_SETTINGS:
             self._settings_dirty = False
-        if self._stamp(state) < self._stamp(self.state):
+        if disposition != 'successor' and self._stamp(state) < self._stamp(self.state):
             # What is on screen is newer and stays, but the command is answered all the same: its line would wait for ever.
             if state.context_epoch != self.state.context_epoch and not own:
                 return  # the line belongs to the context on screen by now
@@ -438,9 +627,11 @@ class TradingWindow(QMainWindow):
             if self.feedback_bar.owner is _ENGINE_LOST:
                 self.feedback_bar.show_message('')  # the line about the lost connection is over
             self._engine_reachable = True
-            if action in (UiAction.SWITCH_CONTEXT, UiAction.ADD_CONTEXT):
+            if action in (UiAction.SWITCH_CONTEXT, UiAction.ADD_CONTEXT) or disposition == 'successor':
                 self._rendered_version = None
             self.apply_state(state)
+            if self.state.engine_state == 'CLOSED' and effective_run and operation is not None and getattr(operation, 'source', ''):
+                self._closed_state_origin = (operation.source, effective_run)
         if receipt is not None and not (operation is not None and operation.quiet):
             if receipt.accepted:
                 message = receipt.message or ui_text('v2.completed')
@@ -781,10 +972,29 @@ class TradingWindow(QMainWindow):
         return ui_text({'STOCK': 'v2.stock', 'INDEX_FUTURE': 'v2.index_future', 'STOCK_FUTURE': 'v2.stock_future'}[market.value])
 
     def apply_state(self, state: UiState) -> None:
-        state = render_connection(self, state)
-        self._follow_connection()
-        if self._stamp(state) < self._stamp(self.state):
+        disposition = self._classify_state(state)
+        if disposition == 'reject':
             return
+        state_engine, state_run = response_provenance(state)
+        state = self._render_connection(state)
+        self._follow_connection()
+        if disposition != 'successor' and self._stamp(state) < self._stamp(self.state):
+            return
+        if disposition == 'successor' and state_engine and state_run:
+            previous_run = self._current_runs.get(state_engine, '')
+            shown_engine, shown_run = self._shown_proof()
+            if shown_engine == state_engine and shown_run and shown_run != state_run:
+                self._retire_run(state_engine, shown_run)
+            if previous_run and previous_run != state_run:
+                self._retire_run(state_engine, previous_run)
+            self._current_runs[state_engine] = state_run
+            self._run_seq += 1
+            self._rendered_version = None
+            self._closed_state_origin = None
+        elif state_engine and state_run and not self._is_retired(state_engine, state_run):
+            if state_engine not in self._current_runs:
+                self._current_runs[state_engine] = state_run
+                self._run_seq = max(self._run_seq, 1)
         self.manual_controls.render(state)
         self.automatic_controls.render(state)
         self.account_risk_controls.render(state)
@@ -821,6 +1031,14 @@ class TradingWindow(QMainWindow):
                 table.clearSelection()
                 table.setCurrentCell(-1, -1)
         self.state = state
+        if state.engine_state == 'CLOSED' and self.notice_desk.supported:
+            book_source = getattr(self.facade, 'book_source', None)
+            screen_engine = book_source(state.context_id, state.context_epoch) if callable(book_source) else ''
+            state_engine, state_run = response_provenance(state)
+            proven_run = (state_run if state_engine == screen_engine else '') or (self.notice_desk.observed_run(screen_engine) if screen_engine else '')
+            self._closed_state_origin = (screen_engine, proven_run) if screen_engine else None
+        else:
+            self._closed_state_origin = None
         self.feedback_bar.follow(state.environment, self._position_titles(state))
         if self._connecting_request is not None and state.engine_state != 'CONNECTING':
             if self.feedback_bar.owner is self._connecting_request:
@@ -922,5 +1140,6 @@ class TradingWindow(QMainWindow):
             event.ignore()
             return
         self.poll.stop()
+        self.notice_desk.stop()
         self.close_ui_requested.emit()
         super().closeEvent(event)
