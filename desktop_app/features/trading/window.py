@@ -3,7 +3,7 @@
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QThread, QTime, QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QComboBox, QFileDialog, QInputDialog, QMainWindow, QMessageBox, QVBoxLayout
 
@@ -732,6 +732,9 @@ class TradingWindow(QMainWindow):
             operation.deleteLater()
         self.manual_controls.render(self.state)
         self.automatic_controls.operation_finished()
+        if operation is not None and operation.command is None and self._engine_reachable and self._operation is None and self._priority_operation is None:
+            # Expose the last completed read, never an authorization or a shutdown result.
+            self.shutdown_button.setWhatsThis(ui_text('screen.col_updated') + ' ' + QTime.currentTime().toString('HH:mm:ss.zzz'))
 
     def new_strategy(self) -> None:
         self._wizard('')

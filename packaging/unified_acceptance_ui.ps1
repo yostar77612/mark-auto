@@ -85,6 +85,21 @@ function Close-OwnedUnifiedAcceptanceWindow($Owned, [Diagnostics.Stopwatch]$Cloc
       $dialogHandle=[MarkAutoAcceptanceJob]::OwnedDialog($AcceptanceJob,$Owned.Handle,$hwnd,[regex]::Unescape('\u6838\u5c0d\u64cd\u4f5c\u7bc4\u570d'))
       if ($dialogHandle -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 50 }
     }
+    if ($Stage -ceq 'shutdown') {
+      # A modal Qt dialog keeps polling. Observe a completed read before the one invocation.
+      # No retry of the command, and all scope checks below still run on a fresh snapshot.
+      $initial=$shutdown.GetCurrentPropertyValue($helpTextProperty,$true)
+      while ($true) {
+        Confirm-CloseIdentity
+        if ($shutdown.GetCurrentPropertyValue($pidProperty) -ne $ownedPid -or
+            [MarkAutoAcceptanceJob]::OwnedDialog($AcceptanceJob,$Owned.Handle,$hwnd,[regex]::Unescape('\u6838\u5c0d\u64cd\u4f5c\u7bc4\u570d')) -ne $dialogHandle) {
+          throw 'Shutdown review identity changed during refresh'
+        }
+        $last=$shutdown.GetCurrentPropertyValue($helpTextProperty,$true)
+        if ($last -is [string] -and $last -cmatch '^\u6700\u5f8c\u66f4\u65b0 [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}$' -and $last -cne $initial) { break }
+        Start-Sleep -Milliseconds 25
+      }
+    }
     $dialog=[Windows.Automation.AutomationElement]::FromHandle($dialogHandle)
     $items=@(Get-OwnedCloseElements $dialog)
     $text=@($items | Where-Object { $_.GetCachedPropertyValue($typeProperty) -eq [Windows.Automation.ControlType]::Text -and $_.GetCachedPropertyValue($nameProperty) })
@@ -146,6 +161,14 @@ function Close-OwnedUnifiedAcceptanceWindow($Owned, [Diagnostics.Stopwatch]$Cloc
   $shutdown=Find-OwnedCloseElement '.shutdown_button' ([Windows.Automation.ControlType]::Button) '' -Enabled
   Invoke-OwnedCloseElement $shutdown
   Confirm-EmptyCloseDialog 'shutdown'
+  # Closing the modal is not evidence that the asynchronous shutdown finished.
+  while ($true) {
+    Confirm-CloseIdentity
+    $status=Find-OwnedCloseElement '.automatic_header_status' ([Windows.Automation.ControlType]::Text) ''
+    $label=$status.GetCurrentPropertyValue($nameProperty,$true)
+    if ($label -is [string] -and $label.Trim() -ceq [regex]::Unescape('\u5f15\u64ce\uff1a\u5df2\u95dc\u9589')) { break }
+    Start-Sleep -Milliseconds 25
+  }
   $close=Find-OwnedCloseElement '.close_ui_button' ([Windows.Automation.ControlType]::Button) '' -Enabled
   Invoke-OwnedCloseElement $close
   Confirm-EmptyCloseDialog 'interface'
