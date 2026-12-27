@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QWidget
 
 from desktop_app.features.trading.conclusion import faulted
 from desktop_app.features.trading.labels import state_label
-from desktop_app.features.trading.manual_presenter import reasons_text
+from desktop_app.features.trading.manual_presenter import reasons_text, strategy_for, working_exit
 from desktop_app.features.trading.shell_parts import SelectionActionBar
 from desktop_app.features.trading.trading_page import environment_text, position_quantity, stop_hint
 from desktop_app.features.trading.widgets import selected_id
@@ -140,7 +140,12 @@ class TradingPageState:
             return reason
         if not state.manual.confirmed or state.manual.capital is None:
             return ui_text('m2m.need_book')
-        return '' if position.strategy_id == state.manual.book_id else ui_text('ux2.trading.not_manual_position')
+        if position.strategy_id == state.manual.book_id:
+            return ''
+        if not strategy_for(state, position):
+            return ui_text('ux2.trading.not_manual_position')
+        _, reason = working_exit(state, position)
+        return reason or ('' if 0 < position.quantity <= position.sellable_quantity else ui_text('m13.unsellable'))
 
     def _order_reason(self, state, order) -> str:
         if state.environment is Environment.LIVE:
@@ -159,6 +164,8 @@ class TradingPageState:
             return
         reason = self._flatten_reason(state, position)
         usual = ui_text('m2m.exit_source' if state.environment is Environment.BROKER_SIMULATION else 'm2t.flatten_hint')
+        if state.environment is Environment.BROKER_SIMULATION and position.strategy_id != state.manual.book_id:
+            usual = ui_text('m13.hint')
         explain(window.flatten_button, warning or reason or usual)
         explain(window.transfer_button, warning or ui_text('m2t.transfer_hint' if state.strategies else 'ux2.trading.no_destination'))
         direction = ui_text('v2.long' if position.direction.value == 'BUY' else 'v2.short')

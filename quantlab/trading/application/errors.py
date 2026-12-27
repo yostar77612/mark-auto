@@ -74,6 +74,7 @@ V2_ERROR_TEXT = {
     'automatic_daily_execution_pending': ErrorText(
         '日 K 自動送單尚待下一交易時段執行支援。', '目前可使用已完成驗證的分鐘策略；日 K 研究與本機交易日推進仍可使用。'
     ),
+    'owner_closed_position': ErrorText('已依你的平倉要求暫停自動新倉。', '確認部位與委託後，從「準備今天的自動交易」自行恢復。'),
     'program_restarted': ErrorText('程式重新啟動，自動新倉保持停止。', '先完成對帳及檢查，再由使用者恢復。'),
     'entry_cancel_unknown': ErrorText(
         '進場單的狀態不明，自動新倉已停止。', '同一合約的平倉要等券商回報委託狀態，而且仍在可平倉時間內才會送出；請完成對帳、確認進場單狀態後再恢復。'

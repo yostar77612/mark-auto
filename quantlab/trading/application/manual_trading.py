@@ -59,6 +59,50 @@ OPERATIONS = {
 }
 
 
+def owner_exit_during_control_fault(state, command: UiCommand) -> bool:
+    """Classify a refusal only; never validate, admit or send a financial command."""
+    if command.environment is not Environment.BROKER_SIMULATION or state.environment is not Environment.BROKER_SIMULATION:
+        return False
+    order = None
+    if command.action in (UiAction.PREVIEW_MANUAL, UiAction.SUBMIT_MANUAL):
+        form = command.manual_order
+        if not isinstance(form, ManualOrderForm) or form.purpose is not ManualPurpose.MANUAL or not form.exit_lot_id:
+            return False
+        lot_id, instrument, side = form.exit_lot_id, form.instrument_id, form.side
+    elif command.action is UiAction.AMEND_MANUAL:
+        form = command.manual_mutation
+        if not isinstance(form, ManualMutationForm) or form.quantity is not None or form.price is None:
+            return False
+        order = next((row for row in state.orders if row.order_id == form.order_id), None)
+        if order is None or not order.plan.reduce_only or not order.plan.exit_lot_id or order.plan.environment is not Environment.BROKER_SIMULATION:
+            return False
+        lot_id, instrument, side = order.plan.exit_lot_id, order.plan.instrument_id, order.plan.side
+    else:
+        return False
+    scope = form.scope
+    if (scope.environment, scope.account_ref, scope.context_id, scope.context_epoch, scope.connection_generation, scope.connection_revision) != (
+        command.environment,
+        command.account_ref,
+        command.context_id,
+        command.context_epoch,
+        command.connection_generation,
+        command.connection_revision,
+    ):
+        return False
+    lot = next((row for row in state.positions if row.lot_id == lot_id), None)
+    if lot is None or lot.origin != 'MANAGED' or lot.quantity <= 0 or lot.strategy_id.startswith(MANUAL_PREFIX):
+        return False
+    if (lot.account_ref, lot.instrument_id) != (scope.account_ref, instrument) or side is lot.direction:
+        return False
+    if order is not None and (order.plan.account_ref, order.plan.strategy_id, order.plan.strategy_version) != (
+        lot.account_ref,
+        lot.strategy_id,
+        lot.strategy_version,
+    ):
+        return False
+    return any((row.strategy_id, row.version, row.form.account_ref) == (lot.strategy_id, lot.strategy_version, lot.account_ref) for row in state.strategies)
+
+
 class ManualTradingService:
     def __init__(
         self,
@@ -260,6 +304,29 @@ class ManualTradingService:
             self.diagnostics.pop(next(iter(self.diagnostics)))
         return form
 
+    def _strategy_exit(self, form, book):
+        if not form.exit_lot_id:
+            return None
+        engine = self.engine
+        lot = next((row for row in engine.state.positions if row.lot_id == form.exit_lot_id), None)
+        if lot is None or lot.strategy_id == book.book_id:
+            return None
+        if (
+            lot.origin != 'MANAGED'
+            or lot.strategy_id.startswith(MANUAL_PREFIX)
+            or form.scope.environment is not Environment.BROKER_SIMULATION
+            or form.purpose is not ManualPurpose.MANUAL
+            or (lot.account_ref, lot.instrument_id) != (form.scope.account_ref, form.instrument_id)
+            or lot.direction is form.side
+            or form.quantity != lot.quantity
+            or lot.quantity <= 0
+            or form.limit_price != form.stop_price
+        ):
+            raise DomainError('exit_unavailable')
+        if any(row.plan.exit_lot_id == lot.lot_id and row.status in ACTIVE for row in engine.state.orders):
+            raise DomainError('exit_already_pending')
+        return lot
+
     def _prepare(self, form: ManualOrderForm) -> ManualPreviewView:
         if not isinstance(form, ManualOrderForm):
             raise DomainError('validation_failed')
@@ -281,6 +348,7 @@ class ManualTradingService:
             raise DomainError('capability_missing')
         if form.quantity % spec.lot_size:
             raise DomainError('risk_rejected', 'whole lots/contracts only')
+        owner_lot = self._strategy_exit(form, book)
         reduce_only = bool(form.exit_lot_id)
         if not reduce_only:
             engine.assert_journal_room()
@@ -302,29 +370,54 @@ class ManualTradingService:
             engine.state.version,
             form.exit_lot_id or None,
         )
-        request = ManualRequest(form.scope, form.request_id, 'SUBMIT', '', form.purpose, plan, manual_policy())
-        account, allocations, capability, pnl = manual_risk_context(engine, request, plan)
+        risk = engine.risk()
+        locks = engine.state.daily_locks
+        reservations = engine.reservations()
+        if owner_lot:
+            from .research_model_execution import is_research_model_record, research_model_risk_policy
+            from quantlab.trading.domain.risk import RiskService
+            from .automatic_capacity import automatic_risk_context
+
+            plan = replace(plan, strategy_id=owner_lot.strategy_id, strategy_version=owner_lot.strategy_version)
+            record = engine.strategy(f'{plan.strategy_id}:{plan.strategy_version}')
+            policy = owner_lot.policy
+            account, allocations, capability, pnl = automatic_risk_context(engine, plan, record)
+            capability = engine._strategy_capability(record)
+            model = is_research_model_record(record)
+            if model:
+                locks = engine.state.automatic.research_model_daily_locks
+                limits = research_model_risk_policy(record)
+            else:
+                limits = replace(risk.policy, trade_fraction=min(risk.policy.trade_fraction, record.form.risk_fraction))
+            risk = RiskService(limits, engine.fees, mxf_fee_per_contract=engine.mxf_fee_per_contract)
+            models = {(row.strategy_id, row.version) for row in engine.state.strategies if is_research_model_record(row)}
+            ids = {row.order_id for row in engine.state.orders if (row.plan.strategy_id, row.plan.strategy_version) in models}
+            reservations = tuple(row for row in reservations if (row.reservation_id in ids) == model)
+        else:
+            policy = manual_policy()
+            request = ManualRequest(form.scope, form.request_id, 'SUBMIT', '', form.purpose, plan, policy)
+            account, allocations, capability, pnl = manual_risk_context(engine, request, plan)
         if any(not row.outcome_known for row in engine.state.manual_requests):
             raise DomainError('outcome_unknown')
         if form.purpose is ManualPurpose.DIAGNOSTIC_TMF and (spec.underlying != 'TMF' or form.quantity != 1 or form.side is not Side.BUY or reduce_only):
             raise DomainError('validation_failed', 'diagnostic intent shape')
         if reduce_only:
             lot = next((row for row in engine.state.positions if row.lot_id == form.exit_lot_id), None)
-            if lot is None or lot.strategy_id != book.book_id:
+            if lot is None or (not owner_lot and lot.strategy_id != book.book_id):
                 raise DomainError('capability_missing', 'manual book-owned exit required')
             engine._check_exit(plan)
-        decision = engine.risk().preview(
+        decision = risk.preview(
             plan,
             spec,
             quote,
             account,
             capability,
             now=engine.clock.now(),
-            reservations=engine.reservations(),
+            reservations=reservations,
             daily_pnl=pnl,
-            daily_locked=engine.state.trading_day in engine.state.daily_locks,
+            daily_locked=engine.state.trading_day in locks,
             allocations=allocations,
-            policy=request.policy,
+            policy=policy,
         )
         sized = decision.allowed and decision.quantity == form.quantity
         # Only the marketable side can give money away; a distant resting limit is harmless.
@@ -363,6 +456,8 @@ class ManualTradingService:
             bid=quote.bid,
             ask=quote.ask,
         )
+        if owner_lot:
+            preview = replace(preview, preview_id=f'{engine.state.version}-{preview.preview_id}')
         self.previews[preview.preview_id] = (replace(form, confirmed=False, preview_id=''), preview)
         # Only a bounded transient UI preparation cache; durable admitted intents
         # are retained separately and never evicted to permit another send.
@@ -386,7 +481,12 @@ class ManualTradingService:
         cached = self.previews.get(form.preview_id)
         if cached is None or cached[0] != replace(form, confirmed=False, preview_id='') or self.engine.clock.now() >= cached[1].expires_at:
             raise DomainError('state_conflict', 'matching unexpired preview required')
+        owner_lot = self._strategy_exit(form, self._book(form.scope.account_ref))
+        if owner_lot and not form.preview_id.startswith(f'{self.engine.state.version}-'):
+            raise DomainError('state_conflict')
         preview = self._prepare(replace(form, confirmed=False, preview_id=''))
+        if owner_lot and (preview.bid, preview.ask) != (cached[1].bid, cached[1].ask):
+            raise DomainError('state_conflict')
         if not preview.allowed:
             raise DomainError(preview.reasons[0])
         previous = cached[1]
@@ -418,7 +518,14 @@ class ManualTradingService:
             engine.state.version + 1,
             form.exit_lot_id or None,
         )
-        request = ManualRequest(form.scope, form.request_id, 'SUBMIT', sha256(dumps(form).encode()).hexdigest(), form.purpose, plan, manual_policy())
+        policy = manual_policy()
+        if owner_lot:
+            from .automatic import pause_automatic
+
+            pause_automatic(engine, 'owner_closed_position')
+            plan = replace(plan, strategy_id=owner_lot.strategy_id, strategy_version=owner_lot.strategy_version, state_version=engine.state.version + 1)
+            policy = owner_lot.policy
+        request = ManualRequest(form.scope, form.request_id, 'SUBMIT', sha256(dumps(form).encode()).hexdigest(), form.purpose, plan, policy)
         self._record_request(request)
         try:
             order_id = engine.submit(plan, request.policy, form.request_id)
@@ -472,12 +579,28 @@ class ManualTradingService:
         self._record_request(request)
         return order_id
 
+    def _owned_exit(self, order):
+        plan = order.plan
+        if not plan.reduce_only or not plan.exit_lot_id or plan.strategy_id.startswith(MANUAL_PREFIX):
+            return False
+        lot = next((row for row in self.engine.state.positions if row.lot_id == plan.exit_lot_id), None)
+        return (
+            lot is not None
+            and lot.origin == 'MANAGED'
+            and plan.environment is Environment.BROKER_SIMULATION
+            and (lot.account_ref, lot.instrument_id, lot.strategy_id, lot.strategy_version)
+            == (plan.account_ref, plan.instrument_id, plan.strategy_id, plan.strategy_version)
+            and lot.direction is not plan.side
+            and 0 < plan.quantity - order.filled <= lot.quantity
+        )
+
     def _mutate(self, form: ManualMutationForm, operation: str) -> str:
         if not isinstance(form, ManualMutationForm) or not form.confirmed:
             raise DomainError('manual_confirmation_required')
         engine, book = self.engine, self._book(form.scope.account_ref)
         order = next((row for row in engine.state.orders if row.order_id == form.order_id), None)
-        if order is None or order.plan.account_ref != form.scope.account_ref or order.plan.strategy_id != book.book_id:
+        strategy = order is not None and order.plan.strategy_id != book.book_id
+        if order is None or order.plan.account_ref != form.scope.account_ref or (strategy and (operation != 'AMEND' or not self._owned_exit(order))):
             raise DomainError('capability_missing', 'owned manual order required')
         if form.quantity is not None:
             raise DomainError('manual_quantity_amend_unsupported')
@@ -506,6 +629,20 @@ class ManualTradingService:
             bounds = self.limits.get(spec.instrument_id)
             if bounds is None or bounds.observed_at.date() != engine.clock.now().date() or not bounds.lower <= form.price <= bounds.upper:
                 raise DomainError('instrument_unresolved')
+            if strategy:
+                from .automatic_capacity import automatic_risk_context
+
+                record = engine.strategy(f'{order.plan.strategy_id}:{order.plan.strategy_version}')
+                session = engine._strategy_calendar(record, spec.instrument_id).session_at(engine.clock.now(), allow_night=order.policy.night_enabled)
+                if (quote.trade_date, quote.session) != (session.trade_date, session.kind):
+                    raise DomainError('session_closed')
+                if form.price != (quote.bid if order.plan.side is Side.SELL else quote.ask):
+                    raise DomainError('state_conflict')
+                if any(
+                    row.status in ACTIVE and row.plan.exit_lot_id == order.plan.exit_lot_id and row.order_id != order.order_id for row in engine.state.orders
+                ):
+                    raise DomainError('exit_already_pending')
+                automatic_risk_context(engine, order.plan, record)
             # Price-only reductions retain the original conservative reservation
             # until terminal evidence. Increasing cash or stop risk is refused.
             # An exit reserves no cash and carries no stop, so any legal price may chase the market.
@@ -521,6 +658,10 @@ class ManualTradingService:
             if code:
                 halt_account_risk(engine, amended_plan, code)
                 raise DomainError(code)
+        if strategy:
+            from .automatic import pause_automatic
+
+            pause_automatic(engine, 'owner_closed_position')
         request = ManualRequest(form.scope, form.request_id, operation, sha256(dumps(form).encode()).hexdigest(), order_id=order.order_id, price=form.price)
         self._record_request(request)
         engine.fence()
@@ -528,7 +669,14 @@ class ManualTradingService:
             if operation == 'CANCEL':
                 ExecutionService(engine.gateways[form.scope.account_ref], engine._persist, engine.fence, engine.clock.now).cancel(engine.state, order.order_id)
             else:
-                receipt = engine.gateways[form.scope.account_ref].amend(order.order_id, form.price, None)
+                if strategy:
+                    guard = getattr(engine, 'automatic_submission_guard', None)
+                    if not callable(guard):
+                        raise DomainError('capability_missing')
+                    with guard(form.scope.account_ref, reduce_only=True):
+                        receipt = engine.gateways[form.scope.account_ref].amend(order.order_id, form.price, None)
+                else:
+                    receipt = engine.gateways[form.scope.account_ref].amend(order.order_id, form.price, None)
                 if receipt.status is OrderStatus.UNKNOWN:
                     raise DomainError('outcome_unknown')
         except Exception as error:
@@ -555,7 +703,7 @@ class ManualTradingService:
             order is None
             or pending is None
             or order.plan.account_ref != form.scope.account_ref
-            or order.plan.strategy_id != book.book_id
+            or (order.plan.strategy_id != book.book_id and (not self._owned_exit(order) or pending.plan != order.plan))
             or order.status is not OrderStatus.UNKNOWN
             or order.broker_ref
         ):
@@ -1042,6 +1190,15 @@ class ManualTradingService:
                 preview=preview,
                 pending=self._result(pending) if pending else None,
                 last_result=self._result(requests[-1]) if requests else None,
+                strategy_exits=tuple(
+                    (row.plan.exit_lot_id, row.order_id)
+                    for row in self.engine.state.orders
+                    if row.plan.account_ref == scope.account_ref
+                    and row.plan.reduce_only
+                    and row.plan.exit_lot_id
+                    and row.status in ACTIVE
+                    and row.plan.strategy_id != book.book_id
+                ),
                 manual_order_ids=tuple(row.order_id for row in self.engine.state.orders if row.plan.strategy_id == book.book_id),
                 test_status='PASSED' if passed else 'UNTESTED' if book.test_status == 'PASSED' else book.test_status,
                 test_reason=book.test_reason,

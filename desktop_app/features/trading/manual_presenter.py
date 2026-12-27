@@ -112,6 +112,38 @@ def _role(widget, role):
         widget.style().polish(widget)
 
 
+def strategy_for(state, position):
+    if position.source != 'MANAGED':
+        return None
+    return next(
+        (
+            s
+            for s in state.strategies
+            if (s.strategy_id, s.version, s.account_ref, s.environment)
+            == (position.strategy_id, position.strategy_version, position.account_ref, Environment.BROKER_SIMULATION)
+        ),
+        None,
+    )
+
+
+def working_exit(state, position):
+    ids = [order_id for lot_id, order_id in state.manual.strategy_exits if lot_id == position.lot_id]
+    if not ids:
+        return None, ''
+    matches = [o for o in state.orders if o.order_id in ids]
+    if len(ids) == len(matches) == 1:
+        order = matches[0]
+        if (
+            order.state in ('ACCEPTED', 'PARTIALLY_FILLED')
+            and order.reduce_only
+            and order.side is not position.direction
+            and (order.account_ref, order.instrument_id) == (position.account_ref, position.instrument_id)
+            and 0 < order.quantity - order.filled <= position.quantity
+        ):
+            return order, ui_text('m13.working')
+    return None, ui_text('m13.wait')
+
+
 def render_manual(controller, state):
     form, manual = controller.form, state.manual
     simulation = state.environment is Environment.BROKER_SIMULATION
@@ -211,12 +243,19 @@ def render_manual(controller, state):
         controller.window.orders.setFocus()
     controller.cancel.setEnabled(can_change)
     controller.amend.setEnabled(can_change)
+    controller.window.flatten_button.setText(ui_text('v2.flatten'))
     if simulation:
         position_id = selected_id(controller.window.positions)
         owned = any(
             position.lot_id == position_id and position.account_ref == state.account_ref and position.strategy_id == manual.book_id
             for position in state.positions
         )
+        position = next((p for p in state.positions if p.lot_id == position_id and p.account_ref == state.account_ref), None)
+        if position and not owned and strategy_for(state, position):
+            order, reason = working_exit(state, position)
+            owned = order is not None or (not reason and 0 < position.quantity <= position.sellable_quantity)
+            if order:
+                controller.window.flatten_button.setText(ui_text('m13.chase'))
         can_exit = ready and manual.can_mutate and manual.confirmed and manual.capital is not None and owned
         controller.window.flatten_button.setEnabled(can_exit)
         controller.window.resume_button.setText(ui_text('m2m.resume'))
