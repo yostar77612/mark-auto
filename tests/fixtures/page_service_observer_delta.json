@@ -904,6 +904,17 @@
             "symbol": "OwnerCloseTests.test_four_stalled_research_requests_leave_both_exits_the_same_safety_budget"
           },
           "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/ledger_correction_rehearsal_support.py",
+            "kind": "assignment",
+            "name": "contract",
+            "occurrence": 1,
+            "receiver": "unrelated",
+            "symbol": "run_flow"
+          },
+          "count": 1
         }
       ]
     },
