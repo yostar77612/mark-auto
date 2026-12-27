@@ -63,7 +63,7 @@ def pipe(c, cmd, outer_account=None, outer_env=None):
 
 
 def show(label, x):
-    print(label, x.accepted, x.code, 'note=', getattr(x, 'message', ''), flush=True)
+    print(label, x.accepted, x.code, 'note=', ascii(getattr(x, 'message', '')), flush=True)
     return x
 
 
