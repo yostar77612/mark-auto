@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QDialog, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from desktop_app.features.trading import preparation_dialog
 from desktop_app.features.trading.conclusion import Conclusion, conclude, connection_badge
+from desktop_app.features.trading.settings_tabs import open_settings
 from desktop_app.features.trading.shell_parts import StatusBadge
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.domain.models import Environment
@@ -33,7 +34,7 @@ def install_context_header(window):
     for widget in (window.context, window.summary, window.context_pending, window.notice):
         details.addWidget(widget)
     window.environment_badge = StatusBadge('header_environment_badge', window.context_details.show)
-    window.connection_badge = StatusBadge('header_connection_badge', lambda: window.navigation.setCurrentRow(5))
+    window.connection_badge = StatusBadge('header_connection_badge', lambda: open_settings(window, 'connection'))
     window.pnl_badge = StatusBadge('header_pnl_badge', lambda: window.navigation.setCurrentRow(4))
     window.compact_context = StatusBadge('trading_compact_context', window.context_details.show)
     badges = (window.environment_badge, window.connection_badge, window.pnl_badge, window.compact_context)
@@ -64,6 +65,7 @@ def open_conclusion_action(window, action: str) -> None:
 
 def current_conclusion(window, state) -> Conclusion:
     preflight, previewing = window.automatic_controls.checklist(state)
+    desk = getattr(window, 'notice_desk', None)
     return conclude(
         state,
         reachable=window._engine_reachable,
@@ -71,6 +73,7 @@ def current_conclusion(window, state) -> Conclusion:
         texts=window.strategy_error_texts,
         now=datetime.now(timezone.utc),
         previewing=previewing,
+        notices=desk.notices() if desk is not None else (),
     )
 
 
@@ -104,7 +107,9 @@ def refresh_context_header(window, state):
     if state.environment is Environment.LOCAL:
         details.append(ui_text('m1u.header').format(environment, simulated, pnl, risk, count))
     window.compact_context.setToolTip('\n'.join(details))
-    window.environment_badge.setToolTip('\n'.join((dates, state.account_ref)))
+    badge_details = '\n'.join((dates, state.account_ref))
+    window.environment_badge.setToolTip(badge_details)
+    window.environment_badge.setWhatsThis(badge_details)
     window.dashboard.show_pending(result.items)
     caption = ui_text(_ACTION_CAPTIONS[result.action]) if result.action else ''
     window.overview_conclusion.show_conclusion(result.kind, result.text, result.action, caption, prepare=result.prepare)

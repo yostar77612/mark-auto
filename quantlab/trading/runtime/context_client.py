@@ -4,6 +4,7 @@ No SDK or credential resolver is imported here. Opening a broker context starts
 its disconnected host; connecting is a separate, explicit UI command.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
@@ -14,20 +15,29 @@ import stat
 import subprocess
 import sys
 from typing import TYPE_CHECKING
-from threading import RLock
+from threading import RLock, local
 import time
 from uuid import uuid4
 
-from quantlab.trading.application.contracts import ContextOption, UiAction, UiCommand
+from quantlab.trading.application.contracts import ContextOption, UiAction, UiCommand, UiState
 from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError, identity
 from .config import RuntimeLaunch, RuntimeProfile, load_profile, read_runtime_document
-from .ipc import IpcFacade, read_session
+from .ipc import IpcFacade, _SessionIdentity, _capture_authenticated_session, _session_identity, read_session
 
 if TYPE_CHECKING:
     from .sinopac_settings import SinopacSettingsStore
 
 _STARTED: dict[Path, subprocess.Popen] = {}
+_CLOSED: dict[Path, tuple[UiState, int | None]] = {}  # the state and process of an engine closed from here
+_CLOSED_IDENTITY: dict[Path, _SessionIdentity] = {}
+_STATE_LOCK = RLock()
+_CLOSE_EPOCH: dict[Path, int] = {}
+_LAUNCH_EPOCH: dict[Path, int] = {}
+_OBSERVED_LIVE: dict[Path, dict[_SessionIdentity, int]] = {}
+_OBSERVATION_SEQ = 0
+_EXECUTE_CAPTURE = local()
+_SNAPSHOT_CAPTURE = local()
 # How long a newly started engine may take to publish its session while it is still running. Opening the K-line cache
 # runs its full integrity check after an unclean exit or every 30 days (OPT-1 P10); on a multi-GB cache that alone takes
 # tens of seconds, so the former 15 s budget reported startup_failed and left a healthy engine running unowned.
@@ -67,6 +77,136 @@ def _alive(process_id: int) -> bool:
         kernel.CloseHandle(handle)
 
 
+def _next_observation_seq() -> int:
+    global _OBSERVATION_SEQ
+    _OBSERVATION_SEQ += 1
+    return _OBSERVATION_SEQ
+
+
+def _record_observed_identity(root: Path, session_identity: _SessionIdentity) -> None:
+    seen = _OBSERVED_LIVE.setdefault(root, {})
+    seen[session_identity] = _next_observation_seq()
+    if len(seen) > 32:
+        oldest = min(seen, key=seen.__getitem__)
+        seen.pop(oldest, None)
+
+
+@contextmanager
+def _capture_execute_result(target: 'ContextIpcFacade'):
+    stack = getattr(_EXECUTE_CAPTURE, 'stack', None)
+    if stack is None:
+        stack = []
+        _EXECUTE_CAPTURE.stack = stack
+    slot: list[tuple[UiState | None, _SessionIdentity | None]] = []
+    stack.append((target, slot))
+    try:
+        yield slot
+    finally:
+        stack.pop()
+
+
+def _record_execute_result(target: 'ContextIpcFacade', state: UiState | None, session_identity: _SessionIdentity | None) -> None:
+    stack = getattr(_EXECUTE_CAPTURE, 'stack', None)
+    if stack:
+        owner, slot = stack[-1]
+        if owner is target:
+            slot.append((state, session_identity))
+
+
+@contextmanager
+def _track_snapshot_request(target: 'ContextIpcFacade'):
+    stack = getattr(_SNAPSHOT_CAPTURE, 'stack', None)
+    if stack is None:
+        stack = []
+        _SNAPSHOT_CAPTURE.stack = stack
+    seen = [False]
+    stack.append((target, seen))
+    try:
+        yield seen
+    finally:
+        stack.pop()
+
+
+def _mark_snapshot_request_seen(target: 'ContextIpcFacade') -> None:
+    stack = getattr(_SNAPSHOT_CAPTURE, 'stack', None)
+    if stack:
+        owner, seen = stack[-1]
+        if owner is target:
+            seen[0] = True
+
+
+def _record_live_observation(root: Path, session_identity: _SessionIdentity | None, *, expected_close_epoch: int | None = None) -> None:
+    with _STATE_LOCK:
+        if session_identity is not None:
+            _record_observed_identity(root, session_identity)
+        known = _CLOSED.get(root)
+        closed_identity = _CLOSED_IDENTITY.get(root)
+        if known is None:
+            return
+        if expected_close_epoch is None or _CLOSE_EPOCH.get(root, 0) == expected_close_epoch:
+            _CLOSED.pop(root, None)
+            _CLOSED_IDENTITY.pop(root, None)
+            return
+        if session_identity is not None and closed_identity is not None:
+            if session_identity != closed_identity:
+                _CLOSED.pop(root, None)
+                _CLOSED_IDENTITY.pop(root, None)
+            return
+        closed_pid = known[1]
+    # A shutdown was cached while this observation was in flight; only invalidate
+    # it if the session now belongs to a different replacement process.
+    try:
+        session = read_session(root)
+    except (OSError, ValueError, DomainError):
+        return
+    current_identity = _session_identity(session)
+    replaced = current_identity != closed_identity if current_identity is not None and closed_identity is not None else session.process_id != closed_pid
+    if replaced:
+        with _STATE_LOCK:
+            if _CLOSED.get(root) is known:
+                _CLOSED.pop(root, None)
+                _CLOSED_IDENTITY.pop(root, None)
+
+
+def _clear_closed(root: Path, *, expected_close_epoch: int | None = None) -> None:
+    _record_live_observation(root, None, expected_close_epoch=expected_close_epoch)
+
+
+def _clear_closed_if_replaced(root: Path, session_or_pid: object) -> None:
+    session_identity = session_or_pid if isinstance(session_or_pid, _SessionIdentity) else _session_identity(session_or_pid)
+    session_pid = session_identity.process_id if session_identity is not None else getattr(session_or_pid, 'process_id', session_or_pid)
+    with _STATE_LOCK:
+        if session_identity is not None:
+            _record_observed_identity(root, session_identity)
+        known = _CLOSED.get(root)
+        closed_identity = _CLOSED_IDENTITY.get(root)
+        if known is None:
+            return
+        replaced = session_identity != closed_identity if session_identity is not None and closed_identity is not None else session_pid != known[1]
+        if replaced:
+            _CLOSED.pop(root, None)
+            _CLOSED_IDENTITY.pop(root, None)
+            _LAUNCH_EPOCH[root] = _LAUNCH_EPOCH.get(root, 0) + 1
+
+
+def _mark_launch(root: Path) -> None:
+    with _STATE_LOCK:
+        _CLOSED.pop(root, None)
+        _CLOSED_IDENTITY.pop(root, None)
+        _LAUNCH_EPOCH[root] = _LAUNCH_EPOCH.get(root, 0) + 1
+
+
+def _probe_live(facade: 'ContextIpcFacade'):
+    root = facade.launch.root.resolve()
+    with _STATE_LOCK:
+        close_epoch = _CLOSE_EPOCH.get(root, 0)
+    with _track_snapshot_request(facade) as seen:
+        state = IpcFacade.snapshot(facade)  # authenticated probe; cached CLOSED is no answer
+    if not seen[0] and getattr(state, 'engine_state', None) != 'CLOSED':
+        _clear_closed(root, expected_close_epoch=close_epoch)
+    return state
+
+
 class ContextIpcFacade(IpcFacade):
     """Bind each envelope and read model to explicitly configured identity.
 
@@ -74,29 +214,126 @@ class ContextIpcFacade(IpcFacade):
     It cannot change a strategy/order's explicit account or the host's mode.
     """
 
+    _use_instance_closed_cache = False
+
     def __init__(self, launch: RuntimeLaunch, configuration_id: str = ''):
         self.launch, self.configuration_id = launch, configuration_id
         super().__init__(launch.root, environment=launch.environment, account_ref=launch.account_ref)
+
+    def _matches_closed_context(self, closed: UiState) -> bool:
+        if closed.environment is not self.launch.environment:
+            return False
+        if self.configuration_id and closed.configuration_id != self.configuration_id:
+            return False
+        accounts = getattr(closed, 'accounts', None)
+        if accounts is None:
+            return True
+        configured = any(item.account_ref == self.launch.account_ref and item.environment is self.launch.environment for item in accounts)
+        pending_alias = not accounts and not getattr(closed, 'financial_facts_verified', True) and closed.account_ref == self.launch.account_ref
+        connection_owner = (
+            self.launch.sinopac and self.launch.account_ref == 'sinopac-pending' and closed.configuration_id == 'SINOPAC:' + self.launch.environment.value
+        )
+        return configured or pending_alias or connection_owner
 
     def request(self, operation, *, command=None, quotes=None, **optional):
         # Every other envelope field (series, alert, sector...) passes straight through: listing them here by hand is what
         # once hid the sector requests from the desktop.
         self.environment, self.account_ref = self.launch.environment, self.launch.account_ref
         fields = {name: value for name, value in optional.items() if value is not None}
-        response = super().request(operation, command=command, quotes=quotes, **fields)
+        root = self.launch.root.resolve()
+        with _STATE_LOCK:
+            close_epoch = _CLOSE_EPOCH.get(root, 0)
+        with _capture_authenticated_session(self) as captured:
+            response = super().request(operation, command=command, quotes=quotes, **fields)
+        session_identity = next((ident for resp, ident in reversed(captured) if resp is response), None)
+        _mark_snapshot_request_seen(self)
         if response.state is not None:
             state = response.state
+            if state.engine_state != 'CLOSED':
+                _record_live_observation(root, session_identity, expected_close_epoch=close_epoch)
             configured = any(item.account_ref == self.launch.account_ref and item.environment is self.launch.environment for item in state.accounts)
             pending_alias = not state.accounts and not state.financial_facts_verified and state.account_ref == self.launch.account_ref
             connection_owner = (
                 self.launch.sinopac and self.launch.account_ref == 'sinopac-pending' and state.configuration_id == 'SINOPAC:' + self.launch.environment.value
             )
             if state.environment is not self.launch.environment or not (configured or pending_alias or connection_owner):
+                if session_identity is not None:
+                    with _STATE_LOCK:
+                        _record_observed_identity(root, session_identity)
                 raise DomainError('capability_missing', 'host identity differs from selected context')
             if self.configuration_id and state.configuration_id != self.configuration_id:
+                if session_identity is not None:
+                    with _STATE_LOCK:
+                        _record_observed_identity(root, session_identity)
                 raise DomainError('startup_workspace_incompatible', 'running profile differs from explicitly selected profile')
             response = replace(response, state=replace(state, account_ref=self.launch.account_ref))
+        elif command is None or getattr(command, 'action', None) is not UiAction.SHUTDOWN_ENGINE:
+            _record_live_observation(root, session_identity, expected_close_epoch=close_epoch)
+        _record_execute_result(self, response.state, session_identity)
         return response
+
+    def execute(self, command):
+        root = self.launch.root.resolve()
+        with _STATE_LOCK:
+            launch_epoch = _LAUNCH_EPOCH.get(root, 0)
+            close_epoch = _CLOSE_EPOCH.get(root, 0)
+            start_seq = _OBSERVATION_SEQ
+        with _capture_execute_result(self) as captured:
+            receipt = super().execute(command)
+        self.closed_state = None  # subsequent reads must probe the endpoint again
+        if captured:
+            closed_state, session_identity = captured[-1]
+            if closed_state is not None and closed_state.engine_state == 'CLOSED' and session_identity is not None:
+                with _STATE_LOCK:
+                    seen_other = any(obs_id != session_identity and seq > start_seq for obs_id, seq in _OBSERVED_LIVE.get(root, {}).items())
+                    if _LAUNCH_EPOCH.get(root, 0) == launch_epoch and _CLOSE_EPOCH.get(root, 0) == close_epoch and not seen_other:
+                        _CLOSED[root] = closed_state, session_identity.process_id
+                        _CLOSED_IDENTITY[root] = session_identity
+                        _CLOSE_EPOCH[root] = _CLOSE_EPOCH.get(root, 0) + 1
+        return receipt
+
+    def snapshot(self):
+        """The book and the connection of one engine are read through two facades, and only one of them closes it. The other one
+        would call that engine unreachable, and nothing on the screen would say that it is closed."""
+        root = self.launch.root.resolve()
+        with _STATE_LOCK:
+            close_epoch = _CLOSE_EPOCH.get(root, 0)
+        with _track_snapshot_request(self) as seen:
+            try:
+                state = super().snapshot()
+            except (OSError, EOFError):
+                with _STATE_LOCK:
+                    known = _CLOSED.get(root)
+                    closed_identity = _CLOSED_IDENTITY.get(root)
+                    process = _STARTED.get(root)
+                if known is None or closed_identity is None or (process is not None and process.poll() is None):
+                    raise
+                closed, process_id = known
+                if closed_identity.process_id != process_id or not self._matches_closed_context(closed):
+                    raise
+                try:
+                    session = read_session(root)
+                except FileNotFoundError:
+                    session = None
+                if session is not None:
+                    session_identity = _session_identity(session)
+                    if session_identity is None:
+                        raise
+                    if session_identity != closed_identity:
+                        _clear_closed_if_replaced(root, session_identity)
+                        raise
+                    if _alive(session_identity.process_id):
+                        raise
+                with _STATE_LOCK:
+                    if _CLOSED.get(root) is not known or _CLOSED_IDENTITY.get(root) != closed_identity:
+                        raise
+                    process = _STARTED.get(root)
+                if process is not None and process.poll() is None:
+                    raise
+                return replace(closed, account_ref=self.launch.account_ref)
+        if not seen[0] and getattr(state, 'engine_state', None) != 'CLOSED':
+            _clear_closed(root, expected_close_epoch=close_epoch)
+        return state
 
 
 def ensure_engine(root: Path, *, launch: RuntimeLaunch | None = None, configuration_id: str = '') -> IpcFacade:
@@ -115,20 +352,22 @@ def ensure_engine(root: Path, *, launch: RuntimeLaunch | None = None, configurat
     root.mkdir(parents=True, exist_ok=True)
     facade = ContextIpcFacade(launch, configuration_id)
     try:
-        facade.snapshot()
-        return facade
+        if getattr(_probe_live(facade), 'engine_state', None) != 'CLOSED':
+            return facade
     except DomainError:
         # An authenticated wrong-context response is not a failed local launch.
         # Never overwrite its session or fall back to another environment.
         raise
     except (OSError, EOFError):
-        try:
-            session = read_session(root)
-        except FileNotFoundError:
-            pass
-        else:
-            if _alive(session.process_id):
-                raise DomainError('startup_workspace_busy', 'existing runtime is alive or cannot be verified') from None
+        pass
+    try:
+        session = read_session(root)
+    except FileNotFoundError:
+        pass
+    else:
+        _clear_closed_if_replaced(root, session)
+        if _alive(session.process_id):
+            raise DomainError('startup_workspace_busy', 'existing runtime is alive or cannot be verified') from None
     executable = Path(sys.executable).resolve()
     args = [str(executable)]
     if not getattr(sys, 'frozen', False):
@@ -138,11 +377,15 @@ def ensure_engine(root: Path, *, launch: RuntimeLaunch | None = None, configurat
         args.extend(('--trading-profile', str(launch.profile_path)))
     if launch.sinopac:
         args.append('--trading-sinopac')
+    _mark_launch(root)
     with (root / 'engine-startup.log').open('ab') as log:
         process = subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0, close_fds=True
         )
-        _STARTED[root] = process
+        with _STATE_LOCK:
+            _CLOSED.pop(root, None)
+            _CLOSED_IDENTITY.pop(root, None)
+            _STARTED[root] = process
     deadline = time.monotonic() + _STARTUP_SECONDS
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -150,8 +393,8 @@ def ensure_engine(root: Path, *, launch: RuntimeLaunch | None = None, configurat
         try:
             session = read_session(root)
             if session.process_id == process.pid:
-                facade.snapshot()
-                return facade
+                if getattr(_probe_live(facade), 'engine_state', None) != 'CLOSED':
+                    return facade
         except DomainError as exc:
             if exc.code in ('capability_missing', 'startup_workspace_incompatible'):
                 raise
@@ -409,6 +652,7 @@ class RuntimeContextManager:
                 except FileNotFoundError:
                     pass
                 else:
+                    _clear_closed_if_replaced(previous.launch.root.resolve(), session)
                     if _alive(session.process_id):
                         raise DomainError('startup_workspace_busy', 'close the old configured engine before replacing its profile')
             entries = {**self._entries, context_id: entry}
@@ -455,6 +699,7 @@ def shutdown(root: Path, *, launch: RuntimeLaunch | None = None, configuration_i
     receipt = facade.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, state.version))
     if not receipt.accepted:
         raise DomainError(receipt.code)
-    process = _STARTED.pop(root.resolve(), None)
+    with _STATE_LOCK:
+        process = _STARTED.pop(root.resolve(), None)
     if process is not None and process.wait(timeout=15) != 0:
         raise DomainError('operation_failed', 'owned engine did not exit cleanly')

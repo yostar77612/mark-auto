@@ -477,6 +477,10 @@ def _presentation_options(root: Path) -> dict:
         'save_order_columns': lambda values: save('order_columns', values),
         'strategy_columns': saved.get('strategy_columns'),
         'save_strategy_columns': lambda values: save('strategy_columns', values),
+        'performance_columns': saved.get('performance_columns'),
+        'save_performance_columns': lambda values: save('performance_columns', values),
+        'windows_notices': saved.get('windows_notices'),
+        'save_windows_notices': lambda values: save('windows_notices', values),
     }
 
 
@@ -500,6 +504,7 @@ def _run_window(
     from desktop_app.components.charts import CandlestickChart
     from quantlab.research_core.adapters.market_layout import LayoutStore
     from quantlab.trading.adapters.storage.startup_preferences import StartupPreferences
+    from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
     from desktop_app.features.market.workspace import WorkspacePanel
     from desktop_app.shell.theme import (
         rise_fall_colors,
@@ -612,6 +617,7 @@ def _run_window(
         research_status_factory=AsyncStatus,
         startup_preferences=StartupPreferences(root or default_root()),
         auto_preflight=True,
+        trading_days=built_in_calendar().days,
         **_presentation_options(root or default_root()),
     )
     app.setProperty('maintenanceRequestClose', window.close)

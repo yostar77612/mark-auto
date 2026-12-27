@@ -61,11 +61,19 @@ jobs:
           - {os: windows-latest, python: '3.11', group: core, shard: remaining}
           - {os: windows-latest, python: '3.11', group: core, shard: trading}
           - {os: windows-latest, python: '3.11', group: core, shard: rehearsal}
+          - {os: windows-latest, python: '3.11', group: core, shard: rehearsal-daily}
+          - {os: windows-latest, python: '3.11', group: core, shard: full-day}
+          - {os: windows-latest, python: '3.11', group: core, shard: full-day-by-hand}
+          - {os: windows-latest, python: '3.11', group: core, shard: full-day-matrix}
           - {os: windows-latest, python: '3.12', group: core, shard: desktop}
           - {os: windows-latest, python: '3.12', group: core, shard: paper}
           - {os: windows-latest, python: '3.12', group: core, shard: remaining}
           - {os: windows-latest, python: '3.12', group: core, shard: trading}
           - {os: windows-latest, python: '3.12', group: core, shard: rehearsal}
+          - {os: windows-latest, python: '3.12', group: core, shard: rehearsal-daily}
+          - {os: windows-latest, python: '3.12', group: core, shard: full-day}
+          - {os: windows-latest, python: '3.12', group: core, shard: full-day-by-hand}
+          - {os: windows-latest, python: '3.12', group: core, shard: full-day-matrix}
           - {os: windows-latest, python: '3.11', group: research}
           - {os: windows-latest, python: '3.12', group: research}
     steps:
@@ -225,12 +233,20 @@ jobs:
           - {python: '3.11', group: core, core_slice: overflow}
           - {python: '3.11', group: core, core_slice: overflow-2}
           - {python: '3.11', group: core, core_slice: rehearsal}
+          - {python: '3.11', group: core, core_slice: rehearsal-daily}
+          - {python: '3.11', group: core, core_slice: full-day}
+          - {python: '3.11', group: core, core_slice: full-day-by-hand}
+          - {python: '3.11', group: core, core_slice: full-day-matrix}
           - {python: '3.11', group: research}
           - {python: '3.12', group: core, core_slice: desktop-trading}
           - {python: '3.12', group: core, core_slice: paper-remaining}
           - {python: '3.12', group: core, core_slice: overflow}
           - {python: '3.12', group: core, core_slice: overflow-2}
           - {python: '3.12', group: core, core_slice: rehearsal}
+          - {python: '3.12', group: core, core_slice: rehearsal-daily}
+          - {python: '3.12', group: core, core_slice: full-day}
+          - {python: '3.12', group: core, core_slice: full-day-by-hand}
+          - {python: '3.12', group: core, core_slice: full-day-matrix}
           - {python: '3.12', group: research}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -391,6 +407,10 @@ jobs:
           - {group: core, core_slice: overflow}
           - {group: core, core_slice: overflow-2}
           - {group: core, core_slice: rehearsal}
+          - {group: core, core_slice: rehearsal-daily}
+          - {group: core, core_slice: full-day}
+          - {group: core, core_slice: full-day-by-hand}
+          - {group: core, core_slice: full-day-matrix}
           - {group: research}
     env:
       QT_QPA_PLATFORM: offscreen

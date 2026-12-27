@@ -20,6 +20,13 @@ def fixture():
         'test_e1_minute.Core.test_a',
         'test_ds18_engine.Core.test_a',
         'test_m12_fixture.Core.test_a',
+        'test_m12_exit_before_daily_data.Core.test_a',
+        'test_m12_slow_store.Core.test_b',
+        'test_trading_full_day_fixture.Core.test_a',
+        'test_trading_full_day_by_hand.Core.test_a',
+        'test_trading_full_day_by_hand.Core.test_b',
+        'test_trading_full_day_notice_matrix.Core.test_a',
+        'test_trading_full_day_notice_matrix.Core.test_b',
     ]
     research = ['test_research.Research.test_a']
     parts = {'core': core, 'research': research}
@@ -48,7 +55,11 @@ def fixture():
         'desktop-trading': core[6:8],
         'overflow': core[8:9],
         'overflow-2': core[9:10],
-        'rehearsal': core[10:],
+        'rehearsal': core[10:11],
+        'rehearsal-daily': core[11:13],
+        'full-day': core[13:14],
+        'full-day-by-hand': core[14:16],
+        'full-day-matrix': core[16:18],
         'research': research,
     }
     reports = []
@@ -74,7 +85,7 @@ def fixture():
             report.update(
                 core_slice=key,
                 core_slice_plan=run_test_group.LINUX_CORE_PLAN,
-                core_slice_assignments={name: selections[name][:] for name in ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal')},
+                core_slice_assignments={name: selections[name][:] for name in gate.CORE_SLICES},
                 core_slice_context={
                     'head_sha': context['head_sha'],
                     'run_id': context['run_id'],
@@ -127,13 +138,49 @@ class UiTestGateTests(unittest.TestCase):
         values = fixture()
         result = self.verify(*values)
         self.assertTrue(result['successful'])
-        self.assertEqual(result['tests_run'], 12)
+        self.assertEqual(result['tests_run'], 19)
         self.assertEqual(len(result['streamlit_cases']), 5)
-        self.assertEqual(result['producers'], ['desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal', 'research'])
+        self.assertEqual(
+            result['producers'],
+            [
+                'desktop-trading',
+                'paper-remaining',
+                'overflow',
+                'overflow-2',
+                'rehearsal',
+                'rehearsal-daily',
+                'full-day',
+                'full-day-by-hand',
+                'full-day-matrix',
+                'research',
+            ],
+        )
 
     def test_each_slice_and_research_must_have_its_own_current_proof(self):
-        for role in ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal', 'research'):
-            for mode in ('missing', 'duplicate', 'incomplete', 'wrong-attempt', 'wrong-source', 'native-source', 'assignment', 'old-plan', 'new-skip'):
+        for role in (
+            'desktop-trading',
+            'paper-remaining',
+            'overflow',
+            'overflow-2',
+            'rehearsal',
+            'rehearsal-daily',
+            'full-day',
+            'full-day-by-hand',
+            'full-day-matrix',
+            'research',
+        ):
+            for mode in (
+                'missing',
+                'duplicate',
+                'incomplete',
+                'wrong-attempt',
+                'wrong-source',
+                'native-source',
+                'assignment',
+                'old-plan',
+                'stale-v6',
+                'new-skip',
+            ):
                 values = fixture()
                 reports = values[0]
                 row = next(item for item in reports if (item.get('core_slice') or item['group']) == role)
@@ -155,8 +202,63 @@ class UiTestGateTests(unittest.TestCase):
                     row['source_sha256_after'] = 'f' * 64
                 elif mode == 'assignment':
                     row['core_slice_assignments']['paper-remaining'].pop()
+                elif mode == 'stale-v6':
+                    row['core_slice_plan'] = 'linux-core-whole-modules-v6'
                 else:
                     row['core_slice_plan'] = 'obsolete-plan'
+                with self.subTest(role=role, mode=mode), self.assertRaises(ValueError):
+                    self.verify(*values)
+
+    def test_new_v7_override_slices_reject_reordering_wrong_context_producer_and_forged_digest(self):
+        fallback_target = {
+            'rehearsal-daily': 'rehearsal',
+            'full-day-by-hand': 'full-day',
+            'full-day-matrix': 'full-day',
+        }
+        for role, dest in fallback_target.items():
+            for mode in (
+                'reordered-selected',
+                'reordered-started',
+                'reordered-stopped',
+                'wrong-sha',
+                'wrong-run-id',
+                'wrong-profile',
+                'wrong-producer',
+                'forged-ui-digest',
+                'correlated-fallback',
+            ):
+                values = fixture()
+                reports = values[0]
+                row = next(item for item in reports if item.get('core_slice') == role)
+                if mode == 'reordered-selected':
+                    row['selected_ids'] = list(reversed(row['selected_ids']))
+                elif mode == 'reordered-started':
+                    row['started_ids'] = list(reversed(row['started_ids']))
+                elif mode == 'reordered-stopped':
+                    row['stopped_ids'] = list(reversed(row['stopped_ids']))
+                elif mode == 'wrong-sha':
+                    row['head_sha'] = 'f' * 40
+                    row['ui_context']['head_sha'] = 'f' * 40
+                    row['core_slice_context']['head_sha'] = 'f' * 40
+                elif mode == 'wrong-run-id':
+                    row['ui_context']['run_id'] = '999'
+                    row['core_slice_context']['run_id'] = '999'
+                elif mode == 'wrong-profile':
+                    row['core_slice_context']['python_profile'] = '3.11'
+                elif mode == 'wrong-producer':
+                    row['core_slice'] = dest
+                elif mode == 'forged-ui-digest':
+                    row['ui_context']['source_sha256'] = 'f' * 64
+                else:
+                    for item in reports:
+                        if item['group'] != 'core':
+                            continue
+                        moved = item['core_slice_assignments'][role].pop()
+                        item['core_slice_assignments'][dest].append(moved)
+                        ids = item['core_slice_assignments'][item['core_slice']]
+                        for field in ('selected_ids', 'started_ids', 'stopped_ids'):
+                            item[field] = ids[:]
+                        item['tests_run'] = len(ids)
                 with self.subTest(role=role, mode=mode), self.assertRaises(ValueError):
                     self.verify(*values)
 
@@ -356,9 +458,20 @@ class UiTestGateTests(unittest.TestCase):
         rows = re.findall(r'^          - \{group: ([^,}]+)(?:, core_slice: ([^}]+))?\}$', producers, re.MULTILINE)
         self.assertCountEqual(
             rows,
-            [('core', 'desktop-trading'), ('core', 'paper-remaining'), ('core', 'overflow'), ('core', 'overflow-2'), ('core', 'rehearsal'), ('research', '')],
+            [
+                ('core', 'desktop-trading'),
+                ('core', 'paper-remaining'),
+                ('core', 'overflow'),
+                ('core', 'overflow-2'),
+                ('core', 'rehearsal'),
+                ('core', 'rehearsal-daily'),
+                ('core', 'full-day'),
+                ('core', 'full-day-by-hand'),
+                ('core', 'full-day-matrix'),
+                ('research', ''),
+            ],
         )
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 10)
         self.assertIn(
             "name: desktop-auth-ui-linux312-${{ matrix.group }}${{ matrix.core_slice && format('-{0}', matrix.core_slice) || '' }}-attempt-${{ github.run_attempt }}",
             producers,

@@ -91,14 +91,15 @@ class OwnedEngineProcesses:
                         raise DomainError(receipt.code)
                 else:
                     raise DomainError('state_conflict', 'owned test shutdown remained stale')
-            except FileNotFoundError:
-                # Another normal shutdown may remove the endpoint before the
-                # retained process exits. Only its verified zero exit can pass.
+            except (FileNotFoundError, EOFError):
+                # Another normal shutdown may remove or close the endpoint before
+                # the retained process exits. Only its verified zero exit can pass.
                 outcome = 'ALREADY_EXITED'
             if process.wait(timeout=15) != 0:
                 raise DomainError('operation_failed', 'owned test engine exited abnormally')
             return outcome
-        process.wait(timeout=15)
+        if process.wait(timeout=15) != 0:
+            raise DomainError('operation_failed', 'owned test engine exited abnormally')
         return 'ALREADY_EXITED'
 
     def close(self):

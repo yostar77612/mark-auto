@@ -18,6 +18,7 @@ from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.strategy import is_index_future_contract
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation
+from .daily_source_cache import DailySources
 from .preflight import sinopac_preflight_facts
 
 MAX_QUEUED_BATCHES = 4096
@@ -82,6 +83,7 @@ class AutomaticRuntime:
         self.future_since = None
         self.delivered, self.delivered_for = {}, None  # what the display has handed over already, by instrument
         self.undecided = None  # (receiver, the last bar of each contract) while the facts of the morning are not there yet
+        self.sources = DailySources(bundle)
         self.prepared = ''  # the token of the last preparation of this process; a confirmation uses it up
 
     def owner_stamp(self):
@@ -172,6 +174,13 @@ class AutomaticRuntime:
         if former[0] is not receiver[0] or former[1] is not receiver[1] or former[2] != receiver[2]:
             return {}
         return {key: bar for key, bar in bars.items() if bar.trade_date == trading_day}
+
+    def _keep_for_later(self, batches, undecided, receiver):
+        """This round decides on nothing: its bars are the first of the next one."""
+        with self.queue_lock:
+            if not self.overflow:
+                self.queue.extendleft(reversed(batches))
+        self.undecided = (receiver, undecided) if undecided else None
 
     def _enqueue(self, bars):
         completed = tuple(bar for bar in bars if isinstance(bar, LiveBar) and bar.final and not bar.incomplete)
@@ -533,9 +542,7 @@ class AutomaticRuntime:
             return
         if bundle.closing or bundle.resources_closed or bundle.control_failed or engine.state.engine_closed or engine.storage_failed:
             return
-        from .daily_source_cache import prepare_daily_sources
-
-        prepare_daily_sources(bundle, engine)
+        prepared = self.sources.prepare(engine)  # may wait for the K-line store, so before any lock and only for a moment
         with bundle.lock, engine.lock, owner.lock if owner is not None else nullcontext():
             if bundle.engine is not engine or bundle.sinopac_connection is not owner:
                 return
@@ -555,16 +562,25 @@ class AutomaticRuntime:
                     automatic.on_completed_bars(engine, bars)  # paused: remembers the bars, evaluates nothing
                 automatic.pump_automatic(engine)
                 return
+            from quantlab.trading.application.daily_execution import records
+
+            has_daily = bool(records(engine))
+            if has_daily and not self.sources.ready(engine, prepared):
+                from .daily_automatic import route_daily
+
+                self._keep_for_later(batches, undecided, (engine, owner, stamp))
+                route_daily(self, engine, (), ready=False)
+                self.sources.tell(engine)
+                automatic.pump_automatic(engine)
+                return
             # The first minutes of the day arrive while the owner still prepares it. They are complete and come only once, so
             # they are kept whatever the health check says; only a resumed run decides on them, and only from then on.
             for _, _, _, bars in batches:
                 automatic.remember_bars(engine, bars)
-            from quantlab.trading.application.daily_execution import records
-
-            if records(engine):
+            if has_daily:
                 from .daily_automatic import route_daily
 
-                if route_daily(self, engine, batches):
+                if route_daily(self, engine, batches, models=prepared.models if prepared is not None else None):
                     if undecided:
                         automatic.on_completed_bars(engine, tuple(undecided.values()))
                     for _, _, _, bars in batches:

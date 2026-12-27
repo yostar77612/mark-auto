@@ -123,7 +123,7 @@ class AutoConnectWindowTests(unittest.TestCase):
         self.build(settings=SinopacConnectionSettings(environment=Environment.LIVE))
         self.tick()
         self.assertEqual(self.connects(), [])
-        self.assertEqual(self.window._last_feedback, ui_text('autoconnect.skipped_live'))
+        self.assertEqual(self.window.feedback_bar.message.text(), ui_text('autoconnect.skipped_live'))
 
     def test_a_failed_attempt_is_reported_once_and_not_repeated(self):
         # The real engine keeps the attempted environment and sets the error code when the login fails.
@@ -140,7 +140,7 @@ class AutoConnectWindowTests(unittest.TestCase):
             for _ in range(4):
                 self.tick()
         self.assertEqual(len(self.connects()), 1)
-        self.assertTrue(self.window._last_feedback.startswith(ui_text('autoconnect.failed').split('{')[0]))
+        self.assertTrue(self.window.feedback_bar.message.text().startswith(ui_text('autoconnect.failed').split('{')[0]))
 
     def test_an_error_left_from_before_any_attempt_blocks_it_quietly(self):
         self.build(error_code='market_data_login_failed')
@@ -173,7 +173,7 @@ class AutoConnectWindowTests(unittest.TestCase):
         with patch.object(self.preferences, 'set_auto_connect', side_effect=OSError('locked')):
             box.setChecked(True)
         self.assertFalse(box.isChecked())
-        self.assertEqual(self.window._last_feedback, ui_text('autoconnect.save_failed'))
+        self.assertEqual(self.window.feedback_bar.message.text(), ui_text('autoconnect.save_failed'))
 
 
 class AutoPreflightTests(unittest.TestCase):
@@ -365,11 +365,11 @@ class AutoPreflightTests(unittest.TestCase):
         self.build()
         self.window._feedback('keep me')
         self.tick(2)
-        self.assertEqual(self.window._last_feedback, 'keep me')
+        self.assertEqual(self.window.feedback_bar.message.text(), 'keep me')
         self.assertFalse(self.window._quiet_next)
         self.window.command(UiAction.CHECK_PREFLIGHT, account_ref=self.window.state.account_ref)
         self.drain()
-        self.assertNotEqual(self.window._last_feedback, 'keep me')
+        self.assertNotEqual(self.window.feedback_bar.message.text(), 'keep me')
 
     def test_windows_built_by_tests_never_act_on_their_own_and_the_real_runtime_turns_it_on(self):
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

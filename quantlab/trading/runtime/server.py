@@ -1,5 +1,6 @@
 """Independent authenticated local engine; GUI lifetime does not own positions."""
 
+from collections import deque
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -18,31 +19,125 @@ from quantlab.runtime_support import WindowsAppMutex
 from quantlab.trading.adapters.storage.daily_backup import copy_day
 from quantlab.trading.application.contracts import UiAction, UiReceipt
 from quantlab.trading.application.research_strategy_contracts import ResearchStrategyView
+from quantlab.trading.application.notice_contracts import NoticeBoard
 from quantlab.trading.application.shadow_contracts import ShadowView
+from quantlab.trading.application.manual_contracts import ManualOrderForm
 from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
 from quantlab.trading.domain.automatic_calendar import TAIPEI
 from quantlab.trading.domain.validation import DomainError
-from .bootstrap import EngineFactory, RuntimeBundle, build_runtime
+from .bootstrap import Beside, EngineFactory, RuntimeBundle, build_runtime
 from .config import RuntimeLaunch
 from .control_secret import protect
 from .market_daily import start_market_daily
+from .notice_reader import NoticeReader
 from .protocol import Metrics, Operation, Request, Response
 from .unix_socket import UnixEndpoint, unix_endpoint
 
 logger = logging.getLogger(__name__)
 _REPEATED_FAILURE_LOG_SECONDS = 600
 _BACKUP_CHECK_SECONDS = 60
+_NOTICE_SECONDS = 2
+# The share of every command. A test fails when an action is not named here.
+_ACTION_SHARES = {
+    **dict.fromkeys(
+        (
+            UiAction.STOP_NEW,
+            UiAction.CANCEL_ENTRIES,
+            UiAction.FLATTEN,
+            UiAction.CANCEL_MANUAL,
+            UiAction.PAUSE_AUTO_STRATEGY,
+            UiAction.RETIRE_AUTO_STRATEGY,
+            UiAction.DISABLE_STRATEGY,
+            UiAction.RECONCILE,
+            UiAction.AUTO_RECONCILE,
+            UiAction.DISCONNECT_MARKET_DATA,
+            UiAction.DISCONNECT_SINOPAC,
+            UiAction.SHUTDOWN_ENGINE,
+        ),
+        'safety',
+    ),
+    # It works, or waits for its turn, for minutes.
+    **dict.fromkeys((UiAction.RESEARCH, UiAction.RESEARCH_MINUTES, UiAction.BUILD_AUTO_STRATEGY), 'research'),
+    **dict.fromkeys(
+        (
+            UiAction.RESUME_AUTO_STRATEGY,
+            UiAction.APPROVE_LIVE_INTENT,
+            UiAction.AUTO_RESUME,
+            UiAction.DECLARE_DAILY_NOT_SENT,
+            UiAction.CHECK_PREFLIGHT,
+            UiAction.PREVIEW_PREFLIGHT,
+            UiAction.PREPARE_AUTOMATIC,
+            UiAction.CONFIRM_AUTOMATIC,
+            UiAction.CLEAR_STATE_CONFLICT,
+            UiAction.SAVE_ACCOUNT_RISK,
+            UiAction.CREATE_TYPED_STRATEGY,
+            UiAction.CLONE_STRATEGY,
+            UiAction.REVISE_STRATEGY,
+            UiAction.DELETE_STRATEGY,
+            UiAction.ENABLE_MANUAL_BOOK,
+            UiAction.PREVIEW_MANUAL,
+            UiAction.SUBMIT_MANUAL,
+            UiAction.AMEND_MANUAL,
+            UiAction.ADOPT_MANUAL_ORDER,
+            UiAction.DECLARE_MANUAL_NOT_SENT,
+            UiAction.TEST_SIM_ORDER,
+            UiAction.CREATE_STRATEGY,
+            UiAction.VALIDATE,
+            UiAction.DEPLOY,
+            UiAction.STEP,
+            UiAction.RESUME,
+            UiAction.TRANSFER,
+            UiAction.SAVE_SETTINGS,
+            UiAction.SWITCH_CONTEXT,
+            UiAction.SAVE_BROKER_SETTINGS,
+            UiAction.CHECK_READINESS,
+            UiAction.CONNECT_READ_ONLY,
+            UiAction.ADD_CONTEXT,
+            UiAction.SAVE_MARKET_DATA_SETTINGS,
+            UiAction.CONNECT_MARKET_DATA,
+            UiAction.SAVE_AND_CONNECT_SINOPAC,
+            UiAction.SELECT_SINOPAC_ACCOUNTS,
+            UiAction.ACTIVATE_SINOPAC_CA,
+        ),
+        'command',
+    ),
+}
+# How many requests of each kind may be worked on at once. No kind can use the share of another, so that
+# whatever hangs, a stop and the snapshot it needs still get a thread. A window whose snapshots are not answered
+# asks for another every ten seconds: they take more than a minute to fill their share.
+# The snapshot of a stop does not say so in its request, so it has a wide share and not one of its own.
+_SHARES = {'safety': 8, 'snapshot': 8, 'command': 4, 'research': 4, 'read': 8}
+_UNREAD = 4  # more connections than all shares together: what a new one asks can always be read, and be answered
+_FULL_SECONDS = 1.0
+# A round starts after 0.5 s and can also wait for daily sources. Leave time for both waits and the protective checks.
+_MARKET_POLL_SECONDS = 0.1
+
+
+def _share(request: Request) -> str:
+    if request.operation is Operation.SNAPSHOT:
+        return 'snapshot'
+    if request.operation in (Operation.COMMAND, Operation.BUILD_AUTO_STRATEGY, Operation.AUTO_STRATEGY_COMMAND):
+        if not isinstance(request.command.action, UiAction):
+            raise DomainError('validation_failed', 'typed UI action required')
+        order = request.command.manual_order
+        # A broker-simulation position is closed by a manual order that names it. The engine still checks that it only reduces.
+        if request.command.action in (UiAction.PREVIEW_MANUAL, UiAction.SUBMIT_MANUAL) and isinstance(order, ManualOrderForm) and order.exit_lot_id:
+            return 'safety'
+        return _ACTION_SHARES[request.command.action]
+    return 'read'
 
 
 class _FailureLog:
     """One line per distinct fault: a loop that retries twice a second must not fill the engine log."""
 
-    def __init__(self, stage: str):
-        self.stage = stage
+    def __init__(self, stage: str, faults=None):
+        self.stage, self.faults = stage, faults  # the notices count every one of them
         self.logged: dict[tuple[str, str], float] = {}
 
     def record(self, error: Exception) -> None:
+        if self.faults is not None:
+            self.faults.failed(self.stage, error)
         # Types and places only: a message may carry broker or account details.
         kind = f'{type(error).__name__}({error.code})' if isinstance(error, DomainError) else type(error).__name__
         frames = traceback.extract_tb(error.__traceback__, limit=-4)  # the innermost four
@@ -53,6 +148,10 @@ class _FailureLog:
         self.logged = {key: at for key, at in self.logged.items() if now - at < _REPEATED_FAILURE_LOG_SECONDS}
         self.logged[kind, places] = now
         logger.error('%s failed with %s at %s', self.stage, kind, places)
+
+    def passed(self) -> None:
+        if self.faults is not None:
+            self.faults.passed(self.stage)
 
 
 def _metrics(bundle: RuntimeBundle) -> Metrics:
@@ -133,6 +232,9 @@ def _dispatch(bundle: RuntimeBundle, request: Request, executed: list[UiReceipt]
         shadow = getattr(bundle, 'shadow', None)
         view = ShadowView(request.shadow.strategy_id, 'OFFLINE') if shadow is None else shadow.view(request.shadow)
         return Response(request.request_id, shadow=view)
+    if request.operation is Operation.NOTICES:
+        notices = getattr(bundle, 'notices', None)
+        return Response(request.request_id, notices=NoticeBoard('OFFLINE') if notices is None else notices.view(request.notices))
     if request.operation is Operation.SECTOR_SETTINGS:
         settings = bundle.sector_settings
         params = settings.get() if request.sector_params is None else settings.save(request.sector_params)
@@ -206,16 +308,21 @@ class _BoundedAuthentication:
 
 
 class _Handlers:
-    """Bounded clients may wait for research without owning the writer lock."""
+    """Bounded clients may wait for research without owning the writer lock.
+
+    A connection takes one of the slots; once its request is read, it also needs a place in the share of its kind, or is
+    answered 'engine_busy' without being executed."""
 
     def __init__(self, bundle: RuntimeBundle, key: bytes):
         self.bundle, self.key = bundle, key
-        self.slots, self.lock = BoundedSemaphore(8), Lock()
+        self.slots, self.lock = BoundedSemaphore(sum(_SHARES.values()) + _UNREAD), Lock()
+        self.shares = {name: BoundedSemaphore(size) for name, size in _SHARES.items()}
         self.threads: set[Thread] = set()
-        self.faults = _FailureLog('request')
+        self.faults = _FailureLog('request', getattr(bundle, 'loop_faults', None))
 
     def start(self, connection) -> None:
-        if not self.slots.acquire(blocking=False):
+        # Shares cannot fill the slots: only a burst of connections not read yet does, and that is over at once.
+        if not self.slots.acquire(timeout=_FULL_SECONDS):
             connection.close()
             return
         thread = Thread(target=self._handle, args=(connection,), name='markauto-local-request', daemon=True)
@@ -249,7 +356,13 @@ class _Handlers:
             if not isinstance(value, Request):
                 raise DomainError('validation_failed', 'typed request required')
             request_id, commanded = value.request_id, value.command is not None
-            response = _dispatch(self.bundle, value, executed)
+            share = self.shares[_share(value)]
+            if not share.acquire(blocking=False):
+                raise DomainError('engine_busy', 'too many requests of this kind are waiting')
+            try:
+                response = _dispatch(self.bundle, value, executed)
+            finally:
+                share.release()
         except Exception as exc:
             # A dropped connection would read as a dead engine, so every fault is answered.
             typed = isinstance(exc, DomainError)
@@ -281,7 +394,7 @@ class _Handlers:
 
 
 def _heartbeat(bundle: RuntimeBundle, stopped: Event) -> None:
-    faults = _FailureLog('journal heartbeat')
+    faults = _FailureLog('journal heartbeat', getattr(bundle, 'loop_faults', None))
     while not stopped.wait(5):
         try:
             bundle.heartbeat(faults.record)
@@ -289,6 +402,8 @@ def _heartbeat(bundle: RuntimeBundle, stopped: Event) -> None:
             faults.record(error)
             target = bundle.engine if bundle.engine is not None else bundle.facade
             target.storage_failed = True
+        else:
+            faults.passed()
 
 
 def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
@@ -296,25 +411,36 @@ def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
 
     A display or alert fault never skips protective exits and never latches the trade journal; a trading fault does.
     What a failed stage means for trading is applied inside the trading stage, so a fault there stays fail-closed.
+
+    The market poll and the alerts wait for the K-line store and the broker. They run before the trading of the same round,
+    unless they take long: exits, stops and entries then go on without them, and what they hand over is used when it comes.
     """
-    market, alerts, trading = _FailureLog('market poll'), _FailureLog('alert scan'), _FailureLog('trading cycle')
-    while not stopped.wait(0.5):
-        market_code, alert_failed = '', False
+    seen = getattr(bundle, 'loop_faults', None)
+    market, alerts, trading = _FailureLog('market poll', seen), _FailureLog('alert scan', seen), _FailureLog('trading cycle', seen)
+    beside, failures = Beside('markauto-market-poll'), deque()
+
+    def look() -> None:
         try:
             bundle.poll_market()
         except Exception as error:
             market.record(error)
-            market_code = error.code if isinstance(error, DomainError) else 'operation_failed'
+            failures.append(error.code if isinstance(error, DomainError) else 'operation_failed')
+        else:
+            market.passed()
         try:
             bundle.poll_alerts()
         except Exception as error:
             alerts.record(error)
-            alert_failed = True
+            bundle.alerts.poll_failed()
+        else:
+            alerts.passed()
+
+    while not stopped.wait(0.5):
         try:
-            if market_code:
-                bundle.market_failed(market_code)
-            if alert_failed:
-                bundle.alerts.poll_failed()
+            if (looked := beside.run(look, _MARKET_POLL_SECONDS)) is not None:
+                looked.result()
+            while failures:
+                bundle.market_failed(failures.popleft())
             bundle.pump()
         except DomainError:
             # The coordinator journals typed issues. Unknown broker state
@@ -324,11 +450,13 @@ def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
             trading.record(error)
             target = bundle.engine if bundle.engine is not None else bundle.facade
             target.storage_failed = True
+        else:
+            trading.passed()
 
 
 def _poll_broker(bundle: RuntimeBundle, stopped: Event) -> None:
     """A dead worker would silently end reconciliation, quotes and protective exits, so any fault is retried."""
-    faults, failed = _FailureLog('broker query'), False
+    faults, failed = _FailureLog('broker query', getattr(bundle, 'loop_faults', None)), False
     while not stopped.wait(0.5):
         try:
             if failed:
@@ -340,16 +468,34 @@ def _poll_broker(bundle: RuntimeBundle, stopped: Event) -> None:
         except Exception as error:
             faults.record(error)
             failed = True
+        else:
+            faults.passed()
 
 
-def _backup_daily(root: Path, stopped: Event) -> None:
-    """In a thread of its own: neither a slow nor a full disk may delay an order or a reconciliation."""
-    faults = _FailureLog('daily backup')
-    while not stopped.wait(_BACKUP_CHECK_SECONDS):
+def _watch_notices(bundle: RuntimeBundle, stopped: Event) -> None:
+    """In a thread of its own: it only reads, takes no trading lock, and whatever it meets stays here. While it fails nothing
+    is published, and the notices say after half a minute that nobody keeps them."""
+    faults, reader = _FailureLog('notice watch', getattr(bundle, 'loop_faults', None)), NoticeReader(bundle)
+    while not stopped.wait(_NOTICE_SECONDS):
         try:
-            copy_day(root, datetime.now(TAIPEI).date())
+            bundle.notices.turn(reader)
         except Exception as error:
             faults.record(error)
+        else:
+            faults.passed()
+
+
+def _backup_daily(root: Path, stopped: Event, seen=None) -> None:
+    """In a thread of its own: neither a slow nor a full disk may delay an order or a reconciliation."""
+    faults = _FailureLog('daily backup', seen)
+    while not stopped.wait(_BACKUP_CHECK_SECONDS):
+        try:
+            copied = copy_day(root, datetime.now(TAIPEI).date())
+        except Exception as error:
+            faults.record(error)
+        else:
+            if copied is not None:  # None: there is a copy of today, which need not be a whole one
+                faults.passed()
 
 
 def serve(
@@ -435,8 +581,13 @@ def _serve(
     query_worker = Thread(target=_poll_broker, args=(bundle, stopped), name='markauto-broker-query', daemon=True)
     query_worker.start()
 
-    backup_worker = Thread(target=_backup_daily, args=(root, stopped), name='markauto-daily-backup', daemon=True)
+    backup_worker = Thread(target=_backup_daily, args=(root, stopped, bundle.loop_faults), name='markauto-daily-backup', daemon=True)
     backup_worker.start()
+
+    notice_worker = Thread(target=_watch_notices, args=(bundle, stopped), name='markauto-notices', daemon=True)
+    notice_worker.start()
+    if bundle.loop_faults is not None:
+        bundle.loop_faults.threads = (('HEARTBEAT', watcher), ('TRADING', coordinator), ('BROKER_QUERY', query_worker), ('BACKUP', backup_worker))
 
     def accept_clients() -> None:
         while not stopped.is_set():
@@ -469,6 +620,7 @@ def _serve(
             handlers.join()
             watcher.join(2)
             backup_worker.join(2)
+            notice_worker.join(2)
             coordinator.join(3)
             # A provider query without a cancellable API may still be waiting.
             # It owns only normalized port/cache state, never a core journal; the

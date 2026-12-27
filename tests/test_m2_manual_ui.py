@@ -309,6 +309,91 @@ class ManualUiTests(unittest.TestCase):
         self.assertEqual(command.manual_book.capital, Decimal('35000'))
         self.assertTrue(command.manual_book.confirmed)
 
+    def _changes(self, **manual):
+        """The engine tells something new without a new version of its state."""
+        return lambda: self.window.apply_state(replace(self.window.state, manual=replace(self.window.state.manual, **manual)))
+
+    def _refused_after_yes(self, press, change):
+        """Confirmed, but what was confirmed is not there any more: nothing is sent, and that is said."""
+        self.window._feedback('')
+        sent, asked = len(self.facade.commands), []
+
+        def confirm(text):
+            asked.append(text)
+            change()
+            return True
+
+        with (
+            patch.object(self.window, '_confirm', side_effect=confirm),
+            patch('desktop_app.features.trading.manual_actions.QInputDialog.getText', return_value=('41', True)),
+        ):
+            press()
+            self.drain()
+        self.assertEqual((len(asked), self.facade.commands[sent:]), (1, []))
+        self.assertEqual(self.window.feedback_bar.message.text(), ui_text('v2.state_conflict'))
+
+    def test_an_order_that_is_not_the_confirmed_one_any_more_is_left_alone(self):
+        owned = self.facade.state.orders[0]
+        manual = replace(self.facade.state.manual, manual_order_ids=('owned-order', 'second-order'))
+        first = replace(self.facade.state, version=5, orders=(owned, replace(owned, order_id='second-order')), manual=manual)
+        filled = replace(first, orders=(replace(owned, filled=500), first.orders[1]))
+
+        def redraw():
+            self.window._rendered_version = None
+            self.window.apply_state(filled)
+
+        for control in (self.controls.cancel, self.controls.amend):
+            for name, change in (
+                ('another selected', lambda: self.window.orders.selectRow(1)),
+                ('none selected', self.window.orders.clearSelection),
+                ('partly filled', redraw),
+            ):
+                with self.subTest(control.objectName(), change=name):
+                    self.window._rendered_version = None
+                    self.window.apply_state(first)
+                    self.window.orders.selectRow(0)
+                    self.assertTrue(control.isEnabled())
+                    self._refused_after_yes(control.click, change)
+
+    def test_what_may_not_be_sent_any_more_after_the_confirmation_is_said(self):
+        manual = self.facade.state.manual
+        unknown = ManualPendingView(manual.scope, 'other-request', 'submit')
+        presses = {
+            'cancel': ('can_mutate', self.controls.cancel.click),
+            'amend': ('can_mutate', self.controls.amend.click),
+            'submit': ('can_submit', self.form.submit.click),
+            'prepare': ('can_prepare', self.form.prepare.click),
+        }
+        for name, (capability, press) in presses.items():
+            for reason, change in (('not allowed', {capability: False}), ('outcome unknown', {'pending': unknown})):
+                with self.subTest(name, change=reason):
+                    self.facade.state = replace(
+                        self.facade.state,
+                        version=self.facade.state.version + 1,
+                        manual=replace(manual, confirmed=name != 'prepare', can_prepare=name == 'prepare', suggested_capital=Decimal('40000')),
+                    )
+                    self.window.apply_state(self.facade.state)
+                    self.window.orders.selectRow(0)
+                    if name == 'submit':
+                        self._preview()
+                    self._refused_after_yes(press, self._changes(**change))
+
+    def test_new_entries_are_not_resumed_with_another_capital_than_the_confirmed_one(self):
+        self._changes(halted=True)()
+        self._refused_after_yes(self.window.resume_button.click, self._changes(capital=Decimal('90000')))
+
+    def test_an_order_whose_preview_changed_during_the_confirmation_is_not_sent(self):
+        preview = lambda: self.window.state.manual.preview
+        for name, change in (
+            ('another draft', lambda: self.form.quantity.setValue(self.form.quantity.value() + 1)),
+            ('another cost', lambda: self._changes(preview=replace(preview(), fee_cash=preview().fee_cash + 1))()),
+            ('expired', lambda: self._changes(preview=replace(preview(), expires_at=datetime.now(timezone.utc)))()),
+        ):
+            with self.subTest(name):
+                self._preview()
+                self.assertTrue(self.form.submit.isEnabled())
+                self._refused_after_yes(self.form.submit.click, change)
+
     def test_native_confirmation_defaults_to_cancel_and_escape_sends_nothing(self):
         self._preview()
         observed = []
@@ -511,7 +596,7 @@ class ManualUiTests(unittest.TestCase):
         self.controls._preview()
         self.assertEqual(self.facade.commands, [])
         self.form.positions_button.click()
-        self.assertEqual(self.window.navigation.currentRow(), 2)
+        self.assertEqual(self.window.navigation.currentRow(), 3)
 
     def _owned_exit_position(self):
         manual = replace(self.facade.state.manual, halted=True, can_submit=False, can_mutate=True)

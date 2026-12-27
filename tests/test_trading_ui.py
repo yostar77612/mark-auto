@@ -299,52 +299,68 @@ class TradingUiTests(unittest.TestCase):
         names = (
             'deploy_button',
             'disable_strategy_button',
+            'go_strategy_research',
             'version_button',
             'clone_strategy_button',
-            'go_strategy_research',
             'strategy_step',
             'delete_strategy_button',
         )
         toolbar = [getattr(window, name) for name in names]
-        parent = create.parentWidget()
-        self.assertEqual({widget.parentWidget() for widget in toolbar}, {parent})
+        bar = window.strategy_actions
+        page = create.parentWidget()
+        for widget in toolbar:  # without a selected strategy only the two ways to create one are offered
+            self.assertFalse(widget.isVisible(), widget.objectName())
+            self.assertTrue(bar.isAncestorOf(widget), widget.objectName())
+        self.assertFalse(window.strategy_actions.more.isVisible())
+        self.assertTrue(create.isVisible() and window.research_model_create.isVisible())
+        window.strategies.selectRow(0)
+        QApplication.processEvents()
+        bar.more.click()
         self.assertEqual(window.delete_strategy_button.property('role'), 'danger')
+        shown = [widget for widget in toolbar if widget.objectName() != 'disable_strategy_button']  # not active: activate only
+        self.assertFalse(window.disable_strategy_button.isVisible())
         for width in (600, 660, 780, 1180):
             window.resize(width, 760)
             QApplication.processEvents()
-            positions = [(widget.mapTo(parent, widget.rect().topLeft()).y(), widget.mapTo(parent, widget.rect().topLeft()).x()) for widget in toolbar]
+            positions = [(widget.mapTo(page, widget.rect().topLeft()).y(), widget.mapTo(page, widget.rect().topLeft()).x()) for widget in shown]
             self.assertEqual(positions, sorted(positions), width)  # reading order is the declared order, delete last
-            self.assertGreater(positions[0][0], create.mapTo(parent, create.rect().topLeft()).y(), width)
-            for widget in toolbar:  # every label is fully readable at every width, down to the window minimum
+            self.assertGreater(positions[0][0], create.mapTo(page, create.rect().topLeft()).y(), width)
+            table_top = window.strategies.mapTo(page, window.strategies.rect().topLeft()).y()
+            for widget in shown:  # every label is fully readable at every width, down to the window minimum
+                self.assertTrue(widget.isVisible(), widget.objectName())
                 self.assertGreaterEqual(widget.width(), widget.fontMetrics().horizontalAdvance(widget.text()), (width, widget.objectName()))
-                self.assertLessEqual(widget.mapTo(parent, widget.rect().topRight()).x(), parent.width(), (width, widget.objectName()))
+                self.assertLessEqual(widget.mapTo(page, widget.rect().topRight()).x(), page.width(), (width, widget.objectName()))
+                self.assertLess(widget.mapTo(page, widget.rect().bottomLeft()).y(), table_top, (width, widget.objectName()))
         window.resize(1180, 760)
         QApplication.processEvents()
-        rows = {widget.mapTo(parent, widget.rect().topLeft()).y() for widget in toolbar}
+        rows = {widget.mapTo(page, widget.rect().topLeft()).y() for widget in shown}
         self.assertLessEqual(len(rows), 2)  # the default window needs at most two rows
 
     def test_a_hidden_toolbar_button_leaves_no_gap_in_the_wrapping_toolbar(self):
         window = self.window
         window.navigation.setCurrentRow(1)
         window.resize(1180, 760)
+        window.strategies.selectRow(0)
+        QApplication.processEvents()
+        window.strategy_actions.more.click()
         QApplication.processEvents()
         parent = window.delete_strategy_button.parentWidget()
 
-        def gap():
-            step, delete = window.strategy_step, window.delete_strategy_button
-            return delete.mapTo(parent, delete.rect().topLeft()).x() - (step.mapTo(parent, step.rect().topRight()).x() + 1)
+        def left(widget):
+            return widget.mapTo(parent, widget.rect().topLeft())
 
-        before = window.clone_strategy_button.mapTo(parent, window.clone_strategy_button.rect().topLeft())
-        window.strategy_step.hide()
+        def gap(before, after):
+            return left(after).x() - (before.mapTo(parent, before.rect().topRight()).x() + 1)
+
+        clone, step, delete = window.clone_strategy_button, window.strategy_step, window.delete_strategy_button
+        position = left(clone)
+        step.hide()
         QApplication.processEvents()
-        after = window.delete_strategy_button.mapTo(parent, window.delete_strategy_button.rect().topLeft())
-        research = window.go_strategy_research
-        right_of_research = research.mapTo(parent, research.rect().topRight()).x() + 1
-        self.assertEqual(after.x() - right_of_research, 8)  # exactly one spacing between neighbours, not two
-        self.assertEqual(window.clone_strategy_button.mapTo(parent, window.clone_strategy_button.rect().topLeft()), before)
-        window.strategy_step.show()
+        self.assertEqual(gap(clone, delete), 8)  # exactly one spacing between neighbours, not two
+        self.assertEqual(left(clone), position)
+        step.show()
         QApplication.processEvents()
-        self.assertEqual(gap(), 8)
+        self.assertEqual((gap(clone, step), gap(step, delete)), (8, 8))
 
     def test_wizard_summary_uses_human_environment_labels_without_changing_dto(self):
         for environment, key in ((Environment.LOCAL, 'v2.local'), (Environment.BROKER_SIMULATION, 'v2.broker_sim'), (Environment.LIVE, 'v2.live')):
@@ -379,8 +395,10 @@ class TradingUiTests(unittest.TestCase):
         self.assertEqual(self.window.performance.horizontalHeaderItem(7).text(), ui_text('m2t.adjusted_pnl'))
         self.assertEqual(self.window.performance.horizontalHeaderItem(8).text(), ui_text('m2t.recorded_drawdown'))
         self.assertIn(ui_text('v2.performance_valuation_hint'), self.window.performance.horizontalHeaderItem(8).toolTip())
-        self.assertEqual(self.window.performance.item(0, 7).text(), ui_text('v2.drawdown_unknown'))
-        self.assertEqual(self.window.performance.item(0, 8).text(), ui_text('v2.drawdown_unknown'))
+        self.assertEqual(self.window.performance.item(0, 7).text(), ui_text('ux2.performance.unknown'))
+        self.assertEqual(self.window.performance.item(0, 7).toolTip(), ui_text('v2.drawdown_unknown'))
+        self.assertEqual(self.window.performance.item(0, 8).text(), ui_text('ux2.performance.unknown'))
+        self.assertEqual(self.window.performance.item(0, 8).toolTip(), ui_text('v2.drawdown_unknown'))
         self.assertEqual(self.window.performance.item(0, 10).text(), ui_text('v2.drawdown_incomplete'))
         self.assertEqual(self.window.performance.item(0, 11).text(), ui_text('v2.drawdown_not_recorded'))
         known = replace(legacy, drawdown=Decimal('0'), attributed_pnl=Decimal('0'), drawdown_coverage='COMPLETE', drawdown_as_of='2026-10-23T09:05:00+08:00')
@@ -573,7 +591,9 @@ class TradingUiTests(unittest.TestCase):
     def test_broker_settings_send_only_typed_references_and_never_enable_execution(self):
         panel = self.window.broker_panel
         self.assertFalse(panel.certificate_group.isChecked())
-        self.assertFalse(panel.fee_group.isChecked())
+        self.assertFalse(panel.fee_group.isCheckable())  # the fees have their own settings tab instead of a fold
+        self.assertFalse(self.window.settings_tabs.widget.widget(0).isAncestorOf(panel.fee_group))
+        self.assertTrue(self.window.settings_tabs.widget.widget(2).isAncestorOf(panel.fee_group))
         panel.key_ref.setText('MarkAuto/v2/broker/offline-test')
         panel._changed()
         panel.save_connect.click()

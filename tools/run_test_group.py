@@ -75,6 +75,7 @@ BALANCE_MODULES = frozenset(
         'test_core_shards',
         'test_e1_minute',
         'test_e1_qualification',
+        'test_es_missing_days',  # core-modules-v9
         'test_idea_research',
         'test_import_graph',
         'test_live_market_service',
@@ -83,6 +84,7 @@ BALANCE_MODULES = frozenset(
         'test_m2_daily_runtime',
         'test_m2_manual_daily_baseline',
         'test_m3_integration',
+        'test_market_quota',  # core-modules-v9
         'test_market_terminal_ui',
         'test_minute_research_host',
         'test_observer_symbol_pins',
@@ -102,9 +104,35 @@ BALANCE_MODULES = frozenset(
 # and the four shards already needed up to about 675 s on a slow runner, so these families get a fifth runner of their
 # own, whole modules by name prefix; a new module of a family lands there without another edit. No module that existed
 # before matches a prefix. No test limit or timeout changes.
-REHEARSAL_PREFIXES = ('test_m12_', 'test_trading_full_day_', 'test_shadow_', 'test_ux2_')
-CORE_SHARDS = ('desktop', 'paper', 'remaining', 'trading', 'rehearsal')
-CORE_SHARD_PLAN = 'core-modules-v8'
+# core-modules-v9: in the CI run of 9d18a007 'remaining' needed 815 and 842 s of the 900 s cap, 'desktop' 672 s and
+# 'rehearsal' 650 s, with about 300 s more rehearsal tests to come. The full-day modules get a runner of their own,
+# 'full-day', and 'rehearsal' keeps the other families; each half needed at most about 300 s of tests, so either has room
+# for all of the coming ones. Two whole modules of 'remaining' (about 135 s, new with the market allowance work) join
+# 'paper'; five of its costlier ones, the third such module and one desktop module (about 160 s together) join 'trading'.
+# At the module times of that run no shard then needs more than about 660 s. No test limit or timeout changes.
+# core-modules-v10: isolate the costliest whole modules in 'full-day' and 'rehearsal' via explicit overrides ahead of
+# existing family prefix defaults so every shard stays comfortably within the unchanged 900 s job cap without altering
+# any test limit, timeout, or other family routing.
+REHEARSAL_PREFIXES = ('test_m12_', 'test_shadow_', 'test_ux2_')
+FULL_DAY_PREFIX = 'test_trading_full_day_'
+CORE_SHARD_OVERRIDES = {
+    'test_trading_full_day_by_hand': 'full-day-by-hand',
+    'test_trading_full_day_notice_matrix': 'full-day-matrix',
+    'test_m12_exit_before_daily_data': 'rehearsal-daily',
+    'test_m12_slow_store': 'rehearsal-daily',
+}
+CORE_SHARDS = (
+    'desktop',
+    'paper',
+    'remaining',
+    'trading',
+    'rehearsal',
+    'rehearsal-daily',
+    'full-day',
+    'full-day-by-hand',
+    'full-day-matrix',
+)
+CORE_SHARD_PLAN = 'core-modules-v10'
 # c054 Windows remaining log: these two additional UI modules account for
 # approximately 118 seconds. Keep them whole and retain the fifteen-minute cap.
 LEGACY_DESKTOP_MODULES = frozenset(
@@ -119,9 +147,34 @@ LEGACY_DESKTOP_MODULES = frozenset(
         'test_m2_daily_native',
     }
 )
-OTHER_TRADING_MODULES = frozenset({'test_quality_gate_v2_boundaries', 'test_research_model_strategies', 'test_research_strategy_board'})
-LINUX_CORE_SLICES = ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal')
-LINUX_CORE_PLAN = 'linux-core-whole-modules-v5'
+OTHER_TRADING_MODULES = frozenset(
+    {
+        'test_quality_gate_v2_boundaries',
+        'test_research_model_strategies',
+        'test_research_strategy_board',
+        # core-modules-v9
+        'test_desktop_smoke_isolation',
+        'test_duplicate_launch_hotfix',
+        'test_m1_market_runtime',
+        'test_manual_runtime_integration',
+        'test_market_terminal_service',
+        'test_model_history_order',
+        'test_page_services_r1',
+    }
+)
+LINUX_PASSTHROUGH_SHARDS = ('rehearsal', 'rehearsal-daily', 'full-day', 'full-day-by-hand', 'full-day-matrix')
+LINUX_CORE_SLICES = (
+    'desktop-trading',
+    'paper-remaining',
+    'overflow',
+    'overflow-2',
+    'rehearsal',
+    'rehearsal-daily',
+    'full-day',
+    'full-day-by-hand',
+    'full-day-matrix',
+)
+LINUX_CORE_PLAN = 'linux-core-whole-modules-v7'
 # With two Linux slices each job needed 8-10 minutes on a fast runner and more than 15 on a slow one (the same job
 # ranged from 8.8 to over 15 minutes across runs of identical code, and per-module times scaled together, so it is
 # the runner, not a test): paper-remaining and UI paper-remaining were cancelled by the unchanged 900 s job cap in most
@@ -138,6 +191,11 @@ LINUX_CORE_PLAN = 'linux-core-whole-modules-v5'
 # of the same name; every other module keeps its v3 slice. Spread over four slices, the first CI run of those families
 # took paper-remaining to 663-766 s and overflow-2 to 550-753 s of the 900 s cap. Together they need about 440-460 s
 # of tests on Linux. No test limit or timeout changes.
+# linux-core-whole-modules-v6: the full-day modules get the slice 'full-day', as on Windows, so neither half of the former
+# 'rehearsal' slice (482 s at 9d18a007) passes the cap when the coming tests arrive. 'UI paper-remaining' needed 722 s, so
+# its two costliest modules (about 120 s of tests) go to 'overflow'. No test limit or timeout changes.
+# linux-core-whole-modules-v7: explicitly pass through the three new Windows override roles ('rehearsal-daily',
+# 'full-day-by-hand', 'full-day-matrix') alongside 'rehearsal' and 'full-day'; all other slices remain unchanged.
 LINUX_OVERFLOW_MODULES = frozenset(
     {
         'test_analysis_recovery_ui',
@@ -145,9 +203,11 @@ LINUX_OVERFLOW_MODULES = frozenset(
         'test_desktop_smoke_terminal',
         'test_desktop_unified_research',
         'test_e1_minute',
+        'test_es_missing_days',
         'test_live_market_service',
         'test_m2_daily_runtime',
         'test_m2_manual_daily_baseline',
+        'test_market_quota',
         'test_smoke_timeout_diagnostics',
         'test_trading_application',
         'test_trading_e1_host_tool',
@@ -186,9 +246,13 @@ LINUX_SECOND_OVERFLOW_MODULES = frozenset(
 def core_shard_for_module(module):
     if module in RESEARCH_MODULES:
         raise ValueError('Research modules cannot enter a core shard')
-    # Ahead of the trading prefixes: the full-day rehearsal modules start with 'test_trading_' too.
+    if module in CORE_SHARD_OVERRIDES:
+        return CORE_SHARD_OVERRIDES[module]
     if module.startswith(REHEARSAL_PREFIXES):
         return 'rehearsal'
+    # Ahead of the trading prefixes: the full-day modules start with 'test_trading_' too.
+    if module.startswith(FULL_DAY_PREFIX):
+        return 'full-day'
     # Keep every module intact; the new platform has its own unchanged-budget
     # runner rather than consuming the legacy remaining runner's fifteen minutes.
     if module.startswith(('test_trading_', 'test_broker_', 'test_runtime_context_')) or module in OTHER_TRADING_MODULES:
@@ -200,8 +264,8 @@ def core_shard_for_module(module):
 
 def linux_core_slice_for_module(module):
     shard = core_shard_for_module(module)
-    if shard == 'rehearsal':
-        return 'rehearsal'
+    if shard in LINUX_PASSTHROUGH_SHARDS:
+        return shard
     if module in LINUX_OVERFLOW_MODULES:
         return 'overflow'
     if module in LINUX_SECOND_OVERFLOW_MODULES:

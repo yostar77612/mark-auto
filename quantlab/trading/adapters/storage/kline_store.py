@@ -211,6 +211,7 @@ class KlineStore:
         self._dirty: dict[str, tuple[str, str]] = {}
         self._watched: dict[str, tuple[str, str, list[str], tuple[LiveBar, ...]]] = {}
         self._watched_dirty: dict[str, tuple[str, str]] = {}
+        self._instrument_revisions: dict[str, int] = {}
         self._outside_revision = 0
         self._token = _OPEN_TOKEN + uuid4().hex
         self._checking = False
@@ -523,6 +524,27 @@ class KlineStore:
         finally:
             self._lock.release()
 
+    def model_revision(self, instrument_id: str | None = None, *, wait: bool) -> int | tuple[int, int, int]:
+        """Use the bounded revision check when the caller holds the trading locks."""
+        if wait:
+            with self._lock:
+                self._require_ready()
+                total = self.daily.revision
+                if instrument_id is None:
+                    return total + self._check_revision
+                return (self._instrument_revisions.get(instrument_id, 0), self.daily._outside_revision, self._check_revision)
+        self._require_ready()
+        if not self._lock.acquire(timeout=_READ_WAIT_SECONDS):
+            raise DomainError('official_stock_invalid', 'official cache is being updated')
+        try:
+            self._require_ready()
+            total = self.daily.verification_revision
+            if instrument_id is None:
+                return total + self._check_revision
+            return (self._instrument_revisions.get(instrument_id, 0), self.daily._outside_revision, self._check_revision)
+        finally:
+            self._lock.release()
+
     def import_daily(self, batch) -> None:
         with self._lock:
             self._require_ready()
@@ -577,6 +599,8 @@ class KlineStore:
                         if instrument_id in ranges:
                             low, high = dirty.get(instrument_id, (start, end))
                             dirty[instrument_id] = min(low, start), max(high, end)
+            for instrument_id in {row[0] for row in rows}:
+                self._instrument_revisions[instrument_id] = self._instrument_revisions.get(instrument_id, 0) + 1
 
     @_disk_io()
     def mark_coverage(self, instrument_id: str, start: datetime, end: datetime) -> None:
@@ -593,6 +617,7 @@ class KlineStore:
                 removed = self._db.execute('DELETE FROM coverage WHERE instrument_id=? AND end_utc>=? AND start_utc<=?', (instrument_id, first, last))
                 inserted = self._db.execute('INSERT INTO coverage VALUES(?,?,?)', (instrument_id, first, last))
                 self.daily._record_changes(removed.rowcount + inserted.rowcount)
+            self._instrument_revisions[instrument_id] = self._instrument_revisions.get(instrument_id, 0) + 1
 
     @_disk_io()
     def missing_ranges(self, instrument_id: str, start: datetime, end: datetime) -> tuple[tuple[datetime, datetime], ...]:

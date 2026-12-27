@@ -4,17 +4,20 @@ Only the query worker discovers resources and collects native observations.
 Snapshots and command scope validation never query the SDK or broker finances.
 """
 
-from dataclasses import replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cached_property
 import logging
 from threading import Event, Lock
 from time import monotonic
+from types import MappingProxyType
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from quantlab.trading.adapters.shioaji.gateway import PENDING_PREFIX, ShioajiAdapter
+from quantlab.trading.adapters.shioaji.gateway import PENDING_PREFIX, UNRESOLVED_POSITION, ShioajiAdapter
+from quantlab.trading.adapters.shioaji.market_data import OneSidedQuote
 from quantlab.trading.adapters.shioaji.sdk import SDK_VERSION
 from quantlab.trading.adapters.storage.ledger import Ledger
 from quantlab.trading.adapters.storage.market_traffic_store import AccountQueryStore
@@ -30,9 +33,11 @@ from quantlab.trading.application.state import ACTIVE
 from quantlab.trading.domain.account_quota import watched
 from quantlab.trading.domain.market_quota import engine_bytes_ahead
 from quantlab.trading.domain.models import Environment, Market, OrderStatus
+from quantlab.trading.domain.notices import LIMIT_LOCKED
 from quantlab.trading.domain.strategy import index_future_product
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.contracts import BrokerOrder
+from quantlab.trading.ports.manual import ManualAccountObservation
 from .manual_resources import ManualResourceStore
 from .sinopac_transition import selection_over_capacity
 
@@ -122,6 +127,22 @@ class ManualExecutionGateway:
             self.adapter.disconnect()
 
 
+_EMPTY_REFUSALS: Mapping[str, str] = MappingProxyType({})
+_EMPTY_ADOPTED: Mapping[str, datetime] = MappingProxyType({})
+
+
+@dataclass(frozen=True)
+class _NoticeFacts:
+    """Lock-verified immutable notice state bound to the owner/selection stamp that produced it."""
+
+    stamp: object = None
+    observed: tuple[ManualAccountObservation, ...] = ()
+    quote_refusals: Mapping[str, str] = field(default_factory=lambda: _EMPTY_REFUSALS)
+    unrecognized: bool = False
+    error: str = ''
+    adopted_as_of: Mapping[str, datetime] = field(default_factory=lambda: _EMPTY_ADOPTED)
+
+
 class ManualRuntime:
     def __init__(self, bundle):
         self.bundle, self.owner = bundle, bundle.sinopac_connection
@@ -129,9 +150,14 @@ class ManualRuntime:
         self.error = 'not_connected'
         self.logged: dict[str, float] = {}  # when each code was last written to the log
         self.protective_stamp = None
+        self.notice_facts = _NoticeFacts(error=self.error)
+        self.quote_refusals: dict[str, str] = {}  # why the last round took no quote of an instrument, for the notices
+        self.observed: tuple[ManualAccountObservation, ...] = ()  # what the broker answered last, adopted or not, for the notices
+        self.unrecognized = False  # the last round met a position of a contract that is not in the catalog; for the notices too
         self.last_scopes = {}
         self.refresh_lock = Lock()
         self.port_lock = Lock()
+        self._notice_lock = Lock()
         self.automatic_subscription = None
         self.resource_store = ManualResourceStore(bundle)
         self.owner.on_account_query = lambda market: self.queries.reserve(futures=market is Market.INDEX_FUTURE)
@@ -314,6 +340,7 @@ class ManualRuntime:
             raise
         self.adapter, self.service = adapter, None
         self.reads, self.rounds = PositionReads(self._now, self.queries), QuoteRounds()
+        self._clear_notice_facts()
         adapter.read_positions = self.reads.wanted
         self.automatic_subscription = None
         gateway = ManualExecutionGateway(adapter, self.port_lock)
@@ -532,7 +559,7 @@ class ManualRuntime:
                 continue
         return False
 
-    def _ask_quotes(self, adapter, instruments, held):
+    def _ask_quotes(self, adapter, instruments, held, refusals=None):
         """At most one query a round. An answer without any row is no error of the broker, so it is written down here."""
         asked, alone = self.rounds.choose(instruments, held, lambda key: self._running(adapter, key), self.owner.clock.now())
         if not asked:
@@ -550,20 +577,124 @@ class ManualRuntime:
         quotes = []
         for instrument_id, answer in answers.items():
             if isinstance(answer, DomainError):
+                if refusals is not None:
+                    refusals[instrument_id] = LIMIT_LOCKED if isinstance(answer, OneSidedQuote) else answer.code
                 self._quote_refused(instrument_id, answer)
-            elif answer is not None:
-                quotes.append(answer)
+            else:
+                if refusals is not None:
+                    refusals.pop(instrument_id, None)
+                if answer is not None:
+                    quotes.append(answer)
         return quotes
+
+    def _clear_notice_facts(self):
+        with self._notice_lock:
+            facts = _NoticeFacts(error=self.error)
+            self.notice_facts = facts
+            self.quote_refusals = {}
+            self.observed = facts.observed
+            self.unrecognized = facts.unrecognized
+
+    def _publish_notice_facts(self, stamp, *, observed=None, quote_refusals=None, unrecognized=None, error=None, adopted_as_of=None):
+        """Called only under bundle/engine/owner locks after deadline and owner/selection re-verification."""
+        with self._notice_lock:
+            prior = self.notice_facts
+            same = prior.stamp == stamp
+            next_observed = prior.observed if observed is None and same else () if observed is None else observed
+            next_refusals = (
+                prior.quote_refusals
+                if quote_refusals is None and same
+                else _EMPTY_REFUSALS
+                if quote_refusals is None
+                else MappingProxyType(dict(quote_refusals))
+            )
+            next_unrecognized = prior.unrecognized if unrecognized is None and same else False if unrecognized is None else unrecognized
+            next_error = prior.error if error is None and same else '' if error is None else error
+            next_adopted = (
+                prior.adopted_as_of if adopted_as_of is None and same else _EMPTY_ADOPTED if adopted_as_of is None else MappingProxyType(dict(adopted_as_of))
+            )
+            facts = _NoticeFacts(stamp, next_observed, next_refusals, next_unrecognized, next_error, next_adopted)
+            self.notice_facts = facts
+            self.quote_refusals = dict(next_refusals)
+            self.observed = next_observed
+            self.unrecognized = next_unrecognized
+
+    def _live_connected_stamp(self):
+        """Read the owner's already-published immutable view coherently without locks or maintenance I/O."""
+        owner = self.owner
+        for _ in range(3):
+            if self.bundle.closing or getattr(self.bundle, 'resources_closed', False) or self.bundle.sinopac_connection is not owner:
+                return None
+            if getattr(owner, 'closed', False):
+                return None
+            view = getattr(owner, '_view', None)
+            if view is None:
+                return None
+            raw_selected = getattr(owner, 'selected', None)
+            selected = None if raw_selected is None else tuple(sorted(raw_selected))
+            session = getattr(owner, 'session', None)
+            shared = getattr(owner, 'shared', None)
+            connected = bool(session.connected) if session is not None else False
+            callback_errors = bool(shared.callback_errors) if shared is not None else False
+            cur_selected = getattr(owner, 'selected', None)
+            cur_session = getattr(owner, 'session', None)
+            cur_shared = getattr(owner, 'shared', None)
+            if (
+                not self.bundle.closing
+                and not getattr(self.bundle, 'resources_closed', False)
+                and self.bundle.sinopac_connection is owner
+                and not getattr(owner, 'closed', False)
+                and getattr(owner, '_view', None) is view
+                and (None if cur_selected is None else tuple(sorted(cur_selected))) == selected
+                and cur_session is session
+                and cur_shared is shared
+                and (bool(cur_session.connected) if cur_session is not None else False) == connected
+                and (bool(cur_shared.callback_errors) if cur_shared is not None else False) == callback_errors
+            ):
+                if view.phase != 'CONNECTED' or not connected or callback_errors or selected is None:
+                    return None
+                return (view.generation, view.revision, selected, shared)
+        return None
+
+    def _record_notice_error(self, code, *, expected_stamp=None, expected_facts=None):
+        """Record a transient error on already-validated notice_facts for the current owner only.
+
+        Never acquires bundle.lock or owner.lock and never calls owner.snapshot() / maintenance I/O,
+        keeping STOP admission independent of slow owner I/O while preventing stale errors from
+        overwriting newer publications or new owner generations.
+        """
+        if self.notice_facts.stamp is None:
+            return
+        with self._notice_lock:
+            prior = self.notice_facts
+            if prior.stamp is None or prior.stamp != self.stamp:
+                return
+            if expected_facts is not None and prior is not expected_facts:
+                return
+            if expected_stamp is not None and prior.stamp != expected_stamp:
+                return
+            if self._live_connected_stamp() != prior.stamp:
+                return
+            updated = replace(prior, error=code, adopted_as_of=_EMPTY_ADOPTED)
+            if self._live_connected_stamp() != prior.stamp:
+                return
+            self.notice_facts = updated
 
     def query_failed(self):
         """An unexpected fault proves nothing about the account: halt until a later refresh succeeds."""
+        prior_facts = self.notice_facts
         self._failed('operation_failed')
+        self._record_notice_error('operation_failed', expected_facts=prior_facts)
 
     def refresh(self):
         if not self.refresh_lock.acquire(blocking=False):
             return
+        initial_facts = self.notice_facts
+        stamp = None
         validated_stamp = None
         failed = False
+        post_lock_discarded = False
+        published_error = False
         try:
             deadline = monotonic() + 8.0
             view, selected, shared = self._accepted()
@@ -590,6 +721,8 @@ class ManualRuntime:
             # Every wait below runs outside the writer and composition locks.
             observations = []
             observation_error = None
+            prior_facts = self.notice_facts
+            refusals = {key: value for key, value in prior_facts.quote_refusals.items() if key in instruments} if prior_facts.stamp == stamp else {}
             with self.port_lock:
                 if automatic_futures and self.automatic_subscription != automatic_futures:
                     receipt = adapter.subscribe(automatic_futures)
@@ -605,7 +738,7 @@ class ManualRuntime:
                     observation_error = error
                 if monotonic() >= deadline:
                     raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
-                quotes = self._ask_quotes(adapter, instruments, held)
+                quotes = self._ask_quotes(adapter, instruments, held, refusals)
             current, current_selected, current_shared = self._accepted()
             if stamp != (current.generation, current.revision, current_selected, current_shared):
                 raise DomainError('state_conflict', 'observation belongs to an obsolete owner')
@@ -618,11 +751,12 @@ class ManualRuntime:
                 # Fail closed outside the bundle/engine/owner locks before touching market-only quote caches.
                 self._failed(observation_error.code)
                 failed = True
-                if quotes and monotonic() < deadline:
+                if monotonic() < deadline:
                     with self.bundle.lock, engine.lock, self.owner.lock:
                         if self.bundle.closing:
                             return
                         if monotonic() >= deadline:
+                            post_lock_discarded = True
                             raise observation_error
                         current, current_selected, current_shared = self._accepted()
                         if (
@@ -632,9 +766,11 @@ class ManualRuntime:
                             or adapter is not self.adapter
                             or stamp != (current.generation, current.revision, current_selected, current_shared)
                         ):
+                            post_lock_discarded = True
                             raise DomainError('state_conflict')
                         for quote in quotes:
                             if monotonic() >= deadline:
+                                post_lock_discarded = True
                                 raise observation_error
                             prior = engine.quotes.get(quote.instrument_id)
                             if prior is not None and quote.source_at < prior.source_at:
@@ -642,13 +778,28 @@ class ManualRuntime:
                                 self._quote_refused(quote.instrument_id, DomainError('stale_quote', 'older than the quote before it'))
                             elif prior != quote:
                                 if monotonic() >= deadline:
+                                    post_lock_discarded = True
                                     raise observation_error
                                 engine.remember_quote(quote)
+                        if monotonic() >= deadline:
+                            post_lock_discarded = True
+                            raise observation_error
+                        self._publish_notice_facts(
+                            stamp,
+                            quote_refusals=refusals,
+                            unrecognized=observation_error.detail == UNRESOLVED_POSITION,
+                            error=observation_error.code,
+                            adopted_as_of=_EMPTY_ADOPTED,
+                        )
+                        published_error = True
+                else:
+                    post_lock_discarded = True
                 raise observation_error
             with self.bundle.lock, engine.lock, self.owner.lock:
                 if self.bundle.closing:
                     return
                 if monotonic() >= deadline:
+                    post_lock_discarded = True
                     raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
                 current, current_selected, current_shared = self._accepted()
                 if (
@@ -658,12 +809,14 @@ class ManualRuntime:
                     or adapter is not self.adapter
                     or stamp != (current.generation, current.revision, current_selected, current_shared)
                 ):
+                    post_lock_discarded = True
                     raise DomainError('state_conflict')
                 if engine.state.version != observed_version:
                     engine.manual_protective_observations = {}
                     return  # A command committed after collection began; refresh again.
                 for quote in quotes:
                     if monotonic() >= deadline:
+                        post_lock_discarded = True
                         raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
                     prior = engine.quotes.get(quote.instrument_id)
                     if prior is not None and quote.source_at < prior.source_at:
@@ -671,21 +824,48 @@ class ManualRuntime:
                         self._quote_refused(quote.instrument_id, DomainError('stale_quote', 'older than the quote before it'))
                     elif prior != quote:
                         if monotonic() >= deadline:
+                            post_lock_discarded = True
                             raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
                         engine.quote(quote)
+                if monotonic() >= deadline:
+                    post_lock_discarded = True
+                    raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
                 now = self.owner.clock.now()
                 if any((now - row.as_of).total_seconds() > _USABLE_SECONDS for row in observations):
                     # Nothing has changed since and the next read is not due. The engine keeps what it adopted last, and every
                     # rule that needs facts of now refuses it for its age. An error stays until the next read clears it.
+                    self._publish_notice_facts(
+                        stamp,
+                        observed=tuple(observations),
+                        quote_refusals=refusals,
+                        unrecognized=False,
+                    )
                     self.facts_awake.clear()
                     return
                 self.facts_awake.set()
                 try:
                     service.adopt(tuple(observations))
-                except DomainError:
+                except DomainError as adopt_error:
+                    self._publish_notice_facts(
+                        stamp,
+                        observed=tuple(observations),
+                        quote_refusals=refusals,
+                        unrecognized=False,
+                        error=adopt_error.code,
+                        adopted_as_of=_EMPTY_ADOPTED,
+                    )
+                    published_error = True
                     if service.protective_batch_failed:
                         validated_stamp = stamp
                     raise
+                self._publish_notice_facts(
+                    stamp,
+                    observed=tuple(observations),
+                    quote_refusals=refusals,
+                    unrecognized=False,
+                    error='',
+                    adopted_as_of={ref: row.as_of for ref, row in engine.manual_observations.items()},
+                )
             self.protective_stamp = None
             self.error = ''
             self.reads.settled()
@@ -696,7 +876,10 @@ class ManualRuntime:
                 logger.warning('Broker facts refused: %s %s', error.code, error.detail if error.code == 'classification_unavailable' else '')
             if not failed:
                 self._failed(error.code, validated_stamp=validated_stamp)
+            if not published_error and not post_lock_discarded and error.code != 'state_conflict':
+                self._record_notice_error(error.code, expected_stamp=stamp, expected_facts=initial_facts)
         except (OSError, sqlite3.Error):
             self._failed('journal_failed')
+            self._record_notice_error('journal_failed', expected_stamp=stamp, expected_facts=initial_facts)
         finally:
             self.refresh_lock.release()

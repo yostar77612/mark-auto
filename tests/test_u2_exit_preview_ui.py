@@ -76,7 +76,7 @@ class ManualExitPreviewUiTests(unittest.TestCase):
         self.window.positions.selectRow(0)
         self.window.flatten_selected()
         self.assertEqual(self.facade.commands, [])
-        self.assertEqual(self.window.notice.text(), ui_text('m2m.stale_quote'))
+        self.assertEqual(self.window.notice.text(), '「平倉 TWSE:2330」沒有確認完成（帳戶 sim-stock）：' + ui_text('m2m.stale_quote'))
 
     def test_preview_and_confirmation_show_bid_ask_and_price_deviation_is_actionable(self):
         self.form.preview_button.click()

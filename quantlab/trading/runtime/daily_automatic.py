@@ -25,8 +25,10 @@ def _open(engine, *, any_market=False):
     return bool(open_markets) and (any(open_markets) if any_market else all(open_markets))
 
 
-def route_daily(runtime, engine, batches):
-    """Return whether current completed minute strategies may run this pump."""
+def route_daily(runtime, engine, batches, *, ready=True, models=None):
+    """Return whether current completed minute strategies may run this pump.
+
+    While the daily sources are not ready nothing is decided: only what lets the exits of this round go on is done."""
     engine.transient_automatic_reason = ''
     try:
         stamp = runtime.owner_stamp()
@@ -38,6 +40,10 @@ def route_daily(runtime, engine, batches):
             raise DomainError('order_result_unknown')
         if any(not request.outcome_known for request in engine.state.manual_requests):
             raise DomainError('order_result_unknown')
+        if not ready:
+            if not _open(engine):
+                daily_execution.wait_session(engine)  # a close is no reason to pause, whether it was decided on or not
+            return False
         if not _open(engine):
             for _, _, _, bars in batches:
                 daily_execution.observe_daily(engine, bars)
@@ -48,7 +54,7 @@ def route_daily(runtime, engine, batches):
                 and all(0 <= (engine.clock.now() - row.as_of).total_seconds() <= 30 for row in observations.values())
             ):
                 daily_execution.observe_daily(engine, ())
-            research_model_execution.observe_models(engine)
+            research_model_execution.observe_models(engine, models)
             daily_execution.wait_session(engine)
             return _open(engine, any_market=True) and not engine.state.automatic.auto_paused
         try:

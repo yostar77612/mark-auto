@@ -1,4 +1,4 @@
-"""M12-A shadow record and M12-B notices."""
+"""M12-A shadow record."""
 
 ENTRIES = (
     (78, 3636, 'shadow.title', '執行對照'),

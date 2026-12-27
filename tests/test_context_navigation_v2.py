@@ -208,6 +208,142 @@ class ContextNavigationTests(unittest.TestCase):
         self.assertEqual(self.client.snapshot().context_epoch, 1)
         self.assertEqual(self.port.opened, [('broker', 'test-stock')])
 
+    def test_the_engine_of_a_book_is_named_only_while_that_book_is_selected(self):
+        for name, facade in self.port.facades.items():
+            facade.notice_source = lambda name=name: name
+        self.assertEqual(self.client.book_source('local', 0), 'local')
+        self.assertEqual(self.client.book_source('broker', 0), '')
+        self.assertTrue(self.switch().accepted)
+        self.assertEqual(self.client.book_source('broker', 1), 'broker')
+        for stale in (('local', 0), ('local', 1), ('broker', 0)):
+            self.assertEqual(self.client.book_source(*stale), '', stale)
+        self.client._connection = self.port.facades['local']  # another engine answers for the notices by now
+        self.assertEqual((self.client.notice_source(), self.client.book_source('broker', 1)), ('local', 'broker'))
+
+    def test_optional_notice_source_book_source_and_read_availability_handle_partial_invalid_and_mid_read_switch(self):
+        # Legacy ViewStub has neither notice_source nor notices: must return '' / False without AttributeError.
+        self.assertEqual(self.client.notice_source(), '')
+        self.assertEqual(self.client.book_source('local', 0), '')
+        self.assertFalse(self.client.notice_read_available())
+
+        # Noncallable, blank, empty, and non-string inner notice_source all fail closed to ''.
+        for label, attr in (
+            ('noncallable_str', 'raw-string'),
+            ('noncallable_int', 42),
+            ('empty', lambda: ''),
+            ('blank', lambda: '   '),
+            ('none', lambda: None),
+            ('int_return', lambda: 123),
+            ('bool_return', lambda: True),
+        ):
+            with self.subTest(case=label):
+                self.port.facades['local'].notice_source = attr
+                self.assertEqual(self.client.notice_source(), '')
+                self.assertEqual(self.client.book_source('local', 0), '')
+
+        # Genuine nonempty string is preserved verbatim even when notices query is absent; read availability stays False.
+        self.port.facades['local'].notice_source = lambda: 'engine-local-exact'
+        self.assertEqual(self.client.notice_source(), 'engine-local-exact')
+        self.assertEqual(self.client.book_source('local', 0), 'engine-local-exact')
+        self.assertFalse(self.client.notice_read_available())
+
+        # Adding callable notices makes notice_read_available True; notices-only without notice_source stays False.
+        self.port.facades['local'].notices = lambda query: None
+        self.assertTrue(self.client.notice_read_available())
+        delattr(self.port.facades['local'], 'notice_source')
+        self.assertEqual(self.client.notice_source(), '')
+        self.assertFalse(self.client.notice_read_available())
+
+        # Connection vs selected book remain independent: book_source never falls back to _connection.
+        self.port.facades['broker'].notice_source = lambda: 'engine-broker-conn'
+        self.port.facades['broker'].notices = lambda query: None
+        self.client._connection = self.port.facades['broker']
+        self.assertEqual(self.client.notice_source(), 'engine-broker-conn')
+        self.assertTrue(self.client.notice_read_available())
+        self.assertEqual(self.client.book_source('local', 0), '')
+        self.assertEqual(self.client.book_source('broker', 0), '')
+        self.client._connection = None
+
+        # Authentic runtime error inside getter is not silently swallowed.
+        def failing_source():
+            raise RuntimeError('authentic getter failure')
+
+        self.port.facades['local'].notice_source = failing_source
+        with self.assertRaisesRegex(RuntimeError, 'authentic getter failure'):
+            self.client.notice_source()
+        with self.assertRaisesRegex(RuntimeError, 'authentic getter failure'):
+            self.client.book_source('local', 0)
+
+        # Mid-read view/epoch switch fails closed to '' on both book_source and notice_source.
+        def switch_during_book_read():
+            self.client._epoch += 1
+            return 'stale-before-switch'
+
+        self.port.facades['local'].notice_source = switch_during_book_read
+        self.assertEqual(self.client.book_source('local', 0), '')
+        self.assertEqual(self.client.notice_source(), '')
+
+        # Stale/foreign queries never invoke the inner getter.
+        calls = []
+        self.port.facades['local'].notice_source = lambda: calls.append(1) or 'engine-local'
+        self.assertEqual(self.client.book_source('local', 0), '')
+        self.assertEqual(self.client.book_source('broker', self.client._epoch), '')
+        self.assertEqual(calls, [])
+
+    def test_nested_notice_read_available_predicate_can_only_narrow_never_confer_missing_callables(self):
+        # 1. Lying nested predicate claiming True while missing or having noncallable notices / notice_source must fail closed.
+        for label, has_notices, notices_val, has_source, source_val, expected_source in (
+            ('missing_notices', False, None, True, lambda: 'engine-truthful', 'engine-truthful'),
+            ('noncallable_notices', True, 'not-callable', True, lambda: 'engine-truthful', 'engine-truthful'),
+            ('missing_notice_source', True, lambda query: None, False, None, ''),
+            ('noncallable_notice_source', True, lambda query: None, True, 'not-callable', ''),
+        ):
+            with self.subTest(lying=label):
+                probe_calls = []
+                inner = ViewStub(Environment.LOCAL, 'local-stock', 90, 'LOCAL_BOOK')
+                if has_notices:
+                    inner.notices = notices_val
+                if has_source:
+                    inner.notice_source = source_val
+                inner.notice_read_available = lambda calls=probe_calls: calls.append(1) or True
+                port = NavigationStub()
+                port.facades['local'] = inner
+                client = CompositeFacade(port, 'local', inner)
+                self.assertFalse(client.notice_read_available())
+                self.assertEqual(probe_calls, [])
+                self.assertEqual(client.notice_source(), expected_source)
+                self.assertEqual(client.book_source('local', 0), expected_source)
+
+        # 2. Optional nested predicate narrows to False when both callables exist, and returns True when nested view is capable.
+        capable = ViewStub(Environment.LOCAL, 'local-stock', 90, 'LOCAL_BOOK')
+        capable.notices = lambda query: None
+        capable.notice_source = lambda: 'engine-capable'
+        capable.notice_read_available = lambda: False
+        port = NavigationStub()
+        port.facades['local'] = capable
+        client = CompositeFacade(port, 'local', capable)
+        self.assertFalse(client.notice_read_available())
+        self.assertEqual(client.notice_source(), 'engine-capable')
+        capable.notice_read_available = lambda: True
+        self.assertTrue(client.notice_read_available())
+
+        # 3. Genuine nested CompositeFacade: capable inner passes True, partial inner narrows to False.
+        outer_port = NavigationStub()
+        outer_port.facades['local'] = client
+        outer = CompositeFacade(outer_port, 'local', client)
+        self.assertTrue(outer.notice_read_available())
+        self.assertEqual(outer.notice_source(), 'engine-capable')
+        capable.notice_read_available = lambda: False
+        self.assertFalse(outer.notice_read_available())
+
+        # 4. Mid-read epoch switch inside nested predicate fails closed to False.
+        def switch_during_probe():
+            client._epoch += 1
+            return True
+
+        capable.notice_read_available = switch_during_probe
+        self.assertFalse(client.notice_read_available())
+
 
 if __name__ == '__main__':
     unittest.main()

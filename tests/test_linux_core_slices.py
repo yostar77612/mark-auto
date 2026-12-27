@@ -29,9 +29,11 @@ class LinuxOverflowSliceTests(unittest.TestCase):
             'test_desktop_smoke_terminal',
             'test_desktop_unified_research',
             'test_e1_minute',
+            'test_es_missing_days',
             'test_live_market_service',
             'test_m2_daily_runtime',
             'test_m2_manual_daily_baseline',
+            'test_market_quota',
             'test_smoke_timeout_diagnostics',
             'test_trading_application',
             'test_trading_e1_host_tool',
@@ -67,11 +69,25 @@ class LinuxOverflowSliceTests(unittest.TestCase):
     )
 
     def test_the_overflow_modules_are_pinned_and_real(self):
-        self.assertEqual(group.LINUX_CORE_SLICES, ('desktop-trading', 'paper-remaining', 'overflow', 'overflow-2', 'rehearsal'))
-        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v5')
+        self.assertEqual(
+            group.LINUX_CORE_SLICES,
+            (
+                'desktop-trading',
+                'paper-remaining',
+                'overflow',
+                'overflow-2',
+                'rehearsal',
+                'rehearsal-daily',
+                'full-day',
+                'full-day-by-hand',
+                'full-day-matrix',
+            ),
+        )
+        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v7')
         self.assertEqual(group.LINUX_OVERFLOW_MODULES, self.EXPECTED)
         self.assertEqual(group.LINUX_SECOND_OVERFLOW_MODULES, self.EXPECTED_SECOND)
         self.assertFalse(self.EXPECTED & self.EXPECTED_SECOND)
+        self.assertFalse((self.EXPECTED | self.EXPECTED_SECOND) & set(core_fixture.EXPECTED_CORE_SHARD_OVERRIDES))
         tests = Path(__file__).resolve().parent
         for name, modules in (('overflow', self.EXPECTED), ('overflow-2', self.EXPECTED_SECOND)):
             for module in modules:
@@ -85,14 +101,35 @@ class LinuxOverflowSliceTests(unittest.TestCase):
             module = path.stem
             if module in group.RESEARCH_MODULES or module in self.EXPECTED | self.EXPECTED_SECOND:
                 continue
+            if module in core_fixture.EXPECTED_CORE_SHARD_OVERRIDES:
+                self.assertEqual(group.linux_core_slice_for_module(module), core_fixture.EXPECTED_CORE_SHARD_OVERRIDES[module], module)
+                continue
             if module.startswith(core_fixture.EXPECTED_REHEARSAL_PREFIXES):
                 self.assertEqual(group.linux_core_slice_for_module(module), 'rehearsal', module)
+                continue
+            if module.startswith(core_fixture.EXPECTED_FULL_DAY_PREFIX):
+                self.assertEqual(group.linux_core_slice_for_module(module), 'full-day', module)
                 continue
             shard = group.core_shard_for_module(module)
             self.assertEqual(group.linux_core_slice_for_module(module), 'desktop-trading' if shard in ('desktop', 'trading') else 'paper-remaining', module)
         # a module of a rehearsal family needs no list, today's or a later one
-        for module in ('test_m12_future', 'test_trading_full_day_future', 'test_shadow_record', 'test_ux2_future'):
+        for module in (
+            'test_m12_future',
+            'test_m12_exit_before_daily_data_future',
+            'test_m12_slow_store_future',
+            'test_shadow_record',
+            'test_ux2_future',
+        ):
             self.assertEqual(group.linux_core_slice_for_module(module), 'rehearsal', module)
+        for module in (
+            'test_trading_full_day_future',
+            'test_trading_full_day_by_hand_future',
+            'test_trading_full_day_notice_matrix_future',
+        ):
+            self.assertEqual(group.linux_core_slice_for_module(module), 'full-day', module)
+        for module, role in core_fixture.EXPECTED_CORE_SHARD_OVERRIDES.items():
+            self.assertEqual(group.core_shard_for_module(module), role, module)
+            self.assertEqual(group.linux_core_slice_for_module(module), role, module)
         # the Windows side of a moved module is whatever it always was
         self.assertEqual(group.core_shard_for_module('test_e1_minute'), 'paper')  # Windows balance, no effect on Linux
         self.assertEqual(group.core_shard_for_module('test_trading_e1_host_tool'), 'trading')
@@ -142,6 +179,10 @@ class LinuxCoreSliceTests(unittest.TestCase):
                 ('overflow', (OVERFLOW_FIXTURE,)),
                 ('overflow-2', (SECOND_OVERFLOW_FIXTURE,)),
                 ('rehearsal', ('test_m12_synthetic',)),
+                ('rehearsal-daily', ('test_m12_exit_before_daily_data', 'test_m12_slow_store')),
+                ('full-day', ('test_trading_full_day_synthetic',)),
+                ('full-day-by-hand', ('test_trading_full_day_by_hand',)),
+                ('full-day-matrix', ('test_trading_full_day_notice_matrix',)),
             ):
                 result, report = self.run_slice(root, name)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -150,7 +191,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
                     self.assertEqual(report[key], expected)
                 self.assertEqual(report['tests_run'], len(expected))
                 self.assertTrue(report['run_completed'])
-                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v5')
+                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v7')
                 self.assertEqual(report['local_identity_before'], report['local_identity_after'])
                 self.assertEqual(report['source_sha256_after'], report['core_slice_context']['source_sha256'])
                 self.assertEqual(report['core_slice_context']['run_attempt'], '2')
@@ -193,21 +234,22 @@ class LinuxCoreSliceTests(unittest.TestCase):
                 self.assertEqual(report['errors'], [])
 
     def test_invalid_linux_slice_roles_are_rejected_before_discovery(self):
-        for platform, arguments in (
-            ('win32', ['--group', 'core']),
-            ('linux', ['--group', 'research']),
-            ('linux', ['--group', 'all']),
-            ('linux', ['--group', 'core', '--workers', '2']),
-            ('linux', ['--group', 'core', '--core-shard', 'desktop']),
-            ('linux', ['--group', 'core', '--worker-index', '0']),
-            ('linux', ['--group', 'core', '--worker-token', 'a' * 32]),
-        ):
-            with self.subTest(platform=platform, args=arguments), patch.object(group.sys, 'platform', platform):
-                with patch.object(group.unittest.TestLoader, 'discover') as discover:
-                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
-                        group.main(arguments + ['--core-slice', 'desktop-trading', '--manifest', 'unused.json'])
-                    self.assertEqual(error.exception.code, 2)
-                    discover.assert_not_called()
+        for slice_name in ('desktop-trading', 'rehearsal-daily', 'full-day-by-hand', 'full-day-matrix'):
+            for platform, arguments in (
+                ('win32', ['--group', 'core']),
+                ('linux', ['--group', 'research']),
+                ('linux', ['--group', 'all']),
+                ('linux', ['--group', 'core', '--workers', '2']),
+                ('linux', ['--group', 'core', '--core-shard', 'desktop']),
+                ('linux', ['--group', 'core', '--worker-index', '0']),
+                ('linux', ['--group', 'core', '--worker-token', 'a' * 32]),
+            ):
+                with self.subTest(slice_name=slice_name, platform=platform, args=arguments), patch.object(group.sys, 'platform', platform):
+                    with patch.object(group.unittest.TestLoader, 'discover') as discover:
+                        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                            group.main(arguments + ['--core-slice', slice_name, '--manifest', 'unused.json'])
+                        self.assertEqual(error.exception.code, 2)
+                        discover.assert_not_called()
 
 
 if __name__ == '__main__':

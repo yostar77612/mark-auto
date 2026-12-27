@@ -255,6 +255,10 @@ class FullRegressionEvidenceTests(unittest.TestCase):
         expected = {
             'desktop': ['--group', 'core', '--core-shard', 'desktop'],
             'rehearsal': ['--group', 'core', '--core-shard', 'rehearsal'],
+            'rehearsal-daily': ['--group', 'core', '--core-shard', 'rehearsal-daily'],
+            'full-day': ['--group', 'core', '--core-shard', 'full-day'],
+            'full-day-by-hand': ['--group', 'core', '--core-shard', 'full-day-by-hand'],
+            'full-day-matrix': ['--group', 'core', '--core-shard', 'full-day-matrix'],
             'research': ['--group', 'research', '--workers', '2'],
         }
         plan = {name: dict(self.entry) for name in MODULE['SHARDS']}
@@ -353,12 +357,12 @@ class ShardedEvidenceFolderTests(unittest.TestCase):
             def test_one(self):
                 pass
 
-        names = {name: 'test_' + name for name in ('a', 'b', 'c', 'd', 'e', 'f', 'r1', 'r2')}
+        names = {name: 'test_' + name for name in ('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'r1', 'r2')}
         suite = unittest.TestSuite([type('Case', (Case,), {'__module__': module})('test_one') for module in names.values()])
         ids = [case.id() for case in suite]
-        core = {shard: [ids[index]] for index, shard in enumerate(MODULE['SHARDS'][:5])}
-        core['remaining'] = [ids[2], ids[5]]
-        research = unittest.TestSuite(list(suite)[6:])
+        core = {shard: [ids[index]] for index, shard in enumerate(MODULE['SHARDS'][:9])}
+        core['remaining'] = [ids[2], ids[9]]
+        research = unittest.TestSuite(list(suite)[10:])
         import tools.run_test_group as runner
 
         with tempfile.TemporaryDirectory() as folder:
@@ -370,13 +374,112 @@ class ShardedEvidenceFolderTests(unittest.TestCase):
                 patch.object(unittest.TestLoader, 'discover', return_value=suite),
                 patch.object(runner, 'partition', return_value={'all': suite, 'core': unittest.TestSuite(), 'research': research}),
                 patch.object(runner, 'core_shard_assignments', return_value=core),
-                patch.object(runner, 'worker_assignments', return_value=[[ids[7]], [ids[6]]]),
+                patch.object(runner, 'worker_assignments', return_value=[[ids[11]], [ids[10]]]),
             ):
                 found, skips, plan = MODULE['discover']()
         self.assertEqual(found, ids)
         self.assertEqual(skips, [])
-        self.assertEqual(plan['research'], {'group': 'research', 'selected': ids[6:], 'executed': [ids[7], ids[6]]})
-        self.assertEqual(plan['remaining'], {'group': 'core', 'selected': [ids[2], ids[5]], 'executed': [ids[2], ids[5]]})
+        self.assertEqual(plan['research'], {'group': 'research', 'selected': ids[10:], 'executed': [ids[11], ids[10]]})
+        self.assertEqual(plan['remaining'], {'group': 'core', 'selected': [ids[2], ids[9]], 'executed': [ids[2], ids[9]]})
+
+    def test_new_v10_shards_enforce_missing_extra_order_identity_and_forged_digest(self):
+        now = datetime.now(timezone.utc)
+        for shard in ('rehearsal-daily', 'full-day-by-hand', 'full-day-matrix'):
+            with self.subTest(missing_folder=shard):
+                folder = self.root / MODULE['artifact_name'](self.ci, shard)
+                folder.rmdir()
+                with self.assertRaises(ValueError):
+                    self.validate_all()
+                folder.mkdir()
+            with self.subTest(validate_new_shard=shard), tempfile.TemporaryDirectory() as tmp:
+                proof_dir = Path(tmp).resolve()
+                ids = ['test_override.Case.test_a', 'test_override.Case.test_b']
+                entry = {'group': 'core', 'selected': list(ids), 'executed': list(ids)}
+                current = {
+                    'ci': {
+                        'GITHUB_SHA': 'a' * 40,
+                        'GITHUB_RUN_ID': '12',
+                        'GITHUB_RUN_ATTEMPT': '2',
+                        'GITHUB_REPOSITORY': 'owner/repo',
+                        'GITHUB_WORKFLOW_REF': 'owner/repo/.github/workflows/windows-desktop.yml@refs/heads/main',
+                        'GITHUB_EVENT_NAME': 'push',
+                    },
+                    'runtime': {'python': '3.13.16'},
+                    'source_inputs': {'tools/run_test_group.py': 'd' * 64},
+                }
+                base_manifest = {
+                    'head_sha': 'a' * 40,
+                    'python': '3.13.16',
+                    'platform': 'win32',
+                    'group': 'core',
+                    'core_shard': shard,
+                    'run_completed': True,
+                    'successful': True,
+                    'tests_run': 2,
+                    'discovered_ids': list(ids),
+                    'selected_ids': list(ids),
+                    'started_ids': list(ids),
+                    'stopped_ids': list(ids),
+                    'discovery_errors': [],
+                    'failures': [],
+                    'errors': [],
+                    'expected_failures': [],
+                    'unexpected_successes': [],
+                    'skipped': [],
+                }
+                base_receipt = {
+                    'schema_version': 2,
+                    'producer_job': 'regression',
+                    'shard': shard,
+                    'completed': True,
+                    'successful': True,
+                    'returncode': 0,
+                    'validation_error': None,
+                    'started_at': (now - timedelta(minutes=5)).isoformat(),
+                    'completed_at': now.isoformat(),
+                    'context_before': copy.deepcopy(current),
+                    'context_after': copy.deepcopy(current),
+                    'files': {},
+                }
+                (proof_dir / 'regression.log').write_bytes(b'shard log\n')
+
+                def write_case(manifest, receipt, *, tamper_digest=False):
+                    (proof_dir / 'tests.json').write_text(json.dumps(manifest), encoding='utf-8')
+                    files = {name: sha256((proof_dir / name).read_bytes()).hexdigest() for name in ('tests.json', 'regression.log')}
+                    if tamper_digest:
+                        files['tests.json'] = '0' * 64
+                    receipt['files'] = files
+                    (proof_dir / 'receipt.json').write_text(json.dumps(receipt), encoding='utf-8')
+
+                write_case(base_manifest, copy.deepcopy(base_receipt))
+                self.assertEqual(MODULE['validate'](proof_dir, current, ids, [], shard, entry, now=now)['shard'], shard)
+
+                for mode in ('reordered', 'wrong-sha', 'wrong-run', 'wrong-attempt', 'wrong-producer', 'wrong-shard', 'forged-digest', 'unknown-skip'):
+                    manifest = copy.deepcopy(base_manifest)
+                    receipt = copy.deepcopy(base_receipt)
+                    tamper = False
+                    if mode == 'reordered':
+                        manifest['started_ids'] = list(reversed(ids))
+                    elif mode == 'wrong-sha':
+                        receipt['context_before']['ci']['GITHUB_SHA'] = 'b' * 40
+                        receipt['context_after']['ci']['GITHUB_SHA'] = 'b' * 40
+                    elif mode == 'wrong-run':
+                        receipt['context_before']['ci']['GITHUB_RUN_ID'] = '99'
+                        receipt['context_after']['ci']['GITHUB_RUN_ID'] = '99'
+                    elif mode == 'wrong-attempt':
+                        receipt['context_before']['ci']['GITHUB_RUN_ATTEMPT'] = '1'
+                        receipt['context_after']['ci']['GITHUB_RUN_ATTEMPT'] = '1'
+                    elif mode == 'wrong-producer':
+                        receipt['producer_job'] = 'build'
+                    elif mode == 'wrong-shard':
+                        manifest['core_shard'] = 'rehearsal' if shard == 'rehearsal-daily' else 'full-day'
+                    elif mode == 'forged-digest':
+                        tamper = True
+                    else:
+                        manifest['skipped'] = [{'id': ids[0], 'reason': 'unreviewed skip'}]
+                    write_case(manifest, receipt, tamper_digest=tamper)
+                    with self.subTest(shard=shard, mode=mode), self.assertRaises(ValueError):
+                        MODULE['validate'](proof_dir, current, ids, [], shard, entry, now=now)
 
     def test_verification_refuses_a_single_shard_and_producer_requires_one(self):
         with tempfile.TemporaryDirectory() as folder:

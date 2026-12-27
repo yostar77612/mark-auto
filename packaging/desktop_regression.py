@@ -2,7 +2,7 @@
 
 Only the regression job produces evidence and only the build job consumes it.
 The regression job runs as one matrix leg per shard of the existing CI partition
-(five whole-module core shards plus the two-worker research group); the build job
+(nine whole-module core shards plus the two-worker research group); the build job
 requires every shard and that their exact selections cover the full discovery once.
 Both independently identify current source/runtime/discovery; no arbitrary
 success file, missing cases, unknown skips or stale run can authorize freezing.
@@ -31,7 +31,18 @@ FILES = ('receipt.json', 'tests.json', 'regression.log')
 MAX_BYTES = 32 * 1024 * 1024
 SCHEMA_VERSION = 2
 # The same partition the offline Windows CI shards run: whole modules, original order.
-SHARDS = ('desktop', 'paper', 'remaining', 'trading', 'rehearsal', 'research')
+SHARDS = (
+    'desktop',
+    'paper',
+    'remaining',
+    'trading',
+    'rehearsal',
+    'rehearsal-daily',
+    'full-day',
+    'full-day-by-hand',
+    'full-day-matrix',
+    'research',
+)
 ARTIFACT_PREFIX = 'desktop-full-regression-'
 
 

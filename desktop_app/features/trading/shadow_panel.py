@@ -11,7 +11,7 @@ from PySide6.QtCore import QIODevice, QSaveFile, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QHeaderView, QLabel, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
-from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
+from desktop_app.features.trading.market_watch import PendingRequests, _Result, request_error_text, start_request
 from desktop_app.features.trading.page_help import HelpText
 from desktop_app.features.trading.trading_page_widgets import EmptyTableState
 from desktop_app.features.trading.widgets import button, measured_once
@@ -383,6 +383,7 @@ class ShadowPanel(QWidget):
                     self.render_view(value)
                 else:
                     self._unread()
+                    self.state_line.setText(request_error_text(error, 'shadow.load_failed'))
             if self._again:
                 self._again = False
                 self.refresh()

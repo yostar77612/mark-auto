@@ -849,9 +849,57 @@
             "symbol": "RefetchTests.setUp"
           },
           "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_m12_exit_before_daily_data.py",
+            "kind": "assignment",
+            "name": "days",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "Week.__init__"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_m12_notice_reader.py",
+            "kind": "assignment",
+            "name": "parameters",
+            "occurrence": 1,
+            "receiver": "self.record",
+            "symbol": "DecidedExitTests.test_a_minute_strategy_wanted_out_while_it_was_paused"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_m12_slow_store.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self.session",
+            "symbol": "SlowStoreTests.setUp"
+          },
+          "count": 1
         }
       ]
     },
-    "symbol_aliases": []
+    "symbol_aliases": [
+      {
+        "original": {
+          "attribute": "parameters",
+          "name": "parameters",
+          "page": "strategy_page",
+          "patch_sensitive": false
+        },
+        "current": {
+          "attribute": "parameters",
+          "name": "parameters",
+          "page": "strategy_page",
+          "patch_sensitive": true
+        }
+      }
+    ]
   }
 }

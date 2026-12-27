@@ -86,7 +86,7 @@ class ManualRecovery:
                     self.candidates.addItem(reference, reference)
                 self.candidates.setCurrentIndex(max(0, self.candidates.findData(selected)))
         waiting = pending is not None and pending.request_id in self.resolutions
-        ready = pending is not None and state.manual.confirmed and not self.controller.busy() and not waiting
+        ready = pending is not None and state.manual.confirmed and not self.controller.command_running() and not waiting
         self.candidates.setEnabled(ready and bool(candidates))
         self.adopt.setEnabled(ready and bool(candidates))
         self.declare.setEnabled(ready and not candidates)
@@ -100,7 +100,9 @@ class ManualRecovery:
     def resolve(self, adopt):
         controller, state = self.controller, self.controller.window.state
         pending = self.pending(state)
-        if pending is None or controller.busy() or not state.manual.confirmed or pending.request_id in self.resolutions:
+        if controller.refuse_while_busy():
+            return
+        if pending is None or not state.manual.confirmed or pending.request_id in self.resolutions:
             return
         reference = self.candidates.currentData() if adopt else ''
         if adopt and reference not in pending.candidates or not adopt and pending.candidates:

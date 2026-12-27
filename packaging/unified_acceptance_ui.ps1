@@ -27,6 +27,7 @@ function Close-OwnedUnifiedAcceptanceWindow($Owned, [Diagnostics.Stopwatch]$Cloc
   $typeProperty=[Windows.Automation.AutomationElement]::ControlTypeProperty
   $idProperty=[Windows.Automation.AutomationElement]::AutomationIdProperty
   $nameProperty=[Windows.Automation.AutomationElement]::NameProperty
+  $helpTextProperty=[Windows.Automation.AutomationElement]::HelpTextProperty
   $enabledProperty=[Windows.Automation.AutomationElement]::IsEnabledProperty
   function Confirm-CloseIdentity {
     if ($Clock.ElapsedMilliseconds -ge 15000) { throw 'Window did not close cleanly' }
@@ -89,10 +90,26 @@ function Close-OwnedUnifiedAcceptanceWindow($Owned, [Diagnostics.Stopwatch]$Cloc
     $text=@($items | Where-Object { $_.GetCachedPropertyValue($typeProperty) -eq [Windows.Automation.ControlType]::Text -and $_.GetCachedPropertyValue($nameProperty) })
     $confirm=@($items | Where-Object { $_.GetCachedPropertyValue($typeProperty) -eq [Windows.Automation.ControlType]::Button -and $_.GetCachedPropertyValue($nameProperty) -ceq [regex]::Unescape('\u78ba\u8a8d\u6b64\u7bc4\u570d') })
     if ($text.Count -ne 1 -or $confirm.Count -ne 1) { throw 'Close dialog scope is incomplete or ambiguous' }
-    $environment=Find-OwnedCloseElement '.environment' ([Windows.Automation.ControlType]::ComboBox) ''
-    $account=Find-OwnedCloseElement '.account_context' ([Windows.Automation.ControlType]::ComboBox) ''
-    $environmentValue=$environment.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).get_Current().get_Value()
-    $accountValue=$account.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).get_Current().get_Value()
+    $badge=Find-OwnedCloseElement '.header_environment_badge' ([Windows.Automation.ControlType]::Button) ''
+    Confirm-CloseIdentity
+    if ($badge.GetCurrentPropertyValue($pidProperty) -ne $ownedPid) { throw 'Close scope badge ownership changed' }
+    $badgeName=$badge.GetCurrentPropertyValue($nameProperty,$true)
+    $badgeHelp=$badge.GetCurrentPropertyValue($helpTextProperty,$true)
+    $notSupported=[Windows.Automation.AutomationElement]::NotSupported
+    $envPrefix=[regex]::Unescape('\u74b0\u5883\uff1a')
+    $expectedBadgeName=$envPrefix+[regex]::Unescape('\u672c\u6a5f\u6a21\u64ec')
+    if ([object]::ReferenceEquals($badgeName,$notSupported) -or -not ($badgeName -is [string]) -or $badgeName -cne $expectedBadgeName) {
+      throw 'Close scope badge environment is missing or not LOCAL'
+    }
+    if ([object]::ReferenceEquals($badgeHelp,$notSupported) -or -not ($badgeHelp -is [string]) -or [string]::IsNullOrWhiteSpace($badgeHelp)) {
+      throw 'Close scope badge details missing'
+    }
+    $badgeLines=@($badgeHelp -split "\r?\n")
+    if ($badgeLines.Count -ne 2 -or [string]::IsNullOrWhiteSpace($badgeLines[0]) -or [string]::IsNullOrWhiteSpace($badgeLines[1]) -or $badgeLines[0].Contains("`r") -or $badgeLines[1].Contains("`r")) {
+      throw 'Close scope badge details malformed'
+    }
+    $environmentValue=$badgeName.Substring($envPrefix.Length)
+    $accountValue=$badgeLines[1]
     Assert-EmptyLocalAcceptanceClose $Stage $environmentValue $accountValue $text[0].GetCachedPropertyValue($nameProperty)
     if ([MarkAutoAcceptanceJob]::OwnedDialog($AcceptanceJob,$Owned.Handle,$hwnd,[regex]::Unescape('\u6838\u5c0d\u64cd\u4f5c\u7bc4\u570d')) -ne $dialogHandle) {
       throw 'Close dialog identity changed before confirmation'
@@ -120,6 +137,12 @@ function Close-OwnedUnifiedAcceptanceWindow($Owned, [Diagnostics.Stopwatch]$Cloc
   Confirm-CloseIdentity
   if ($settings.GetCurrentPropertyValue($pidProperty) -ne $ownedPid -or -not $settings.get_Current().get_IsEnabled()) { throw 'Close navigation ownership or eligibility changed' }
   $settings.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+  $backup=Find-OwnedCloseElement '.settings_tabs.qt_tabwidget_tabbar' ([Windows.Automation.ControlType]::TabItem) ([regex]::Unescape('\u5099\u4efd\u8207\u66f4\u65b0')) -Enabled
+  Confirm-CloseIdentity
+  if ($backup.GetCurrentPropertyValue($pidProperty) -ne $ownedPid -or -not $backup.get_Current().get_IsEnabled()) { throw 'Close settings tab ownership or eligibility changed' }
+  $backupPattern=$backup.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern)
+  if ($null -eq $backupPattern) { throw 'Close settings tab selection pattern unavailable' }
+  $backupPattern.Select()
   $shutdown=Find-OwnedCloseElement '.shutdown_button' ([Windows.Automation.ControlType]::Button) '' -Enabled
   Invoke-OwnedCloseElement $shutdown
   Confirm-EmptyCloseDialog 'shutdown'

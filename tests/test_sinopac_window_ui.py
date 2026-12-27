@@ -167,12 +167,12 @@ class SinopacWindowUiTests(unittest.TestCase):
 
     def test_fee_and_connection_draft_survive_polls_then_follow_accepted_persistence(self):
         panel = self.window.broker_panel
-        panel.fee_group.setChecked(True)
+        self.assertFalse(panel.fee_group.isCheckable())  # a settings tab of its own, saved by its own button
         panel.fee_discount.selectAll()
         QTest.keyClicks(panel.fee_discount, '0.25')
         self.window.apply_state(replace(self.window.state, market_revision=1))
         self.assertEqual(panel.settings().fee_discount, Decimal('0.25'))
-        panel.save_connect.click()
+        panel.fee_save.click()
         self.drain()
         self.assertEqual(self.facade.commands[-1].sinopac_settings.fee_discount, Decimal('0.25'))
         self.assertFalse(panel.dirty)

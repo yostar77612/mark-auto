@@ -1,16 +1,18 @@
 """Automatic execution facts and explicit reconcile-then-resume controls."""
 
+from dataclasses import replace
 from time import monotonic
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFormLayout, QGroupBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from desktop_app.features.trading.auto_preflight import REFRESH_SECONDS
-from desktop_app.features.trading.conclusion import automatic_status, engine_status, next_action_text, shown_reasons
+from desktop_app.features.trading.conclusion import automatic_status, automatic_text, engine_status, faulted, next_action_text, shown_reasons
 from desktop_app.features.trading.flow_layout import FlowLayout
 from desktop_app.features.trading.labels import state_label
 from desktop_app.features.trading.shell_parts import WholeOrNothingLabel
-from desktop_app.features.trading.trading_page import confirm_trading_action, position_time
+from desktop_app.features.trading.trading_page import confirm_trading_action, order_trading_focus, position_time
+from desktop_app.features.trading.trading_page_state import engine_warning, explain, short_warning, stop_warning
 from desktop_app.features.trading.widgets import button
 from desktop_app.features.trading.daily_execution import DailyExecution
 from desktop_app.strings.catalog import ui_text
@@ -18,6 +20,7 @@ from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.domain.models import Environment
 
 _PASSING_ANSWER_SECONDS = 10.0
+_KNOWN_STATES = ('RUNNING', 'WAITING_SESSION', 'PAUSED_WAITING_RESUME')
 _PREVIEW_SECONDS = 3 * REFRESH_SECONDS  # two renewals may be missed (typing pauses them) before a preview expires
 
 
@@ -66,6 +69,8 @@ class AutomaticControls:
             card_layout.addWidget(self.cards[index])
         overview.insertWidget(overview.indexOf(window.overview_conclusion) + 1, cards)
         self.panels = []
+        self.resume_reasons = []
+        self.drawn_reachable = True  # whether the engine answered when this was last drawn
         self.daily_panels = []
         for index, name in ((0, 'overview'), (3, 'trading')):
             group = QGroupBox(ui_text('u4.automatic'))
@@ -81,6 +86,9 @@ class AutomaticControls:
             controls.addWidget(reconcile)
             controls.addWidget(resume)
             layout.addLayout(controls)
+            reason = plain_label(name + '_auto_resume_reason')
+            self.resume_reasons.append(reason)
+            layout.addWidget(reason)
             daily = DailyExecution(window, name)
             layout.addWidget(daily)
             self.daily_panels.append(daily)
@@ -89,9 +97,11 @@ class AutomaticControls:
                 overview.insertWidget(overview.count() - 1, group)
                 group.hide()
             else:
-                window.pages.widget(index).widget().layout().insertWidget(1, group)
+                page = window.pages.widget(index).widget().layout()
+                page.insertWidget(page.indexOf(window.trading_advanced), group)
             self.panels.append((status, evaluations, reconcile, resume))
         self._preflight()
+        order_trading_focus(window, self)
 
     @staticmethod
     def scope(state):
@@ -152,9 +162,18 @@ class AutomaticControls:
         self._show_answer(ui_text('v2.working'))
 
     def operation_finished(self):
+        if self.drawn_reachable != self.window._engine_reachable:
+            self.render(self.window.state)  # no new state arrives while the engine does not answer
         asked, self.asked = self.asked, None
-        if asked is not None and asked == self.scope(self.window.state):
+        if asked is None:
+            return
+        if asked == self.scope(self.window.state):
             self.reconcile()  # or it goes on waiting, when the other of the two operations still runs
+        else:  # another account or day by now: the press is over, and what ran before it must not read as its answer
+            before, refusal = self.window.feedback_bar.text, self._refusal('automatic_request_not_sent')
+            self._show_answer(refusal)
+            if before:
+                self.window.feedback_bar.show_message(before + ' ' + refusal)
 
     def _refusal(self, code):
         texts = self.window.strategy_error_texts
@@ -171,7 +190,7 @@ class AutomaticControls:
         bar = self.window.feedback_bar
         if text:
             bar.show_message(text)
-        elif previous and bar.message.text() == previous:
+        elif previous and bar.text == previous:
             bar.show_message('')
 
     def _show_summary(self):
@@ -269,6 +288,10 @@ class AutomaticControls:
             status, short = automatic_status(state.automatic)
             reasons = '\n'.join(error_next(code, self.window) for code in shown_reasons(state.automatic))
             explanation = self.window.strategy_error_texts.get(state.automatic.reasons[0], (ui_text('watch.unknown'), ''))[0] if state.automatic.reasons else ''
+        self.drawn_reachable = self.window._engine_reachable
+        warning = engine_warning(self.window, state)
+        if warning and not faulted(state.automatic):
+            status, short, explanation = ui_text('ux2.unknown_state'), ui_text('ux2.unknown_state'), warning
         # One short status in the bar; the sentence that explains it is already in the cards below and in the tooltip.
         first_line = explanation.splitlines()[0] if explanation else ''
         self.header.setText(status)
@@ -276,7 +299,8 @@ class AutomaticControls:
         self.header.setToolTip('\n'.join(part for part in (status, first_line, reasons) if part))
         self.header.setAccessibleName(status + ' ' + first_line + ' ' + reasons)
         self.stop.setText(ui_text('m2t.live_stop') if state.environment is Environment.LIVE else ui_text('u4.stop_all'))
-        self.stop.setToolTip(ui_text('m2t.live_stop_hint') if state.environment is Environment.LIVE else ui_text('u4.stop_semantics'))
+        usual = ui_text('m2t.live_stop_hint' if state.environment is Environment.LIVE else 'u4.stop_semantics')
+        explain(self.stop, stop_warning(self.window, state) or usual)
         evaluations = state.automatic.evaluations
         if evaluations:
             last = max(evaluations, key=lambda item: item.evaluated_at)
@@ -296,22 +320,15 @@ class AutomaticControls:
             details = ui_text('u4.no_evaluation')
         live = state.environment is Environment.LIVE
         can_resume = not live and paused and state.reconciliation_verified and self.reconciled_scope == self.scope(state)
-        resume_hint = (
-            ui_text('m2t.orders_disabled')
-            if live
-            else ui_text('u4.reconcile_first')
-            if paused
-            else ui_text('u4.daily_pending')
-            if state.automatic.state == 'WAITING_SESSION'
-            else ui_text('u4.running')
-        )
+        resume_hint = warning or self._resume_hint(state, can_resume)
         # The AUTO_* commands exist only on the broker-simulation engine; the local engine is reconciled and resumed
         # from the strategy controls ("對帳並查看異常" / "對帳後恢復新倉"), so these buttons would only be refused there.
         broker = state.environment is not Environment.LOCAL
         self.header_resume.setVisible(broker)
         self.header_resume.setEnabled(can_resume)
-        self.header_resume.setToolTip(resume_hint)
-        self.summary = '\n'.join(part for part in (status, reasons) if part)
+        explain(self.header_resume, resume_hint)
+        stale = warning if warning and not faulted(state.automatic) else ''
+        self.summary = '\n'.join(part for part in (status, stale, reasons) if part)
         if self.answer_scope != self.scope(state):
             self._set_answer('')
         elif (
@@ -322,12 +339,17 @@ class AutomaticControls:
         elif self.answer == ui_text('v2.event_reconciled') and not state.reconciliation_verified:
             self._set_answer('')
         self._show_summary()
+        open_question = paused or state.automatic.state not in _KNOWN_STATES
+        for reason in self.resume_reasons:
+            reason.setText(short_warning(self.window, state) or resume_hint)
+            reason.setVisible(broker and (bool(warning) or live or (open_question and not can_resume)))
         for _, evaluation, reconcile, resume in self.panels:
             evaluation.setText(details)
             reconcile.setVisible(broker)
             resume.setVisible(broker)
             resume.setEnabled(can_resume)
-            resume.setToolTip(resume_hint)
+            explain(resume, resume_hint)
+            explain(reconcile, warning or ui_text('ux2.trading.auto_reconcile_hint'))
         view, previewing = self.checklist(state)
         self.preview_note.setVisible(previewing)
         rows = {item.key: item for item in view.checks} if view is not None else {}
@@ -352,7 +374,26 @@ class AutomaticControls:
         for daily in self.daily_panels:
             daily.render(state)
         if self.window.style_automatic_controls is not None:
-            self.window.style_automatic_controls(self.window, state)
+            uncertain = stale or (broker and state.automatic.state not in _KNOWN_STATES)
+            # The styles know three states and paint any other one as going well.
+            shown = replace(state, automatic=replace(state.automatic, state='PAUSED_WAITING_RESUME')) if uncertain else state
+            self.window.style_automatic_controls(self.window, shown)
+
+    @staticmethod
+    def _resume_hint(state, can_resume):
+        """Why the automatic run can or cannot be resumed now, while the engine answers and has no fault."""
+        if state.environment is Environment.LIVE:
+            return ui_text('m2t.orders_disabled')
+        if can_resume:
+            return ui_text('ux2.trading.auto_resume_ready')
+        if state.automatic.state == 'PAUSED_WAITING_RESUME':
+            return ui_text('u4.reconcile_first')
+        if state.automatic.state == 'WAITING_SESSION':
+            return ui_text('u4.daily_pending')
+        if state.automatic.state == 'RUNNING':
+            return ui_text('ux2.trading.auto_running')
+        automatic_text(state.automatic.state)  # logs the code this version does not know
+        return ui_text('ux2.trading.auto_unknown')
 
     def _summarize_checklist(self, view, failed):
         passed = view is not None and not failed and not view.blocked_today

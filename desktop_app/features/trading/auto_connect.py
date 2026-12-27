@@ -47,7 +47,8 @@ class AutoConnect:
         if self.attempts and view.phase == 'DISCONNECTED' and view.error_code:
             # The engine keeps the attempted environment after a failure, so judge by phase and error.
             self.active = False
-            window._feedback(ui_text('autoconnect.failed').format(reason_text(view.error_code)))
+            if window.connection_owns_line():  # never over the answer of a stop or any other command
+                window._feedback(ui_text('autoconnect.failed').format(reason_text(view.error_code)))
             return False
         if view.phase != 'DISCONNECTED' or view.environment is not None or view.error_code:
             self.active = False  # connecting or connected (by us or by the user), or an error left from before we tried

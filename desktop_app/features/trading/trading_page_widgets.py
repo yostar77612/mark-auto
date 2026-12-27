@@ -8,6 +8,31 @@ from desktop_app.features.trading.widgets import button
 from desktop_app.strings.catalog import ui_text
 
 
+def plain_line(name):
+    """A line of plain text that takes no room while it has nothing to say."""
+    widget = QLabel()
+    widget.setObjectName(name)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setWordWrap(True)
+    widget.hide()
+    return widget
+
+
+def keep_unselected(table):
+    """Qt selects the neighbour when the current row is removed, even if nothing was selected. What nobody chose stays unchosen.
+
+    Tabbing into a table, or clearing its selection, leaves a current row without a selection.
+    """
+    removal = table.rowsAboutToBeRemoved
+
+    def rows_about_to_be_removed(parent, first, last):
+        if not table.selectedItems():
+            table.setCurrentCell(-1, -1)
+        removal(parent, first, last)
+
+    table.rowsAboutToBeRemoved = rows_about_to_be_removed
+
+
 class PositionColumns(QObject):
     def __init__(self, table, header, saved, save, notify, *, defaults=(0, 1, 2, 5, 8, 9), name='position_columns', caption=None, hint=None):
         super().__init__(table)

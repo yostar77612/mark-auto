@@ -52,6 +52,7 @@ V2_ERROR_TEXT = {
     'daily_signal_not_authorized': ErrorText('日 K 送單缺少有效的已保存訊號授權。', '先完成對帳與檢查，並由使用者恢復；沒有明確訊號不會下單。'),
     'daily_signal_source_unverified': ErrorText('日 K 訊號來源尚未驗證。', '先取得與研究一致的官方日 K 證據；不會使用分鐘合成或未知來源開新倉。'),
     'daily_signal_basis_mismatch': ErrorText('研究與執行的日 K 價格基準不一致。', '核對官方來源、還原方式及觀察日期後重新研究，不會拼接不同基準。'),
+    'daily_data_preparing': ErrorText('日線資料還沒準備好，日線策略的訊號暫緩判定。', '停損與強制平倉照常；資料準備好後會自動判定，過了下一個開盤就不再補判。'),
     'daily_signal_not_available': ErrorText('官方日 K 尚未完整可用。', '等待可信資料完成；不補造缺少的價格或跨交易日追單。'),
     'research_cancelled': ErrorText('研究已取消，未發布新的證據。', '既有研究結果保留；需要時可重新執行。'),
     'stock_entitlement_unknown': ErrorText(

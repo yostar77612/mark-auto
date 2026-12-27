@@ -117,7 +117,6 @@ def render_manual(controller, state):
     simulation = state.environment is Environment.BROKER_SIMULATION
     form.setVisible(simulation)
     form.connect_button.setVisible(simulation and not controller.matches(state))
-    _role(controller.window.reconcile_button, 'secondary' if simulation else 'primary')
     _role(form.submit, 'primary' if simulation else 'secondary')
     scope_changed = controller.scope != manual.scope
     if scope_changed:
@@ -177,12 +176,11 @@ def render_manual(controller, state):
         if (scope.context_id, scope.account_ref, scope.environment) == (state.context_id, state.account_ref, state.environment)
     )
     form.status.setToolTip(ui_text('m2m.pending_identity').format(', '.join(identities)) if identities else '')
-    ready = simulation and controller.matches(state) and not controller.busy() and not unresolved
+    # The reading of every second is no reason to switch a control off: the focus would leave it. A press during it is answered.
+    ready = simulation and controller.matches(state) and not controller.command_running() and not unresolved
     if manual.confirmed:
         form.capital.setText('' if manual.capital is None else str(manual.capital))
-    # Typing must survive the background refresh: disabling a focused field makes Qt move the focus to the next button.
-    editable = simulation and controller.matches(state) and not controller.command_running() and not unresolved
-    form.capital.setEnabled(editable and not manual.confirmed)
+    form.capital.setEnabled(ready and not manual.confirmed)
     next_text = (
         ui_text('m2t.open_strategy')
         if state.environment is Environment.LOCAL
@@ -194,7 +192,7 @@ def render_manual(controller, state):
         empty.next.setText(next_text)
         empty.next.setAccessibleName(next_text)
     for widget in (form.instrument, form.side, form.quantity, form.price, form.stop):
-        widget.setEnabled(editable)
+        widget.setEnabled(ready)
     form.prepare.setEnabled(ready and manual.can_prepare and not manual.confirmed)
     form.test_order.setEnabled(ready and manual.can_test)
     form.preview_button.setEnabled(ready and manual.can_preview and instrument is not None and instrument.tradable and not stock_sell)
@@ -207,8 +205,12 @@ def render_manual(controller, state):
     can_submit = manual.can_test if preview and preview.purpose is ManualPurpose.DIAGNOSTIC_TMF else manual.can_submit
     form.submit.setEnabled(ready and can_submit and preview is not None and preview.allowed)
     form.preview.setToolTip(ui_text('m2m.source_details').format(preview.funds_source, preview.cost_source) if preview else '')
-    controller.cancel.setEnabled(ready and manual.can_mutate and controller.selected_order() is not None)
-    controller.amend.setEnabled(controller.cancel.isEnabled())
+    can_change = ready and manual.can_mutate and controller.selected_order() is not None
+    if not can_change and controller.window.focusWidget() in (controller.cancel, controller.amend):
+        # Left to itself the focus goes on to the reconciliation, which the next key press would send without a question.
+        controller.window.orders.setFocus()
+    controller.cancel.setEnabled(can_change)
+    controller.amend.setEnabled(can_change)
     if simulation:
         position_id = selected_id(controller.window.positions)
         owned = any(
@@ -217,7 +219,6 @@ def render_manual(controller, state):
         )
         can_exit = ready and manual.can_mutate and manual.confirmed and manual.capital is not None and owned
         controller.window.flatten_button.setEnabled(can_exit)
-        controller.window.flatten_button.setToolTip(ui_text('m2m.exit_source' if can_exit else 'm2m.not_ready'))
         controller.window.resume_button.setText(ui_text('m2m.resume'))
         controller.window.resume_button.setEnabled(ready and manual.confirmed and manual.halted and manual.capital is not None)
     else:

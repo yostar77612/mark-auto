@@ -77,6 +77,7 @@ class ModelSessionSnapshot:
     today: date
     closed_today: bool
     cache_key: tuple
+    revision: object = None
 
 
 def _capital_per_contract(risk_per_contract: Decimal, close: Decimal) -> Decimal:
@@ -110,6 +111,8 @@ class ResearchStrategyBoard:
         self._cache: tuple[tuple, ResearchStrategyView] | None = None
         self._session_cache: tuple[tuple, ModelSessionSnapshot] | None = None
         self._model_cache: dict[tuple, tuple[ModelResult, ModelSessionSnapshot]] = {}
+        self._incomplete_gap: ModelSessionSnapshot | None = None
+        self._last_history_gap: ModelSessionSnapshot | None = None
 
     def _is_trading_day(self, day: date) -> bool:
         if self.is_trading_day is not None:
@@ -136,6 +139,7 @@ class ResearchStrategyBoard:
             raise DomainError('research_model_source_unavailable', 'K-line store unavailable')
         current = now or self.now()
         try:
+            revision = self.model_revision(instrument_id, wait=True)
             last = self.store.last_bar(instrument_id)
             settle = frozenset(self.settlement_days())
         except Exception as error:
@@ -143,21 +147,71 @@ class ResearchStrategyBoard:
         today = current.astimezone(TAIPEI).date()
         closed_today = session_closed(today, today in settle, current)
         post_delay = closed_today and _post_settle_delay(today, settle, current)
-        key = (instrument_id, None if last is None else last.end, today, closed_today, post_delay, settle)
+        key = (instrument_id, None if last is None else last.end, today, closed_today, post_delay, settle, revision)
         if self._session_cache is not None and self._session_cache[0] == key:
             return self._session_cache[1]
         try:
             sessions = self._read_sessions(instrument_id, current, today, settle)
+            after = self.model_revision(instrument_id, wait=True)
         except Exception as error:
             raise DomainError(_reason(error), 'research model sessions unavailable') from error
-        snapshot = ModelSessionSnapshot(sessions, settle, today, closed_today, key)
-        self._session_cache = (key, snapshot)
-        self._model_cache.clear()
+        snapshot = ModelSessionSnapshot(sessions, settle, today, closed_today, key, revision)
+        if after == revision:
+            self._session_cache = (key, snapshot)
+            self._model_cache.clear()
         return snapshot
+
+    def model_revision(self, instrument_id: str = DEFAULT_INSTRUMENT, *, wait: bool):
+        """A bounded verification of data changes for one instrument, including edits behind the last bar."""
+        read = getattr(self.store, 'model_revision', None)
+        if read is None:
+            return None
+        try:
+            return read(instrument_id, wait=wait)
+        except TypeError:
+            return read(wait=wait)
 
     def forget_sessions(self) -> None:
         """Minutes that were filled in before the last one do not change its time, so the key of the cache does not show them."""
         self._session_cache = None
+        self._incomplete_gap = None
+
+    def note_incomplete_gap(self, snapshot: ModelSessionSnapshot | None) -> None:
+        """Remember one consistent ordinary-gap snapshot until its data changes or is invalidated."""
+        if snapshot is None:
+            self._incomplete_gap = None
+            return
+        if self._session_cache is not None and self._session_cache[1] is snapshot:
+            self._incomplete_gap = snapshot
+
+    def gap_snapshot_cleared(self, snapshot: ModelSessionSnapshot) -> bool:
+        """Whether ``snapshot`` was forgotten by a verified disagreement check."""
+        return self._incomplete_gap is not snapshot
+
+    def pending_gap_snapshot(self, instrument_id: str = DEFAULT_INSTRUMENT, *, now: datetime | None = None) -> tuple[ModelSessionSnapshot, object] | None:
+        """Return a previously observed ordinary-gap snapshot when the same base key advanced revision."""
+        prior = self._incomplete_gap
+        if prior is None or prior.cache_key[0] != instrument_id:
+            return None
+        if self.store is None:
+            raise DomainError('research_model_source_unavailable', 'K-line store unavailable')
+        current = now or self.now()
+        try:
+            revision = self.model_revision(instrument_id, wait=True)
+            last = self.store.last_bar(instrument_id)
+            settle = frozenset(self.settlement_days())
+        except Exception as error:
+            raise DomainError(_reason(error), 'research model data unavailable') from error
+        today = current.astimezone(TAIPEI).date()
+        closed_today = session_closed(today, today in settle, current)
+        post_delay = closed_today and _post_settle_delay(today, settle, current)
+        base_key = (instrument_id, None if last is None else last.end, today, closed_today, post_delay, settle)
+        if base_key != prior.cache_key[:6]:
+            self._incomplete_gap = None
+            return None
+        if revision is None or revision == prior.revision:
+            return None
+        return prior, revision
 
     def history_whole(self, snapshot: ModelSessionSnapshot, today: date) -> bool:
         """Whether ``snapshot`` misses no day session between its first one and ``today``; asks for those that are missing.
@@ -165,6 +219,7 @@ class ResearchStrategyBoard:
         A day is there with every minute of it, or once its whole session was downloaded: the official history has few
         minutes of some days and none of a holiday or a day closed by a typhoon. Only the day sessions are looked at, as
         nights may never have been fetched. ``today`` is asked for like the others; whether it is whole is judged elsewhere."""
+        self._last_history_gap = None
         settle, now = snapshot.settlement_days, self.now()
         kept = {session.trade_date: session for session in snapshot.sessions.sessions}
         if not kept:
@@ -184,6 +239,7 @@ class ResearchStrategyBoard:
             if missing:
                 self._ask_for(missing, settle, now)
             if any(day < today for day in missing):
+                self._last_history_gap = snapshot
                 return False
             return self._agrees(snapshot, [day for day in thin if day < today and day not in fetched], kept, now)
         except (DomainError, OSError) as error:  # the store is a disk boundary: what it cannot say is not there
@@ -242,7 +298,7 @@ class ResearchStrategyBoard:
         snapshot = self.load_sessions(instrument_id, now=now)
         cache_key = (snapshot.cache_key, model_id, capital, risk_fraction)
         cached = self._model_cache.get(cache_key)
-        if cached is not None:
+        if cached is not None and cached[1] is snapshot:  # sessions read again have the same key
             return cached
         result = run_model(snapshot.sessions, model_id, capital=capital, risk_fraction=risk_fraction)
         pair = (result, snapshot)
@@ -258,17 +314,24 @@ class ResearchStrategyBoard:
         risk_fraction: Decimal = DEFAULT_RISK_FRACTION,
         now: datetime | None = None,
     ) -> tuple[ModelResult, ModelSessionSnapshot] | None:
-        """Return an already-prepared evaluation for today without disk I/O or model compute."""
+        """Reuse a result after a read failure only if its source can still prove the revision."""
         if self._session_cache is None:
             return None
         snapshot = self._session_cache[1]
+        try:
+            revision = self.model_revision(instrument_id, wait=True)
+        except Exception:
+            return None
+        if revision is None or revision != snapshot.revision:
+            return None
         current = now or self.now()
         today = current.astimezone(TAIPEI).date()
         closed_today = session_closed(today, today in snapshot.settlement_days, current)
         post_delay = closed_today and _post_settle_delay(today, snapshot.settlement_days, current)
         if snapshot.cache_key[0] != instrument_id or snapshot.today != today or snapshot.closed_today != closed_today or snapshot.cache_key[4] != post_delay:
             return None
-        return self._model_cache.get((snapshot.cache_key, model_id, capital, risk_fraction))
+        found = self._model_cache.get((snapshot.cache_key, model_id, capital, risk_fraction))
+        return found if found is not None and found[1] is snapshot else None
 
     def view(self, query: ResearchStrategyQuery) -> ResearchStrategyView:
         if self.store is None:

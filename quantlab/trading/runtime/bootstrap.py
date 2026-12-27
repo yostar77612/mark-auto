@@ -1,17 +1,28 @@
 """Host composition for local engines and explicit disconnected broker contexts."""
 
 from dataclasses import dataclass, replace
+from concurrent.futures import Future, wait
 from contextlib import nullcontext
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import stat
-from threading import RLock, Thread, current_thread
+from threading import Lock, RLock, Thread, current_thread
 from time import monotonic
 from typing import Callable, Protocol
 from uuid import uuid4
 
 from quantlab.trading.adapters.storage.ledger import Ledger
-from quantlab.trading.application.contracts import AccountView, TradingFacade, UiAction, UiCommand, UiReceipt, UiState
+from quantlab.trading.application.contracts import (
+    AccountView,
+    MarketHealthView,
+    MarketWatchView,
+    OverviewMarketSummary,
+    TradingFacade,
+    UiAction,
+    UiCommand,
+    UiReceipt,
+    UiState,
+)
 from quantlab.trading.application.codec import dumps, loads, register
 from quantlab.trading.application.engine import TradingEngine
 from quantlab.trading.application.facade import LocalFacade
@@ -103,6 +114,54 @@ def preview_preflight_receipt(bundle: 'RuntimeBundle', command: UiCommand) -> Ui
         return UiReceipt(False, error.code, entry.explanation + ' ' + entry.action)
 
 
+class Beside:
+    """Work that may wait for the K-line store or the broker, for callers that may not wait for either.
+
+    One piece at a time, each on a thread of its own. While one is late nobody waits for it, and no other begins."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self._turn, self._late = Lock(), False
+
+    def run(self, work: Callable[[], object], seconds: float) -> Future | None:
+        """The finished work, or None when it is not done in time; it is then finished all the same."""
+        until = monotonic() + seconds
+        if not self._turn.acquire(timeout=0 if self._late else seconds):
+            return None
+        self._late = False
+        done: Future = Future()
+
+        def do() -> None:
+            try:
+                done.set_result(work())
+            except BaseException as error:  # raised to whoever asks for the result
+                done.set_exception(error)
+            finally:
+                self._turn.release()
+
+        try:
+            Thread(target=do, name=self.name, daemon=True).start()
+        except RuntimeError:
+            self._turn.release()
+            raise
+        if wait((done,), max(0.0, until - monotonic())).not_done:
+            self._late = True
+            return None
+        return done
+
+
+# A snapshot waits no longer than this for the market part, of which it then shows the round before.
+_MARKET_VIEW_SECONDS = 0.3
+
+
+@dataclass(frozen=True)
+class MarketSeen:
+    views: tuple[MarketWatchView, ...]
+    health: OverviewMarketSummary
+    revision: int
+    connection: str
+
+
 @dataclass
 class RuntimeBundle:
     launch: RuntimeLaunch
@@ -124,6 +183,8 @@ class RuntimeBundle:
     screener_board: object | None = None
     research_strategies: object | None = None
     shadow: object | None = None  # M12-A: view(query) and close(); it never holds a gateway or the engine
+    notices: object | None = None  # M12-B: view(query) and close(); it never holds a gateway or the engine
+    loop_faults: object | None = None  # what the loops of the server met, for the notices
     market_daily_store: object | None = None
     market_daily_backfill: object | None = None
     market_preferences: object | None = None
@@ -166,7 +227,11 @@ class RuntimeBundle:
             self.automatic_runtime = AutomaticRuntime(self)
         if self.engine is not None:
             self.watch_settings.restore(self.engine)
+        # Every command and snapshot needs this lock, so nothing under it, or under the engine's, may wait for the market
+        # terminal, its history or the K-line store: see _market and _market_command.
         self.lock = RLock()
+        self.market_commands = Lock()  # taken before self.lock
+        self.market_beside, self.market_seen = Beside('markauto-market-view'), None
         self.version_offset = 0
         self.transitioning = False
         self.closing = False
@@ -299,14 +364,38 @@ class RuntimeBundle:
                 raise DomainError('candidate_unavailable')
             return self.engine.auto_runtime.candidates()
 
+    def _look_at_market(self) -> None:
+        views = self.market_terminal.views()
+        self.market_seen = MarketSeen(
+            views, self.market_terminal.health(views), self.market_terminal.market_revision, self.market_connection.connection_status()
+        )
+
+    def _market(self) -> MarketSeen | None:
+        """What the market terminal shows, or what it showed when it last answered, said to be as old as it is."""
+        terminal = self.market_terminal
+        if terminal is None or not terminal.active:
+            return None
+        done = self.market_beside.run(self._look_at_market, _MARKET_VIEW_SECONDS)
+        if done is not None:
+            done.result()
+            return self.market_seen
+        seen = self.market_seen
+        if seen is None:
+            blank = tuple(MarketWatchView(instrument_id=key, health=MarketHealthView(key)) for key in (*terminal.watchlist, terminal.selected))
+            seen = MarketSeen(blank, OverviewMarketSummary(), 0, '')
+        views = terminal.as_of_now(seen.views)
+        health = replace(seen.health, instruments=tuple(view.health for view in views), has_warning=any(view.health.freshness != 'LIVE' for view in views))
+        session, status = self.market_connection.session, self.market_connection.status
+        lost = status == 'CONNECTED' and (session is None or not session.connected)
+        return MarketSeen(views, health, seen.revision, 'DISCONNECTED' if lost else status)
+
     def snapshot(self, account_ref: str | None = None) -> UiState:
+        market = self._market()
         with self.lock, self.engine.lock if self.engine is not None else nullcontext():
             self._expire_connection()
             if self.control_failed:
                 raise DomainError('journal_failed', 'runtime control confirmation is unavailable')
             state = self.facade.snapshot()
-            terminal_state = self.market_terminal is not None and self.market_terminal.active
-            views = self.market_terminal.views() if terminal_state else state.market_watch
             version = state.version + self.version_offset
             self._checkpoint(version)
             manual = self.manual_runtime.snapshot(account_ref or state.account_ref) if self.manual_runtime is not None else state.manual
@@ -334,17 +423,19 @@ class RuntimeBundle:
                 auto_strategies=tuple(row for row in state.auto_strategies if row.account_ref == (account_ref or state.account_ref)),
                 watchlist=(
                     self.market_terminal.watchlist
-                    if terminal_state
+                    if market is not None
                     else tuple(view.instrument_id for view in state.market_watch)
                     if self.watch_settings.watchlist is None
                     else self.watch_settings.watchlist
                 ),
-                market_watch=views,
-                market_health=self.market_terminal.health(views) if terminal_state else state.market_health,
-                market_revision=self.market_terminal.market_revision if terminal_state else state.market_revision,
+                market_watch=market.views if market is not None else state.market_watch,
+                market_health=market.health if market is not None else state.market_health,
+                market_revision=market.revision if market is not None else state.market_revision,
                 market_connection=(
-                    self.market_connection.connection_status()
-                    if self.market_connection.settings.enabled or terminal_state
+                    market.connection
+                    if market is not None and self.sinopac_connection is None
+                    else self.market_connection.connection_status()
+                    if self.market_connection.settings.enabled or market is not None
                     else 'CONNECTING'
                     if self.transitioning
                     else 'CONNECTED'
@@ -465,6 +556,12 @@ class RuntimeBundle:
             if receipt.accepted and self.market_terminal is not None:
                 self.market_terminal.active = True
             return receipt
+        if isinstance(command, UiCommand) and (
+            command.action in (UiAction.SAVE_MARKET_DATA_SETTINGS, UiAction.CONNECT_MARKET_DATA, UiAction.DISCONNECT_MARKET_DATA)
+            or command.action is UiAction.SAVE_SETTINGS
+            and command.watchlist is not None
+        ):
+            return self._market_command(command)
         # Keep the composition lock short. A research command can release the
         # engine's writer lock while its owned worker runs; host quoting stays live.
         with self.lock:
@@ -472,40 +569,8 @@ class RuntimeBundle:
                 return UiReceipt(False, 'validation_failed', '')
             if self.control_failed:
                 return UiReceipt(False, 'journal_failed', '')
-            if command.action in (UiAction.SAVE_MARKET_DATA_SETTINGS, UiAction.CONNECT_MARKET_DATA, UiAction.DISCONNECT_MARKET_DATA):
-                if self.legacy_disconnecting or self.legacy_disconnected or self.legacy_cleanup_unconfirmed:
-                    return UiReceipt(False, 'state_conflict', '')
-                if self.closing or self.closed or command.expected_version != self.facade.snapshot().version + self.version_offset:
-                    return UiReceipt(False, 'state_conflict', '')
-                receipt = self.market_connection.execute(command)
-                if receipt.accepted:
-                    self.version_offset += 1
-                    if self.market_terminal is not None:
-                        self.market_terminal.active = self.market_connection.settings.enabled
-                return receipt
             if self.transitioning and command.action not in (UiAction.STOP_NEW, UiAction.SHUTDOWN_ENGINE):
                 return UiReceipt(False, 'state_conflict', '')
-            if command.action is UiAction.SAVE_SETTINGS and command.watchlist is not None:
-                if self.closing or self.closed:
-                    return UiReceipt(False, 'state_conflict', '')
-                if command.expected_version != self.facade.snapshot().version + self.version_offset:
-                    return UiReceipt(False, 'state_conflict', '')
-                if command.settings is not None:
-                    return UiReceipt(False, 'validation_failed', '')
-                if self.market_terminal is not None and self.market_terminal.active:
-                    try:
-                        self.market_terminal.set_watchlist(command.watchlist)
-                        receipt = UiReceipt(True, 'completed', '')
-                    except DomainError as exc:
-                        from quantlab.trading.application.errors import ERROR_TABLE
-
-                        error = ERROR_TABLE.get(exc.code, ERROR_TABLE['operation_failed'])
-                        receipt = UiReceipt(False, exc.code, error.explanation + ' ' + error.action)
-                else:
-                    receipt = self.watch_settings.save(self.engine, command.watchlist)
-                if receipt.accepted:
-                    self.version_offset += 1
-                return receipt
             from .auto_strategy import attach_auto_runtime
 
             attach_auto_runtime(self)
@@ -517,6 +582,45 @@ class RuntimeBundle:
                 self.transitioning = False
                 self.connection_attempt = ''  # A later completion cannot promote.
         return facade.execute(replace(command, expected_version=command.expected_version - offset))
+
+    def _market_command(self, command: UiCommand) -> UiReceipt:
+        """A change of the market connection or of the watchlist. It waits for the broker and the terminal, so it is made
+        without the composition lock, which only checks it and counts it; another one waits and is then checked anew."""
+        watch = command.action is UiAction.SAVE_SETTINGS
+        with self.market_commands:
+            with self.lock:
+                if type(command.expected_version) is not int:
+                    return UiReceipt(False, 'validation_failed', '')
+                if self.control_failed:
+                    return UiReceipt(False, 'journal_failed', '')
+                if self.transitioning if watch else self.legacy_disconnecting or self.legacy_disconnected or self.legacy_cleanup_unconfirmed:
+                    return UiReceipt(False, 'state_conflict', '')
+                if self.closing or self.closed or command.expected_version != self.facade.snapshot().version + self.version_offset:
+                    return UiReceipt(False, 'state_conflict', '')
+                if watch and command.settings is not None:
+                    return UiReceipt(False, 'validation_failed', '')
+                if watch and (self.market_terminal is None or not self.market_terminal.active):
+                    receipt = self.watch_settings.save(self.engine, command.watchlist)
+                    if receipt.accepted:
+                        self.version_offset += 1
+                    return receipt
+            if watch:
+                try:
+                    self.market_terminal.set_watchlist(command.watchlist)
+                    receipt = UiReceipt(True, 'completed', '')
+                except DomainError as exc:
+                    from quantlab.trading.application.errors import ERROR_TABLE
+
+                    error = ERROR_TABLE.get(exc.code, ERROR_TABLE['operation_failed'])
+                    receipt = UiReceipt(False, exc.code, error.explanation + ' ' + error.action)
+            else:
+                receipt = self.market_connection.execute(command)
+            if receipt.accepted:
+                with self.lock:
+                    self.version_offset += 1
+                    if not watch and self.market_terminal is not None:
+                        self.market_terminal.active = self.market_connection.settings.enabled
+            return receipt
 
     def connect_read_only(self, command: UiCommand) -> UiReceipt:
         with self.lock:
@@ -800,6 +904,8 @@ class RuntimeBundle:
         self.cancel_owned_workers()
         if self.shadow is not None:
             self.shadow.close()
+        if self.notices is not None:
+            self.notices.close()
         if self.market_terminal is not None:
             history_closed = self.market_history.close()
             if self.minute_research_retiring is not None:

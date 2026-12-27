@@ -1078,6 +1078,38 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `quantlab/trading/application/account_queries.py` | 154 | application | `quantlab/trading/application/account_queries.py` | Broker simulation account and quote quotas |
 | `quantlab/trading/application/quote_rounds.py` | 67 | application | `quantlab/trading/application/quote_rounds.py` | Broker simulation account and quote quotas |
 | `quantlab/trading/domain/account_quota.py` | 73 | domain | `quantlab/trading/domain/account_quota.py` | Broker simulation account and quote quotas |
+| `desktop_app/features/trading/notice_feed.py` | 540 | presentation | `desktop_app/features/trading/notice_feed.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/notice_summary.py` | 239 | presentation | `desktop_app/features/trading/notice_summary.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/notice_ui.py` | 884 | presentation | `desktop_app/features/trading/notice_ui.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/notification_settings.py` | 60 | presentation | `desktop_app/features/trading/notification_settings.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/performance_chart.py` | 242 | presentation | `desktop_app/features/trading/performance_chart.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/performance_names.py` | 54 | presentation | `desktop_app/features/trading/performance_names.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/performance_panel.py` | 427 | presentation | `desktop_app/features/trading/performance_panel.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/performance_series.py` | 148 | presentation | `desktop_app/features/trading/performance_series.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/settings_broker_panel.py` | 199 | presentation | `desktop_app/features/trading/settings_broker_panel.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/settings_tabs.py` | 195 | presentation | `desktop_app/features/trading/settings_tabs.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/strategy_actions.py` | 110 | presentation | `desktop_app/features/trading/strategy_actions.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/trading_page_state.py` | 203 | presentation | `desktop_app/features/trading/trading_page_state.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/workspace_market.py` | 70 | presentation | `desktop_app/features/trading/workspace_market.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/workspace_overview.py` | 42 | presentation | `desktop_app/features/trading/workspace_overview.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/workspace_parts.py` | 47 | presentation | `desktop_app/features/trading/workspace_parts.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/workspace_performance.py` | 119 | presentation | `desktop_app/features/trading/workspace_performance.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/workspace_settings.py` | 136 | presentation | `desktop_app/features/trading/workspace_settings.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/workspace_strategy.py` | 120 | presentation | `desktop_app/features/trading/workspace_strategy.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/workspace_trading.py` | 170 | presentation | `desktop_app/features/trading/workspace_trading.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/strings/engine_busy.py` | 3 | shared | `desktop_app/strings/engine_busy.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/strings/m12_notice_ui.py` | 95 | shared | `desktop_app/strings/m12_notice_ui.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/strings/m12_notices.py` | 130 | shared | `desktop_app/strings/m12_notices.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/strings/ux2_performance.py` | 71 | shared | `desktop_app/strings/ux2_performance.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/strings/ux2_settings.py` | 42 | shared | `desktop_app/strings/ux2_settings.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/strings/ux2_trading.py` | 41 | shared | `desktop_app/strings/ux2_trading.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `quantlab/trading/adapters/storage/notice_store.py` | 199 | infrastructure | `quantlab/trading/adapters/storage/notice_store.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `quantlab/trading/application/notice_center.py` | 525 | application | `quantlab/trading/application/notice_center.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `quantlab/trading/application/notice_contracts.py` | 162 | application | `quantlab/trading/application/notice_contracts.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `quantlab/trading/domain/notices.py` | 382 | domain | `quantlab/trading/domain/notices.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `quantlab/trading/runtime/notice_exits.py` | 218 | composition | `quantlab/trading/runtime/notice_exits.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `quantlab/trading/runtime/notice_reader.py` | 625 | composition | `quantlab/trading/runtime/notice_reader.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `quantlab/trading/runtime/notices.py` | 83 | composition | `quantlab/trading/runtime/notices.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 

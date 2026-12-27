@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from desktop_app.features.trading.market_terminal_rows import state_label
 from desktop_app.features.trading.market_terminal_widgets import QuoteItem
 from desktop_app.features.trading.market_quota_notice import board_tip, traffic_text
-from desktop_app.features.trading.market_watch import PendingRequests, _Result, start_request
+from desktop_app.features.trading.market_watch import PendingRequests, _Result, request_error_text, start_request
 from desktop_app.features.trading.market_watch_rows import series_bars
 from desktop_app.features.trading.order_book_panel import OrderBookPanel
 from desktop_app.features.trading.widgets import measured_once
@@ -133,6 +133,7 @@ class SectorBoardWidget(QWidget):
         self.view = None
         self._requests, self._loading, self._detail_loading, self._selecting, self._again = PendingRequests(), False, None, False, False
         self._detail_cache = None  # (key, period, (page, bars), monotonic time of the last whole read)
+        self._detail_conflict = False
         self.destroyed.connect(self._requests.cancel)
         self._wanted = ''
         self._flash, self._seen_alerts, self._alerts_primed = {}, set(), False
@@ -290,7 +291,7 @@ class SectorBoardWidget(QWidget):
         def completed(value, error):
             self._loading = False
             if error is not None:
-                self.render_failure()
+                self.render_failure(request_error_text(error, 'sector.error'))
             elif group == self.group_id:
                 self.render_board(value)
             if self._again:
@@ -318,9 +319,15 @@ class SectorBoardWidget(QWidget):
         def completed(value, error):
             if self._detail_loading == (key, period):
                 self._detail_loading = None
+            conflict = getattr(error, 'code', '') == 'state_conflict' and not self._detail_conflict
+            self._detail_conflict = conflict
+            if conflict:  # its pages belong to an engine or a snapshot left meanwhile: read the whole again, once
+                self._detail_cache = None
+                self._refresh_detail()
+                return
             if error is not None and key == self.stock_id:
                 self._detail_cache = None
-                self.order_book.clear(ui_text('sector.error'))
+                self.order_book.clear(request_error_text(error, 'sector.error'))
                 self._detail_failed = True
                 self._label_chart()
             if error is None and key == self.stock_id and period == self.period:
@@ -352,15 +359,16 @@ class SectorBoardWidget(QWidget):
         palette.setColor(QPalette.ColorRole.WindowText, QColor('#e67e22') if on else self.palette().color(QPalette.ColorRole.WindowText))
         self.status.setPalette(palette)
 
-    def render_failure(self):
+    def render_failure(self, text=''):
         """The engine could not be read: show that, and never keep old numbers on screen as if they were current."""
         self.view = None
         self._label_chart()
-        self.status.setText(ui_text('sector.error'))
+        text = text or ui_text('sector.error')
+        self.status.setText(text)
         self._warn(True)
         self.rank.setRowCount(0)
         self.members.setRowCount(0)
-        self.members_hint.setText(ui_text('sector.error'))
+        self.members_hint.setText(text)
         self.members_hint.show()
 
     def render_board(self, view):
@@ -625,7 +633,7 @@ class SectorBoardWidget(QWidget):
 
         def opened(value, error):
             if error is not None:
-                self.status.setText(ui_text('sector.error'))
+                self.status.setText(request_error_text(error, 'sector.error'))
             else:
                 editor = SectorEditor(self.facade, value, self._submit, self, on_changed=self.refresh)
                 editor.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -688,9 +696,10 @@ class SectorBoardWidget(QWidget):
             wanted, self._wanted = self._wanted, ''
             if error is not None:
                 self.stock_id = ''
-                self.detail_title.setText(ui_text('sector.error'))
+                text = request_error_text(error, 'sector.error')
+                self.detail_title.setText(text)
                 self.chart.set_series(())
-                self.order_book.clear(ui_text('sector.error'))
+                self.order_book.clear(text)
             if wanted:
                 self.select_stock(wanted)
             elif error is None:
