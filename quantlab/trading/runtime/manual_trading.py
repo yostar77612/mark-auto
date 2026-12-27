@@ -26,6 +26,8 @@ from quantlab.trading.application.context import Catalog, ExecutionConfiguration
 from quantlab.trading.application.contracts import UiAction, UiReceipt
 from quantlab.trading.application.engine import TradingEngine
 from quantlab.trading.application.facade import LocalFacade
+from quantlab.trading.application.ledger_correction_notice import observed_reductions
+from quantlab.trading.application.notice_contracts import scope_tag
 from quantlab.trading.application.manual_contracts import ManualScope, ManualTradingView
 from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.application.quote_rounds import QuoteRounds
@@ -230,6 +232,10 @@ class ManualRuntime:
         if self.service is None or account_ref not in self.bundle.engine.gateways:
             return ManualTradingView(scope, reasons=(error,))
         result = self.service.snapshot(scope)
+        if error == 'reconciliation_required':
+            cached = self._correction_reductions(view, account_ref)
+            if cached:
+                result = replace(result, correction_reductions=cached)
         if error:
             return replace(
                 result,
@@ -242,6 +248,33 @@ class ManualRuntime:
                 reasons=tuple(sorted(set((*result.reasons, error)))),
             )
         return result
+
+    def _correction_reductions(self, view, account):
+        """Show a reduction even before the in-session notice. No refresh, adoption, callback, or financial authority."""
+        facts, engine = self.notice_facts, self.bundle.engine
+        state, stamp = engine.state, self._live_connected_stamp()
+        if (
+            not stamp
+            or stamp != self.stamp
+            or stamp != facts.stamp
+            or facts.stamp[3] is not stamp[3]
+            or stamp[:2] != (view.generation, view.revision)
+            or account not in stamp[2]
+            or view.environment is not Environment.BROKER_SIMULATION
+            or view.error_code
+            or not self.owner.query_ready
+            or facts.unrecognized
+            or facts.error != 'reconciliation_required'
+            or engine.storage_failed
+        ):
+            return ()
+        rows = observed_reductions(
+            state, facts.observed, account, scope_tag(account, view.generation, view.revision), engine.catalog, self.owner.clock.now(), accounts=view.accounts
+        )
+        current = self._live_connected_stamp()
+        if self.notice_facts is not facts or self.bundle.engine is not engine or engine.state is not state or current != stamp or current[3] is not stamp[3]:
+            return ()
+        return rows
 
     def handles(self, command):
         return command.action in MANUAL_ACTIONS or self.service is not None and command.action in (UiAction.RESUME, UiAction.FLATTEN, UiAction.RECONCILE)

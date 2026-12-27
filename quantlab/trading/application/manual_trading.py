@@ -23,6 +23,8 @@ from .manual_book import (
     manual_allocations_valid,
     manual_capacity,
     manual_daily_pnl,
+    manual_loss_hit,
+    halt_manual_state,
     manual_day_ready,
     diagnostic_passed,
     manual_market,
@@ -736,8 +738,7 @@ class ManualTradingService:
 
     def _halt(self, reason: str) -> None:
         engine = self.engine
-        books = tuple(replace(book, halted=True, reasons=tuple(sorted(set((*book.reasons, reason))))) for book in engine.state.manual_books)
-        proposed = replace(engine.state, manual_books=books, stopped=True)
+        proposed = halt_manual_state(engine.state, reason)
         if proposed != engine.state:
             engine._persist('manual_new_risk_halted', proposed)
 
@@ -1029,9 +1030,8 @@ class ManualTradingService:
                             self._halt('manual_day_baseline_required')
                         else:
                             raise
-                if (
-                    len(daily_marks) == len(engine.state.manual_books)
-                    and -sum(daily_marks, ZERO) >= engine.risk().policy.total_budget * engine.state.settings.daily_loss_fraction
+                if len(daily_marks) == len(engine.state.manual_books) and manual_loss_hit(
+                    daily_marks, engine.risk().policy.total_budget, engine.state.settings.daily_loss_fraction
                 ):
                     if engine.state.trading_day not in engine.state.daily_locks:
                         engine._persist('manual_daily_loss_latched', replace(engine.state, daily_locks=(*engine.state.daily_locks, engine.state.trading_day)))

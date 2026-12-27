@@ -70,6 +70,8 @@ _ACTION_SHARES = {
             UiAction.PREPARE_AUTOMATIC,
             UiAction.CONFIRM_AUTOMATIC,
             UiAction.CLEAR_STATE_CONFLICT,
+            UiAction.SURVEY_LEDGER_CORRECTION,
+            UiAction.CONFIRM_LEDGER_CORRECTION,
             UiAction.SAVE_ACCOUNT_RISK,
             UiAction.CREATE_TYPED_STRATEGY,
             UiAction.CLONE_STRATEGY,
@@ -245,6 +247,11 @@ def _dispatch(bundle: RuntimeBundle, request: Request, executed: list[UiReceipt]
     if request.operation in (Operation.COMMAND, Operation.BUILD_AUTO_STRATEGY, Operation.AUTO_STRATEGY_COMMAND):
         if not isinstance(request.command.action, UiAction):
             raise DomainError('validation_failed', 'typed UI action required')
+        correcting = request.command.action in (UiAction.SURVEY_LEDGER_CORRECTION, UiAction.CONFIRM_LEDGER_CORRECTION)
+        if request.command.correction is not None and not correcting:
+            raise DomainError('validation_failed', 'correction form is restricted to correction actions')
+        if correcting and (request.command.account_ref != request.account_ref or request.command.environment is not request.environment):
+            raise DomainError('state_conflict', 'correction command differs from authenticated envelope')
         if type(request.command.manual_no_admission) is not bool:
             raise DomainError('validation_failed', 'typed manual refusal marker required')
         if (

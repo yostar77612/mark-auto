@@ -13,6 +13,8 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 import logging
 
+from quantlab.trading.application.ledger_correction_notice import observed_reductions
+from quantlab.trading.application.notice_contracts import read_reduction, scope_tag
 from quantlab.trading.application.manual_book import MANUAL_PREFIX
 from quantlab.trading.application.notice_center import Close, Fill, NoticeCenter, ShadowDay, shadow_day
 from quantlab.trading.application.notice_contracts import ClosingPoint
@@ -252,11 +254,13 @@ class NoticeReader:
         """Instruments of which the broker holds more than the ledger can explain, or the opposite; None while it has not answered.
 
         The engine takes no such answer over: it sends nothing any more, and its ledger may well say that there is no position.
-        Less than the ledger holds is an interrupted reconciliation, which has its own notice. False beside an instrument: the
+        A smaller, verified observation has a scope-bound advisory of its own. False beside an instrument: the
         order that is still working there, or a recent fill, would explain it, so its report may only be late."""
         if state.environment is not Environment.BROKER_SIMULATION or self.bundle.manual_runtime is None:
             return None
-        raw_rows = self._observed_rows(self.bundle.manual_runtime)
+        runtime = self.bundle.manual_runtime
+        publication = getattr(runtime, 'notice_facts', None)
+        raw_rows = self._observed_rows(runtime)
         if raw_rows is None:
             return None
         now, since, found = engine.clock.now(), self._broker_since, {}
@@ -283,7 +287,42 @@ class NoticeReader:
                 if position.quantity > max(high, 0) or position.quantity < min(low, 0):
                     late = min(low, *working) <= position.quantity <= max(high, *working)
                     found[position.instrument_id] = found.get(position.instrument_id, False) or not late
+        for subject in self._reduced(engine, rows, state, now, runtime, publication, raw_rows):
+            found[subject] = True
         return tuple(found.items()) if found or {row.account_ref for row in rows} >= set(engine.gateways) else None
+
+    def _reduced(self, engine, rows, state, now, runtime, facts, raw_rows):
+        """An omitted instrument is zero only in a complete healthy observation of this selected account."""
+        stamp = self._broker_stamp
+        live = getattr(runtime, '_live_connected_stamp', None)
+        if (
+            not stamp
+            or facts is None
+            or facts is not getattr(runtime, 'notice_facts', None)
+            or facts.observed is not raw_rows
+            or facts.stamp != stamp
+            or facts.stamp[3] is not stamp[3]
+            or not callable(live)
+            or getattr(facts, 'unrecognized', True)
+            or getattr(facts, 'error', None) not in ('', 'reconciliation_required')
+        ):
+            return ()
+        account = state.account_ref
+        current = live()
+        if current != stamp or current[3] is not stamp[3] or account not in stamp[2]:
+            return ()
+        view = runtime.owner._view
+        if view is None or (view.generation, view.revision) != stamp[:2]:
+            return ()
+        reductions = observed_reductions(state, rows, account, scope_tag(account, stamp[0], stamp[1]), engine.catalog, now, accounts=view.accounts)
+        found = []
+        for subject, _ in reductions:
+            instrument, _, held, broker = read_reduction(subject)
+            before, moved = self._booked((account, instrument), held, now)
+            if not (now - moved <= LATE_REPORT and before == broker):
+                found.append(subject)
+        current = live()
+        return tuple(found) if current == stamp and current[3] is stamp[3] and runtime.notice_facts is facts and self.bundle.manual_runtime is runtime else ()
 
     def _booked(self, key: tuple[str, str], held: int, now: datetime) -> tuple[int, datetime]:
         """What the ledger held of it before it last changed, and when it did."""

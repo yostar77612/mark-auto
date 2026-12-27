@@ -1110,6 +1110,17 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `quantlab/trading/runtime/notice_exits.py` | 218 | composition | `quantlab/trading/runtime/notice_exits.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
 | `quantlab/trading/runtime/notice_reader.py` | 625 | composition | `quantlab/trading/runtime/notice_reader.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
 | `quantlab/trading/runtime/notices.py` | 83 | composition | `quantlab/trading/runtime/notices.py` | Second batch integration: M12-B, ES, UX3 and desktop notices |
+| `desktop_app/features/trading/ledger_correction_dialog.py` | 354 | presentation | `desktop_app/features/trading/ledger_correction_dialog.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `desktop_app/features/trading/ledger_correction_entry.py` | 99 | presentation | `desktop_app/features/trading/ledger_correction_entry.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/ledger_correction_contracts.py` | 68 | application | `quantlab/trading/application/ledger_correction_contracts.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/ledger_correction_evidence.py` | 284 | application | `quantlab/trading/application/ledger_correction_evidence.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/ledger_correction_notice.py` | 56 | application | `quantlab/trading/application/ledger_correction_notice.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/ledger_correction_projection.py` | 533 | application | `quantlab/trading/application/ledger_correction_projection.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/ledger_correction_state.py` | 294 | application | `quantlab/trading/application/ledger_correction_state.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/ledger_correction_survey.py` | 346 | application | `quantlab/trading/application/ledger_correction_survey.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/runtime/ledger_correction.py` | 515 | composition | `quantlab/trading/runtime/ledger_correction.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/runtime/ledger_correction_backup.py` | 112 | composition | `quantlab/trading/runtime/ledger_correction_backup.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/runtime/ledger_correction_reader.py` | 370 | composition | `quantlab/trading/runtime/ledger_correction_reader.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 

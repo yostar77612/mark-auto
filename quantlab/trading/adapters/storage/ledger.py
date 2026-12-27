@@ -118,6 +118,22 @@ class Ledger:
             raise DomainError('ownership_conflict', 'expired or fenced writer')
         self._db.execute('UPDATE owner SET expires=? WHERE scope=?', (epoch + self.lease_seconds, self.scope))
 
+    def assert_current_owner(self, now: datetime, *, expected_sequence: int) -> str:
+        """Read the current fence without extending its lease or modifying the journal."""
+        epoch = self._epoch(now)
+        if not self._writing.acquire(blocking=False):
+            raise DomainError('engine_busy', 'ledger busy')
+        try:
+            row = self._db.execute('SELECT owner,generation,expires FROM owner WHERE scope=?', (self.scope,)).fetchone()
+            if row is None or row[:2] != (self.fence.owner, self.fence.generation) or row[2] <= epoch:
+                raise DomainError('ownership_conflict', 'expired or fenced writer')
+            tip = self._db.execute('SELECT seq,digest FROM events ORDER BY seq DESC LIMIT 1').fetchone()
+            if not tip or tip[0] != expected_sequence:
+                raise DomainError('state_conflict', 'ledger tip changed')
+            return tip[1]
+        finally:
+            self._writing.release()
+
     def heartbeat(self, now: datetime) -> None:
         with self._transaction():
             self._validate(now)

@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QWidget
 
 from desktop_app.features.trading.conclusion import faulted
 from desktop_app.features.trading.labels import state_label
+from desktop_app.features.trading.ledger_correction_entry import render_entry
 from desktop_app.features.trading.manual_presenter import reasons_text, strategy_for, working_exit
 from desktop_app.features.trading.shell_parts import SelectionActionBar
 from desktop_app.features.trading.trading_page import environment_text, position_quantity, stop_hint
@@ -80,6 +81,7 @@ class TradingPageState:
     def render(self, state) -> None:
         window = self.window
         warning = engine_warning(window, state)
+        render_entry(window, state)
         text = environment_text(state.environment)
         window.trading_environment_notice.setText(text + '\n' + warning if warning else text)
         notice = window.trading_environment_notice

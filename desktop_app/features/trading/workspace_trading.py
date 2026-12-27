@@ -1,8 +1,9 @@
 """Trading page composition."""
 
-from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QVBoxLayout
+from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QToolButton, QVBoxLayout
 
 from desktop_app.features.trading.flow_layout import FlowLayout
+from desktop_app.features.trading.ledger_correction_dialog import open_correction
 from desktop_app.features.trading.manual_actions import ManualActions
 from desktop_app.features.trading.page_help import HelpText
 from desktop_app.features.trading.shell_parts import SelectionActionBar
@@ -84,7 +85,18 @@ def _account_actions(self, layout) -> None:
 
 
 def _positions(self, layout) -> SelectionActionBar:
-    layout.addWidget(label('v2.positions'))
+    heading = QHBoxLayout()
+    heading.addWidget(label('v2.positions'))
+    self.ledger_correction_reason = plain_line('ledger_correction_reason')
+    heading.addWidget(self.ledger_correction_reason, 1)
+    self.ledger_correction_entry = QToolButton()
+    self.ledger_correction_entry.setObjectName('ledger_correction_entry')
+    self.ledger_correction_entry.setText(ui_text('m13b.entry'))
+    self.ledger_correction_entry.setAccessibleName(ui_text('m13b.entry'))
+    self.ledger_correction_entry.setEnabled(False)
+    self.ledger_correction_entry.clicked.connect(lambda: open_correction(self))
+    heading.addWidget(self.ledger_correction_entry)
+    layout.addLayout(heading)
     self.positions = table(
         (
             'v2.instrument',

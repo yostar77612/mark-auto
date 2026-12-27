@@ -45,6 +45,8 @@ class LocalFacade:
             try:
                 if not isinstance(command, UiCommand) or not isinstance(command.action, UiAction) or type(command.expected_version) is not int:
                     raise DomainError('validation_failed', 'typed UI command required')
+                if command.correction is not None and command.action not in (UiAction.SURVEY_LEDGER_CORRECTION, UiAction.CONFIRM_LEDGER_CORRECTION):
+                    raise DomainError('validation_failed')
                 if command.action is UiAction.PREVIEW_PREFLIGHT:
                     return self._preview_preflight(command)
                 if command.expected_version != engine.state.version:
@@ -86,6 +88,8 @@ class LocalFacade:
             UiAction.PREPARE_AUTOMATIC,
             UiAction.CONFIRM_AUTOMATIC,
             UiAction.CLEAR_STATE_CONFLICT,
+            UiAction.SURVEY_LEDGER_CORRECTION,
+            UiAction.CONFIRM_LEDGER_CORRECTION,
         ):
             if engine.configuration.environment is Environment.LIVE:
                 raise DomainError('production_orders_disabled')

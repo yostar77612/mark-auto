@@ -16,11 +16,12 @@ import logging
 from typing import Protocol
 
 from quantlab.trading.domain import shadow_events as shadow_rules
-from quantlab.trading.domain.notices import INFO, KINDS, NO, UNKNOWN, YES, Episodes, Notice, Snapshot, Strategy, judge, unobserved
+from quantlab.trading.domain.notices import INFO, KINDS, NO, UNKNOWN, URGENT, WARNING, YES, Episodes, Notice, Snapshot, Strategy, judge, unobserved
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.validation import DomainError
 
 from .codec import dumps, loads
+from .notice_contracts import read_reduction
 from .errors import ERROR_TABLE
 from .notice_contracts import ClosingPoint, DailySummaryView, NoticeBoard, NoticeQuery, NoticeView, SummaryFault, SummaryStrategy
 from .shadow_contracts import ShadowView
@@ -128,6 +129,23 @@ def _shadow_close(view: ShadowView, day: date, closing_price: Decimal | None) ->
     return ClosingPoint(day, 'SHADOW', view.strategy_id, view.version, realized, unrealized, costs, realized + unrealized)
 
 
+def _group_correction_advice(judgement):
+    # A known reduction adds guidance to the existing urgent interruption.
+    # Do not issue a second urgent alert for that same discrepancy.
+    if not any(row.code == 'RECONCILE_INTERRUPTED' and row.level == URGENT for row in judgement.raised):
+        return judgement
+    return replace(
+        judgement,
+        raised=tuple(replace(row, level=WARNING) if row.code == 'POSITION_MISMATCH' and read_reduction(row.subject) else row for row in judgement.raised),
+    )
+
+
+def _action(notice: Notice) -> str:
+    if notice.code == 'POSITION_MISMATCH' and read_reduction(notice.subject):
+        return 'CHECK_BROKER_POSITION'
+    return KINDS[notice.code].action
+
+
 def _view(notice: Notice) -> NoticeView:
     entry = ERROR_TABLE.get(notice.detail)
     return NoticeView(
@@ -138,7 +156,7 @@ def _view(notice: Notice) -> NoticeView:
         notice.notified_at,
         notice.ended_at,
         notice.position,
-        KINDS[notice.code].action,
+        _action(notice),
         notice.subject,
         notice.detail,
         entry.explanation if entry is not None else '',
@@ -201,7 +219,7 @@ class NoticeCenter:
         self._load(facts)
         resumed = facts.resumed_at is not None and self.checked_at is not None and facts.resumed_at > self.checked_at
         judgement = judge(facts, was_running=self._memory.running or resumed, deployed=self._memory.deployed)
-        for change, notice in self._episodes.step(judgement, now, self._session_over):
+        for change, notice in self._episodes.step(_group_correction_advice(judgement), now, self._session_over):
             self._changed(change, notice, now)
         self._disabled(facts, now)
         for fill in fills:
@@ -449,7 +467,7 @@ class NoticeCenter:
         """What still needs the owner; of an earlier day nothing can be said any more."""
         if day != now.astimezone(TAIPEI).date():
             return ()
-        actions = [KINDS[row.code].action for row in self._episodes.active.values() if row.level != INFO]
+        actions = [_action(row) for row in self._episodes.active.values() if row.level != INFO]
         return tuple(dict.fromkeys((*actions, *(('PREPARE_AND_RESUME',) if deployed else ()))))
 
     # ---- What the screen shows; called on the threads of its readers.

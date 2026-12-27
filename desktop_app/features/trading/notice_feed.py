@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from desktop_app.features.trading.shadow_panel import reason_text
 from desktop_app.strings.catalog import ui_text
+from quantlab.trading.application.notice_contracts import read_reduction
 from quantlab.trading.application.notice_contracts import NoticeView
 from quantlab.trading.domain.models import Environment
 
@@ -162,6 +163,8 @@ def words(prefix: str, code: str, unknown: str = 'noticeui.unknown_code') -> str
 
 
 def what_text(notice: NoticeView) -> str:
+    if notice.code == 'POSITION_MISMATCH' and read_reduction(notice.subject):
+        return ui_text('m13b.notice_what')
     if notice.code in _OWN_WORDS:
         return ui_text(_OWN_WORDS[notice.code])
     return words('notice.what.', notice.code)
@@ -173,6 +176,12 @@ def position_text(notice: NoticeView) -> str:
 
 def action_text(code: str) -> str:
     return words('notice.action.', code)
+
+
+def _notice_action(notice: NoticeView) -> str:
+    if notice.code == 'POSITION_MISMATCH' and read_reduction(notice.subject):
+        return ui_text('m13b.notice_action')
+    return action_text(notice.action_code)
 
 
 def level_text(level: str) -> str:
@@ -199,6 +208,8 @@ def _instrument(token: str) -> str:
 def subject_text(code: str, subject: str) -> str:
     if not subject:
         return ''
+    if code == 'POSITION_MISMATCH' and (reduced := read_reduction(subject)):
+        return _instrument(reduced[0])
     if code == 'BACKGROUND_FAULT':
         return words('notice.task.', subject)
     if code.startswith('SUMMARY_'):
@@ -241,7 +252,7 @@ def entry_text(notice: NoticeView, *, unwatched: str = '') -> str:
         ui_text('noticeui.head').format(level_text(notice.level), unwatched or state_of(notice)),
         ui_text('noticeui.line_what').format(what_text(notice)),
         ui_text('noticeui.line_position').format(position_text(notice)),
-        ui_text(_action_key(notice)).format(action_text(notice.action_code)),
+        ui_text(_action_key(notice)).format(_notice_action(notice)),
     ]
     if _is_event(notice):
         lines.append(ui_text('noticeui.line_at').format(moment(notice.started_at)))
@@ -291,7 +302,7 @@ def _toast(notice: NoticeView, recovered: bool) -> Toast:
         if notice.notice_id.startswith(_OWN):
             lines.append(ui_text('noticeui.silent_over'))
         return Toast(ui_text('noticeui.toast_title').format(ui_text('noticeui.ended')), '\n'.join(lines), False, notice.notice_id, True)
-    lines = (what_text(notice), position_text(notice), action_text(notice.action_code))
+    lines = (what_text(notice), position_text(notice), _notice_action(notice))
     return Toast(ui_text('noticeui.toast_title').format(level_text(notice.level)), '\n'.join(lines), notice.level == URGENT, notice.notice_id)
 
 
