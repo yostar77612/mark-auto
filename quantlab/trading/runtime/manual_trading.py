@@ -268,7 +268,9 @@ class ManualRuntime:
             or engine.storage_failed
         ):
             return ()
-        rows = observed_reductions(state, facts.observed, account, scope_tag(account, view.generation, view.revision), engine.catalog, self.owner.clock.now())
+        rows = observed_reductions(
+            state, facts.observed, account, scope_tag(account, view.generation, view.revision), engine.catalog, self.owner.clock.now(), accounts=view.accounts
+        )
         current = self._live_connected_stamp()
         if self.notice_facts is not facts or self.bundle.engine is not engine or engine.state is not state or current != stamp or current[3] is not stamp[3]:
             return ()

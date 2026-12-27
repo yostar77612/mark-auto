@@ -8,9 +8,12 @@ from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation
 
 
-def observed_reductions(state, rows, account, tag, catalog, now):
+def observed_reductions(state, rows, account, tag, catalog, now, *, accounts):
     """A cache-only projection of an already collected, complete broker account read. No calls to a broker."""
     if state.environment is not Environment.BROKER_SIMULATION or not tag:
+        return ()
+    markets = [item.market for item in accounts if item.alias == account and item.selected]
+    if len(markets) != 1:
         return ()
     chosen = [row for row in rows if row.account_ref == account]
     if len(chosen) != 1 or not isinstance(chosen[0], ManualAccountObservation):
@@ -37,6 +40,9 @@ def observed_reductions(state, rows, account, tag, catalog, now):
         try:
             spec = catalog.resolve(instrument)
         except DomainError:
+            continue
+        # Absence from a futures account cannot establish a zero stock position, or vice versa.
+        if spec.market is not markets[0]:
             continue
         if position is not None and (
             position.unit is not spec.unit or (spec.market is Market.STOCK and position.source != 'SHIOAJI_OBSERVED_UNFINANCED_CASH_LONG')

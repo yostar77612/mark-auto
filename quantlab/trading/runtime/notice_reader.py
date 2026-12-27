@@ -311,7 +311,10 @@ class NoticeReader:
         current = live()
         if current != stamp or current[3] is not stamp[3] or account not in stamp[2]:
             return ()
-        reductions = observed_reductions(state, rows, account, scope_tag(account, stamp[0], stamp[1]), engine.catalog, now)
+        view = runtime.owner._view
+        if view is None or (view.generation, view.revision) != stamp[:2]:
+            return ()
+        reductions = observed_reductions(state, rows, account, scope_tag(account, stamp[0], stamp[1]), engine.catalog, now, accounts=view.accounts)
         found = []
         for subject, _ in reductions:
             instrument, _, held, broker = read_reduction(subject)

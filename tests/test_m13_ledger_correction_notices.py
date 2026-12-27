@@ -11,7 +11,7 @@ from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application import codec, registry
 from quantlab.trading.application.notice_contracts import read_reduction, reduction_subject, scope_tag
 from quantlab.trading.application.manual_contracts import ManualTradingView
-from quantlab.trading.application.notice_center import NoticeCenter, _view
+from quantlab.trading.application.notice_center import NoticeCenter, _group_correction_advice, _view
 from quantlab.trading.application.sinopac_contracts import SinopacAccountView, SinopacConnectionView
 from quantlab.trading.domain.models import Environment, Market, QuantityUnit, Side
 from quantlab.trading.domain.notices import Notice, Snapshot, judge
@@ -141,3 +141,16 @@ class CacheAndNoticeTests(unittest.TestCase):
         self.assertEqual(result.correction_reductions[0][0], reduction_subject(INSTRUMENT, self.tag, -4, -2))
         self.assertNotIn('correction_reductions', codec.dumps(ManualTradingView()))
         self.assertEqual(codec.loads(codec.dumps(ManualTradingView())), ManualTradingView())
+
+
+class ConcurrentNoticeTests(unittest.TestCase):
+    def test_only_correction_advice_beside_an_urgent_interruption_is_supplementary(self):
+        subject = reduction_subject(INSTRUMENT, scope_tag(ACCOUNT, 'test', 1), 4, 0)
+        facts = Snapshot(PREOPEN, in_session=True, position='YES', mismatched=((subject, True), ('other', True)))
+        alone = judge(facts)
+        self.assertEqual(_group_correction_advice(alone), alone)
+        together = judge(replace(facts, reconciliation='DOWN'))
+        rows = {(row.code, row.subject): row.level for row in _group_correction_advice(together).raised}
+        self.assertEqual(rows['RECONCILE_INTERRUPTED', ''], 'URGENT')
+        self.assertEqual(rows['POSITION_MISMATCH', subject], 'WARNING')
+        self.assertEqual(rows['POSITION_MISMATCH', 'other'], 'URGENT')

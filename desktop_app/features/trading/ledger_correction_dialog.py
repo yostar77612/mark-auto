@@ -14,8 +14,7 @@ from desktop_app.features.trading.ledger_correction_entry import scope, selectio
 from desktop_app.features.trading.preparation_dialog import open_preparation
 from desktop_app.features.trading.widgets import button, fit_available_screen
 from desktop_app.strings.catalog import ui_text
-from quantlab.trading.application.contracts import UiAction, UiCommand
-from quantlab.trading.application.ledger_correction_contracts import CorrectionForm
+from quantlab.trading.application.contracts import CorrectionForm, UiAction, UiCommand
 from quantlab.trading.application.notice_contracts import reduction
 from quantlab.trading.domain.models import Side
 from quantlab.trading.domain.validation import DomainError, decimal_value
