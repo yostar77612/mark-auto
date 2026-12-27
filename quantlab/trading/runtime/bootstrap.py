@@ -502,6 +502,14 @@ class RuntimeBundle:
             return self.automatic_runtime.execute(command)
         if isinstance(command, UiCommand) and self.manual_runtime is not None and self.manual_runtime.handles(command):
             if self.closing or self.closed or self.control_failed:
+                if self.control_failed and not self.closing and not self.closed and self.engine is not None:
+                    from quantlab.trading.application.manual_trading import owner_exit_during_control_fault
+
+                    if owner_exit_during_control_fault(self.engine.state, command):
+                        from quantlab.trading.application.errors import ERROR_TABLE
+
+                        text = ERROR_TABLE['journal_failed']
+                        return UiReceipt(False, 'journal_failed', text.explanation + ' ' + text.action)
                 return UiReceipt(False, 'state_conflict', '')
             self.wake_facts()
             return self.manual_runtime.execute(command)

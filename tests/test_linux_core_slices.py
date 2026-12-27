@@ -83,7 +83,7 @@ class LinuxOverflowSliceTests(unittest.TestCase):
                 'full-day-matrix',
             ),
         )
-        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v7')
+        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v8')
         self.assertEqual(group.LINUX_OVERFLOW_MODULES, self.EXPECTED)
         self.assertEqual(group.LINUX_SECOND_OVERFLOW_MODULES, self.EXPECTED_SECOND)
         self.assertFalse(self.EXPECTED & self.EXPECTED_SECOND)
@@ -125,6 +125,7 @@ class LinuxOverflowSliceTests(unittest.TestCase):
             'test_trading_full_day_future',
             'test_trading_full_day_by_hand_future',
             'test_trading_full_day_notice_matrix_future',
+            'test_trading_full_day_owner_close_future',
         ):
             self.assertEqual(group.linux_core_slice_for_module(module), 'full-day', module)
         for module, role in core_fixture.EXPECTED_CORE_SHARD_OVERRIDES.items():
@@ -179,7 +180,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
                 ('overflow', (OVERFLOW_FIXTURE,)),
                 ('overflow-2', (SECOND_OVERFLOW_FIXTURE,)),
                 ('rehearsal', ('test_m12_synthetic',)),
-                ('rehearsal-daily', ('test_m12_exit_before_daily_data', 'test_m12_slow_store')),
+                ('rehearsal-daily', ('test_m12_exit_before_daily_data', 'test_m12_slow_store', 'test_trading_full_day_owner_close')),
                 ('full-day', ('test_trading_full_day_synthetic',)),
                 ('full-day-by-hand', ('test_trading_full_day_by_hand',)),
                 ('full-day-matrix', ('test_trading_full_day_notice_matrix',)),
@@ -191,7 +192,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
                     self.assertEqual(report[key], expected)
                 self.assertEqual(report['tests_run'], len(expected))
                 self.assertTrue(report['run_completed'])
-                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v7')
+                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v8')
                 self.assertEqual(report['local_identity_before'], report['local_identity_after'])
                 self.assertEqual(report['source_sha256_after'], report['core_slice_context']['source_sha256'])
                 self.assertEqual(report['core_slice_context']['run_attempt'], '2')

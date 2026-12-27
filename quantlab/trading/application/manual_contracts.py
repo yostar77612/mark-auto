@@ -180,3 +180,4 @@ class ManualTradingView:
     can_test: bool = False
     can_mutate: bool = False
     protection: str = 'UNPROTECTED'
+    strategy_exits: tuple[tuple[str, str], ...] = ()
