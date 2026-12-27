@@ -217,6 +217,13 @@ def account_markets_closed(engine: 'TradingEngine', account_ref: str) -> bool:
 @decimal_operation
 def observe_account_limits(engine: 'TradingEngine') -> None:
     """Latch account loss without a signal or order; missing close stays pending."""
+    proposed = account_limit_state(engine)
+    if proposed != engine.state:
+        engine._persist('account_risk_observed', proposed)
+
+
+def account_limit_state(engine):
+    """Evaluate the existing limits without writing an intermediate journal entry."""
     state = engine.state
     locks = set(state.account_daily_locks)
     reasons: set[str] = set()
@@ -253,8 +260,8 @@ def observe_account_limits(engine: 'TradingEngine') -> None:
             reasons.add(code)
     if reasons:
         proposed = replace(state, stopped=True, issues=tuple(sorted(set(state.issues) | reasons)), account_daily_locks=tuple(sorted(locks)))
-        if proposed != state:
-            engine._persist('account_risk_observed', proposed)
+        return proposed
+    return state
 
 
 def assert_account_resume(engine: 'TradingEngine', account_ref: str = '') -> None:

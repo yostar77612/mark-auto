@@ -42,6 +42,8 @@ from quantlab.trading.application.notice_contracts import (
     SummaryFault,
     SummaryStrategy,
 )
+from quantlab.trading.application.ledger_correction_contracts import CorrectionClaimView, CorrectionForm, CorrectionLotView, CorrectionView
+from quantlab.trading.domain.models import PriceBand
 from quantlab.trading.application.preparation_contracts import PreparationConfirm, PreparationItem, PreparationView, StuckExitView
 from quantlab.trading.application.shadow_contracts import ShadowComparison, ShadowMinuteDifference, ShadowQuery, ShadowView
 from quantlab.trading.domain.screener import ScreenerParams
@@ -178,5 +180,6 @@ register(SectorHistoryQuery, SectorHistoryView, HistoryRow)
 register(ScreenerQuery, ScreenerView, ScreenerRowView, DownloadedRowView, ScreenerParams)
 register(ShadowQuery, ShadowView, ShadowComparison, ShadowMinuteDifference)
 register(NoticeQuery, NoticeBoard, NoticeView, DailySummaryView, SummaryStrategy, SummaryFault, ClosingPoint)
+register(CorrectionForm, CorrectionView, CorrectionLotView, CorrectionClaimView, PriceBand)
 register(PreparationConfirm, PreparationView, PreparationItem, StuckExitView)
 register(ResearchStrategyQuery, ResearchStrategyView, ResearchStrategyRow, ResearchTradeView, Ds18ForwardView, Ds18TradeView)

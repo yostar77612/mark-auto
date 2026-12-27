@@ -50,6 +50,9 @@ def _encode(value: object, depth: int = 0) -> object:
             raise DomainError('validation_failed', 'unregistered DTO')
         # Preserve legacy research/receipt/journal bytes when new optional fields stay at defaults.
         omitted = {
+            'quantlab.trading.application.manual_contracts.ManualTradingView': (('correction_reductions', ()),),
+            'quantlab.trading.application.contracts.UiCommand': (('correction', None),),
+            'quantlab.trading.application.contracts.UiReceipt': (('correction', None),),
             'quantlab.trading.application.research.ResearchResult': (('daily_basis', None), ('data_period', '')),
             'quantlab.trading.application.minute_research.MinuteResearchResult': (('daily_basis', None), ('data_period', '')),
             'quantlab.trading.domain.strategy.StrategyParameters': (('research_model', ''),),

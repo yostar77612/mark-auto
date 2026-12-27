@@ -3,12 +3,48 @@
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from hashlib import sha256
+import json
+import re
 import weakref
 
 from quantlab.trading.domain.validation import DomainError
 
 KINDS = ('CURRENT', 'HISTORY', 'SUMMARY', 'CLOSES')
 SOURCES = ('SHADOW', 'LOCAL', 'BROKER_SIMULATION')
+
+
+_PREFIX = 'ledger-reduction:'
+_SCOPE = r'[0-9a-f]{64}'
+
+
+def reduction(local: int | None, broker: int | None) -> bool:
+    return type(local) is int and type(broker) is int and abs(local) > abs(broker) and local * broker >= 0
+
+
+def scope_tag(account: str, generation: str, revision: int) -> str:
+    if not account or not generation or type(revision) is not int or revision < 0:
+        return ''
+    return sha256(json.dumps([account, generation, revision], ensure_ascii=True, separators=(',', ':')).encode('ascii')).hexdigest()
+
+
+def reduction_subject(instrument: str, tag: str, local: int, broker: int) -> str:
+    if not instrument or any(c.isspace() for c in instrument) or not re.fullmatch(_SCOPE, tag) or not reduction(local, broker):
+        return ''
+    return f'{instrument} {_PREFIX}{tag}:{local}:{broker}'
+
+
+def read_reduction(subject: str) -> tuple[str, str, int, int] | None:
+    if not isinstance(subject, str):
+        return None
+    instrument, separator, detail = subject.partition(' ')
+    if not separator or not detail.startswith(_PREFIX):
+        return None
+    parts = detail[len(_PREFIX) :].split(':')
+    if len(parts) != 3 or not re.fullmatch(_SCOPE, parts[0]) or not all(re.fullmatch(r'-?[0-9]{1,18}', qty) for qty in parts[1:]):
+        return None
+    tag, local, broker = parts[0], int(parts[1]), int(parts[2])
+    return (instrument, tag, local, broker) if reduction_subject(instrument, tag, local, broker) == subject else None
 
 
 @dataclass(frozen=True)

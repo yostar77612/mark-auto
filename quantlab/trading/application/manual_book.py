@@ -1,6 +1,6 @@
 """App-owned SIM capital and durable manual intent; never research authority."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -231,6 +231,34 @@ def manual_daily_pnl(engine: 'TradingEngine', book: ManualBook) -> Decimal:
     from .account_risk import platform_account_net_mark
 
     return platform_account_net_mark(engine, book.account_ref) - baseline[0].previous_close_pnl
+
+
+def manual_loss_hit(daily_marks, total_budget, loss_fraction):
+    """The existing account-wide manual loss threshold; marks must cover every book."""
+    return -sum(daily_marks, ZERO) >= total_budget * loss_fraction
+
+
+def halt_manual_state(state, reason):
+    """Pure side of the existing manual new-risk halt; no authorization is restored."""
+    books = tuple(replace(book, halted=True, reasons=tuple(sorted(set((*book.reasons, reason))))) for book in state.manual_books)
+    return replace(state, manual_books=books, stopped=True)
+
+
+def manual_loss_after_correction(engine, total_budget):
+    """Close the same latch as adopt, but only when every existing book has a known mark."""
+    state = engine.state
+    if not state.manual_books:
+        return state
+    try:
+        marks = tuple(manual_daily_pnl(engine, book) for book in state.manual_books)
+    except DomainError as exc:
+        if exc.code not in ('manual_day_baseline_required', 'stale_quote'):
+            raise
+        return state  # Never synthesize a mark merely to decide a loss threshold.
+    if not manual_loss_hit(marks, total_budget, state.settings.daily_loss_fraction):
+        return state
+    locks = state.daily_locks if state.trading_day in state.daily_locks else (*state.daily_locks, state.trading_day)
+    return halt_manual_state(replace(state, daily_locks=locks), 'risk_rejected')
 
 
 def release_manual_day_wait(engine: 'TradingEngine') -> None:

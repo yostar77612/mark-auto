@@ -751,11 +751,19 @@ def _active_model_limit_basis(engine: 'TradingEngine') -> tuple[Decimal, Decimal
 @decimal_operation
 def observe_research_model_limits(engine: 'TradingEngine') -> None:
     """Latch research_model_daily_loss_limit and pause automatic execution if model daily loss hits its cap."""
+    event, proposed = research_model_limit_state(engine)
+    if event:
+        engine._persist(event, proposed)
+
+
+@decimal_operation
+def research_model_limit_state(engine):
+    """Return the canonical risk decision without touching the engine or journal."""
     if engine.configuration.environment is not Environment.BROKER_SIMULATION:
-        return
+        return '', engine.state
     basis = _active_model_limit_basis(engine)
     if basis is None:
-        return
+        return '', engine.state
     allocation, loss_fraction = basis
     state = engine.state
     today = state.trading_day
@@ -767,9 +775,7 @@ def observe_research_model_limits(engine: 'TradingEngine') -> None:
             automatic=paused,
             issues=tuple(sorted(set((*state.issues, 'research_model_daily_loss_limit')))),
         )
-        if proposed != state:
-            engine._persist('research_model_daily_loss_limit', proposed)
-        return
+        return ('research_model_daily_loss_limit' if proposed != state else ''), proposed
     try:
         daily_pnl = research_model_daily_pnl(engine)
     except DomainError as exc:
@@ -780,11 +786,9 @@ def observe_research_model_limits(engine: 'TradingEngine') -> None:
         es_keys = research_model_keys(engine)
         accounts = {lot.account_ref for lot in state.positions if lot.quantity and (lot.strategy_id, lot.strategy_version) in es_keys}
         if exc.code == 'stale_quote' and scheduled_waiting(engine) and accounts and all(account_markets_closed(engine, ref) for ref in accounts):
-            return
+            return '', engine.state
         proposed = replace(state, stopped=True, issues=tuple(sorted(set((*state.issues, exc.code)))))
-        if proposed != state:
-            engine._persist('research_model_risk_observed', proposed)
-        return
+        return ('research_model_risk_observed' if proposed != state else ''), proposed
     if -daily_pnl >= allocation * loss_fraction:
         locks = tuple(sorted(set((*state.automatic.research_model_daily_locks, today))))
         paused = claims.pause(replace(state.automatic, research_model_daily_locks=locks), 'research_model_daily_loss_limit')
@@ -794,7 +798,8 @@ def observe_research_model_limits(engine: 'TradingEngine') -> None:
             automatic=paused,
             issues=tuple(sorted(set((*state.issues, 'research_model_daily_loss_limit')))),
         )
-        engine._persist('research_model_daily_loss_limit', proposed)
+        return 'research_model_daily_loss_limit', proposed
+    return '', state
 
 
 @decimal_operation

@@ -64,7 +64,7 @@ def order_from_sdk(raw: object, local_order_id: str, plan: OrderPlan, binding: I
     cumulative = sdk_value(status, 'deal_quantity')
     if type(cumulative) is not int:
         raise DomainError('reconciliation_required', 'SDK deal quantity unit')
-    lot = sdk_text(getattr(raw_order, 'order_lot', 'Common'))
+    lot = sdk_text(getattr(raw_order, 'order_lot', 'Common')) if binding.spec.market is Market.STOCK else ''
     multiplier = 1000 if binding.spec.market is Market.STOCK and lot == 'Common' else 1
     cumulative *= multiplier
     price = sdk_decimal(getattr(raw_order, 'price', plan.limit_price), 'order price')

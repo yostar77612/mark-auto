@@ -477,12 +477,22 @@ class RuntimeBundle:
         from .automatic import PREPARATION_ACTIONS
         from .sinopac_connection import SINOPAC_ACTIONS
 
+        if (
+            isinstance(command, UiCommand)
+            and command.correction is not None
+            and command.action not in (UiAction.SURVEY_LEDGER_CORRECTION, UiAction.CONFIRM_LEDGER_CORRECTION)
+        ):
+            return UiReceipt(False, 'validation_failed', '')
         if isinstance(command, UiCommand) and (type(command.manual_no_admission) is not bool or command.manual_no_admission):
             if type(command.manual_no_admission) is not bool:
                 return UiReceipt(False, 'validation_failed', '')
             if self.manual_runtime is None or not self.manual_runtime.handles(command) or self.closing or self.closed or self.control_failed:
                 return UiReceipt(False, 'state_conflict', '')
             return self.manual_runtime.execute(command)
+        if isinstance(command, UiCommand) and command.action in (UiAction.SURVEY_LEDGER_CORRECTION, UiAction.CONFIRM_LEDGER_CORRECTION):
+            from .ledger_correction import execute_correction
+
+            return execute_correction(self, command)
         if isinstance(command, UiCommand) and command.action is UiAction.DEPLOY:
             from .daily_deployment import prepare_daily_deployment
 

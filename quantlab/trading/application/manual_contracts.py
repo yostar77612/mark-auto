@@ -181,3 +181,4 @@ class ManualTradingView:
     can_mutate: bool = False
     protection: str = 'UNPROTECTED'
     strategy_exits: tuple[tuple[str, str], ...] = ()
+    correction_reductions: tuple[tuple[str, datetime], ...] = ()  # opaque current-scope advisory and broker read time

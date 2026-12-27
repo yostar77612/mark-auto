@@ -397,6 +397,10 @@ def require_correction_projection(
     entry_proofs: tuple[EntryExecutionProof, ...] = (),
     entry_calendar: TradingCalendar | None = None,
     entry_observed_at: datetime | None = None,
+    risk_quotes=None,
+    manual_budget=None,
+    valuation_calendar=None,
+    mxf_fee_per_contract=None,
 ) -> None:
     """Validate a purely in-memory proposal. The sole existing reducer must supply financial values."""
     now = decision.decision_at
@@ -432,14 +436,48 @@ def require_correction_projection(
         _require(not entry_proofs, 'unrelated entry execution proof')
     session = per_account[decision.account_ref].day_session(before.trading_day)
     _require(now.astimezone(session.closes_at.tzinfo).date() == before.trading_day and now < session.closes_at, 'wait for next ledger trading day')
+    if entry_calendar is not None:
+        product_day = entry_calendar.day_session(before.trading_day)
+        _require(now < product_day.closes_at, 'wait for next instrument trading day')
     baseline = _check_baseline(before, prepared, catalog, fees, calendar, per_account, now)
+    expected_books = prepared.manual_books
+    allowed_automatic = (prepared.automatic, pause(prepared.automatic, 'owner_ledger_correction'))
+    if risk_quotes is not None:
+        # Start with the old ES latches, never trust a new latch from the
+        # proposal. Re-evaluate the canonical threshold using this command's
+        # frozen quotes, ledger day, and actual amended economics.
+        from .research_model_execution import research_model_limit_state
+
+        view = SimpleNamespace(
+            state=replace(proposed, automatic=allowed_automatic[1]),
+            configuration=SimpleNamespace(environment=before.environment),
+            calendar=valuation_calendar or entry_calendar or calendar,
+            catalog=catalog,
+            quotes=risk_quotes,
+            clock=SimpleNamespace(now=lambda: now),
+        )
+        if manual_budget is not None:
+            from .manual_book import manual_loss_after_correction
+
+            # Do not validate a proposed halt against itself. Rebuild the exact
+            # prior book flags, then require the unchanged manual loss authority.
+            neutral = replace(view.state, manual_books=prepared.manual_books, daily_locks=prepared.daily_locks)
+            manual = SimpleNamespace(**dict(vars(view), state=neutral), gateways=account_refs, fees=fees, mxf_fee_per_contract=mxf_fee_per_contract)
+            manual_expected = manual_loss_after_correction(manual, manual_budget)
+            expected_books = manual_expected.manual_books
+            _require(set(manual_expected.daily_locks) <= set(proposed.daily_locks), 'manual loss latch was omitted')
+        _, expected = research_model_limit_state(view)
+        allowed_automatic = (expected.automatic,)
+        _require(set(expected.issues) <= set(proposed.issues), 'correction cannot hide research risk')
+
     _require(
         proposed.stopped
         and proposed.automatic.auto_paused
         and not proposed.automatic.daily.authorized_run
         and not proposed.reconciled
         and set(prepared.issues) <= set(proposed.issues)
-        and proposed.automatic in (prepared.automatic, pause(prepared.automatic, 'owner_ledger_correction'))
+        and proposed.manual_books == expected_books
+        and proposed.automatic in allowed_automatic
         and (baseline or 'account_daily_baseline_required' in proposed.issues)
         and set(prepared.account_daily_locks) <= set(proposed.account_daily_locks)
         and set(prepared.daily_locks) <= set(proposed.daily_locks)
@@ -455,6 +493,7 @@ def require_correction_projection(
         'account_daily_locks',
         'daily_locks',
         'manual_receivables',
+        'manual_books',
         'automatic',
         'stopped',
         'reconciled',

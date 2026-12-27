@@ -287,37 +287,43 @@ def daily_close_evidence(engine: 'TradingEngine', target_day: date) -> DailyBase
     with engine.lock:
         _assert_provider(engine)
         calendar = automatic_day_calendar(engine.calendar, _supported(engine))
-        index = calendar.index(target_day)
-        if index == 0:
-            raise DomainError('daily_close_unverified', 'no prior verified DAY')
-        previous = calendar.days[index - 1]
-        closes = []
-        for reference in sorted(engine.gateways):
-            close = next((row for row in engine.state.daily_account_closes if (row.account_ref, row.trade_date) == (reference, previous)), None)
-            account_calendar = _account_calendar(engine, reference)
-            if (
-                close is None
-                or close.invalidated
-                or close.source_id != SOURCE_ID
-                or _changed(engine, close)
-                or (close.calendar_id, close.calendar_version) != (account_calendar.calendar_id, account_calendar.version)
-                or close.as_of != account_calendar.day_session(previous).closes_at
-            ):
-                raise DomainError('daily_close_unverified', 'each account needs an unchanged verified prior close')
-            closes.append(close)
-        if not closes:
-            raise DomainError('daily_close_unverified', 'confirmed account closes required')
-        return DailyBaselineEvidence(
-            Environment.BROKER_SIMULATION,
-            tuple(sorted(engine.gateways)),
-            previous,
-            target_day,
-            calendar.calendar_id,
-            calendar.version,
-            engine.fees.version,
-            fee_fingerprint(engine.fees),
-            sum((row.net_pnl for row in closes), ZERO),
-            calendar.day_session(previous).closes_at,
-            SOURCE_ID,
-            account_previous_close=tuple((row.account_ref, row.net_pnl) for row in closes),
-        )
+        references = tuple(sorted(engine.gateways))
+        return sealed_close_evidence(engine, target_day, calendar, references, lambda reference: _account_calendar(engine, reference))
+
+
+def sealed_close_evidence(engine, target_day, calendar, references, calendar_for_account):
+    """Verify sealed ledger facts only, with account calendars supplied by the caller."""
+    index = calendar.index(target_day)
+    if index == 0:
+        raise DomainError('daily_close_unverified', 'no prior verified DAY')
+    previous = calendar.days[index - 1]
+    closes = []
+    for reference in references:
+        close = next((row for row in engine.state.daily_account_closes if (row.account_ref, row.trade_date) == (reference, previous)), None)
+        account_calendar = calendar_for_account(reference)
+        if (
+            close is None
+            or close.invalidated
+            or close.source_id != SOURCE_ID
+            or _changed(engine, close)
+            or (close.calendar_id, close.calendar_version) != (account_calendar.calendar_id, account_calendar.version)
+            or close.as_of != account_calendar.day_session(previous).closes_at
+        ):
+            raise DomainError('daily_close_unverified', 'each account needs an unchanged verified prior close')
+        closes.append(close)
+    if not closes:
+        raise DomainError('daily_close_unverified', 'confirmed account closes required')
+    return DailyBaselineEvidence(
+        Environment.BROKER_SIMULATION,
+        references,
+        previous,
+        target_day,
+        calendar.calendar_id,
+        calendar.version,
+        engine.fees.version,
+        fee_fingerprint(engine.fees),
+        sum((row.net_pnl for row in closes), ZERO),
+        calendar.day_session(previous).closes_at,
+        SOURCE_ID,
+        account_previous_close=tuple((row.account_ref, row.net_pnl) for row in closes),
+    )

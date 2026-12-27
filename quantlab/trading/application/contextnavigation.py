@@ -226,6 +226,8 @@ class CompositeFacade:
     def execute(self, command: UiCommand) -> UiReceipt:
         if not isinstance(command, UiCommand):
             return _failure('validation_failed')
+        if command.correction is not None and command.action not in (UiAction.SURVEY_LEDGER_CORRECTION, UiAction.CONFIRM_LEDGER_CORRECTION):
+            return _failure('validation_failed')
         if type(command.manual_no_admission) is not bool:
             return _failure('validation_failed')
         if command.manual_no_admission:
@@ -268,6 +270,8 @@ class CompositeFacade:
                     added = self.contexts.register_profile(command.profile_ref, command.environment)
                     return UiReceipt(True, 'completed', '', added.context_id)
                 if command.action in (
+                    UiAction.SURVEY_LEDGER_CORRECTION,
+                    UiAction.CONFIRM_LEDGER_CORRECTION,
                     UiAction.ENABLE_MANUAL_BOOK,
                     UiAction.PREVIEW_MANUAL,
                     UiAction.SUBMIT_MANUAL,

@@ -41,13 +41,20 @@ def apply_event(engine: 'TradingEngine', event: OrderEvent, *, reconciled: bool 
     previous = cursor(engine, account)
     if not reconciled and event.sequence != previous + 1:
         raise DomainError('reconciliation_required', 'broker sequence gap')
+    state = fill_state(engine, engine.state, order, event, reconciled=reconciled, previous=previous)
+    engine._persist('broker_event_' + event.status.value.lower(), state)
+
+
+@decimal_operation
+def fill_state(engine, state, order, event, *, reconciled, previous, correction_settles_on=None):
+    """Compute economics without persistence. Owner evidence never advances a broker cursor."""
+    account = order.plan.account_ref
     delta = event.cumulative_quantity - order.filled
     if delta and (event.last_fill_quantity != delta or event.last_fill_price <= 0):
         raise DomainError('reconciliation_required', 'fill economics incomplete')
-    state = engine.state
     positions = list(state.positions)
     spec = engine.catalog.resolve(order.plan.instrument_id)
-    record = next((s for s in engine.state.strategies if (s.strategy_id, s.version) == (order.plan.strategy_id, order.plan.strategy_version)), None)
+    record = next((s for s in state.strategies if (s.strategy_id, s.version) == (order.plan.strategy_id, order.plan.strategy_version)), None)
     if record is not None and record.parameters is not None:
         from quantlab.trading.domain.strategy import effective_strategy_spec
 
@@ -144,25 +151,34 @@ def apply_event(engine: 'TradingEngine', event: OrderEvent, *, reconciled: bool 
         positions=tuple(positions),
         costs=state.costs + fee,
         realized_pnl=state.realized_pnl + realized - fee,
-        event_ids=(*state.event_ids, event_key),
-        event_hashes=(*state.event_hashes, (event_key, sha256(dumps(event).encode()).hexdigest())),
     )
-    state = with_cursor(state, account, max(previous, event.sequence))
+    if previous is not None:
+        state = replace(
+            state,
+            event_ids=(*state.event_ids, event_key),
+            event_hashes=(*state.event_hashes, (event_key, sha256(dumps(event).encode()).hexdigest())),
+        )
+        state = with_cursor(state, account, max(previous, event.sequence))
     if delta and spec.market is Market.STOCK and any(book.account_ref == order.plan.account_ref for book in state.manual_books):
         from .manual_book import ManualAcquisition, ManualReceivable
         from .sessions import resolve_session
 
         # A cumulative query can report older fills. T+2 from the latest possible
         # observed session is conservative and is not broker cash evidence.
-        day = resolve_session(engine.calendar, engine.clock.now()).trade_date
-        available_on = engine.calendar.advance(day, 2)
+        if previous is None:
+            if not order.plan.reduce_only or correction_settles_on is None:
+                raise DomainError('reconciliation_required', 'correction needs verified stock settlement day')
+            available_on = correction_settles_on
+        else:
+            day = resolve_session(engine.calendar, engine.clock.now()).trade_date
+            available_on = engine.calendar.advance(day, 2)
         if order.plan.reduce_only:
             receivable = ManualReceivable(account, event.event_id, max(ZERO, event.last_fill_price * delta - fee), available_on)
             state = replace(state, manual_receivables=(*state.manual_receivables, receivable))
         else:
             acquisition = ManualAcquisition(order.order_id, event.event_id, delta, available_on)
             state = replace(state, manual_acquisitions=(*state.manual_acquisitions, acquisition))
-    engine._persist('broker_event_' + event.status.value.lower(), state)
+    return state
 
 
 def poll_events(engine: 'TradingEngine') -> None:

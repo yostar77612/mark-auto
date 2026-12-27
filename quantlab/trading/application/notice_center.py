@@ -21,6 +21,7 @@ from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.validation import DomainError
 
 from .codec import dumps, loads
+from .notice_contracts import read_reduction
 from .errors import ERROR_TABLE
 from .notice_contracts import ClosingPoint, DailySummaryView, NoticeBoard, NoticeQuery, NoticeView, SummaryFault, SummaryStrategy
 from .shadow_contracts import ShadowView
@@ -128,6 +129,12 @@ def _shadow_close(view: ShadowView, day: date, closing_price: Decimal | None) ->
     return ClosingPoint(day, 'SHADOW', view.strategy_id, view.version, realized, unrealized, costs, realized + unrealized)
 
 
+def _action(notice: Notice) -> str:
+    if notice.code == 'POSITION_MISMATCH' and read_reduction(notice.subject):
+        return 'CHECK_BROKER_POSITION'
+    return KINDS[notice.code].action
+
+
 def _view(notice: Notice) -> NoticeView:
     entry = ERROR_TABLE.get(notice.detail)
     return NoticeView(
@@ -138,7 +145,7 @@ def _view(notice: Notice) -> NoticeView:
         notice.notified_at,
         notice.ended_at,
         notice.position,
-        KINDS[notice.code].action,
+        _action(notice),
         notice.subject,
         notice.detail,
         entry.explanation if entry is not None else '',
@@ -449,7 +456,7 @@ class NoticeCenter:
         """What still needs the owner; of an earlier day nothing can be said any more."""
         if day != now.astimezone(TAIPEI).date():
             return ()
-        actions = [KINDS[row.code].action for row in self._episodes.active.values() if row.level != INFO]
+        actions = [_action(row) for row in self._episodes.active.values() if row.level != INFO]
         return tuple(dict.fromkeys((*actions, *(('PREPARE_AND_RESUME',) if deployed else ()))))
 
     # ---- What the screen shows; called on the threads of its readers.

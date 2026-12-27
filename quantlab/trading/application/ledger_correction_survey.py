@@ -45,6 +45,7 @@ class ReadReceipt:
     positions_at: datetime
     started_ns: int
     finished_ns: int
+    order_details: tuple = ()
 
     def __post_init__(self) -> None:
         identity(self.read_id)
@@ -89,6 +90,22 @@ class _Preview:
     first: ReadReceipt
     evidence: ReductionEvidence
     shown_at: datetime
+    book: tuple
+
+
+def _selected_book(ctx: ServerContext, selected: str) -> tuple:
+    """Bind complete immutable lot and original-entry provenance, not just quantity/version."""
+    lots = tuple(row for row in ctx.state.positions if row.account_ref == ctx.scope.account_ref and row.instrument_id == selected and row.quantity)
+    ids = {lot.lot_id for lot in lots}
+    return lots, tuple(row for row in ctx.state.orders if row.order_id in ids)
+
+
+def require_distinct_ledger_ids(state: AppState) -> None:
+    """Local order/event routing and lot projection use global, not account-local, keys."""
+    _require(
+        len({row.order_id for row in state.orders}) == len(state.orders) and len({row.lot_id for row in state.positions}) == len(state.positions),
+        'ambiguous journal order or lot identity across accounts',
+    )
 
 
 def _semantics(receipt: ReadReceipt) -> tuple:
@@ -99,6 +116,7 @@ def _semantics(receipt: ReadReceipt) -> tuple:
         obs.account_ref,
         obs.environment,
         obs.source,
+        receipt.order_details,
         tuple(sorted((row.local_order_id, row.plan, row.cumulative_quantity, row.average_price, row.status, row.broker_order_ref) for row in obs.orders)),
         tuple(sorted(obs.positions, key=lambda row: row.instrument_id)),
         tuple(sorted(obs.events, key=lambda row: row.event_id)),
@@ -110,6 +128,7 @@ def _semantics(receipt: ReadReceipt) -> tuple:
 
 def _finite_account(ctx: ServerContext, receipt: ReadReceipt, selected: str, now: datetime) -> ReductionEvidence:
     state, scope, obs = ctx.state, ctx.scope, receipt.observation
+    require_distinct_ledger_ids(state)
     _require(
         ctx.connected is True
         and ctx.writable is True
@@ -225,13 +244,27 @@ def _finite_account(ctx: ServerContext, receipt: ReadReceipt, selected: str, now
     for lot in lots:
         if lot.instrument_id == selected and lot.quantity:
             entry = local.get(lot.lot_id)
+            if entry is not None:
+                integer(entry.filled, 'original entry fills', 1)
+                integer(entry.released_quantity, 'original released quantity')
             _require(
                 lot.origin == 'MANAGED'
                 and entry is not None
                 and not entry.plan.reduce_only
                 and entry.plan.side is lot.direction
                 and entry.plan.instrument_id == selected
-                and entry.filled >= lot.quantity
+                and entry.plan.strategy_id == lot.strategy_id
+                and entry.plan.strategy_version == lot.strategy_version
+                and entry.policy == lot.policy
+                and entry.plan.unit is specs[selected].unit
+                and entry.reservation.account_ref == scope.account_ref
+                and entry.reservation.instrument_id == selected
+                and bool(entry.broker_ref)
+                and entry.status in (OrderStatus.FILLED, OrderStatus.CANCELED)
+                and entry.filled <= entry.plan.quantity
+                and (entry.status is OrderStatus.FILLED) == (entry.filled == entry.plan.quantity)
+                and entry.filled == lot.quantity + entry.released_quantity
+                and entry.average_price == lot.entry_price
                 and entry.reservation.quantity >= lot.quantity,
                 'selected lot has no matching owned entry and reservation',
             )
@@ -260,7 +293,7 @@ class CorrectionSurveys:
         integer(ctx.state.version, 'ledger version')
         evidence = _finite_account(ctx, receipt, instrument_id, now)
         token = uuid4().hex
-        self._pending = _Preview(token, ctx.scope, ctx.state.version, receipt, evidence, now)
+        self._pending = _Preview(token, ctx.scope, ctx.state.version, receipt, evidence, now, _selected_book(ctx, instrument_id))
         return token, evidence
 
     def confirm(
@@ -289,6 +322,7 @@ class CorrectionSurveys:
             and token == preview.token
             and ctx.scope == preview.scope
             and ctx.state.version == preview.version
+            and _selected_book(ctx, preview.evidence.instrument.instrument_id) == preview.book
             and lot_ids == tuple(row.lot_id for row in preview.evidence.reductions),
             'owner confirmation, selected lots, account, connection or ledger changed',
         )

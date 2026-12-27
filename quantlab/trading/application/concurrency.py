@@ -10,8 +10,8 @@ class WriterLock:
         self._lock = RLock()
         self._local = local()
 
-    def acquire(self) -> bool:
-        acquired = self._lock.acquire()
+    def acquire(self, *, blocking: bool = True) -> bool:
+        acquired = self._lock.acquire(blocking=blocking)
         if acquired:
             self._local.depth = getattr(self._local, 'depth', 0) + 1
         return acquired
