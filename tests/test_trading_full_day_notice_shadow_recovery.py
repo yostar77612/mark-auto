@@ -8,16 +8,20 @@ No shared rehearsal helper or production file is modified; all observations go t
 
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from threading import Event
+from threading import Event, Thread, local
 from time import monotonic
 import unittest
+from unittest.mock import patch
 
 import full_day_rehearsal as rehearsal
+from quantlab.trading.adapters.storage.kline_store import KlineStore
 from quantlab.trading.application.contracts import UiAction
+from quantlab.trading.application.history_sync import HistorySync
 from quantlab.trading.application.manual_contracts import ManualBookForm
 from quantlab.trading.application.notice_contracts import NoticeQuery
 from quantlab.trading.application.shadow_contracts import ShadowQuery
 from quantlab.trading.domain.live_bars import LiveBar
+from quantlab.trading.domain.market_quota import QUERIES_PER_TEN_SECONDS
 from quantlab.trading.domain.models import OrderStatus
 from quantlab.trading.domain.research_strategies import TAIPEI
 from quantlab.trading.domain.shadow_events import INSTRUMENT_ID, minute_index, session_end, session_open, strategy_version
@@ -25,6 +29,7 @@ from quantlab.trading.domain.ticks import Tick
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.watch import watch_future
 from quantlab.trading.ports.history import StoreUnavailable
+from quantlab.trading.runtime import market_terminal as market_terminal_runtime
 from quantlab.trading.runtime.protocol import Operation, Request
 from quantlab.trading.runtime.shadow import attach_shadow
 
@@ -106,6 +111,40 @@ class _CombinedDisplayFeed(rehearsal.DisplayFeed):
         return tuple(selected)
 
 
+class _RehearsalHistorySync(HistorySync):
+    """Drive only the real limiter's rate window on deterministic synthetic elapsed time.
+
+    The full-day simulation advances market time in explicit turns, independently of host
+    speed. Waiting for the 28-query rate bucket in wall time can consume its entire
+    official-history barrier on a slow host. Both actual reservation paths still run the
+    original lock/deque/limit; only the clock and wait inside that locked rate window are
+    virtual. Retry, quota, deferred-work and readiness deadlines retain real monotonic time.
+    """
+
+    def __init__(self, store, session, *, autostart: bool = True):
+        self._rate_elapsed = 0.0
+        self._rate_scope = local()
+        super().__init__(store, session, clock=self._history_clock, wait=self._advance_rate_clock, autostart=autostart)
+
+    def _history_clock(self) -> float:
+        return self._rate_elapsed if getattr(self._rate_scope, 'active', False) else monotonic()
+
+    def _advance_rate_clock(self, seconds: float) -> None:
+        if not getattr(self._rate_scope, 'active', False):
+            raise AssertionError('only the actual history rate limiter may advance the virtual rate clock')
+        self._rate_elapsed += seconds
+
+    def _rate_limit(self) -> None:
+        # HistorySync.reserve_rate() holds the shared rate lock for this whole method,
+        # including the clock and wait calls, so the logical clock is shared safely.
+        previous = getattr(self._rate_scope, 'active', False)
+        self._rate_scope.active = True
+        try:
+            super()._rate_limit()
+        finally:
+            self._rate_scope.active = previous
+
+
 class _CombinedRehearsal(rehearsal.Rehearsal):
     """Scenario-local Rehearsal subclass wiring synthetic clock/ticks to real shadow + notice runtimes."""
 
@@ -115,7 +154,9 @@ class _CombinedRehearsal(rehearsal.Rehearsal):
         self._official_by_day = official_by_day
 
     def start(self):
-        super().start()
+        # Install the test-only clock at construction, before the real history worker starts.
+        with patch.object(market_terminal_runtime, 'HistorySync', _RehearsalHistorySync):
+            super().start()
         owner = self.bundle.sinopac_connection
         feed = _CombinedDisplayFeed(self._official_by_day)
         feed.trading = True
@@ -641,6 +682,61 @@ class FullDayNoticeShadowRecoveryTests(unittest.TestCase):
             self.assertEqual(reloaded_shadow.comparisons, first_shadow.comparisons)
             self.assertEqual(app.dispatch_notices('CLOSES').closes, first_closes.closes)
         self.assertEqual(app.broker_trace(), trace_before)
+
+
+class FullDayRateClockTests(unittest.TestCase):
+    def test_actual_shared_rate_window_preserves_cap_and_nonrate_clock(self):
+        self.assertEqual(QUERIES_PER_TEN_SECONDS, 28)
+        store = KlineStore(rehearsal.temporary_root(self) / 'rate.sqlite3')
+        self.addCleanup(store.close)
+        sync = _RehearsalHistorySync(store, _CombinedDisplayFeed({}), autostart=False)
+        self.addCleanup(sync.close)
+        waits = []
+        concurrent_clock = []
+        advance_rate_clock = sync.wait
+
+        def observe_wait(seconds):
+            if not concurrent_clock:
+                # Even while the caller is inside the real limiter's wait, another
+                # thread's retry/hold clock must remain the real monotonic clock.
+                def read_nonrate_clock():
+                    before = monotonic()
+                    observed = sync.clock()
+                    concurrent_clock.append((before, observed, monotonic()))
+
+                reader = Thread(target=read_nonrate_clock, daemon=True)
+                reader.start()
+                reader.join(2.0)
+                self.assertFalse(reader.is_alive())
+            waits.append(seconds)
+            advance_rate_clock(seconds)
+
+        sync.wait = observe_wait
+        moments = []
+        for index in range(3 * QUERIES_PER_TEN_SECONDS + 1):
+            # HistorySync.reserve_query and the sector snapshot's shared reserve_rate
+            # both use the one real rate bucket; exercise both, without any SDK call.
+            if index % 2:
+                sync.reserve_query()
+            else:
+                sync.reserve_rate()
+            moments.append(sync._rate_elapsed)
+
+        self.assertEqual(moments[:QUERIES_PER_TEN_SECONDS], [0.0] * QUERIES_PER_TEN_SECONDS)
+        self.assertEqual(waits, [10.0, 10.0, 10.0])
+        self.assertEqual(moments[-1], 30.0)
+        self.assertLessEqual(
+            max(sum(start <= moment < start + 10.0 for moment in moments) for start in moments),
+            QUERIES_PER_TEN_SECONDS,
+        )
+        self.assertEqual(len(concurrent_clock), 1)
+        before, observed, after = concurrent_clock[0]
+        self.assertLessEqual(before, observed)
+        self.assertLessEqual(observed, after)
+        before = monotonic()
+        observed = sync.clock()
+        self.assertLessEqual(before, observed)
+        self.assertLessEqual(observed, monotonic())
 
 
 if __name__ == '__main__':
