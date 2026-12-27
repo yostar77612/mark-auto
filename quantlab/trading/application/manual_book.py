@@ -113,6 +113,20 @@ def manual_plan_request(engine: 'TradingEngine', plan: OrderPlan, key: str) -> M
         return None
     if request.plan != plan or request.scope.account_ref != plan.account_ref or request.scope.environment is not plan.environment:
         raise DomainError('state_conflict', 'durable manual intent economics changed')
+    if plan.reduce_only and plan.exit_lot_id and not plan.strategy_id.startswith(MANUAL_PREFIX):
+        lot = next((row for row in engine.state.positions if row.lot_id == plan.exit_lot_id), None)
+        if (
+            lot is None
+            or lot.origin != 'MANAGED'
+            or plan.environment is not Environment.BROKER_SIMULATION
+            or (lot.account_ref, lot.instrument_id, lot.strategy_id, lot.strategy_version, lot.policy)
+            != (plan.account_ref, plan.instrument_id, plan.strategy_id, plan.strategy_version, request.policy)
+            or plan.side is lot.direction
+            or plan.quantity != lot.quantity
+            or not engine.state.automatic.auto_paused
+        ):
+            raise DomainError('state_conflict')
+        return None
     return request
 
 

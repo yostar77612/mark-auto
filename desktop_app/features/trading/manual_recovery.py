@@ -41,7 +41,7 @@ class ManualRecovery:
             and not pending.outcome_known
             and pending.operation == 'SUBMIT'
             and pending.status == 'UNKNOWN'
-            and pending.order_id in state.manual.manual_order_ids
+            and (pending.order_id in state.manual.manual_order_ids or any(order == pending.order_id for _, order in state.manual.strategy_exits))
             and (pending.scope.context_id, pending.scope.account_ref, pending.scope.environment) == (state.context_id, state.account_ref, state.environment)
         ):
             return pending

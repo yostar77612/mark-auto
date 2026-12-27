@@ -3,7 +3,7 @@
 Read only. Everything here asks ``facade.notices``; what a notice says to do is words, or the opening of a page.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import logging
 from time import monotonic
@@ -42,6 +42,7 @@ from desktop_app.features.trading.notice_feed import (
     Toast,
     ToastQueue,
     ToastRules,
+    action_text,
     active_counts,
     entry_text,
     moment,
@@ -143,12 +144,17 @@ class NoticeList(QListWidget):
         items = self.selectedItems()
         return items[0].data(Qt.ItemDataRole.UserRole) if items else ''
 
-    def show_notices(self, notices: tuple[NoticeView, ...], unwatched: dict[str, str]) -> None:
+    def show_notices(self, notices: tuple[NoticeView, ...], unwatched: dict[str, str], advice=None) -> None:
         """``unwatched``: the words of why nobody looks at them, by identity."""
+
+        def describe(notice):
+            text = entry_text(notice, unwatched=unwatched.get(notice.notice_id, ''))
+            return advice(notice, text) if advice and notice.notice_id not in unwatched else text
+
         identities = [row.notice_id for row in notices]
         if identities == self.identities():
             for index, notice in enumerate(notices):
-                text = entry_text(notice, unwatched=unwatched.get(notice.notice_id, ''))
+                text = describe(notice)
                 if self.item(index).text() != text:
                     self._write(self.item(index), text)
             return
@@ -160,7 +166,7 @@ class NoticeList(QListWidget):
         for notice in notices:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, notice.notice_id)
-            self._write(item, entry_text(notice, unwatched=unwatched.get(notice.notice_id, '')))
+            self._write(item, describe(notice))
             self.addItem(item)
         if chosen in identities:
             self.setCurrentRow(identities.index(chosen))
@@ -691,7 +697,79 @@ class NoticeDesk:
             self._next_toast = now + TOAST_GAP_SECONDS
             self._send(self._queue.take())
 
+    def _exit_advice(self, notice, text):
+        if (
+            notice.code not in ('EXIT_UNFILLED', 'EXIT_PARTLY_FILLED', 'EXIT_UNSENT', 'EXIT_OVERDUE')
+            or notice.ended_at is not None
+            or notice.position != 'YES'
+            or notice.action_code not in ('CHECK_EXIT_ORDER', 'CLOSE_AT_BROKER')
+            or not self.board
+            or self.board.state != 'RECORDING'
+            or notice not in self.board.notices
+            or self._trouble(('', ''), False)
+            or not self._engine
+            or self._screen_engine() != self._engine
+        ):
+            return text
+        from desktop_app.features.trading.manual_intents import scope_matches
+        from desktop_app.features.trading.manual_presenter import strategy_for, working_exit
+
+        state = self.window.state
+        manual, connection = state.manual, state.sinopac_connection
+        if (
+            not scope_matches(state, manual.scope)
+            or not self.window._engine_reachable
+            or 'engine_fault' in state.automatic.reasons
+            or not state.reconciliation_verified
+            or connection.environment is not state.environment
+            or connection.phase != 'CONNECTED'
+            or connection.error_code
+            or not manual.confirmed
+            or manual.capital is None
+            or not manual.can_mutate
+            or manual.pending
+            or (manual.scope.connection_generation, manual.scope.connection_revision) != (connection.generation, connection.revision)
+        ):
+            return text
+
+        # The engine-wide subject identifies an instrument, not an account or lot.
+        # Never infer ownership from just the lots that could be closed here.
+        instrument_id, _, remaining = notice.subject.partition(' ')
+        lots = [lot for lot in state.positions if lot.instrument_id == instrument_id and lot.quantity > 0]
+        if len(lots) != 1:
+            return text
+        lot = lots[0]
+        if lot.account_ref != state.account_ref or lot.strategy_id == manual.book_id or not strategy_for(state, lot):
+            return text
+        if remaining:
+            quantity, slash, total = remaining.partition('/')
+            if quantity != str(lot.quantity) or not slash or not total.isascii() or not total.isdigit() or int(total) <= lot.quantity:
+                return text
+        instruments = [item for item in manual.instruments if item.instrument_id == instrument_id]
+        if len(instruments) != 1:
+            return text
+        instrument = instruments[0]
+        if (
+            not instrument.tradable
+            or instrument.bid is None
+            or instrument.ask is None
+            or not 0 < instrument.bid <= instrument.ask
+            or instrument.quote_at is None
+            or instrument.quote_at.utcoffset() is None
+            or not 0 <= (self.now() - instrument.quote_at).total_seconds() <= 30
+        ):
+            return text
+        order, reason = working_exit(state, lot)
+        if order or (not reason and 0 < lot.quantity <= lot.sellable_quantity):
+            fallback = action_text(notice.action_code)
+            return text.replace(fallback, ui_text('m13.notice_exit') + fallback, 1)
+        return text
+
     def _send(self, toast: Toast) -> None:
+        if not toast.recovered:
+            notice = next((row for row in self.notices() if row.notice_id == toast.notice_id), None)
+            if notice:
+                toast = replace(toast, body=self._exit_advice(notice, toast.body))
         try:
             sent = self.toaster.send(toast)
         except Exception as error:  # the edge to Windows: the program goes on, and the screen says it failed
@@ -801,7 +879,7 @@ class NoticeDesk:
                 preparing = True
         _say(dialog.problems, '\n'.join(problems))
         dialog.left.show_left(*self.left_notices())
-        dialog.list.show_notices(shown, self._out_of_sight())
+        dialog.list.show_notices(shown, self._out_of_sight(), self._exit_advice)
         dialog.list.setVisible(bool(shown))
         empty = ''
         if not shown and trouble:

@@ -113,11 +113,14 @@ BALANCE_MODULES = frozenset(
 # core-modules-v10: isolate the costliest whole modules in 'full-day' and 'rehearsal' via explicit overrides ahead of
 # existing family prefix defaults so every shard stays comfortably within the unchanged 900 s job cap without altering
 # any test limit, timeout, or other family routing.
+# v11: keep the new 284 s owner-close module off full-day (historical 621 s of 900 s).
+# rehearsal-daily took at most 315 s in those CI runs. All profiles keep the module whole.
 REHEARSAL_PREFIXES = ('test_m12_', 'test_shadow_', 'test_ux2_')
 FULL_DAY_PREFIX = 'test_trading_full_day_'
 CORE_SHARD_OVERRIDES = {
     'test_trading_full_day_by_hand': 'full-day-by-hand',
     'test_trading_full_day_notice_matrix': 'full-day-matrix',
+    'test_trading_full_day_owner_close': 'rehearsal-daily',
     'test_m12_exit_before_daily_data': 'rehearsal-daily',
     'test_m12_slow_store': 'rehearsal-daily',
 }
@@ -132,7 +135,7 @@ CORE_SHARDS = (
     'full-day-by-hand',
     'full-day-matrix',
 )
-CORE_SHARD_PLAN = 'core-modules-v10'
+CORE_SHARD_PLAN = 'core-modules-v11'
 # c054 Windows remaining log: these two additional UI modules account for
 # approximately 118 seconds. Keep them whole and retain the fifteen-minute cap.
 LEGACY_DESKTOP_MODULES = frozenset(
@@ -174,7 +177,7 @@ LINUX_CORE_SLICES = (
     'full-day-by-hand',
     'full-day-matrix',
 )
-LINUX_CORE_PLAN = 'linux-core-whole-modules-v7'
+LINUX_CORE_PLAN = 'linux-core-whole-modules-v8'
 # With two Linux slices each job needed 8-10 minutes on a fast runner and more than 15 on a slow one (the same job
 # ranged from 8.8 to over 15 minutes across runs of identical code, and per-module times scaled together, so it is
 # the runner, not a test): paper-remaining and UI paper-remaining were cancelled by the unchanged 900 s job cap in most

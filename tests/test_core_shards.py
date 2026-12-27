@@ -133,12 +133,13 @@ EXPECTED_TRADING_MODULES = frozenset(
         'test_page_services_r1',
     }
 )
-# core-modules-v10
+# core-modules-v11
 EXPECTED_REHEARSAL_PREFIXES = ('test_m12_', 'test_shadow_', 'test_ux2_')
 EXPECTED_FULL_DAY_PREFIX = 'test_trading_full_day_'
 EXPECTED_CORE_SHARD_OVERRIDES = {
     'test_trading_full_day_by_hand': 'full-day-by-hand',
     'test_trading_full_day_notice_matrix': 'full-day-matrix',
+    'test_trading_full_day_owner_close': 'rehearsal-daily',
     'test_m12_exit_before_daily_data': 'rehearsal-daily',
     'test_m12_slow_store': 'rehearsal-daily',
 }
@@ -186,13 +187,14 @@ class CoreShardAssignmentTests(unittest.TestCase):
             'test_trading_full_day_by_hand',
             'test_trading_full_day_future',
             'test_trading_full_day_notice_matrix',
+            'test_trading_full_day_owner_close',
             'test_trading_future',
         )
         return unittest.TestSuite(unittest.TestSuite(_fixture_cases(module)) for module in modules)
 
     def test_versioned_rule_and_future_modules(self):
         self.assertEqual(group.CORE_SHARDS, EXPECTED_CORE_SHARDS)
-        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v10')
+        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v11')
         self.assertEqual(group.REHEARSAL_PREFIXES, EXPECTED_REHEARSAL_PREFIXES)
         self.assertEqual(group.FULL_DAY_PREFIX, EXPECTED_FULL_DAY_PREFIX)
         self.assertEqual(group.CORE_SHARD_OVERRIDES, EXPECTED_CORE_SHARD_OVERRIDES)
@@ -237,6 +239,8 @@ class CoreShardAssignmentTests(unittest.TestCase):
             'test_trading_full_day_by_hand_future',
             'test_trading_full_day_notice_matrix',
             'test_trading_full_day_notice_matrix_future',
+            'test_trading_full_day_owner_close',
+            'test_trading_full_day_owner_close_future',
             'test_shadow_future',
             'test_ux2_future',
             'test_m12ish',
@@ -789,7 +793,7 @@ class CoreShardReportTests(unittest.TestCase):
                     'platform': 'win32',
                     'group': 'core',
                     'core_shard': label,
-                    'core_shard_plan': 'core-modules-v10',
+                    'core_shard_plan': 'core-modules-v11',
                     'core_shard_assignments': copy.deepcopy(assignments),
                     'shard_context': dict(self.CONTEXT),
                     'source_sha256_after': self.CONTEXT['source_sha256'],
@@ -825,7 +829,7 @@ class CoreShardReportTests(unittest.TestCase):
         self.assertEqual(result['coverage_scope'], 'original core only; research remains a separate mandatory gate')
         self.assertEqual(result['head_sha'], self.CONTEXT['head_sha'])
         self.assertEqual(result['python_profile'], self.CONTEXT['python_profile'])
-        self.assertEqual(result['core_shard_plan'], 'core-modules-v10')
+        self.assertEqual(result['core_shard_plan'], 'core-modules-v11')
         self.assertEqual(result['shards'], 9)
         self.assertEqual(result['tests_run'], len(reports[0]['partitions']['core']))
         self.assertIs(result['successful'], True)
@@ -976,6 +980,7 @@ class CoreShardReportTests(unittest.TestCase):
                 ('tests_run', 0),
                 ('core_shard_plan', 'core-modules-v1'),
                 ('core_shard_plan', 'core-modules-v9'),
+                ('core_shard_plan', 'core-modules-v10'),
             ):
                 changed = self.reports()
                 next(row for row in changed if row['core_shard'] == label)[field] = value
@@ -1321,6 +1326,7 @@ class CoreShardRunnerTests(unittest.TestCase):
             'test_m12_synthetic',
             'test_trading_full_day_by_hand',
             'test_trading_full_day_notice_matrix',
+            'test_trading_full_day_owner_close',
             'test_trading_full_day_synthetic',
             'test_research',
         ):
@@ -1381,7 +1387,7 @@ g.portable_source_identity = changing
                 ('remaining', ('test_future_synthetic',)),
                 ('trading', ('test_trading_synthetic',)),
                 ('rehearsal', ('test_m12_synthetic',)),
-                ('rehearsal-daily', ('test_m12_exit_before_daily_data', 'test_m12_slow_store')),
+                ('rehearsal-daily', ('test_m12_exit_before_daily_data', 'test_m12_slow_store', 'test_trading_full_day_owner_close')),
                 ('full-day', ('test_trading_full_day_synthetic',)),
                 ('full-day-by-hand', ('test_trading_full_day_by_hand',)),
                 ('full-day-matrix', ('test_trading_full_day_notice_matrix',)),
@@ -1406,7 +1412,9 @@ g.portable_source_identity = changing
                 self.assertEqual(report['discovery_errors'], [])
                 self.assertTrue(report['run_completed'])
                 self.assertTrue(report['successful'])
-                self.assertEqual(len(report['discovered_ids']), 22)
+                ids = report['discovered_ids']
+                self.assertEqual(len(ids), 24)
+                self.assertEqual(sum(not item.startswith('test_trading_full_day_owner_close.') for item in ids), 22)
                 reports.append(report)
             for report in reports[1:]:
                 for key in ('discovered_ids', 'partitions', 'core_shard_assignments'):
