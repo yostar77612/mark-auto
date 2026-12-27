@@ -32,9 +32,9 @@ def _account_tab(self, layout) -> None:
     self.account.setAccessibleName(ui_text('v2.account'))
     form = QFormLayout()
     form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+    layout.addLayout(form)
     form.addRow(ui_text('v2.environment'), self.environment)
     form.addRow(ui_text('v2.account'), self.account)
-    layout.addLayout(form)
     self.environment.currentIndexChanged.connect(self._environment_selected)
     self.account.currentIndexChanged.connect(self._switch_context)
     layout.addWidget(

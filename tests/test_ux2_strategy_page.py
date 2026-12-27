@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont, QFontInfo
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -25,6 +26,14 @@ MORE_DISABLE = 'more_disable_strategy_button'
 # Not running, yet still part of the opening checks: disabling stays possible, under "more".
 STILL_CHECKED = ('DRAFT', 'RULE_VALID', 'RESEARCHED')
 LONG_NAME = '台積電波段策略' * 12
+OVERFLOW_CANDIDATES = (
+    LONG_NAME,
+    '台積電波段策略' * 14,
+    'W' * 100,
+    'M' * 100,
+    '@' * 100,
+)
+SUPPORTED_SIZES = ((1366, 768), (1920, 1080), (910, 512), (600, 500))
 
 
 class StrategyActionTests(unittest.TestCase):
@@ -327,10 +336,57 @@ class StrategyActionTests(unittest.TestCase):
         self.assertFalse(self.shown('clone_strategy_button'))  # another strategy starts folded
 
     def test_the_name_takes_the_room_left_over_and_a_long_one_is_cut_with_its_whole_text_in_the_tooltip(self):
+        table = self.window.strategies
+        header = table.horizontalHeader()
+        metrics = table.fontMetrics()
+        overflow_name = max(OVERFLOW_CANDIDATES, key=metrics.horizontalAdvance)
+        self.assertTrue(0 < len(overflow_name) <= 100)
+        self.select(name=overflow_name)
+        self.window.resize(1920, 1080)
+        QApplication.processEvents()
+        original_font = table.font()
+        stressed_applied = False
+        try:
+            if table.fontMetrics().horizontalAdvance(overflow_name) <= header.sectionSize(0):
+                # Test-only measured font stress when compact headless fonts cannot overflow 1920px within <=100 chars.
+                base_px = original_font.pixelSize() if original_font.pixelSize() > 0 else max(1, QFontInfo(original_font).pixelSize())
+                for step in range(1, 25):
+                    stressed = QFont(original_font)
+                    stressed.setPixelSize(base_px + step)
+                    table.setFont(stressed)
+                    stressed_applied = True
+                    self.window.strategy_fit.fit()
+                    QApplication.processEvents()
+                    if table.fontMetrics().horizontalAdvance(overflow_name) > header.sectionSize(0):
+                        break
+            for width, height in SUPPORTED_SIZES:
+                with self.subTest(size=(width, height)):
+                    self.window.resize(width, height)
+                    QApplication.processEvents()
+                    self.assertEqual(table.horizontalScrollBar().maximum(), 0)
+                    self.assertEqual(self.window.pages.widget(1).horizontalScrollBar().maximum(), 0)
+                    visible = [column for column in range(table.columnCount()) if not table.isColumnHidden(column)]
+                    self.assertEqual(sum(header.sectionSize(column) for column in visible), table.viewport().width())
+                    self.assertGreaterEqual(header.sectionSize(0), min(180, table.viewport().width() // 3))
+                    if width >= 1366:  # the others are whole and no wider than they need: every spare pixel is the name's
+                        for column in visible[1:]:
+                            needed = max(header.sectionSizeHint(column), table.sizeHintForColumn(column) + 8)
+                            self.assertEqual(header.sectionSize(column), needed, column)
+                    item = table.item(0, 0)
+                    self.assertEqual(item.toolTip(), overflow_name)
+                    self.assertGreater(table.fontMetrics().horizontalAdvance(overflow_name), header.sectionSize(0))
+            self.assertEqual(table.textElideMode(), Qt.TextElideMode.ElideRight)
+        finally:
+            if stressed_applied:
+                table.setFont(original_font)
+                self.window.strategy_fit.fit()
+                QApplication.processEvents()
+
+    def test_default_cjk_name_geometry_and_full_tooltip_hold_at_every_supported_size(self):
         self.select(name=LONG_NAME)
         table = self.window.strategies
         header = table.horizontalHeader()
-        for width, height in ((1366, 768), (1920, 1080), (910, 512), (600, 500)):
+        for width, height in SUPPORTED_SIZES:
             with self.subTest(size=(width, height)):
                 self.window.resize(width, height)
                 QApplication.processEvents()
@@ -339,13 +395,13 @@ class StrategyActionTests(unittest.TestCase):
                 visible = [column for column in range(table.columnCount()) if not table.isColumnHidden(column)]
                 self.assertEqual(sum(header.sectionSize(column) for column in visible), table.viewport().width())
                 self.assertGreaterEqual(header.sectionSize(0), min(180, table.viewport().width() // 3))
-                if width >= 1366:  # the others are whole and no wider than they need: every spare pixel is the name's
+                if width >= 1366:
                     for column in visible[1:]:
                         needed = max(header.sectionSizeHint(column), table.sizeHintForColumn(column) + 8)
                         self.assertEqual(header.sectionSize(column), needed, column)
                 item = table.item(0, 0)
+                self.assertEqual(item.text(), LONG_NAME)
                 self.assertEqual(item.toolTip(), LONG_NAME)
-                self.assertGreater(table.fontMetrics().horizontalAdvance(LONG_NAME), header.sectionSize(0))
         self.assertEqual(table.textElideMode(), Qt.TextElideMode.ElideRight)
 
     def test_choosing_columns_fits_them_again(self):

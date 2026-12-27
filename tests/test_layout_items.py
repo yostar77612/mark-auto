@@ -82,6 +82,45 @@ class LayoutItemsTests(unittest.TestCase):
         self.assertEqual(layout_entries(outer, self.host), [caption, row])
         self.assertEqual(layout_entries(row, self.host), [hint])
 
+    def test_attach_before_populate_preserves_order_membership_and_pins_nothing(self):
+        from types import SimpleNamespace
+
+        from desktop_app.features.trading.workspace_parts import button_grid
+
+        outer = QVBoxLayout(self.host)
+        form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        outer.addLayout(form)
+        first, second = QPushButton('env'), QPushButton('acct')
+        form.addRow('Env', first)
+        form.addRow('Acct', second)
+
+        clicked = []
+        owner = SimpleNamespace()
+        button_grid(
+            owner,
+            outer,
+            (
+                ('v2.close_engine', 'shutdown_button', lambda: clicked.append('shutdown')),
+                ('v2.close_ui', 'close_ui_button', lambda: clicked.append('close')),
+                ('v2.legacy_recovery', 'legacy_recovery_button', lambda: clicked.append('recovery')),
+            ),
+        )
+        grid = child_layouts(outer)[1]
+        self.assertIsInstance(grid, QGridLayout)
+        self.assertEqual(child_layouts(outer), [form, grid])
+        form_entries = layout_entries(form, self.host)
+        self.assertEqual(len(form_entries), 4)
+        self.assertEqual([form_entries[1], form_entries[3]], [first, second])
+        buttons = [owner.shutdown_button, owner.close_ui_button, owner.legacy_recovery_button]
+        self.assertEqual(layout_entries(grid, self.host), buttons)
+        self.assertEqual([grid.getItemPosition(grid.indexOf(widget))[:2] for widget in buttons], [(0, 0), (0, 1), (1, 0)])
+        self.assertEqual([widget.objectName() for widget in buttons], ['shutdown_button', 'close_ui_button', 'legacy_recovery_button'])
+        for widget in buttons:
+            widget.click()
+        self.assertEqual(clicked, ['shutdown', 'close', 'recovery'])
+        self.assertEqual(pinned_items(outer, form, grid), [])
+
 
 if __name__ == '__main__':
     unittest.main()

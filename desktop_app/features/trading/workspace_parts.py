@@ -39,9 +39,9 @@ def new_page(self, name: str) -> QVBoxLayout:
 
 def button_grid(self, layout, definitions: tuple[tuple[str, str, object], ...]) -> None:
     grid = QGridLayout()
+    layout.addLayout(grid)
     for index, (key, name, callback) in enumerate(definitions):
         widget = button(key, name)
         widget.clicked.connect(callback)
         grid.addWidget(widget, index // 2, index % 2)
         setattr(self, name, widget)
-    layout.addLayout(grid)
