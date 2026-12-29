@@ -915,6 +915,17 @@
             "symbol": "run_flow"
           },
           "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_manual_runtime_integration.py",
+            "kind": "assignment",
+            "name": "market",
+            "occurrence": 1,
+            "receiver": "self",
+            "symbol": "ManualRuntimeIntegrationTests.setUp"
+          },
+          "count": 1
         }
       ]
     },

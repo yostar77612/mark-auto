@@ -1121,6 +1121,8 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `quantlab/trading/runtime/ledger_correction.py` | 515 | composition | `quantlab/trading/runtime/ledger_correction.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 | `quantlab/trading/runtime/ledger_correction_backup.py` | 112 | composition | `quantlab/trading/runtime/ledger_correction_backup.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 | `quantlab/trading/runtime/ledger_correction_reader.py` | 370 | composition | `quantlab/trading/runtime/ledger_correction_reader.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/adapters/shioaji/execution_stream.py` | 260 | infrastructure | `quantlab/trading/adapters/shioaji/execution_stream.py` | M14-A: existing authenticated simulation quote lease consumer; native subscription and diagnostic-only first snapshot in slow worker, joined current-lease trade and book alone provide executable quotes; snapshot does not seed or floor prices. |
+| `quantlab/trading/adapters/shioaji/quote_join.py` | 457 | infrastructure | `quantlab/trading/adapters/shioaji/quote_join.py` | M14-A: per-instrument V1 trade and book normalization, honest source and receipt, connection and suspension fences; non-executable notice receipt and older-trade diagnostics. |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 
