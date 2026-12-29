@@ -7,7 +7,7 @@ from typing import Protocol
 
 from quantlab.trading.domain.models import InstrumentSpec, Quote
 from quantlab.trading.domain.ticks import Tick
-from quantlab.trading.domain.validation import DomainError, aware
+from quantlab.trading.domain.validation import DomainError, aware, decimal_value, trading_date
 from quantlab.trading.ports.contracts import DataBatch, SubscriptionReceipt
 from quantlab.trading.ports.interfaces import Clock
 from .mapping import history_from_sdk
@@ -108,7 +108,7 @@ def drain_ticks(context: MarketDataContext, max_items: int) -> tuple[Tick, ...]:
     return context.tick_stream.drain_ticks(max_items) if context.connected and context.tick_stream is not None else ()
 
 
-def _report_quote_time(context: MarketDataContext, instrument_id: str, source_at: datetime, now: datetime) -> None:
+def _report_quote_time(context: MarketDataContext, instrument_id: str, source_at: datetime, now: datetime, *, timestamp_kind: str = 'trade') -> None:
     """Say which way a quote time is off, once per change. Every quote was refused for weeks and nothing told the reason.
 
     It never corrects a time: a wrong guess would make a trade of 8 hours ago look like one of now. Outside the session
@@ -120,10 +120,11 @@ def _report_quote_time(context: MarketDataContext, instrument_id: str, source_at
         return
     context.quote_times[instrument_id] = reason
     logger.warning(
-        'Quote time of %s: %s, %.2f h from now (trade %s, this computer %s)',
+        'Quote time of %s: %s, %.2f h from now (%s %s, this computer %s)',
         instrument_id,
         reason,
         ahead.total_seconds() / 3600,
+        timestamp_kind,
         source_at.astimezone(TAIPEI).isoformat(timespec='seconds'),
         now.astimezone(TAIPEI).isoformat(timespec='seconds'),
     )
@@ -145,7 +146,9 @@ def latest(context: MarketDataContext, instrument_id: str) -> Quote | None:
     return _quote_from_row(context, instrument_id, rows[0])
 
 
-def latest_many(context: MarketDataContext, instrument_ids: tuple[str, ...]) -> dict[str, Quote | DomainError | None]:
+def latest_many(
+    context: MarketDataContext, instrument_ids: tuple[str, ...], *, warn_empty: bool = False, diagnostic_only: bool = False
+) -> dict[str, Quote | DomainError | None]:
     """One query for all of them: the broker limits the queries per ten seconds, not the contracts (up to 500) of one.
 
     An instrument whose contract or row is refused gets the error in place of a quote; the others keep theirs. The broker
@@ -176,6 +179,12 @@ def latest_many(context: MarketDataContext, instrument_ids: tuple[str, ...]) -> 
         return {**results, **dict.fromkeys(asked, failure)}
     context.quotes_empty = not rows
     if not rows:
+        # Execution subscription bootstrap has no periodic quote round to
+        # report this allowance symptom. Report an actual empty native batch,
+        # not a quiet stream, refused contract or failed RPC. Count only the
+        # contracts that were sent, and never expose SDK payloads.
+        if warn_empty:
+            logger.warning('Quotes: an empty answer for %s contracts; the daily market-data allowance may be used up', len(contracts))
         return results
     named: dict[str, list[object]] = {}
     for raw in rows:
@@ -187,10 +196,35 @@ def latest_many(context: MarketDataContext, instrument_ids: tuple[str, ...]) -> 
         try:
             if len(found) != 1:
                 raise DomainError('reconciliation_required', 'quote count' if found else 'quote missing')
-            results[instrument_id] = _quote_from_row(context, instrument_id, found[0])
+            if diagnostic_only:
+                _check_snapshot_row(context, instrument_id, found[0])
+            else:
+                results[instrument_id] = _quote_from_row(context, instrument_id, found[0])
         except DomainError as error:
             results[instrument_id] = error
     return results
+
+
+def _check_snapshot_row(context: MarketDataContext, instrument_id: str, raw: object) -> None:
+    """Check a one-shot RPC without constructing a trade, touching the waiting slot or refreshing any quote."""
+    stamp = market_time(sdk_value(raw, 'ts'))
+    now = context.clock.now()
+    _report_quote_time(context, instrument_id, stamp, now, timestamp_kind='snapshot')
+    if stamp - now > MAX_CLOCK_BEHIND:
+        raise DomainError('validation_failed', 'quote time is ahead of this computer')
+    if context.session_resolver is None:
+        raise DomainError('calendar_missing', 'explicit trade-date/session mapping required')
+    day, session = context.session_resolver.session_at(instrument_id, stamp)
+    trading_date(day)
+    try:
+        bid, ask, last = _prices(raw)
+    except OneSidedQuote as exc:
+        # A snapshot can have an empty side without proving a current limit lock.
+        raise DomainError(exc.code, f'initial snapshot missing {exc.detail}; current book unknown') from None
+    for name, value in (('bid', bid), ('ask', ask), ('last', last)):
+        decimal_value(value, name, positive=True)
+    if bid > ask or session not in ('DAY', 'NIGHT'):
+        raise DomainError('validation_failed', 'quote ordering/session')
 
 
 def _quote_from_row(context: MarketDataContext, instrument_id: str, raw: object) -> Quote | None:

@@ -99,6 +99,8 @@ class ShioajiTickStream:
         self._waiting: list[tuple[datetime, int, Tick]] = []
         self._arrival = count()
         self._reported: set[str] = set()
+        self.defer_diagnostics = False
+        self._deferred_logs: list[tuple[int, str, tuple]] = []
         self._since: dict[str, tuple[datetime, float]] = {}  # the subscription, by the clock and by the time that passes
         self._lags: dict[str, timedelta] = {}
         self._losses: dict[str, TickLoss] = {}
@@ -143,8 +145,8 @@ class ShioajiTickStream:
 
     def on_tick(self, *args: object) -> None:
         """The single callback guard; never expose vendor exception text."""
-        raw = args[-1]  # bind=False delivers (tick); a bound or legacy call is (context/exchange, tick)
         try:
+            raw = args[-1]  # bind=False delivers (tick); a bound or legacy call is (context/exchange, tick)
             if not self.connected():
                 return
             # A trial match (試撮: stocks 08:30-09:00, futures before each session) is a snapshot of the simulated
@@ -182,9 +184,23 @@ class ShioajiTickStream:
             self._refused(error.code if isinstance(error, DomainError) else type(error).__name__)
 
     def _refused(self, reason: str) -> None:
-        if 'refused: ' + reason not in self._reported:  # once a connection, not with every trade; never vendor text
-            self._reported.add('refused: ' + reason)
-            logger.error('Shioaji tick callback rejected (%s); delivery continues', reason)
+        self._diagnostic('refused: ' + reason, logging.ERROR, 'Shioaji tick callback rejected (%s); delivery continues', reason)
+
+    def _diagnostic(self, key: str, level: int, message: str, *args: object) -> None:
+        with self._lock:
+            if key in self._reported:
+                return
+            self._reported.add(key)
+            if self.defer_diagnostics:
+                self._deferred_logs.append((level, message, args))
+                return
+        logger.log(level, message, *args)
+
+    def flush_diagnostics(self) -> None:
+        with self._lock:
+            rows, self._deferred_logs = self._deferred_logs, []
+        for level, message, args in rows:
+            logger.log(level, message, *args)
 
     def _lose(self, tick: Tick, code: str) -> None:
         previous = self._losses.get(tick.instrument_id)
@@ -205,9 +221,7 @@ class ShioajiTickStream:
 
     def _report(self, ahead: timedelta) -> None:
         kind = 'refused' if ahead > MAX_CLOCK_BEHIND else 'held back'
-        if kind not in self._reported:  # once a connection, not with every trade
-            self._reported.add(kind)
-            logger.warning('The clock of this computer is at least %.3f s behind the exchange; trades are %s', ahead.total_seconds(), kind)
+        self._diagnostic(kind, logging.WARNING, 'The clock of this computer is at least %.3f s behind the exchange; trades are %s', ahead.total_seconds(), kind)
 
     def drain_ticks(self, max_items: int) -> tuple[Tick, ...]:
         integer(max_items, 'tick drain budget')
