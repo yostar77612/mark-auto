@@ -106,7 +106,34 @@ class AutomaticProtectiveTests(unittest.TestCase):
         self.assertEqual(self.case.placed(), before)
 
     def test_worker_retains_only_same_epoch_validated_scope_and_native_exit_survives_error(self):
+        from m14_original_market import OriginalMarket
+        from quantlab.trading.runtime.live_market import CalendarResolver
+
+        # This positive worker test previously used an application-quote tape
+        # and an account-only adapter. Wire the exact production session
+        # resolver and existing fake SDK callback protocol just for it.
+        case, adapter = self.case.case, self.manual.adapter
+        self.assertIsNone(adapter.session_resolver)
+        self.assertIsNone(adapter._execution_stream)
+        market = OriginalMarket(case.native, case.clock, case.owner.facade._module)
+        resolver = CalendarResolver(self.engine)
+        adapter.session_resolver, adapter.quote_version = resolver, 'v1'
+        if adapter.tick_stream is not None:
+            adapter.tick_stream.resolver = resolver
+        at, instrument_id = self.engine.clock.now(), self.lot.instrument_id
+        # Remove only the known explicit fixture representation of this same
+        # input, so the worker can prove actual native ingress, not cache reuse.
+        prior = self.engine.quotes.pop(instrument_id)
+        self.assertEqual((prior.bid, prior.ask, prior.last, prior.source_at, prior.received_at), (24999, 25000, 25000, at, at))
+        ordered = (instrument_id, *(spec.instrument_id for spec in self.engine.catalog.instruments if spec.instrument_id != instrument_id))
+        self.assertEqual(adapter.sync_quote_streams(ordered, protected=frozenset((instrument_id,))), {})
+        calls = tuple(case.native._seen)
+        self.assertTrue(market.pair('TMFL6', source=at, price=25000, bid=24999, ask=25000))
+        self.assertEqual(tuple(case.native._seen), calls)
         self.fail_worker_scope()
+        quote = self.engine.quotes[instrument_id]
+        self.assertEqual((quote.bid, quote.ask, quote.last, quote.source_at, quote.received_at), (24999, 25000, 25000, at, at))
+        self.assertEqual((quote.source, quote.quality), ('SHIOAJI', 'VERIFIED'))
         self.assertEqual(self.manual.protective_stamp, self.manual.stamp)
         self.assertEqual(set(self.engine.manual_protective_observations), {'future-alias'})
         before = self.case.placed()

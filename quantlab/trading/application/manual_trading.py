@@ -6,6 +6,7 @@ from decimal import Decimal
 from hashlib import sha256
 from typing import Callable
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from .codec import dumps
 from .contracts import UiAction, UiCommand, UiReceipt
@@ -45,8 +46,9 @@ from .manual_contracts import (
     ManualTradingView,
 )
 from .state import ACTIVE, replace_order
+from quantlab.trading.domain.calendar import TradingCalendar, TradingSession
 from quantlab.trading.domain.models import Environment, Market, OrderPlan, OrderStatus, Side
-from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.domain.validation import DomainError, aware
 from quantlab.trading.ports.manual import ManualAccountObservation, ManualPriceLimit
 
 ZERO = Decimal('0')
@@ -329,6 +331,33 @@ class ManualTradingService:
             raise DomainError('exit_already_pending')
         return lot
 
+    def _missing_quote_error(self) -> DomainError:
+        """Classify a refusal only; an unproven closure is still a stale quote."""
+        stale = DomainError('stale_quote')
+        try:
+            calendar = self.engine.calendar
+            if type(calendar) is not TradingCalendar:
+                return stale
+            now = aware(self.engine.clock.now())
+            taipei = ZoneInfo('Asia/Taipei')
+            date = now.astimezone(taipei).date()
+            day = calendar.day_session(date)
+            if type(day) is not TradingSession or day.kind != 'DAY' or day.trade_date != date:
+                return stale
+            opened, closed = aware(day.opens_at), aware(day.closes_at)
+            if opened.astimezone(taipei).date() != date or closed.astimezone(taipei).date() != date or not opened < closed < now:
+                return stale
+            try:
+                calendar.session_at(now, allow_night=True)
+            except DomainError as error:
+                if error.code == 'session_closed':
+                    return error
+        except Exception:
+            # A failed diagnostic lookup cannot change the old missing-price
+            # denial into a claim of verified closure.
+            pass
+        return stale
+
     def _prepare(self, form: ManualOrderForm) -> ManualPreviewView:
         if not isinstance(form, ManualOrderForm):
             raise DomainError('validation_failed')
@@ -339,7 +368,7 @@ class ManualTradingService:
         spec = engine.catalog.resolve(form.instrument_id)
         quote = engine.quotes.get(form.instrument_id)
         if quote is None:
-            raise DomainError('stale_quote')
+            raise self._missing_quote_error()
         session = engine.calendar.session_at(engine.clock.now())
         if (quote.trade_date, quote.session) != (session.trade_date, session.kind):
             raise DomainError('session_closed')

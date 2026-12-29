@@ -138,6 +138,7 @@ class NoticeReader:
                 unrecognized=self._part('positions of the broker', self._unrecognized, None) if broker == UP else None,
                 ended=self._part('sessions', lambda: self._ended(engine, state), ()),
                 **(self._part('quotes', lambda: self._quotes(engine, state), {}) if reconciliation == UP else {}),
+                subscription_failures=self._part('subscriptions of held contracts', lambda: self._subscription_failures(state), frozenset()),
                 strategies=self._part('strategies', lambda: self._strategies(state), None),
                 resumed_at=state.automatic.resumed_at,
             )
@@ -369,19 +370,36 @@ class NoticeReader:
                 found.append((notice_exits.LEFT_OPEN, instrument_id, session.opens_at))
         return tuple(found)
 
+    def _subscription_failures(self, state):
+        if state.environment is not Environment.BROKER_SIMULATION or self._broker_stamp is None:
+            return frozenset()
+        facts = getattr(self.bundle.manual_runtime, 'notice_facts', None)
+        if facts is None or facts.stamp != self._broker_stamp:
+            return frozenset()
+        refused = getattr(facts, 'subscription_failures', frozenset())
+        return frozenset(lot.instrument_id for lot in state.positions if lot.quantity and lot.instrument_id in refused)
+
     def _quotes(self, engine, state) -> dict:
         """Open positions whose quote no stop can be judged by, while their market is open, and why.
 
-        The time of a quote is taken for the time of the last trade, so an old one alone is no interruption: whether the broker
-        answers is told by the time the quote was received and by why the last round refused it. Both are held against
-        the limit the engine uses itself."""
+        An old trade with a regularly refreshed, validated current-session book
+        is not evidence of an interrupted feed. The receipt of the executable
+        quote is deliberately the earlier of the two receipts and stays old.
+        Use independent, notice-only book activity to distinguish this case;
+        no activity is not proof of quiet and grants no trading permission."""
         if state.environment is not Environment.BROKER_SIMULATION:
             return {}
         now, interrupted, locked, untraded, unjudged = engine.clock.now(), [], [], [], set()
-        refusals = self._refusals(self.bundle.manual_runtime)
+        runtime = self.bundle.manual_runtime
+        refusals = self._refusals(runtime)
         if refusals is None:
             return {}
-        for instrument_id, spec, session, guarded in self._held(engine, state):
+        held = self._held(engine, state)
+        read_activity = getattr(runtime, 'notice_book_activity', None)
+        activity = read_activity(engine, self._broker_stamp, tuple(row[0] for row in held)) if callable(read_activity) else {}
+        if not isinstance(activity, dict):
+            activity = {}
+        for instrument_id, spec, session, guarded in held:
             if not session.opens_at + QUOTE_VALID_FOR < now < session.closes_at:
                 unjudged.update((code, instrument_id) for code in QUOTES)
                 continue
@@ -392,18 +410,18 @@ class NoticeReader:
             trades = session.opens_at + _OPENING <= now and not closing
             if refusal == LIMIT_LOCKED and not closing:
                 locked.append((instrument_id, guarded))
-            elif not (
-                quote is not None
-                and timedelta(0) <= now - quote.received_at <= QUOTE_VALID_FOR
-                or refusal == 'session_closed'  # a trade of an earlier session
-                or refusal in ('validation_failed', LIMIT_LOCKED)
-                and not trades  # no prices yet, or none in the closing auction
-            ):
-                interrupted.append((instrument_id, guarded))
-            elif not trades:
-                unjudged.add(('QUOTE_UNTRADED', instrument_id))
-            elif guarded:
-                untraded.append(instrument_id)
+            else:
+                received = activity.get(instrument_id)
+                recent_book = isinstance(received, datetime) and received.utcoffset() is not None and timedelta(0) <= now - received <= QUOTE_VALID_FOR
+                # At opening and during the closing auction the first joined
+                # quote may not yet exist. This is unjudged, not proof of quiet.
+                auction_unknown = not trades and (refusal in ('validation_failed', LIMIT_LOCKED, 'session_closed') or (quote is None and refusal is None))
+                if not recent_book and not auction_unknown:
+                    interrupted.append((instrument_id, guarded))
+                elif not trades:
+                    unjudged.add(('QUOTE_UNTRADED', instrument_id))
+                elif guarded:
+                    untraded.append(instrument_id)
         return dict(quotes=tuple(interrupted), locked=tuple(locked), untraded=tuple(untraded), unjudged=frozenset(unjudged))
 
     @staticmethod

@@ -194,6 +194,9 @@ class PublicTwoDayTests(unittest.TestCase):
             assert result.accepted, result
             assert not e.state.automatic.auto_paused and 'daily_close_unverified' not in e.state.issues
 
+        # Correction intentionally used the stale quote; only now, at the
+        # existing 09:30:11, emit the known traded price and registered book.
+        a.native_market_tick(20000)
         prepare_confirm()
         actual = seal(today)
         assert actual.consumed_on is None and not actual.invalidated

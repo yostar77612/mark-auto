@@ -964,6 +964,9 @@ class HeldSettingsFileTests(unittest.TestCase):
             margin_source='BROKER_VERIFIED_FIXTURE',
         )
         case.ready()
+        # Source/receipt use the original 09:00 clock; native delivery occurs after ACK.
+        case.market.pair(price=self.bid + 1, bid=self.bid, ask=self.bid + 1)
+        self.query()
         preview = case.request(native_fixtures.Operation.COMMAND, case.command(UiAction.TEST_SIM_ORDER)).state.manual.preview
         order = ManualOrderForm(
             preview.scope,
@@ -1022,6 +1025,7 @@ class HeldSettingsFileTests(unittest.TestCase):
     def at(self, hour, minute=0, second=0):
         session = self.engine.calendar.day_session(self.engine.state.trading_day)
         self.clock.value = session.opens_at.replace(hour=hour, minute=minute, second=second)
+        self.case.market.pair(price=self.bid + 1, bid=self.bid, ask=self.bid + 1, expected=False)
         self.query()
 
     def query(self):
@@ -1037,6 +1041,7 @@ class HeldSettingsFileTests(unittest.TestCase):
         self.at(10)
         self.bid = 24900
         self.clock.value += timedelta(seconds=1)
+        self.case.market.pair(price=self.bid + 1, bid=self.bid, ask=self.bid + 1)
         self.query()
 
     def damage(self, name):

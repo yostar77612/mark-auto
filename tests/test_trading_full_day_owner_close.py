@@ -883,7 +883,11 @@ class FullDayStockTests(unittest.TestCase):
         owner.publish(accounts=tuple(rehearsal.SinopacAccountView(row.alias, '***fixture', row.market, True, True) for row in owner.accounts))
         app.query()
         app._follow_the_fake_clock()
+        # The account switch may rematerialize a previously occupied physical
+        # lease. Use genuinely later exchange events beyond the ACK fence.
+        app.clock.value += timedelta(seconds=3)
         app.tick(20000)
+        app.original_market.pair('0050', stock=True, price=20, bid=19.99, ask=20)
         app.query()
         app.enable_book()
         app.diagnostic()
@@ -923,8 +927,8 @@ class FullDayStockTests(unittest.TestCase):
             self.assertEqual(scope.account_ref, account)
             app.accepted(UiAction.RESUME, manual_book=rehearsal.ManualBookForm(scope, book.capital, True))
         app.resume()
-        # Equities come from the display/watchlist feed; only executable TMF uses the dedicated SDK tick stream.
-        # Model the venue's ordinary directory and four exchange-stamped ticks per minute, never a manufactured lot or bar.
+        # Equities feed their dedicated execution quote stream as well as the
+        # independent display/watchlist feed. Never manufacture a lot or bar.
         stock_item = WatchInstrument(spec.instrument_id, WatchKind.STOCK, 'TSE', '0050', 'fixture equity')
         owner.directory.items = (*owner.directory.items, stock_item)
         terminal = app.bundle.market_terminal
@@ -932,6 +936,7 @@ class FullDayStockTests(unittest.TestCase):
         self.assertIn(stock_item.instrument_id, app.feed.subscribed)
         for _ in range(10):
             now = app.clock.now()
+            app.original_market.pair('0050', stock=True, price=20, bid=19.99, ask=20)
             app.feed.ticks.append(rehearsal.Tick(stock_item.instrument_id, rehearsal.D(20), 1000, now, now, now.date(), source='SHIOAJI'))
             app.cycle()
             if any(p.quantity for p in engine.state.positions):

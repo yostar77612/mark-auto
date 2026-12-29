@@ -226,6 +226,13 @@ class OfficialDailyLargePumpTests(unittest.TestCase):
             with closing(KlineStore(fixture.bundle.kline_store.path, arrival_clock=fixture.clock.now)) as store:
                 store.import_daily(make_official_batch(fixture.spec.instrument_id, FIRST, date(2025, 6, 13), nonce=251, calendar=fixture.calendar))
             measured.phase = 'query_adopt'
+            # At the existing revision adoption, reproduce the original known
+            # venue prices via the registered current-session native streams.
+            # The preceding hot cache-only pumps intentionally had no new quote.
+            fixture.emit_next_open_future()
+            fixture.case.market.pair(
+                '6225', source=fixture.clock.now(), stock=True, price=fixture.price, bid=fixture.price - native.D('.05'), ask=fixture.price
+            )
             fixture.refresh(native.OPEN + timedelta(seconds=1))
             measured.phase = 'revision_pump'
             self.pump_until_prepared(fixture.bundle)

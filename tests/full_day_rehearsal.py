@@ -27,6 +27,7 @@ from uuid import uuid4
 
 import test_manual_trading as manual_fixtures
 import test_research_model_strategies as model_fixtures
+from m14_original_market import NativeEvents
 from test_ds18_engine import InjectedCrash, _synthetic_ds18_history
 from test_trading_adapters import instrument
 from test_trading_sdk_facade import QuoteType, QuoteVersion, Unit
@@ -56,7 +57,7 @@ from quantlab.trading.runtime.config import RuntimeLaunch
 from quantlab.trading.runtime.protocol import Operation, Request
 from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
 from quantlab.trading.runtime.sinopac_resources import ContractPriceLimits, SinopacResources
-from tests.market_time_fixtures import wall_clock, wall_ns
+from tests.market_time_fixtures import wall_ns
 
 D = Decimal
 UTC = timezone.utc
@@ -137,7 +138,13 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
         self.price = 20000
         self.quotes_down = self.offline = False
         self.quote_fault: BaseException | None = None  # raised instead of a snapshot while everything else answers
-        self.last_trade: datetime | None = None  # the time of the snapshots, when it is not now
+        self.last_trade: datetime | None = None  # explicit last trade override in the quoted venue scenarios
+        # The initial venue state has a known last trade only when the scenario
+        # starts during the ordinary day session. Subsequent quote reads never
+        # mint a new exchange timestamp on their own.
+        initial = clock.now()
+        local = initial.astimezone(TAIPEI)
+        self.execution_last_trade = initial if local.weekday() < 5 and time(8, 45) <= local.time() <= time(13, 45) else None
         self.hold = False  # accepted orders rest at the broker without a fill
         self.fill_quantity: int | None = None  # no order fills further than this
         self.elsewhere = 0  # contracts the position was changed by outside this application, without an order to show for it
@@ -145,6 +152,8 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
         self.requests = 0  # every order the application sent, held or not
         self.lose_request: BaseException | None = None  # raised instead of the broker ever receiving the order
         self.callbacks: dict[str, object] = {}
+        self.execution_topics = set()
+        self.original_market = NativeEvents(self, clock, self.callbacks, self.execution_topics)
         self.before_reply = None  # raised after the order is at the broker and before the application hears of it
 
     def set_on_tick_fop_v1_callback(self, callback, bind=False):
@@ -152,6 +161,19 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
 
     def set_on_tick_stk_v1_callback(self, callback, bind=False):
         self.callbacks['stk'] = callback
+
+    def set_on_bidask_fop_v1_callback(self, callback, bind=False):
+        assert bind is False
+        self.callbacks['bidask_fop'] = callback
+
+    def set_on_bidask_stk_v1_callback(self, callback, bind=False):
+        assert bind is False
+        self.callbacks['bidask_stk'] = callback
+
+    def logout(self):
+        super().logout()
+        self.execution_topics.clear()
+        self.callbacks.clear()
 
     def set_session_down_callback(self, callback):
         self.callbacks['down'] = callback
@@ -163,9 +185,14 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
     def subscribe(self, contract, *, quote_type, version):
         self._reachable()
         self._record('subscribe', contract.code, quote_type, version)
+        key = (contract.code, quote_type.value)
+        assert key not in self.execution_topics
+        self.execution_topics.add(key)
+        self.original_market.acquired[key] += 1
 
     def unsubscribe(self, contract, *, quote_type, version):
         self._record('unsubscribe', contract.code, quote_type, version)
+        self.execution_topics.discard((contract.code, quote_type.value))
 
     def snapshots(self, contracts, timeout=30000, cb=None):
         self._reachable()
@@ -173,7 +200,10 @@ class RehearsalBroker(manual_fixtures.ManualSDK):
             raise self.quote_fault
         if self.quotes_down:
             return []
-        stamp = wall_ns(self.last_trade or self.clock.now())
+        traded = self.last_trade or self.execution_last_trade
+        if traded is None:
+            return []
+        stamp = wall_ns(traded)
         return [SimpleNamespace(code=item.code, ts=stamp, buy_price=self.price - 1, sell_price=self.price + 1, close=self.price) for item in contracts]
 
     def place_order(self, contract, order, timeout=30000, cb=None):
@@ -442,6 +472,7 @@ class Rehearsal:
     def start(self):
         """The application as the owner opens it: ledgers from disk, a fresh login, and the three loops."""
         self.files.forget()
+        self.original_market = self.broker.original_market
         module = SimpleNamespace(__version__='1.7.9', Unit=Unit, Order=lambda **fields: SimpleNamespace(**fields), QuoteType=QuoteType)
         module.QuoteVersion = QuoteVersion
         launch = RuntimeLaunch(self.root, SIM, account_ref='sinopac-pending', sinopac=True)
@@ -561,14 +592,29 @@ class Rehearsal:
 
     # -------------------------------------------------- the market
 
-    def tick(self, price: int):
+    def native_market_tick(self, price: int):
+        """An explicit simulated trade and book. No event is created by an account query."""
         self.broker.price = price
+        now = self.clock.now()
+        if self.broker.offline:
+            return
+        trial = now.astimezone(TAIPEI).time() < time(8, 45)
+        if not trial and now.astimezone(TAIPEI).time() <= time(13, 45) and price > 0:
+            self.broker.execution_last_trade = now
+        # Preserve original K-line delivery even when the old price query was
+        # unavailable. The simulated execution book is the unavailable lane.
+        # An intentionally removed callback is separate from a failed assertion.
+        market = self.original_market
+        if not self.broker.quotes_down and self.broker.quote_fault is None and (CODE, 'bid_ask') in market.active:
+            market.emit(CODE, 'bid_ask', now, bid=price - 1, ask=price + 1, trial=trial)
+        if 'fop' in self.broker.callbacks:
+            market.emit(CODE, 'tick', now, price=price, trial=trial)
+
+    def tick(self, price: int):
+        self.native_market_tick(price)
         if self.broker.offline:
             return
         now = self.clock.now()
-        if 'fop' in self.broker.callbacks:
-            trial = now.astimezone(TAIPEI).time() < time(8, 45)  # before the open the exchange only sends trial matches
-            self.broker.callbacks['fop']('TAIFEX', SimpleNamespace(code=CODE, datetime=wall_clock(now), close=price, volume=1, simtrade=trial))
         if self.feed.trading and self.feed.connected and now.astimezone(TAIPEI).time() >= time(9):  # the indices on screen open at 09:00
             day = now.astimezone(TAIPEI).date()
             self.feed.ticks.extend(Tick(shown, D(price), 1, now, now, day, source='SHIOAJI') for shown in sorted(self.feed.subscribed))
