@@ -7,7 +7,7 @@ from hashlib import sha256
 from .codec import dumps, register
 from .minute_research import MinuteResearchResult
 from .provenance import ProducerProfile
-from .research import research_fingerprint
+from .research import BROKER_GENERATED_SPEC_VERSION, research_fingerprint
 from .state import StrategyRecord
 from quantlab.trading.domain.calendar import TradingCalendar
 from quantlab.trading.domain.costs import FeeSchedule
@@ -51,13 +51,18 @@ class MinuteResearchReceipt:
         bars = complete_minutes(self.raw_bars, self.spec.instrument_id, self.calendar, settings, self.completed_at)
         dataset = sha256(dumps((bars, settings)).encode()).hexdigest()
         base = research_fingerprint(self.strategy, self.spec, self.calendar, self.fees, dataset, self.source_profile)
+        fingerprints = (sha256(('minute-research-v1:' + base).encode()).hexdigest(),)
+        if self.spec.version == BROKER_GENERATED_SPEC_VERSION:
+            # Accept receipts persisted before broker-spec effective_at was normalized in fingerprints.
+            legacy = research_fingerprint(self.strategy, self.spec, self.calendar, self.fees, dataset, self.source_profile, keep_effective_at=True)
+            fingerprints = (*fingerprints, sha256(('minute-research-v1:' + legacy).encode()).hexdigest())
         if (
             dataset != self.result.dataset_id
             or (self.result.strategy_id, self.result.version) != (self.strategy.strategy_id, self.strategy.version)
             or self.result.observations != len(bars)
             or self.result.producer != 'markauto-minute-training-1'
             or self.result.producer_profile != self.source_profile.profile_id
-            or sha256(('minute-research-v1:' + base).encode()).hexdigest() != self.result.fingerprint
+            or self.result.fingerprint not in fingerprints
             or self.result.source_digest != self.source_profile.source_digest
             or self.result.cost_version != self.fees.version
             or self.result.calendar_version != self.calendar.version

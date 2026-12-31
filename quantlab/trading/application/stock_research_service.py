@@ -16,7 +16,7 @@ from .stock_research import (
     cash_entitlements,
     validate_request,
 )
-from .research import research_fingerprint
+from .research import BROKER_GENERATED_SPEC_VERSION, research_fingerprint
 from quantlab.trading.domain.strategy import ResearchEvidence
 from quantlab.trading.domain.validation import DomainError
 
@@ -119,7 +119,23 @@ class StockResearchService:
             expected = sha256(dumps(material).encode()).hexdigest()
             strategy = artifact.strategy
             strategy_hash = strategy.definition.fingerprint if strategy.definition else sha256(dumps((strategy.form, strategy.policy)).encode()).hexdigest()
-            fingerprint = research_fingerprint(strategy, artifact.instrument, artifact.calendar, artifact.fees, artifact.result.dataset_id, artifact.profile)
+            fingerprints = (
+                research_fingerprint(strategy, artifact.instrument, artifact.calendar, artifact.fees, artifact.result.dataset_id, artifact.profile),
+            )
+            if artifact.instrument.version == BROKER_GENERATED_SPEC_VERSION:
+                # Accept artifacts persisted before broker-spec effective_at was normalized in fingerprints.
+                fingerprints = (
+                    *fingerprints,
+                    research_fingerprint(
+                        strategy,
+                        artifact.instrument,
+                        artifact.calendar,
+                        artifact.fees,
+                        artifact.result.dataset_id,
+                        artifact.profile,
+                        keep_effective_at=True,
+                    ),
+                )
             if (
                 expected != artifact.evidence.result_hash
                 or artifact.result.partition != 'TRAINING'
@@ -129,7 +145,7 @@ class StockResearchService:
                 or artifact.evidence.producer != (CASH_PRODUCER if cash_accounting is not None else PRODUCER)
                 or artifact.result.producer != artifact.evidence.producer
                 or artifact.evidence.strategy_fingerprint != strategy_hash
-                or artifact.result.fingerprint != fingerprint
+                or artifact.result.fingerprint not in fingerprints
             ):
                 raise DomainError('source_invalid_evidence', 'stock artifact integrity mismatch')
             artifacts.append(artifact)
