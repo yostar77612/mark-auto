@@ -59,8 +59,20 @@ def _fut(root, expiry, *, sdk=None, grid=None, **spec_kw):
     return InstrumentBinding(InstrumentSpec(**fields), code, grid)
 
 
-def _stock(code='2330', *, product_class='COMMON_STOCK', cfi='ESVUFR', isin='TW0002330008', exchange='TSE', uri=TSE_URI,
-           version='2027-01-20', digest='a' * 64, as_of=STAMP, with_grid=True, **spec_kw):
+def _stock(
+    code='2330',
+    *,
+    product_class='COMMON_STOCK',
+    cfi='ESVUFR',
+    isin='TW0002330008',
+    exchange='TSE',
+    uri=TSE_URI,
+    version='2027-01-20',
+    digest='a' * 64,
+    as_of=STAMP,
+    with_grid=True,
+    **spec_kw,
+):
     rule = COMMON_STOCK_RULE if product_class == 'COMMON_STOCK' else TWD_ETF_RULE
     bands = COMMON_STOCK_BANDS if product_class == 'COMMON_STOCK' else TWD_ETF_BANDS
     fields = dict(
@@ -86,7 +98,8 @@ def _stock(code='2330', *, product_class='COMMON_STOCK', cfi='ESVUFR', isin='TW0
 
 def _key(base, bindings, market=None):
     specs = tuple(
-        b.spec for b in bindings
+        b.spec
+        for b in bindings
         if (market is None or b.spec.market is market)
         and (b.spec.market is Market.STOCK or b.spec.exchange == 'TAIFEX' and b.spec.instrument_id.startswith(('TMF:', 'MXF:')))
     )
@@ -246,10 +259,7 @@ class RulingD2HoursAndExpiryCountTests(unittest.TestCase):
         now = (*old, _fut('TMF', date(2027, 3, 17)))
         for day in (SEALED, TARGET, date(2027, 3, 2)):
             for field, delta in (('opens_at', timedelta(minutes=5)), ('closes_at', timedelta(minutes=-5))):
-                sessions = tuple(
-                    replace(row, **{field: getattr(row, field) + delta}) if row.trade_date == day else row
-                    for row in self.base.sessions
-                )
+                sessions = tuple(replace(row, **{field: getattr(row, field) + delta}) if row.trade_date == day else row for row in self.base.sessions)
                 changed = replace(self.base, sessions=sessions)
                 with self.subTest(day=day, field=field):
                     self.assertIsNone(_decide(self.base, old, now, now_base=changed))
@@ -395,9 +405,7 @@ class RulingLateFamilyAndStricterContractTests(unittest.TestCase):
         )
         for bad_2028 in (date(2028, 1, 12), date(2028, 1, 20), date(2028, 1, 22)):
             with self.subTest(bad_2028=bad_2028):
-                self.assertIsNone(
-                    _decide(self.base, old_late, (*old_late, _fut('TMF', bad_2028)), day=date(2027, 12, 16), target=date(2027, 12, 17))
-                )
+                self.assertIsNone(_decide(self.base, old_late, (*old_late, _fut('TMF', bad_2028)), day=date(2027, 12, 16), target=date(2027, 12, 17)))
 
         # Synthetic 2028-01 calendar where third Wednesday 2028-01-19 is closed and 2028-01-20 is next trading day.
         jan28 = tuple(

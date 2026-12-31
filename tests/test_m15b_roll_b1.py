@@ -179,9 +179,7 @@ class MultiContractBroker(rehearsal.RehearsalBroker):
     def fill(self, trade, cumulative, price, occurred_at=None):
         delta = cumulative - trade.status.deal_quantity
         stamp = occurred_at or self.clock.now()
-        trade.status.deals.append(
-            SimpleNamespace(seq=f'fill-{len(trade.status.deals) + 1}', quantity=delta, price=float(price), datetime=stamp)
-        )
+        trade.status.deals.append(SimpleNamespace(seq=f'fill-{len(trade.status.deals) + 1}', quantity=delta, price=float(price), datetime=stamp))
         trade.status.deal_quantity = cumulative
         trade.status.status = 'Filled' if cumulative == trade.order.quantity else 'PartFilled'
 
@@ -198,8 +196,7 @@ class MultiContractBroker(rehearsal.RehearsalBroker):
             sign = 1 if trade.order.action == 'Buy' else -1
             net[code] = net.get(code, 0) + sign * qty
         for override in self.external_positions.values():
-            for code, qty in override.items():
-                net[code] = qty
+            net.update(override)
         return {code: qty for code, qty in net.items() if qty}
 
     def list_positions(self, account=None, unit=None, timeout=30000, cb=None):
@@ -315,8 +312,10 @@ class RolloverRehearsal(rehearsal.Rehearsal):
             return host._orig_same(*args, **kwargs)
 
         p1 = patch.object(rollover_runtime.roll, 'rollover_additions', side_effect=audited_prev)
-        p2 = patch.object(rollover_runtime.same_day_additions, '__call__', side_effect=audited_same) if False else patch.object(
-            rollover_runtime, 'same_day_additions', side_effect=audited_same
+        p2 = (
+            patch.object(rollover_runtime.same_day_additions, '__call__', side_effect=audited_same)
+            if False
+            else patch.object(rollover_runtime, 'same_day_additions', side_effect=audited_same)
         )
         p1.start()
         p2.start()
@@ -342,7 +341,9 @@ class RolloverRehearsal(rehearsal.Rehearsal):
     def start(self, *, wait_rollover: bool = True):
         self.files.forget()
         self.original_market = self.broker.original_market
-        module = SimpleNamespace(__version__='1.7.9', Unit=Unit, Order=lambda **fields: SimpleNamespace(**fields), QuoteType=QuoteType, QuoteVersion=QuoteVersion)
+        module = SimpleNamespace(
+            __version__='1.7.9', Unit=Unit, Order=lambda **fields: SimpleNamespace(**fields), QuoteType=QuoteType, QuoteVersion=QuoteVersion
+        )
         launch = RuntimeLaunch(self.root, SIM, account_ref='sinopac-pending', sinopac=True)
         self.bundle = bundle = build_runtime(launch, sinopac_clock=self.clock)
         bundle.lock = TrackedRLock()
@@ -362,11 +363,7 @@ class RolloverRehearsal(rehearsal.Rehearsal):
         owner.query_ready = True
         generation = 'roll-' + uuid4().hex[:12]
         owner.publish(environment=SIM, generation=generation, phase='CONNECTED')
-        owner.publish(
-            accounts=tuple(
-                SinopacAccountView(row.alias, '***fixture', row.market, True, True) for row in owner.accounts
-            )
-        )
+        owner.publish(accounts=tuple(SinopacAccountView(row.alias, '***fixture', row.market, True, True) for row in owner.accounts))
         owner.resource_factory = self._make_resources
         bundle.market_terminal.connected()
         self.gates = {
@@ -559,8 +556,7 @@ class RolloverRehearsal(rehearsal.Rehearsal):
             self.broker.prices[code] = fut_price
         held_ids = sorted({lot.instrument_id for lot in self.engine.state.positions if lot.quantity})
         sessions_by_inst = {
-            inst_id: calendar_for_instrument(self.engine.calendar, self.engine.catalog.resolve(inst_id)).day_session(day)
-            for inst_id in held_ids
+            inst_id: calendar_for_instrument(self.engine.calendar, self.engine.catalog.resolve(inst_id)).day_session(day) for inst_id in held_ids
         }
         for close_at in sorted({sess.closes_at for sess in sessions_by_inst.values()}):
             self.clock.value = close_at - timedelta(seconds=1)
@@ -570,11 +566,7 @@ class RolloverRehearsal(rehearsal.Rehearsal):
             for inst_id, sess in sessions_by_inst.items():
                 if sess.closes_at == close_at:
                     px = stock_price if inst_id.endswith('2330') else fut_price
-                    existing_starts = {
-                        b.start
-                        for b in getattr(self.engine, 'automatic_minute_bars', {}).get(inst_id, ())
-                        if b.trade_date == day
-                    }
+                    existing_starts = {b.start for b in getattr(self.engine, 'automatic_minute_bars', {}).get(inst_id, ()) if b.trade_date == day}
                     missing = tuple(b for b in _make_minute_bars(inst_id, sess, px) if b.start not in existing_starts)
                     automatic.remember_bars(self.engine, missing)
             self.trade()

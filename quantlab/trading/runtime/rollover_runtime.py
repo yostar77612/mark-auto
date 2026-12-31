@@ -287,11 +287,7 @@ def _previous_day_witnesses(
     account_cals: dict[str, TradingCalendar],
     markets: dict[str, Market],
 ) -> tuple[RolloverWitness, ...]:
-    prev_closes = {
-        row.account_ref: row
-        for row in snap.closes
-        if row.trade_date == previous_day and not row.invalidated and row.source_id == SOURCE_ID
-    }
+    prev_closes = {row.account_ref: row for row in snap.closes if row.trade_date == previous_day and not row.invalidated and row.source_id == SOURCE_ID}
     if set(prev_closes) != set(snap.gateways):
         return ()
     mismatched_futures = []
@@ -355,9 +351,7 @@ def _previous_day_witnesses(
         return ()
     if sealed_env == (envelope_cal.calendar_id, envelope_cal.version):
         return ()
-    env_witness = RolloverWitness(
-        snap.ledger_id, None, sealed_env[0], sealed_env[1], previous_day, snap.trading_day, RolloverKind.PREVIOUS_DAY, added_env
-    )
+    env_witness = RolloverWitness(snap.ledger_id, None, sealed_env[0], sealed_env[1], previous_day, snap.trading_day, RolloverKind.PREVIOUS_DAY, added_env)
     return (*account_witnesses, env_witness)
 
 
@@ -574,9 +568,7 @@ class RolloverCoordinator:
         needs_check = False
         prev_close_sig = ()
         if previous_day is not None:
-            prev_rows = tuple(
-                row for row in closes if row.trade_date == previous_day and not row.invalidated and row.source_id == SOURCE_ID
-            )
+            prev_rows = tuple(row for row in closes if row.trade_date == previous_day and not row.invalidated and row.source_id == SOURCE_ID)
             prev_close_sig = tuple(
                 sorted((row.account_ref, row.trade_date, row.calendar_id, row.calendar_version, row.captured_at, row.as_of) for row in prev_rows)
             )
@@ -689,7 +681,11 @@ class RolloverCoordinator:
             return False
         if engine.state.trading_day != snap.trading_day:
             return False
-        if engine.state.daily_account_closes != snap.closes or engine.state.automatic_daily_evidence != snap.evidence or engine.state.daily_baseline_evidence != snap.legacy_evidence:
+        if (
+            engine.state.daily_account_closes != snap.closes
+            or engine.state.automatic_daily_evidence != snap.evidence
+            or engine.state.daily_baseline_evidence != snap.legacy_evidence
+        ):
             return False
         if (
             engine.state.orders != snap.orders

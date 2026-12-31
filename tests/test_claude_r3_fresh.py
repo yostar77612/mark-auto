@@ -1,4 +1,5 @@
 """Claude R3 independent counterexamples. Offline, synthetic SDK objects only."""
+
 import json
 from copy import copy
 from dataclasses import fields, replace
@@ -16,7 +17,6 @@ from quantlab.product_keys import MONTH_CODES
 from quantlab.trading.adapters.shioaji.stock_grid import StockGridEvidence
 from quantlab.trading.application.sinopac_contracts import SinopacConnectionSettings
 from quantlab.trading.domain.calendar import TradingCalendar, TradingSession
-from quantlab.trading.domain.models import Market
 from quantlab.trading.domain.stock_future_research import third_wednesday
 from quantlab.trading.runtime import roll_calendar_evidence as m, sinopac_resources
 from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
@@ -46,6 +46,8 @@ def setUpModule():
 def tearDownModule():
     TradingCalendar.day_session = _plain
     _seen.clear()
+
+
 P, N = c.P, c.N
 
 
@@ -80,6 +82,7 @@ def months(first, count):
 
 class Real(p.Product):
     """The product's own binding, store and calendar code, fed with exchange-style codes TMFA7 / MXFA7."""
+
     table = {}
     roots = ('TMF', 'MXF')
 
@@ -89,7 +92,14 @@ class Real(p.Product):
         meta = {r.code: r for r in rows}
         meta['2330'] = NS(code='2330', exchange='TSE', currency='TWD', trading_suspended=False, unit=1000, limit_down=90, limit_up=110)
         facade = NS(execution_contracts=lambda kind: tuple(rows), contracts=NS(get=lambda x: meta[x], info=lambda r: r))
-        owner = NS(accounts=self.accounts, configuration=SinopacConnectionSettings(), shared=NS(facade=facade), clock=NS(now=lambda: moment), query_ready=True, classifications=self.classifications)
+        owner = NS(
+            accounts=self.accounts,
+            configuration=SinopacConnectionSettings(),
+            shared=NS(facade=facade),
+            clock=NS(now=lambda: moment),
+            query_ready=True,
+            classifications=self.classifications,
+        )
         real = lambda k, ex, now: load_classification(k, ex, now, opener=lambda *a, **kw: BytesIO(document))
         with patch.object(sinopac_resources, 'load_classification', real):
             res = tuple(sinopac_resources.generated_resources(owner, a.alias, include_next=self.include_next and a.alias == self.fut) for a in self.accounts)
@@ -232,8 +242,10 @@ class Hours(unittest.TestCase):
             for d in (P, N, date(2027, 1, 22), date(2027, 2, 17), date(2027, 3, 17), date(2026, 12, 16), BASE.days[-1]):
                 i = next(i for i, r in enumerate(rows) if r.trade_date == d)
                 r = rows[i]
-                for name, alt in dict(open=(replace(r, opens_at=r.opens_at + timedelta(minutes=1)),), close=(replace(r, closes_at=r.closes_at - timedelta(minutes=1)),), gone=()).items():
-                    b = replace(BASE, sessions=(*rows[:i], *alt, *rows[i + 1:]))
+                for name, alt in dict(
+                    open=(replace(r, opens_at=r.opens_at + timedelta(minutes=1)),), close=(replace(r, closes_at=r.closes_at - timedelta(minutes=1)),), gone=()
+                ).items():
+                    b = replace(BASE, sessions=(*rows[:i], *alt, *rows[i + 1 :]))
                     with self.subTest(d=d, name=name, jan=only_jan):
                         self.assertIsNone(case.run_(new, old=old, nowbase=b))
             extra = TradingSession(date(2027, 12, 31), *(datetime(2027, 12, 31, h, tzinfo=c.TZ) for h in (9, 13)))
@@ -245,6 +257,7 @@ class Hours(unittest.TestCase):
         case = c.Counter()
         case.setUp()
         from quantlab.trading.domain.automatic_calendar import automatic_day_calendar
+
         gone = replace(BASE, sessions=BASE.sessions[:-1])
         alt = (case.old[0], c.fut('TMF', date(2027, 1, 19)), *case.old[2:])
         for b, rows in ((gone, case.old), (replace(BASE, version='y'), case.old), (BASE, case.old[:-1])):
@@ -268,8 +281,13 @@ class Contracts(unittest.TestCase):
         new = (*case.old, mar)
         self.assertEqual(case.run_(new), ('TMF:202703',))
         for name, rows in {
-            'removed': (*case.old[:1], *case.old[2:], mar), 'duplicate': (*new, mar), 'same month other id': (*new, c.fut('TMF', c.MAR, 'TMF202703', instrument_id='TAIFEX:TMF:202703')),
-            'expired dec': (*new, c.fut('TMF', date(2026, 12, 16), 'TMFL6')), 'nothing': case.old, 'new stock': (*new, c.stock('2317')), 'weekly': (*new, c.fut('TMF', date(2027, 3, 10), 'TMFC7')),
+            'removed': (*case.old[:1], *case.old[2:], mar),
+            'duplicate': (*new, mar),
+            'same month other id': (*new, c.fut('TMF', c.MAR, 'TMF202703', instrument_id='TAIFEX:TMF:202703')),
+            'expired dec': (*new, c.fut('TMF', date(2026, 12, 16), 'TMFL6')),
+            'nothing': case.old,
+            'new stock': (*new, c.stock('2317')),
+            'weekly': (*new, c.fut('TMF', date(2027, 3, 10), 'TMFC7')),
         }.items():
             with self.subTest(name):
                 self.assertIsNone(case.run_(rows))

@@ -36,7 +36,7 @@ from quantlab.trading.domain.models import (
 )
 from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
 from test_m12_preparation import failed
-from test_m15b_roll_b1 import D0, D1, EXP, RolloverRehearsal, stock_page
+from test_m15b_roll_b1 import D0, D1, RolloverRehearsal, stock_page
 
 D = Decimal
 SIM = Environment.BROKER_SIMULATION
@@ -105,10 +105,7 @@ class M15bRolloverB2RefusalTests(unittest.TestCase):
         app.setup_day0()
         app.seal_day(D0, fut_price=D('29000'))
         base = built_in_calendar()
-        altered = tuple(
-            replace(row, opens_at=row.opens_at + timedelta(minutes=1)) if row.trade_date == D1 else row
-            for row in base.sessions
-        )
+        altered = tuple(replace(row, opens_at=row.opens_at + timedelta(minutes=1)) if row.trade_date == D1 else row for row in base.sessions)
         app.base_calendar_override = replace(base, sessions=altered)
         orders_mark = app.broker.requests
         app.advance_and_renew(rehearsal.taipei(D1, 9, 5), wait_rollover=True)

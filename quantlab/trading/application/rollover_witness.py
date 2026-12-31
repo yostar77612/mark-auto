@@ -154,18 +154,14 @@ def judging_calendar(
     reduced_specs = tuple(
         spec
         for spec in catalog.instruments
-        if spec.instrument_id not in added
-        and (spec.market is Market.STOCK or is_index_future_contract(spec))
-        and (market is None or spec.market is market)
+        if spec.instrument_id not in added and (spec.market is Market.STOCK or is_index_future_contract(spec)) and (market is None or spec.market is market)
     )
     if not reduced_specs:
         return None
     old_futures = [
         (product, spec.delivery_month)
         for spec in reduced_specs
-        if spec.market is Market.INDEX_FUTURE
-        and (product := index_future_product(spec)) is not None
-        and spec.delivery_month is not None
+        if spec.market is Market.INDEX_FUTURE and (product := index_future_product(spec)) is not None and spec.delivery_month is not None
     ]
     for spec in added_specs:
         product = index_future_product(spec)

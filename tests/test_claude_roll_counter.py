@@ -1,4 +1,5 @@
 """Claude independent counterexamples on the 2027 product calendar. Data only."""
+
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal as D
@@ -7,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from quantlab.trading.adapters.shioaji.sdk import InstrumentBinding
 from quantlab.trading.domain.automatic_calendar import automatic_day_calendar
-from quantlab.trading.domain.calendar import TradingCalendar, TradingSession
+from quantlab.trading.domain.calendar import TradingSession
 from quantlab.trading.domain.models import Environment, InstrumentSpec, Market, PriceBand, QuantityUnit
 from quantlab.trading.runtime.roll_calendar_evidence import CatalogueCut, HistoryCut, Scope, rollover_additions
 from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
@@ -20,15 +21,42 @@ W = datetime(2027, 1, 19, 9, tzinfo=TZ)
 
 def fut(root, exp, sdk=None, **kw):
     m = exp.strftime('%Y%m')
-    f = dict(instrument_id=f'{root}:{m}', market=Market.INDEX_FUTURE, currency='TWD', unit=QuantityUnit.CONTRACT, lot_size=1, multiplier=D(10 if root == 'TMF' else 50),
-             tick_size=D(1), underlying=root, version='v', source='S', effective_at=W, expiry=exp, margin=D(35050), exchange='TAIFEX', delivery_month=m)
+    f = dict(
+        instrument_id=f'{root}:{m}',
+        market=Market.INDEX_FUTURE,
+        currency='TWD',
+        unit=QuantityUnit.CONTRACT,
+        lot_size=1,
+        multiplier=D(10 if root == 'TMF' else 50),
+        tick_size=D(1),
+        underlying=root,
+        version='v',
+        source='S',
+        effective_at=W,
+        expiry=exp,
+        margin=D(35050),
+        exchange='TAIFEX',
+        delivery_month=m,
+    )
     f.update(kw)
     return InstrumentBinding(InstrumentSpec(**f), sdk or root + m)
 
 
 def stock(code='2330', **kw):
-    f = dict(instrument_id='TWSE:' + code, market=Market.STOCK, currency='TWD', unit=QuantityUnit.SHARE, lot_size=1000, multiplier=D(1), tick_size=D(1), underlying=code,
-             version='v', source='S', effective_at=W, exchange='TWSE')
+    f = dict(
+        instrument_id='TWSE:' + code,
+        market=Market.STOCK,
+        currency='TWD',
+        unit=QuantityUnit.SHARE,
+        lot_size=1000,
+        multiplier=D(1),
+        tick_size=D(1),
+        underlying=code,
+        version='v',
+        source='S',
+        effective_at=W,
+        exchange='TWSE',
+    )
     f.update(kw)
     return InstrumentBinding(InstrumentSpec(**f), code)
 
@@ -50,7 +78,9 @@ class Counter(unittest.TestCase):
             c = automatic_day_calendar(base, tuple(b.spec for b in old if market is None or b.spec.market is market))
             key = c.calendar_id, c.version
         h = HistoryCut(s, day, *(hist.get(k, E) for k in ('orders', 'positions', 'closing_quotes')))
-        return rollover_additions(CatalogueCut(s, day, base, old), CatalogueCut(s, target, nowbase or base, now if now is not None else (*old, *self.add)), h, key)
+        return rollover_additions(
+            CatalogueCut(s, day, base, old), CatalogueCut(s, target, nowbase or base, now if now is not None else (*old, *self.add)), h, key
+        )
 
     def test_control(self):
         self.assertEqual(self.run_(), ('MXF:202703', 'TMF:202703'))
@@ -63,10 +93,15 @@ class Counter(unittest.TestCase):
 
     def test_unsupported_new_contracts(self):
         bad = {
-            'TXF': fut('TXF', MAR, multiplier=D(200)), 'EXF': fut('EXF', MAR, multiplier=D(4000)),
-            'exchange': fut('TMF', MAR, exchange='SGX'), 'multiplier': fut('TMF', MAR, multiplier=D(50)), 'lot': fut('TMF', MAR, lot_size=2),
+            'TXF': fut('TXF', MAR, multiplier=D(200)),
+            'EXF': fut('EXF', MAR, multiplier=D(4000)),
+            'exchange': fut('TMF', MAR, exchange='SGX'),
+            'multiplier': fut('TMF', MAR, multiplier=D(50)),
+            'lot': fut('TMF', MAR, lot_size=2),
             'stock future': fut('CDF', MAR, market=Market.STOCK_FUTURE) if hasattr(Market, 'STOCK_FUTURE') else fut('CDF', MAR),
-            'weekly id': fut('TMF', MAR, instrument_id='TMF:202703W1'), 'weekly root': fut('MX1', MAR), 'stock': stock('2317'),
+            'weekly id': fut('TMF', MAR, instrument_id='TMF:202703W1'),
+            'weekly root': fut('MX1', MAR),
+            'stock': stock('2317'),
         }
         for name, b in bad.items():
             with self.subTest(name):
@@ -96,24 +131,43 @@ class Counter(unittest.TestCase):
                 self.assertIsNone(self.run_((*old, fut('TMF', d)), old=old))
 
     def test_duplicate_months_and_codes(self):
-        for b in (fut('TMF', MAR, sdk='X', instrument_id='TMF202703'), fut('TMF', MAR, sdk='Y', instrument_id='TAIFEX:TMF:202703'),
-                  fut('TMF', APR, sdk='TMF202702'), fut('TMF', date(2027, 2, 24), sdk='Z', instrument_id='TMF202702'), self.add[0], self.old[1]):
+        for b in (
+            fut('TMF', MAR, sdk='X', instrument_id='TMF202703'),
+            fut('TMF', MAR, sdk='Y', instrument_id='TAIFEX:TMF:202703'),
+            fut('TMF', APR, sdk='TMF202702'),
+            fut('TMF', date(2027, 2, 24), sdk='Z', instrument_id='TMF202702'),
+            self.add[0],
+            self.old[1],
+        ):
             with self.subTest(b.spec.instrument_id, sdk=b.sdk_code):
                 self.assertIsNone(self.run_((*self.old, *self.add, b)))
 
     def test_removed_or_altered_retained_contract_with_new_one(self):
         for i in range(5):
-            rows = list(self.old); del rows[i]
+            rows = list(self.old)
+            del rows[i]
             self.assertIsNone(self.run_((*rows, *self.add)), i)
         for i in range(5):
-            for kw in (dict(margin=D(1)), dict(source='q'), dict(version='q'), dict(tick_size=D('0.5')), dict(tick_rule_id='q'), dict(calendar_id='q'),
-                       dict(price_bands=(PriceBand(D(0), None, D(1)),)), dict(corporate_action_version='q'), dict(underlying='q')):
-                rows = list(self.old); rows[i] = replace(rows[i], spec=replace(rows[i].spec, **kw))
+            for kw in (
+                dict(margin=D(1)),
+                dict(source='q'),
+                dict(version='q'),
+                dict(tick_size=D('0.5')),
+                dict(tick_rule_id='q'),
+                dict(calendar_id='q'),
+                dict(price_bands=(PriceBand(D(0), None, D(1)),)),
+                dict(corporate_action_version='q'),
+                dict(underlying='q'),
+            ):
+                rows = list(self.old)
+                rows[i] = replace(rows[i], spec=replace(rows[i].spec, **kw))
                 with self.subTest(i=i, kw=kw):
                     self.assertIsNone(self.run_((*rows, *self.add)))
-            rows = list(self.old); rows[i] = replace(rows[i], sdk_code='q')
+            rows = list(self.old)
+            rows[i] = replace(rows[i], sdk_code='q')
             self.assertIsNone(self.run_((*rows, *self.add)), i)
-        rows = list(self.old); rows[2] = fut('TMF', date(2027, 2, 24))
+        rows = list(self.old)
+        rows[2] = fut('TMF', date(2027, 2, 24))
         self.assertIsNone(self.run_((*rows, *self.add)))
 
     def test_swap_front_for_new_month_same_count(self):
@@ -128,10 +182,17 @@ class Counter(unittest.TestCase):
         early = replace(rows[j], closes_at=rows[j].closes_at - timedelta(minutes=30))
         later = replace(rows[i], closes_at=rows[i].closes_at + timedelta(minutes=1))
         night = TradingSession(rows[-1].trade_date, rows[-1].closes_at + timedelta(hours=1), rows[-1].closes_at + timedelta(hours=2), 'NIGHT')
-        variants = dict(version=replace(b, version='v2'), id=replace(b, calendar_id='other'), source=replace(b, source='other'),
-                        less=replace(b, sessions=rows[:i] + rows[i + 1:]), more=replace(b, sessions=rows[:i] + (holiday,) + rows[i:]),
-                        early=replace(b, sessions=rows[:j] + (early,) + rows[j + 1:]), later=replace(b, sessions=rows[:i] + (later,) + rows[i + 1:]),
-                        next_year=replace(b, sessions=(*rows, night)), truncated=replace(b, sessions=rows[:-1]))
+        variants = dict(
+            version=replace(b, version='v2'),
+            id=replace(b, calendar_id='other'),
+            source=replace(b, source='other'),
+            less=replace(b, sessions=rows[:i] + rows[i + 1 :]),
+            more=replace(b, sessions=rows[:i] + (holiday,) + rows[i:]),
+            early=replace(b, sessions=rows[:j] + (early,) + rows[j + 1 :]),
+            later=replace(b, sessions=rows[:i] + (later,) + rows[i + 1 :]),
+            next_year=replace(b, sessions=(*rows, night)),
+            truncated=replace(b, sessions=rows[:-1]),
+        )
         for name, v in variants.items():
             with self.subTest(name):
                 self.assertIsNone(self.run_(nowbase=v))
@@ -170,7 +231,6 @@ class Counter(unittest.TestCase):
         self.assertIsNone(self.run_((*old, fut('TMF', date(2028, 1, 19))), old=old, day=date(2027, 12, 30), target=date(2027, 12, 31)))
 
     def test_long_holiday_next_day_is_the_verified_one(self):
-        old = self.old
         self.assertEqual(self.run_(day=date(2027, 2, 1), target=date(2027, 2, 11)), ('MXF:202703', 'TMF:202703'))
         for t in (date(2027, 2, 2), date(2027, 2, 3), date(2027, 2, 12)):
             self.assertIsNone(self.run_(day=date(2027, 2, 1), target=t))
@@ -192,8 +252,14 @@ class Counter(unittest.TestCase):
 
     def test_new_contract_whose_own_facts_are_strange(self):
         """ADVISORY, stricter than the spec text: broker code of another product, weekly expiry inside the month, other calendar id."""
-        for name, b in dict(sdk=fut('TMF', MAR, sdk='MXFC7'), option=fut('TMF', MAR, sdk='TXO20000C7'), weekly=fut('TMF', date(2027, 3, 3)),
-                            holiday=fut('TMF', date(2027, 3, 1)), underlying=fut('TMF', MAR, underlying='2330'), calendar=fut('TMF', MAR, calendar_id='x')).items():
+        for name, b in dict(
+            sdk=fut('TMF', MAR, sdk='MXFC7'),
+            option=fut('TMF', MAR, sdk='TXO20000C7'),
+            weekly=fut('TMF', date(2027, 3, 3)),
+            holiday=fut('TMF', date(2027, 3, 1)),
+            underlying=fut('TMF', MAR, underlying='2330'),
+            calendar=fut('TMF', MAR, calendar_id='x'),
+        ).items():
             with self.subTest(name):
                 self.assertIsNone(self.run_((*self.old, b)))
 
@@ -202,7 +268,9 @@ class Counter(unittest.TestCase):
             s = Scope(Environment.BROKER_SIMULATION, 'L', a, None)
             o = CatalogueCut(s, P, self.base, self.old)
             c = automatic_day_calendar(self.base, tuple(x.spec for x in self.old))
-            self.assertIsNone(rollover_additions(o, replace(o, trade_date=N, bindings=(*self.old, *self.add)), HistoryCut(s, P, E, E, E), (c.calendar_id, c.version)))
+            self.assertIsNone(
+                rollover_additions(o, replace(o, trade_date=N, bindings=(*self.old, *self.add)), HistoryCut(s, P, E, E, E), (c.calendar_id, c.version))
+            )
         self.assertIsNone(self.run_([*self.old, *self.add]))
         self.assertIsNone(self.run_(target=datetime(2027, 1, 21, 9)))
 

@@ -31,17 +31,39 @@ def _base():
 
 def _future(root, month, expiry):
     spec = InstrumentSpec(
-        root + ':' + month, Market.INDEX_FUTURE, 'TWD', QuantityUnit.CONTRACT, 1,
-        D('10') if root == 'TMF' else D('50'), D('1'), root, 'fixture-v1', 'SYNTHETIC', OBSERVED,
-        expiry=expiry, margin=D('50000'), exchange='TAIFEX', delivery_month=month,
+        root + ':' + month,
+        Market.INDEX_FUTURE,
+        'TWD',
+        QuantityUnit.CONTRACT,
+        1,
+        D('10') if root == 'TMF' else D('50'),
+        D('1'),
+        root,
+        'fixture-v1',
+        'SYNTHETIC',
+        OBSERVED,
+        expiry=expiry,
+        margin=D('50000'),
+        exchange='TAIFEX',
+        delivery_month=month,
     )
     return InstrumentBinding(spec, root + month)
 
 
 def _stock():
     spec = InstrumentSpec(
-        'TWSE:2330', Market.STOCK, 'TWD', QuantityUnit.SHARE, 1000, D('1'), D('1'),
-        '2330', 'fixture-v1', 'SYNTHETIC', OBSERVED, exchange='TWSE',
+        'TWSE:2330',
+        Market.STOCK,
+        'TWD',
+        QuantityUnit.SHARE,
+        1000,
+        D('1'),
+        D('1'),
+        '2330',
+        'fixture-v1',
+        'SYNTHETIC',
+        OBSERVED,
+        exchange='TWSE',
     )
     return InstrumentBinding(spec, '2330')
 
@@ -84,8 +106,13 @@ class RolloverEvidenceTests(unittest.TestCase):
         self.assertEqual(self.compare(history=history), ('MXF:202703', 'TMF:202703'))
 
     def test_scope_calendar_and_history_cut_must_match_exactly(self):
-        for attr, value in (('environment', Environment.LIVE), ('environment', Environment.LOCAL),
-                            ('ledger_id', 'different'), ('account_set', ('other',)), ('market', Market.STOCK)):
+        for attr, value in (
+            ('environment', Environment.LIVE),
+            ('environment', Environment.LOCAL),
+            ('ledger_id', 'different'),
+            ('account_set', ('other',)),
+            ('market', Market.STOCK),
+        ):
             with self.subTest(attr=attr, value=value):
                 self.assertIsNone(self.compare(now=replace(self.now, scope=replace(self.scope, **{attr: value}))))
                 self.assertIsNone(self.compare(history=replace(self.history, scope=replace(self.scope, **{attr: value}))))
@@ -125,8 +152,12 @@ class RolloverEvidenceTests(unittest.TestCase):
     def test_version_source_holiday_and_raw_session_change_refused(self):
         base = self.base
         altered = replace(base.sessions[0], opens_at=base.sessions[0].opens_at + timedelta(minutes=1))
-        for changed in (replace(base, version='v2'), replace(base, source='different'), replace(base, sessions=base.sessions[1:]),
-                        replace(base, sessions=(altered, *base.sessions[1:]))):
+        for changed in (
+            replace(base, version='v2'),
+            replace(base, source='different'),
+            replace(base, sessions=base.sessions[1:]),
+            replace(base, sessions=(altered, *base.sessions[1:])),
+        ):
             with self.subTest(changed=changed):
                 self.assertIsNone(self.compare(now=replace(self.now, base=changed)))
 
@@ -143,10 +174,7 @@ class RolloverEvidenceTests(unittest.TestCase):
     def test_base_hours_changed_on_sealed_day_or_today_still_refused(self):
         for target_day in (SEALED, TARGET):
             for field, delta in (('opens_at', timedelta(minutes=1)), ('closes_at', timedelta(minutes=-15))):
-                sessions = tuple(
-                    replace(row, **{field: getattr(row, field) + delta}) if row.trade_date == target_day else row
-                    for row in self.base.sessions
-                )
+                sessions = tuple(replace(row, **{field: getattr(row, field) + delta}) if row.trade_date == target_day else row for row in self.base.sessions)
                 changed = replace(self.base, sessions=sessions)
                 reduced = automatic_day_calendar(changed, tuple(b.spec for b in self.old.bindings))
                 with self.subTest(day=target_day, field=field):
@@ -160,24 +188,24 @@ class RolloverEvidenceTests(unittest.TestCase):
 
     def test_per_account_futures_projection_not_ledger_wide_or_stock_projection(self):
         futures = replace(self.scope, account_set=('future-alias',), market=Market.INDEX_FUTURE)
+
         def in_scope(key):
-            return self.compare(old=replace(self.old, scope=futures), now=replace(self.now, scope=futures),
-                                history=replace(self.history, scope=futures), key=key)
+            return self.compare(
+                old=replace(self.old, scope=futures), now=replace(self.now, scope=futures), history=replace(self.history, scope=futures), key=key
+            )
+
         key = ('automatic:4901893ecf424aab74a1a237', 'official-automatic-day-hours-v1:e9a1de2c61348e0fa3fd3d71')
         self.assertEqual(in_scope(key), ('MXF:202703', 'TMF:202703'))
         self.assertIsNone(in_scope(CALENDAR_KEY))
-
 
     def test_expiry_bound_uses_explicit_next_verified_day_not_seal_or_civil_next_day(self):
         # This deliberately sparse synthetic calendar keeps every other witness
         # valid, including the full projected old and expanded session hours.
         extra = self.new[0]
-        for target, expected in ((date(2027, 3, 16), ('TMF:202703',)),
-                                 (date(2027, 3, 17), None), (date(2027, 3, 18), None)):
+        for target, expected in ((date(2027, 3, 16), ('TMF:202703',)), (date(2027, 3, 17), None), (date(2027, 3, 18), None)):
             with self.subTest(target=target):
                 dates = (SEALED - timedelta(days=1), SEALED, target, target + timedelta(days=1))
-                sessions = tuple(TradingSession(d, datetime.combine(d, time(8, 45), TZ),
-                                                datetime.combine(d, time(13, 45), TZ)) for d in dates)
+                sessions = tuple(TradingSession(d, datetime.combine(d, time(8, 45), TZ), datetime.combine(d, time(13, 45), TZ)) for d in dates)
                 base = replace(self.base, sessions=sessions)
                 old = replace(self.old, base=base)
                 now = replace(old, trade_date=target, bindings=(*old.bindings, extra))

@@ -11,7 +11,6 @@ import test_m15b_roll_review as rv
 from quantlab.trading.application.manual_book import manual_day_ready
 from quantlab.trading.domain.models import Side
 from quantlab.trading.runtime import rollover_runtime
-from test_m12_preparation import failed
 from test_m15b_roll_b1 import D0, D1, RolloverRehearsal
 
 D = Decimal
@@ -67,7 +66,10 @@ class PermanentFailure(rv.Base):
             gaps = [round((b - a).total_seconds()) for a, b in zip(broken.calls, broken.calls[1:])]
             view = app.prepare()
             item = app.baseline_item(view)
-            self.state_line(app, f'permanent span={span}s reads={len(broken.calls)} gaps={gaps} warnings={len(logs.records)} pending_after_steps={sum(pendings)} baseline={item.state}/{item.code}')
+            self.state_line(
+                app,
+                f'permanent span={span}s reads={len(broken.calls)} gaps={gaps} warnings={len(logs.records)} pending_after_steps={sum(pendings)} baseline={item.state}/{item.code}',
+            )
             self.assertEqual(item.state, 'FAIL')
             self.assertFalse(view.ready)
             self.assertFalse(any(manual_day_ready(app.engine, b) for b in app.engine.state.manual_books))
@@ -90,7 +92,9 @@ class PermanentFailure(rv.Base):
             for _ in range(15):
                 self.step(app)
             order = app.engine.state.orders[-1]
-            self.state_line(app, f'stop-during-failure reads={len(broken.calls)} last={order.plan.instrument_id}/{order.plan.side.value}/{order.plan.reduce_only}')
+            self.state_line(
+                app, f'stop-during-failure reads={len(broken.calls)} last={order.plan.instrument_id}/{order.plan.side.value}/{order.plan.reduce_only}'
+            )
             self.assertEqual(app.broker.requests - mark, 1)
             self.assertEqual((order.plan.instrument_id, order.plan.side, order.plan.reduce_only), ('TMF:202702', Side.SELL, True))
             self.assertEqual(app.broker.broker_positions(), {})
@@ -114,13 +118,20 @@ class PermanentFailure(rv.Base):
             coordinator.sync()
             coordinator.wait()
             caught_up = len(broken.calls) - before
-            print('STATE clock-back reads_while_behind=', put_back, 'reads_after_catch_up=', caught_up, 'pending=', app.engine.rollover_pending,
-                  'witnesses=', len(app.engine.rollover_witnesses), flush=True)
+            print(
+                'STATE clock-back reads_while_behind=',
+                put_back,
+                'reads_after_catch_up=',
+                caught_up,
+                'pending=',
+                app.engine.rollover_pending,
+                'witnesses=',
+                len(app.engine.rollover_witnesses),
+                flush=True,
+            )
             self.assertEqual(put_back, 0)
             self.assertEqual(caught_up, 1)
             self.assertTrue(app.engine.rollover_witnesses)
-
-
 
 
 class FailureWhileHistoryChanges(rv.Base):

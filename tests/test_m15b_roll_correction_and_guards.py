@@ -16,7 +16,6 @@ from quantlab.trading.application.contracts import UiAction, UiCommand
 from quantlab.trading.application.ledger_correction_contracts import CorrectionForm
 from quantlab.trading.application.manual_book import manual_day_ready
 from quantlab.trading.application.rollover_witness import RolloverKind, RolloverWitness, engine_ledger_id, judging_calendar
-from quantlab.trading.domain.automatic_calendar import automatic_day_calendar
 from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime import ledger_correction as lc_runtime

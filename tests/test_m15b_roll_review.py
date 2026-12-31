@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 import full_day_rehearsal as rehearsal
 import test_m15b_roll_b1 as b1
-from quantlab.trading.application import automatic
 from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.application.manual_book import manual_day_ready
 from quantlab.trading.application.manual_contracts import ManualOrderForm
@@ -28,16 +27,26 @@ class Base(unittest.TestCase):
     def state_line(self, app, label):
         engine = app.engine
         print(
-            'STATE', label,
-            'orders_sent=', app.broker.requests,
-            'broker=', app.broker.broker_positions(),
-            'ledger=', app.ledger_positions(),
-            'logins=', app.broker.login_count(),
-            'paused=', engine.state.automatic.auto_paused,
-            'stopped=', engine.state.stopped,
-            'pending=', getattr(engine, 'rollover_pending', None),
-            'witnesses=', [(w.kind.value, w.account_ref is None, w.added_instrument_ids) for w in getattr(engine, 'rollover_witnesses', ())],
-            'day_ready=', [manual_day_ready(engine, b) for b in engine.state.manual_books],
+            'STATE',
+            label,
+            'orders_sent=',
+            app.broker.requests,
+            'broker=',
+            app.broker.broker_positions(),
+            'ledger=',
+            app.ledger_positions(),
+            'logins=',
+            app.broker.login_count(),
+            'paused=',
+            engine.state.automatic.auto_paused,
+            'stopped=',
+            engine.state.stopped,
+            'pending=',
+            getattr(engine, 'rollover_pending', None),
+            'witnesses=',
+            [(w.kind.value, w.account_ref is None, w.added_instrument_ids) for w in getattr(engine, 'rollover_witnesses', ())],
+            'day_ready=',
+            [manual_day_ready(engine, b) for b in engine.state.manual_books],
             flush=True,
         )
 
@@ -71,9 +80,21 @@ class Base(unittest.TestCase):
         record = next(row for row in app.engine.state.strategies if row.parameters is not None)
         spec = app.engine.catalog.resolve(instrument_id)
         plan = OrderPlan(
-            'review-open', app.fut_alias, rehearsal.Environment.BROKER_SIMULATION if hasattr(rehearsal, 'Environment') else b1.SIM,
-            spec.instrument_id, record.strategy_id, record.version, Side.BUY, 1, spec.unit, D('29000'), D('28900'), False,
-            app.clock.now(), app.clock.now() + timedelta(minutes=5), app.engine.state.version,
+            'review-open',
+            app.fut_alias,
+            rehearsal.Environment.BROKER_SIMULATION if hasattr(rehearsal, 'Environment') else b1.SIM,
+            spec.instrument_id,
+            record.strategy_id,
+            record.version,
+            Side.BUY,
+            1,
+            spec.unit,
+            D('29000'),
+            D('28900'),
+            False,
+            app.clock.now(),
+            app.clock.now() + timedelta(minutes=5),
+            app.engine.state.version,
         )
         app.engine.submit(plan, record.policy, key='review-open-key')
         app.broker.fill(app.broker.trades[-1], 1, D('29000'), occurred_at=app.clock.now())
@@ -92,17 +113,38 @@ def manual_leg(case, app, instrument_id, code, side, exit_lot_id=''):
     stop = D('28900')
     form = ManualOrderForm(scope, 'rv-' + side.value + instrument_id[-6:], instrument_id, side, 1, price, stop, exit_lot_id=exit_lot_id)
     from quantlab.trading.application import manual_trading as service_module
+
     orig_context = service_module.manual_risk_context
+
     def traced(engine, request, plan):
         try:
             return orig_context(engine, request, plan)
         except Exception as error:
-            print('STATE manual context', getattr(error, 'code', ''), getattr(error, 'detail', ''), 'stopped', engine.state.stopped, 'reconciled', engine.state.reconciled,
-                  [(b.halted, b.reasons, b.capital) for b in engine.state.manual_books], engine.state.automatic.reasons, engine.state.issues, flush=True)
+            print(
+                'STATE manual context',
+                getattr(error, 'code', ''),
+                getattr(error, 'detail', ''),
+                'stopped',
+                engine.state.stopped,
+                'reconciled',
+                engine.state.reconciled,
+                [(b.halted, b.reasons, b.capital) for b in engine.state.manual_books],
+                engine.state.automatic.reasons,
+                engine.state.issues,
+                flush=True,
+            )
             raise
+
     service_module.manual_risk_context = traced
     case.addCleanup(setattr, service_module, 'manual_risk_context', orig_context)
-    print('STATE pre-preview stopped', app.engine.state.stopped, app.engine.state.automatic.reasons, app.engine.state.issues, [(b.halted, b.reasons, b.capital) for b in app.engine.state.manual_books], flush=True)
+    print(
+        'STATE pre-preview stopped',
+        app.engine.state.stopped,
+        app.engine.state.automatic.reasons,
+        app.engine.state.issues,
+        [(b.halted, b.reasons, b.capital) for b in app.engine.state.manual_books],
+        flush=True,
+    )
     answer = app.request(rehearsal.Operation.COMMAND, app.command(UiAction.PREVIEW_MANUAL, manual_order=form))
     print('STATE preview', answer.receipt.accepted, answer.receipt.code, getattr(answer.state.manual.preview, 'reason', None), flush=True)
     case.assertTrue(answer.receipt.accepted, answer.receipt)
@@ -345,9 +387,7 @@ class CrossRestartBaseTests(Base):
         return view
 
     def test_r_past_holiday_changed_same_version_refused(self):
-        view = self._restart_with_base(
-            lambda base: replace(base, sessions=tuple(s for s in base.sessions if s.trade_date != date(2027, 1, 5))), 'past-holiday'
-        )
+        view = self._restart_with_base(lambda base: replace(base, sessions=tuple(s for s in base.sessions if s.trade_date != date(2027, 1, 5))), 'past-holiday')
         self.assertFalse(view.ready)
 
     def test_r_sealed_day_removed_from_base_refused(self):

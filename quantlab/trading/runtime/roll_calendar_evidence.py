@@ -72,12 +72,7 @@ def _index(rows):
         return None
     by_id = {r.spec.instrument_id: r for r in rows}
     physical = [_month(r) for r in rows if r.spec.market is Market.INDEX_FUTURE]
-    if (
-        len(by_id) != len(rows)
-        or len({r.sdk_code for r in rows}) != len(rows)
-        or None in physical
-        or len(set(physical)) != len(physical)
-    ):
+    if len(by_id) != len(rows) or len({r.sdk_code for r in rows}) != len(rows) or None in physical or len(set(physical)) != len(physical):
         return None
     return by_id
 
@@ -115,18 +110,19 @@ def _ids(calendar):
 
 def _projection(base, rows, market):
     selected = tuple(
-        r.spec for r in rows
-        if (market is None or r.spec.market is market)
-        and (r.spec.market is Market.STOCK or is_index_future_contract(r.spec))
+        r.spec for r in rows if (market is None or r.spec.market is market) and (r.spec.market is Market.STOCK or is_index_future_contract(r.spec))
     )
     return automatic_day_calendar(base, selected)
 
 
 def _valid_scope(s):
     return (
-        type(s) is Scope and s.environment is Environment.BROKER_SIMULATION
-        and type(s.ledger_id) is str and bool(s.ledger_id.strip())
-        and type(s.account_set) is tuple and 0 < len(s.account_set) <= 100
+        type(s) is Scope
+        and s.environment is Environment.BROKER_SIMULATION
+        and type(s.ledger_id) is str
+        and bool(s.ledger_id.strip())
+        and type(s.account_set) is tuple
+        and 0 < len(s.account_set) <= 100
         and all(type(x) is str and x.strip() for x in s.account_set)
         and tuple(sorted(set(s.account_set))) == s.account_set
         and (s.market is None or s.market is Market.INDEX_FUTURE or s.market is Market.STOCK)
@@ -135,10 +131,16 @@ def _valid_scope(s):
 
 def _valid_month_key(value):
     return (
-        type(value) is tuple and len(value) == 3 and value[0] == 'TAIFEX'
-        and value[1] in ('TMF', 'MXF') and type(value[2]) is str
-        and len(value[2]) == 6 and value[2].isascii() and value[2].isdigit()
-        and 1 <= int(value[2][:4]) and 1 <= int(value[2][4:]) <= 12
+        type(value) is tuple
+        and len(value) == 3
+        and value[0] == 'TAIFEX'
+        and value[1] in ('TMF', 'MXF')
+        and type(value[2]) is str
+        and len(value[2]) == 6
+        and value[2].isascii()
+        and value[2].isdigit()
+        and 1 <= int(value[2][:4])
+        and 1 <= int(value[2][4:]) <= 12
     )
 
 
@@ -160,8 +162,9 @@ def _added_months(before, after, history, prior, target, day_dates):
     extras = after.keys() - before.keys()
     if not extras or before.keys() - after.keys() or any(not _same_binding(b, after[k]) for k, b in before.items()):
         return None
-    if any(type(group) is not frozenset or not all(_valid_month_key(k) for k in group)
-           for group in (history.orders, history.positions, history.closing_quotes)):
+    if any(
+        type(group) is not frozenset or not all(_valid_month_key(k) for k in group) for group in (history.orders, history.positions, history.closing_quotes)
+    ):
         return None
     used = history.orders | history.positions | history.closing_quotes
     old_futures = [(b, _month(b)) for b in before.values() if b.spec.market is Market.INDEX_FUTURE]

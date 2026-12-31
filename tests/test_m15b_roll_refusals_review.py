@@ -25,10 +25,7 @@ def change_tick(app, instrument_id, then=None):
     def transform(ref, res):
         if then is not None:
             res = then(ref, res)
-        rows = tuple(
-            replace(b, spec=replace(b.spec, tick_size=D('2'))) if b.spec.instrument_id == instrument_id else b
-            for b in res.bindings
-        )
+        rows = tuple(replace(b, spec=replace(b.spec, tick_size=D('2'))) if b.spec.instrument_id == instrument_id else b for b in res.bindings)
         return replace(res, catalog=Catalog(tuple(b.spec for b in rows)), bindings=rows)
 
     return transform
@@ -167,15 +164,24 @@ class SyntheticActivity(Base):
         second = timedelta(seconds=1)
 
         def order_at(moment, **extra):
-            return replace(order, order_id='synthetic', plan=replace(order.plan, instrument_id='TMF:202704', decision_at=moment, deadline=moment + timedelta(minutes=5)), **extra)
+            return replace(
+                order,
+                order_id='synthetic',
+                plan=replace(order.plan, instrument_id='TMF:202704', decision_at=moment, deadline=moment + timedelta(minutes=5)),
+                **extra,
+            )
 
         def request_at(moment):
-            return SimpleNamespace(scope=SimpleNamespace(account_ref=account), plan=SimpleNamespace(instrument_id='TMF:202704', decision_at=moment), order_id='')
+            return SimpleNamespace(
+                scope=SimpleNamespace(account_ref=account), plan=SimpleNamespace(instrument_id='TMF:202704', decision_at=moment), order_id=''
+            )
 
         def quote(day, moment):
             return SimpleNamespace(
-                account_ref=account, trade_date=day,
-                quote=SimpleNamespace(instrument_id='TMF:202704', source_at=moment), bar=SimpleNamespace(instrument_id='TMF:202704'),
+                account_ref=account,
+                trade_date=day,
+                quote=SimpleNamespace(instrument_id='TMF:202704', source_at=moment),
+                bar=SimpleNamespace(instrument_id='TMF:202704'),
             )
 
         def lot(day):

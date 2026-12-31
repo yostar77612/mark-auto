@@ -4,7 +4,7 @@ Uses RolloverRehearsal on the real RuntimeBundle / ManualRuntime / AutomaticRunt
 """
 
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import timedelta
 from decimal import Decimal
 from threading import Event
 import unittest
@@ -16,7 +16,6 @@ from quantlab.trading.application.automatic_capacity import automatic_daily_pnl
 from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.manual_book import manual_daily_pnl, manual_day_ready
 from quantlab.trading.application.rollover_witness import RolloverKind
-from quantlab.trading.domain.models import Market
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime import rollover_runtime, sinopac_resources
 from test_m12_preparation import failed
@@ -40,9 +39,7 @@ def _add_month_to_resources(app: RolloverRehearsal, offset: int = 2):
         for root in ('TMF', 'MXF'):
             binding, info = sinopac_resources._future_binding(facade, now, offset, root=root, contracts=contracts)
             extra_bindings.append(binding)
-            extra_limits.append(
-                sinopac_resources.ContractPriceLimits(binding.spec.instrument_id, D(str(info.limit_down)), D(str(info.limit_up)), now)
-            )
+            extra_limits.append(sinopac_resources.ContractPriceLimits(binding.spec.instrument_id, D(str(info.limit_down)), D(str(info.limit_up)), now))
         all_bindings = (*res.bindings, *extra_bindings)
         return replace(res, catalog=Catalog(tuple(b.spec for b in all_bindings)), bindings=all_bindings, limits=(*res.limits, *extra_limits))
 

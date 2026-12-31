@@ -1,4 +1,5 @@
 """Claude independent: candidate against the REAL product identifiers. Offline, synthetic SDK and synthetic web page only."""
+
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal as D
@@ -6,7 +7,6 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
-import json
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -63,8 +63,14 @@ class Product:
         meta = {r.code: r for r in rows}
         meta['2330'] = NS(code='2330', exchange='TSE', currency='TWD', trading_suspended=False, unit=1000, limit_down=90, limit_up=110)
         facade = NS(execution_contracts=lambda kind: tuple(rows), contracts=NS(get=lambda c: meta[c], info=lambda r: r))
-        owner = NS(accounts=self.accounts, configuration=SinopacConnectionSettings(), shared=NS(facade=facade), clock=NS(now=lambda: moment),
-                   query_ready=True, classifications=self.classifications)
+        owner = NS(
+            accounts=self.accounts,
+            configuration=SinopacConnectionSettings(),
+            shared=NS(facade=facade),
+            clock=NS(now=lambda: moment),
+            query_ready=True,
+            classifications=self.classifications,
+        )
         real = lambda code, ex, now: load_classification(code, ex, now, opener=lambda *a, **k: BytesIO(document))
         with patch.object(sinopac_resources, 'load_classification', real):
             res = tuple(sinopac_resources.generated_resources(owner, a.alias, include_next=self.include_next and a.alias == self.fut) for a in self.accounts)
@@ -81,7 +87,9 @@ class Product:
 
     def decide(self, old, now, ref, day=P, target=N, key=None):
         s = Scope(SIM, 'ledger', tuple(sorted((self.fut, self.stk))) if ref is None else (ref,), None if ref is None else Market.INDEX_FUTURE)
-        return rollover_additions(CatalogueCut(s, day, self.base, old), CatalogueCut(s, target, self.base, now), HistoryCut(s, day, E, E, E), key or self.ids(old, ref))
+        return rollover_additions(
+            CatalogueCut(s, day, self.base, old), CatalogueCut(s, target, self.base, now), HistoryCut(s, day, E, E, E), key or self.ids(old, ref)
+        )
 
 
 def at(d, h=9, m=10):
@@ -141,6 +149,7 @@ class RealProductRollover(unittest.TestCase):
 
     def test_restart_can_reproduce_the_old_cut_from_the_append_only_resource_journal(self):
         from quantlab.trading.application.codec import loads
+
         p = Product(self)
         old = p.observe(at(P), page(P))
         now = p.observe(at(N), page(P))
@@ -193,10 +202,10 @@ class RealSealedClose(unittest.TestCase):
             daily_closes.daily_close_evidence(engine, today)
         kept = {b.spec.instrument_id for b in old}
         history = lambda s: HistoryCut(s, sealed_day, E, E, E)
-        for scope, key in (
-            (Scope(SIM, 'x', ('future-alias',), Market.INDEX_FUTURE), (close.calendar_id, close.calendar_version)),
-        ):
-            got = rollover_additions(CatalogueCut(scope, sealed_day, engine.calendar, old), CatalogueCut(scope, today, engine.calendar, (*old, joined)), history(scope), key)
+        for scope, key in ((Scope(SIM, 'x', ('future-alias',), Market.INDEX_FUTURE), (close.calendar_id, close.calendar_version)),):
+            got = rollover_additions(
+                CatalogueCut(scope, sealed_day, engine.calendar, old), CatalogueCut(scope, today, engine.calendar, (*old, joined)), history(scope), key
+            )
             self.assertEqual(got, ('TMF:202612',))
         whole = engine.catalog
         engine.catalog = Catalog(tuple(s for s in whole.instruments if s.instrument_id in kept))
@@ -206,6 +215,7 @@ class RealSealedClose(unittest.TestCase):
         evidence = daily_closes.sealed_close_evidence(engine, today, reduced, tuple(sorted(engine.gateways)), accounts.__getitem__)
         self.assertEqual(evidence.previous_trade_date, sealed_day)
         from quantlab.trading.application.automatic_baseline import automatic_baseline_rows
+
         with self.assertRaises(DomainError):  # integration still missing in validate_baseline
             automatic_baseline_rows(engine, evidence, trusted_sources=frozenset((evidence.source_id,)))
 
@@ -217,7 +227,11 @@ class RealSealedClose(unittest.TestCase):
         engine, day = host.engine, host.engine.state.trading_day
         old = tuple(host.fixture.case.adapter.bindings[s.instrument_id] for s in engine.catalog.instruments)
         front = next(b for b in old if b.spec.market is Market.INDEX_FUTURE)
-        joined = replace(front, sdk_code='TMF202612', spec=replace(front.spec, instrument_id='TMF:202612', delivery_month='202612', expiry=front.spec.expiry + timedelta(days=28)))
+        joined = replace(
+            front,
+            sdk_code='TMF202612',
+            spec=replace(front.spec, instrument_id='TMF:202612', delivery_month='202612', expiry=front.spec.expiry + timedelta(days=28)),
+        )
         target = host.fixture.next_session().trade_date
         close = host.closes()['future-alias']
         before = daily_closes._account_calendar(engine, 'future-alias')
@@ -228,5 +242,10 @@ class RealSealedClose(unittest.TestCase):
         self.assertEqual(differing, [front.spec.expiry])
         self.assertNotIn(front.spec.expiry, (day, target))
         s = Scope(SIM, 'x', ('future-alias',), Market.INDEX_FUTURE)
-        got = rollover_additions(CatalogueCut(s, day, engine.calendar, old), CatalogueCut(s, target, engine.calendar, (*old, joined)), HistoryCut(s, day, E, E, E), (close.calendar_id, close.calendar_version))
+        got = rollover_additions(
+            CatalogueCut(s, day, engine.calendar, old),
+            CatalogueCut(s, target, engine.calendar, (*old, joined)),
+            HistoryCut(s, day, E, E, E),
+            (close.calendar_id, close.calendar_version),
+        )
         self.assertEqual(got, ('TMF:202612',))
