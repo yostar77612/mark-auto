@@ -120,7 +120,14 @@ def validate_baseline(
     now: datetime,
     trade_date: date,
     trusted_sources: frozenset[str],
+    base_calendar: TradingCalendar | None = None,
+    catalog=None,
+    ledger_id: str = '',
+    rollover_witnesses: tuple = (),
+    rollover_kinds=None,
 ) -> None:
+    from .rollover_witness import RolloverKind, judging_calendar
+
     aware(now)
     trading_date(trade_date)
     if not isinstance(calendar, TradingCalendar) or not isinstance(fees, FeeSchedule) or type(account_refs) is not tuple or not account_refs:
@@ -131,12 +138,29 @@ def validate_baseline(
         raise DomainError(BASELINE_ISSUE, 'closing source is not attested by the trusted provider')
     if evidence.environment is not environment or evidence.account_refs != tuple(sorted(account_refs)):
         raise DomainError(BASELINE_ISSUE, 'every configured account and environment must match')
-    if evidence.trade_date != trade_date or evidence.calendar_id != calendar.calendar_id or evidence.calendar_version != calendar.version:
+    if evidence.trade_date != trade_date:
         raise DomainError(BASELINE_ISSUE, 'baseline date/calendar identity mismatch')
-    index = calendar.index(trade_date)
-    if index == 0 or evidence.previous_trade_date != calendar.days[index - 1]:
+    kinds = frozenset((RolloverKind.PREVIOUS_DAY, RolloverKind.SAME_DAY)) if rollover_kinds is None else rollover_kinds
+    judged = judging_calendar(
+        base_calendar=base_calendar,
+        catalog=catalog,
+        current_calendar=calendar,
+        sealed_calendar_id=evidence.calendar_id,
+        sealed_calendar_version=evidence.calendar_version,
+        sealed_day=evidence.previous_trade_date,
+        target_day=trade_date,
+        ledger_id=ledger_id,
+        account_ref=None,
+        market=None,
+        allowed_kinds=kinds,
+        witnesses=rollover_witnesses,
+    )
+    if judged is None:
+        raise DomainError(BASELINE_ISSUE, 'baseline date/calendar identity mismatch')
+    index = judged.index(trade_date)
+    if index == 0 or evidence.previous_trade_date != judged.days[index - 1]:
         raise DomainError(BASELINE_ISSUE, 'baseline does not cover the previous verified trading day')
-    close = calendar.day_session(evidence.previous_trade_date).closes_at
+    close = judged.day_session(evidence.previous_trade_date).closes_at
     if evidence.as_of != close or evidence.as_of > aware(now):
         raise DomainError(BASELINE_ISSUE, 'baseline must value the exact prior day close')
     if evidence.fee_version != fees.version or evidence.fee_fingerprint != fee_fingerprint(fees):
@@ -144,6 +168,8 @@ def validate_baseline(
 
 
 def _matches_committed_baseline(engine: 'TradingEngine', context: SessionContext) -> bool:
+    from .rollover_witness import engine_ledger_id, engine_witnesses
+
     evidence = engine.state.daily_baseline_evidence
     if evidence is None or not isinstance(engine.state.daily_baseline_pnl, Decimal) or engine.state.daily_baseline_pnl != evidence.previous_close_total_pnl:
         return False
@@ -159,6 +185,10 @@ def _matches_committed_baseline(engine: 'TradingEngine', context: SessionContext
             now=engine.clock.now(),
             trade_date=context.trade_date,
             trusted_sources=frozenset((evidence.source_id,)),
+            base_calendar=engine.calendar,
+            catalog=engine.catalog,
+            ledger_id=engine_ledger_id(engine),
+            rollover_witnesses=engine_witnesses(engine),
         )
         return True
     except DomainError:
@@ -227,6 +257,7 @@ def confirm_daily_baseline(engine: 'TradingEngine', evidence: DailyBaselineEvide
 
 def _confirm_daily_baseline(engine: 'TradingEngine', evidence: DailyBaselineEvidence, *, trusted_sources: frozenset[str]) -> None:
     from .events import reconcile
+    from .rollover_witness import engine_ledger_id, engine_witnesses
     from .workflows import total_mark
     from .account_risk import m2_account_refs
 
@@ -243,6 +274,10 @@ def _confirm_daily_baseline(engine: 'TradingEngine', evidence: DailyBaselineEvid
         now=engine.clock.now(),
         trade_date=context.trade_date,
         trusted_sources=trusted_sources,
+        base_calendar=engine.calendar,
+        catalog=engine.catalog,
+        ledger_id=engine_ledger_id(engine),
+        rollover_witnesses=engine_witnesses(engine),
     )
     splits = evidence.account_previous_close
     if not splits and len(evidence.account_refs) == 1:

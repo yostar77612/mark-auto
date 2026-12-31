@@ -123,6 +123,14 @@ CORE_SHARD_OVERRIDES = {
     'test_trading_full_day_owner_close': 'rehearsal-daily',
     'test_m12_exit_before_daily_data': 'rehearsal-daily',
     'test_m12_slow_store': 'rehearsal-daily',
+    # core-modules-v12: the M15-B rollover modules (about 230 s of tests) took both 'paper-remaining' jobs past the
+    # unchanged 900 s cap, so they go to the two slices with the most room. No test limit or timeout changes.
+    'test_m15b_roll_b1': 'rehearsal',
+    'test_m15b_roll_b3_and_rulings': 'rehearsal',
+    'test_m15b_roll_correction_and_guards': 'rehearsal',
+    'test_m15b_roll_retry_review': 'rehearsal',
+    'test_m15b_roll_b2_refusals': 'full-day-matrix',
+    'test_m15b_roll_review': 'full-day-matrix',
 }
 CORE_SHARDS = (
     'desktop',
@@ -135,7 +143,7 @@ CORE_SHARDS = (
     'full-day-by-hand',
     'full-day-matrix',
 )
-CORE_SHARD_PLAN = 'core-modules-v11'
+CORE_SHARD_PLAN = 'core-modules-v12'
 # c054 Windows remaining log: these two additional UI modules account for
 # approximately 118 seconds. Keep them whole and retain the fifteen-minute cap.
 LEGACY_DESKTOP_MODULES = frozenset(

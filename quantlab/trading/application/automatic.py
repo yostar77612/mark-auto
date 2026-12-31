@@ -99,6 +99,44 @@ def assert_book_proofs(engine) -> None:
     automatic_daily_pnl(engine)  # Every shared book needs its own current dated baseline.
 
 
+def assert_resume_proofs(engine) -> None:
+    """For preparing and resuming only. Never on a dispatch round: a refusal there pauses and would hold back saved exits."""
+    if getattr(engine, 'rollover_pending', False):
+        raise DomainError('close_rollover_checking')
+    assert_book_proofs(engine)
+    supported = tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_index_future_contract(spec))
+    calendar = automatic_day_calendar(engine.calendar, supported)
+    context = resolve_session(calendar, engine.clock.now())
+    evidence = engine.state.automatic_daily_evidence
+    if (
+        evidence is not None
+        and evidence.trade_date == context.trade_date
+        and (evidence.calendar_id, evidence.calendar_version) != (calendar.calendar_id, calendar.version)
+    ):
+        from .rollover_witness import engine_ledger_id, engine_witnesses
+        from .sessions import BASELINE_ISSUE, validate_baseline
+
+        try:
+            validate_baseline(
+                evidence,
+                environment=engine.configuration.environment,
+                account_refs=tuple(engine.gateways),
+                calendar=calendar,
+                fees=engine.fees,
+                now=engine.clock.now(),
+                trade_date=context.trade_date,
+                trusted_sources=frozenset((evidence.source_id,)),
+                base_calendar=engine.calendar,
+                catalog=engine.catalog,
+                ledger_id=engine_ledger_id(engine),
+                rollover_witnesses=engine_witnesses(engine),
+            )
+        except DomainError as error:
+            if error.code == BASELINE_ISSUE:
+                raise DomainError('account_daily_baseline_required', error.detail) from None
+            raise
+
+
 def _entry_proofs(engine) -> None:
     assert_book_proofs(engine)
     validator = getattr(engine, 'automatic_entry_validator', None)
@@ -135,6 +173,8 @@ def _assert_entry_window(engine) -> None:
 def _missing_close(engine) -> DomainError | None:
     """Apply yesterday's sealed closes to a book with minute strategies only, or say why they cannot be used."""
     from .daily_execution import baseline_due, prepare_daily_baseline
+    from .manual_book import release_manual_day_wait
+    from .rollover_witness import engine_witnesses
 
     if baseline_due(engine):
         try:
@@ -143,6 +183,8 @@ def _missing_close(engine) -> DomainError | None:
             if engine.storage_failed:
                 raise
             return error
+    elif engine_witnesses(engine):
+        release_manual_day_wait(engine)
     return None
 
 
@@ -161,6 +203,7 @@ def resume_automatic(engine: 'TradingEngine') -> None:
             is_research_model_record(row) and row.state == 'ACTIVE' for row in engine.state.strategies
         ):
             raise DomainError('research_model_daily_loss_limit')
+        assert_resume_proofs(engine)
         _entry_proofs(engine)
         automatic = claims.resume(engine.state.automatic, engine.clock.now(), user_confirmed=True, reconciled=True, preflight_passed=True)
         if automatic is None:

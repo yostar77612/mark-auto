@@ -829,9 +829,14 @@ class RuntimeBundle:
                 from quantlab.trading.application.account_risk import observe_account_limits
 
                 observe_account_limits(engine)
+            rollover = getattr(self.manual_runtime, 'rollover', None)
+            if rollover is not None:
+                rollover.sync()
             if self.manual_runtime.adapter is not None:
                 self.automatic_runtime.pump_futures(self.manual_runtime.adapter)
             self.automatic_runtime.pump()
+            if rollover is not None:
+                rollover.sync()
             return
         if engine.configuration.environment is not Environment.LOCAL:
             from quantlab.trading.application.coordinator import run_cycle, run_readonly_cycle
@@ -917,6 +922,9 @@ class RuntimeBundle:
                 runner.close()
         if self.engine is not None and self.engine.research_runner is not None:
             self.engine.research_runner.close()
+        rollover = getattr(self.manual_runtime, 'rollover', None) if self.manual_runtime is not None else None
+        if rollover is not None:
+            rollover.cancel()
 
     def close(self) -> None:
         with self.lock:

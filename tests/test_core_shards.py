@@ -142,6 +142,13 @@ EXPECTED_CORE_SHARD_OVERRIDES = {
     'test_trading_full_day_owner_close': 'rehearsal-daily',
     'test_m12_exit_before_daily_data': 'rehearsal-daily',
     'test_m12_slow_store': 'rehearsal-daily',
+    # core-modules-v12: the M15-B rollover modules
+    'test_m15b_roll_b1': 'rehearsal',
+    'test_m15b_roll_b3_and_rulings': 'rehearsal',
+    'test_m15b_roll_correction_and_guards': 'rehearsal',
+    'test_m15b_roll_retry_review': 'rehearsal',
+    'test_m15b_roll_b2_refusals': 'full-day-matrix',
+    'test_m15b_roll_review': 'full-day-matrix',
 }
 EXPECTED_CORE_SHARDS = (
     'desktop',
@@ -194,7 +201,7 @@ class CoreShardAssignmentTests(unittest.TestCase):
 
     def test_versioned_rule_and_future_modules(self):
         self.assertEqual(group.CORE_SHARDS, EXPECTED_CORE_SHARDS)
-        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v11')
+        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v12')
         self.assertEqual(group.REHEARSAL_PREFIXES, EXPECTED_REHEARSAL_PREFIXES)
         self.assertEqual(group.FULL_DAY_PREFIX, EXPECTED_FULL_DAY_PREFIX)
         self.assertEqual(group.CORE_SHARD_OVERRIDES, EXPECTED_CORE_SHARD_OVERRIDES)
@@ -793,7 +800,7 @@ class CoreShardReportTests(unittest.TestCase):
                     'platform': 'win32',
                     'group': 'core',
                     'core_shard': label,
-                    'core_shard_plan': 'core-modules-v11',
+                    'core_shard_plan': 'core-modules-v12',
                     'core_shard_assignments': copy.deepcopy(assignments),
                     'shard_context': dict(self.CONTEXT),
                     'source_sha256_after': self.CONTEXT['source_sha256'],
@@ -829,7 +836,7 @@ class CoreShardReportTests(unittest.TestCase):
         self.assertEqual(result['coverage_scope'], 'original core only; research remains a separate mandatory gate')
         self.assertEqual(result['head_sha'], self.CONTEXT['head_sha'])
         self.assertEqual(result['python_profile'], self.CONTEXT['python_profile'])
-        self.assertEqual(result['core_shard_plan'], 'core-modules-v11')
+        self.assertEqual(result['core_shard_plan'], 'core-modules-v12')
         self.assertEqual(result['shards'], 9)
         self.assertEqual(result['tests_run'], len(reports[0]['partitions']['core']))
         self.assertIs(result['successful'], True)

@@ -237,6 +237,8 @@ class PreparationDialog(QDialog):
             if row.state != 'PASS':
                 account = ui_text('prepare.account').format(self._account(row.account_ref)) if row.account_ref else ''
                 text = ui_text('prepare.failed' if row.state == 'FAIL' else 'prepare.unknown') + account + '\n' + self._text(row.code)
+            elif row.code:
+                text = text + '\n' + self._text(row.code)
             label = _plain(f'preparation_item_{row.key}', text)
             label.setAccessibleName(ui_text(ITEMS[row.key]) + ' ' + text)
             self.items_layout.addRow(_plain(f'preparation_caption_{index}', ui_text(ITEMS[row.key])), label)
