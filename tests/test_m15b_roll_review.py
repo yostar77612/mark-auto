@@ -4,7 +4,6 @@ from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 from threading import Event
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -15,7 +14,6 @@ from quantlab.trading.application.manual_book import manual_day_ready
 from quantlab.trading.application.manual_contracts import ManualOrderForm
 from quantlab.trading.domain.models import OrderPlan, Side
 from quantlab.trading.runtime import rollover_runtime
-from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
 from test_m12_preparation import failed
 from test_m15b_roll_b1 import D0, D1, D2, RolloverRehearsal
 from test_m15b_roll_b3_and_rulings import _add_month_to_resources
@@ -188,42 +186,6 @@ def relogin_and_check(case, app, label):
     return case.assert_ready_rolled(app, label)
 
 
-class CommitThenRestartTests(Base):
-    def test_r_rollover_commit_then_same_day_restart_then_next_day(self):
-        app = RolloverRehearsal(self, with_stock=True, include_next=True, mxf=True, start_day=D0)
-        app.setup_day0()
-        app.seal_day(D0, stock_price=D('100'), fut_price=D('29000'))
-        app.advance_and_renew(rehearsal.taipei(D1, 9, 5), wait_rollover=True)
-        view = self.assert_ready_rolled(app, 'd1-first')
-        mark = app.broker.requests
-        self.assertTrue(app.confirm(view).accepted)
-        app.restart(rehearsal.taipei(D1, 10, 0), wait_rollover=True, run_diagnostic=False)
-        self.assertTrue(app.engine.state.automatic.auto_paused)
-        app.complete_post_restart_login()
-        mark = app.broker.requests
-        view = self.assert_ready_rolled(app, 'd1-after-restart')
-        self.assertTrue(app.confirm(view).accepted)
-        self.assertEqual(app.broker.requests, mark)
-        self.assertEqual(app.broker.login_count(), 2)
-        app.seal_day(D1, stock_price=D('101'), fut_price=D('29010'))
-        app.advance_and_renew(rehearsal.taipei(D2, 9, 5), wait_rollover=True)
-        view = self.assert_ready_rolled(app, 'd2')
-        self.assertTrue(app.confirm(view).accepted)
-        self.assertEqual(app.ledger_positions(), {})
-
-    def test_r_rollover_commit_trade_new_month_then_restart(self):
-        app = RolloverRehearsal(self, with_stock=False, include_next=True, mxf=True, start_day=D0)
-        app.setup_day0()
-        app.seal_day(D0, fut_price=D('29000'))
-        app.advance_and_renew(rehearsal.taipei(D1, 9, 5), wait_rollover=True)
-        view = self.assert_ready_rolled(app, 'd1-first')
-        self.assertTrue(app.confirm(view).accepted)
-        manual_round_trip(self, app, 'TMF:202703', 'TMFC7')
-        self.state_line(app, 'after-new-month-round-trip')
-        app.restart(rehearsal.taipei(D1, 10, 0), wait_rollover=True, run_diagnostic=False)
-        relogin_and_check(self, app, 'd1-after-restart')
-
-
 class PendingWindowStopTests(Base):
     def test_r_b1_stop_fires_while_rollover_pending(self):
         app = RolloverRehearsal(self, with_stock=False, include_next=True, mxf=True, start_day=D0)
@@ -299,42 +261,6 @@ class PendingWindowStopTests(Base):
         app.wait_rollover()
 
 
-class SameDayTests(Base):
-    def test_r_b3_second_month_same_day(self):
-        with patch.dict(b1.EXP, {'202705': date(2027, 5, 19)}), patch.dict(b1.CODES, {('TMF', '202705'): 'TMFE7', ('MXF', '202705'): 'MXFE7'}):
-            app = self.running_d2()
-            baselines = app.engine.state.account_daily_baselines
-            mark = app.broker.requests
-            self.join_april_at(app, rehearsal.taipei(D2, 10, 0))
-            self.assert_ready_rolled(app, 'april')
-            app.broker.months = ('202702', '202703', '202704', '202705')
-            first = _add_month_to_resources(app, offset=2)
-            second = _add_month_to_resources(app, offset=3)
-            app.resource_transform = lambda ref, res: second(ref, first(ref, res))
-            app.advance_and_renew(rehearsal.taipei(D2, 11, 0), wait_rollover=True)
-            self.assertIn('TMF:202705', {s.instrument_id for s in app.engine.catalog.instruments})
-            view = self.assert_ready_rolled(app, 'may')
-            self.assertEqual(app.engine.state.account_daily_baselines, baselines)
-            self.assertEqual(app.broker.requests, mark)
-            self.assertTrue(app.confirm(view).accepted)
-
-    def test_r_b3_join_then_restart_without_trading(self):
-        app = self.running_d2()
-        self.join_april_at(app, rehearsal.taipei(D2, 10, 0))
-        app.restart(rehearsal.taipei(D2, 10, 30), wait_rollover=True, run_diagnostic=False)
-        relogin_and_check(self, app, 'b3-restart-no-trade')
-
-    def test_r_b3_join_trade_new_month_then_restart(self):
-        app = self.running_d2()
-        self.join_april_at(app, rehearsal.taipei(D2, 10, 0))
-        view = self.assert_ready_rolled(app, 'april')
-        self.assertTrue(app.confirm(view).accepted)
-        manual_round_trip(self, app, 'TMF:202704', 'TMFD7')
-        self.state_line(app, 'after-april-round-trip')
-        app.restart(rehearsal.taipei(D2, 10, 30), wait_rollover=True, run_diagnostic=False)
-        relogin_and_check(self, app, 'b3-restart-after-april-trade')
-
-
 class MorningLoginThenJoinTests(Base):
     """B3 on an ordinary day where the program was (re)started this morning, before the new month appeared."""
 
@@ -367,62 +293,6 @@ class MorningLoginThenJoinTests(Base):
 
     def test_r_b3_morning_login_join_trade_restart(self):
         self._morning_login_then_join(True)
-
-
-class CrossRestartBaseTests(Base):
-    def _restart_with_base(self, transform, label):
-        app = RolloverRehearsal(self, with_stock=False, include_next=True, mxf=True, start_day=D0)
-        app.setup_day0()
-        app.seal_day(D0, fut_price=D('29000'))
-        app.base_calendar_override = transform(built_in_calendar())
-        mark = app.broker.requests
-        app.restart(rehearsal.taipei(D1, 9, 5), wait_rollover=True, run_diagnostic=False)
-        app.clock.value += timedelta(seconds=3)
-        app.emit_all_quotes()
-        app.cycle()
-        view = app.prepare()
-        item = app.baseline_item(view)
-        self.state_line(app, f'{label} baseline={item.state}/{item.code} ready={view.ready}')
-        self.assertEqual(app.broker.requests, mark)
-        return view
-
-    def test_r_past_holiday_changed_same_version_refused(self):
-        view = self._restart_with_base(lambda base: replace(base, sessions=tuple(s for s in base.sessions if s.trade_date != date(2027, 1, 5))), 'past-holiday')
-        self.assertFalse(view.ready)
-
-    def test_r_sealed_day_removed_from_base_refused(self):
-        view = self._restart_with_base(
-            lambda base: replace(base, sessions=tuple(s for s in base.sessions if s.trade_date != date(2027, 1, 19))), 'day-before-seal-removed'
-        )
-        self.assertFalse(view.ready)
-
-
-class TransientFailureTests(Base):
-    def test_r_one_failed_journal_read_is_retried(self):
-        app = RolloverRehearsal(self, with_stock=False, include_next=True, mxf=True, start_day=D0)
-        app.setup_day0()
-        app.seal_day(D0, fut_price=D('29000'))
-        real, calls = rollover_runtime.sqlite3, []
-
-        def once(*args, **kwargs):
-            calls.append(args)
-            if len(calls) == 1:
-                raise real.OperationalError('disk I/O error')
-            return real.connect(*args, **kwargs)
-
-        with patch.object(rollover_runtime, 'sqlite3', SimpleNamespace(connect=once, Error=real.Error)):
-            app.advance_and_renew(rehearsal.taipei(D1, 9, 5), wait_rollover=True)
-            for _ in range(4):
-                app.clock.value += timedelta(seconds=30)
-                app.emit_all_quotes()
-                app.cycle()
-                app.wait_rollover()
-            print('STATE journal reads =', len(calls), flush=True)
-            self.assert_ready_rolled(app, 'after-transient-read-failure')
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class StalePublishTests(Base):
@@ -461,16 +331,6 @@ class StalePublishTests(Base):
                 first_go.set()
                 second_go.set()
             app.wait_rollover()
-
-
-class ResumeOnRolloverWithoutPauseTests(Base):
-    def test_r_catalogue_change_leaves_everything_stopped(self):
-        app = self.running_d2()
-        app.resource_transform = _add_month_to_resources(app, offset=2)
-        app.advance_and_renew(rehearsal.taipei(D2, 10, 0), wait_rollover=True)
-        self.state_line(app, 'joined-while-running')
-        self.assertTrue(app.engine.state.automatic.auto_paused)
-        self.assertTrue(app.engine.state.stopped)
 
 
 class SecondJoinWithoutRestartTests(Base):

@@ -144,7 +144,7 @@ class M15bRolloverB3AndRulingsTests(unittest.TestCase):
         self.assertEqual(app.engine.state.events[-1], 'manual_restart_requires_confirmation')
 
     def test_a3_refused_same_day_change_blocks_minute_only_automatic_resume(self):
-        """Ruling A3 part 1: proves assert_book_proofs must validate_baseline when today's evidence mismatches.
+        """Ruling A3 part 1: proves resuming must validate_baseline when today's evidence mismatches.
 
         Without that check, automatic_daily_pnl alone would pass on stale 09:05 account_daily_baselines
         and allow a minute-only strategy to resume after a refused 10:00 catalogue change.
@@ -162,9 +162,9 @@ class M15bRolloverB3AndRulingsTests(unittest.TestCase):
         for book in app.engine.state.manual_books:
             self.assertFalse(manual_day_ready(app.engine, book))
 
-        # assert_book_proofs, prepare(), confirm() and resume_automatic() must ALL refuse!
+        # The resume proofs, prepare(), confirm() and resume_automatic() must all refuse. The dispatch proofs must not: exits keep running.
         with self.assertRaises(DomainError) as err:
-            automatic.assert_book_proofs(app.engine)
+            automatic.assert_resume_proofs(app.engine)
         self.assertEqual(err.exception.code, 'account_daily_baseline_required')
 
         view = app.prepare()

@@ -215,7 +215,7 @@ def _items(engine: 'TradingEngine', owner: OwnerFacts, reconcile_code: str) -> t
     if owner.settings_error:
         items.append(_item('settings', owner.settings_error))
     blocked = any((reference, state.trading_day) in state.preflight_blocks for reference in engine.gateways)
-    baseline = _code_of(lambda: automatic.assert_book_proofs(engine))
+    baseline = _code_of(lambda: automatic.assert_resume_proofs(engine))
     if baseline == 'close_rollover_checking':
         shown = 'close_rollover_checking'
         baseline_item = PreparationItem('baseline', 'UNKNOWN', 'close_rollover_checking')

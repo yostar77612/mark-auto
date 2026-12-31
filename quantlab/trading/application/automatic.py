@@ -89,17 +89,24 @@ def _healthy(engine, reported=frozenset()) -> None:
 
 def assert_book_proofs(engine) -> None:
     """The confirmed virtual books and their baselines of today. Reads only."""
-    if getattr(engine, 'rollover_pending', False):
-        raise DomainError('close_rollover_checking')
     supported = tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_index_future_contract(spec))
-    calendar = automatic_day_calendar(engine.calendar, supported)
-    context = resolve_session(calendar, engine.clock.now())
+    context = resolve_session(automatic_day_calendar(engine.calendar, supported), engine.clock.now())
     if context.trade_date != engine.state.trading_day:
         raise DomainError('account_daily_baseline_required', 'ledger day must be synchronized before accepting its closing evidence')
     allocations = shared_sim_allocations(engine)
     if not set(_accounts(engine)) <= {row.account_ref for row in allocations}:
         raise DomainError('manual_book_not_enabled', 'every automatic account needs a confirmed virtual book')
     automatic_daily_pnl(engine)  # Every shared book needs its own current dated baseline.
+
+
+def assert_resume_proofs(engine) -> None:
+    """For preparing and resuming only. Never on a dispatch round: a refusal there pauses and would hold back saved exits."""
+    if getattr(engine, 'rollover_pending', False):
+        raise DomainError('close_rollover_checking')
+    assert_book_proofs(engine)
+    supported = tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_index_future_contract(spec))
+    calendar = automatic_day_calendar(engine.calendar, supported)
+    context = resolve_session(calendar, engine.clock.now())
     evidence = engine.state.automatic_daily_evidence
     if (
         evidence is not None
@@ -196,6 +203,7 @@ def resume_automatic(engine: 'TradingEngine') -> None:
             is_research_model_record(row) and row.state == 'ACTIVE' for row in engine.state.strategies
         ):
             raise DomainError('research_model_daily_loss_limit')
+        assert_resume_proofs(engine)
         _entry_proofs(engine)
         automatic = claims.resume(engine.state.automatic, engine.clock.now(), user_confirmed=True, reconciled=True, preflight_passed=True)
         if automatic is None:
