@@ -205,23 +205,39 @@ def _close_gap(engine: 'TradingEngine') -> str:
 
 
 def _items(engine: 'TradingEngine', owner: OwnerFacts, reconcile_code: str) -> tuple[PreparationItem, ...]:
+    from .rollover_witness import rollover_accepted_for_day
+
     state = engine.state
+    pending = bool(getattr(engine, 'rollover_pending', False))
+    preflight_reconcile = '' if pending and reconcile_code == 'daily_close_unverified' else reconcile_code
     items = [] if state.automatic.auto_paused else [_item('automatic', 'preparation_already_running')]
-    items += _preflight_items(engine, owner, reconcile_code)
+    items += _preflight_items(engine, owner, preflight_reconcile)
     if owner.settings_error:
         items.append(_item('settings', owner.settings_error))
     blocked = any((reference, state.trading_day) in state.preflight_blocks for reference in engine.gateways)
     baseline = _code_of(lambda: automatic.assert_book_proofs(engine))
-    shown = _close_gap(engine) if baseline in ('account_daily_baseline_required', 'manual_book_not_enabled') else baseline
+    if baseline == 'close_rollover_checking':
+        shown = 'close_rollover_checking'
+        baseline_item = PreparationItem('baseline', 'UNKNOWN', 'close_rollover_checking')
+    elif baseline:
+        shown = _close_gap(engine) if baseline in ('account_daily_baseline_required', 'manual_book_not_enabled') else baseline
+        baseline_item = _item('baseline', shown)
+    elif rollover_accepted_for_day(engine):
+        shown = 'close_rollover_accepted'
+        baseline_item = PreparationItem('baseline', 'PASS', 'close_rollover_accepted')
+    else:
+        shown = ''
+        baseline_item = _item('baseline', '')
     items += [
         _item('today', 'preflight_blocked' if blocked else ''),
         _item('orders', 'order_result_unknown' if _unresolved(engine) else ''),
         _item('loss', _loss_code(engine)),
-        _item('baseline', shown),
+        baseline_item,
         _item('strategy', _strategy_code(engine)),
         _manual_stop(engine),
     ]
-    left = set(state.issues) - set(LOSS_LOCKS) - {'daily_baseline_required', baseline}
+    suppressed = {'daily_baseline_required', baseline} | ({'account_daily_baseline_required'} if baseline == 'close_rollover_checking' else set())
+    left = set(state.issues) - set(LOSS_LOCKS) - suppressed
     items += [_item('state', NAMED_ISSUES.get(code, code)) for code in sorted(left) if NAMED_ISSUES.get(code, code) != shown]
     return tuple(items)
 

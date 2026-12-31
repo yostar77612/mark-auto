@@ -30,6 +30,8 @@ def automatic_baseline_rows(engine: 'TradingEngine', evidence: DailyBaselineEvid
             engine.calendar, tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_index_future_contract(spec))
         )
         context = resolve_session(calendar, engine.clock.now())
+        from .rollover_witness import engine_ledger_id, engine_witnesses
+
         validate_baseline(
             evidence,
             environment=engine.configuration.environment,
@@ -39,6 +41,10 @@ def automatic_baseline_rows(engine: 'TradingEngine', evidence: DailyBaselineEvid
             now=engine.clock.now(),
             trade_date=context.trade_date,
             trusted_sources=trusted_sources,
+            base_calendar=engine.calendar,
+            catalog=engine.catalog,
+            ledger_id=engine_ledger_id(engine),
+            rollover_witnesses=engine_witnesses(engine),
         )
         if engine.state.trading_day != context.trade_date:
             raise DomainError('account_daily_baseline_required', 'calendar rollback requires investigation')

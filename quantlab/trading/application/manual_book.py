@@ -179,6 +179,9 @@ def manual_day_ready(engine: 'TradingEngine', book: ManualBook) -> bool:
         or not any(row.parameters is not None for row in engine.state.strategies)
     ):
         return False
+    if getattr(engine, 'rollover_pending', False):
+        return False
+    from .rollover_witness import engine_ledger_id, engine_witnesses
     from .sessions import DailyBaselineEvidence, resolve_session, validate_baseline
     from quantlab.trading.domain.automatic_calendar import automatic_day_calendar
     from quantlab.trading.domain.strategy import is_index_future_contract
@@ -204,6 +207,10 @@ def manual_day_ready(engine: 'TradingEngine', book: ManualBook) -> bool:
             now=engine.clock.now(),
             trade_date=context.trade_date,
             trusted_sources=frozenset((evidence.source_id,)),
+            base_calendar=engine.calendar,
+            catalog=engine.catalog,
+            ledger_id=engine_ledger_id(engine),
+            rollover_witnesses=engine_witnesses(engine),
         )
         splits = evidence.account_previous_close
         if not splits and len(evidence.account_refs) == 1:

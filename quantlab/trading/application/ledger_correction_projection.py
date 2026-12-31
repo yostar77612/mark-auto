@@ -173,31 +173,89 @@ def require_entry_inventory(
 
 
 def _prior_closes(
-    before: AppState, catalog: Catalog, fees: FeeSchedule, calendar: TradingCalendar, account_calendars: dict[str, TradingCalendar], now: datetime
+    before: AppState,
+    catalog: Catalog,
+    fees: FeeSchedule,
+    calendar: TradingCalendar,
+    account_calendars: dict[str, TradingCalendar],
+    now: datetime,
+    *,
+    base_calendar: TradingCalendar | None = None,
+    account_markets: dict[str, Market] | None = None,
+    ledger_id: str = '',
+    rollover_witnesses: tuple = (),
 ):
+    from .rollover_witness import RolloverKind, judge_envelope_rollover, judging_calendar
+
     index = calendar.index(before.trading_day)
     if not index:
         return ()
     prior = calendar.days[index - 1]
     old = SimpleNamespace(state=before, catalog=catalog, fees=fees)
+    book_markets = {book.account_ref: book.market for book in before.manual_books if book.market is not None}
+    markets = dict(book_markets)
+    if account_markets:
+        markets.update(account_markets)
     result = []
+    rolled_added = None
     for reference, account_calendar in account_calendars.items():
         rows = [row for row in before.daily_account_closes if row.account_ref == reference and row.trade_date == prior]
         _require(len(rows) <= 1, 'duplicate previous close')
         if not rows:
             return ()
         close = rows[0]
-        if (
-            close.invalidated
-            or close.source_id != SOURCE_ID
-            or _changed(old, close)
-            or (close.calendar_id, close.calendar_version) != (account_calendar.calendar_id, account_calendar.version)
-            or close.as_of != account_calendar.day_session(prior).closes_at
-            or not close.as_of <= close.captured_at <= now
-        ):
+        if close.invalidated or close.source_id != SOURCE_ID or _changed(old, close):
             return ()
+        judged = judging_calendar(
+            base_calendar=base_calendar,
+            catalog=catalog,
+            current_calendar=account_calendar,
+            sealed_calendar_id=close.calendar_id,
+            sealed_calendar_version=close.calendar_version,
+            sealed_day=prior,
+            target_day=before.trading_day,
+            ledger_id=ledger_id,
+            account_ref=reference,
+            market=markets.get(reference),
+            allowed_kinds=frozenset((RolloverKind.PREVIOUS_DAY,)),
+            witnesses=rollover_witnesses,
+        )
+        if judged is None or close.as_of != judged.day_session(prior).closes_at or not close.as_of <= close.captured_at <= now:
+            return ()
+        if (close.calendar_id, close.calendar_version) != (account_calendar.calendar_id, account_calendar.version):
+            matched = next(
+                row
+                for row in rollover_witnesses
+                if row.ledger_id == ledger_id
+                and row.account_ref == reference
+                and row.sealed_calendar_id == close.calendar_id
+                and row.sealed_calendar_version == close.calendar_version
+                and row.sealed_day == prior
+                and row.target_day == before.trading_day
+                and row.kind is RolloverKind.PREVIOUS_DAY
+            )
+            added = frozenset(matched.added_instrument_ids)
+            if rolled_added is None:
+                rolled_added = added
+            elif rolled_added != added:
+                return ()
         _require(close.consumed_on in (None, before.trading_day), 'previous close consumed on another day')
         result.append(close)
+    if rolled_added is not None:
+        if (
+            judge_envelope_rollover(
+                base_calendar=base_calendar,
+                catalog=catalog,
+                current_calendar=calendar,
+                sealed_day=prior,
+                target_day=before.trading_day,
+                ledger_id=ledger_id,
+                witnesses=rollover_witnesses,
+                expected_added=rolled_added,
+            )
+            is None
+        ):
+            return ()
     return tuple(result)
 
 
@@ -209,6 +267,11 @@ def _check_baseline(
     calendar: TradingCalendar,
     account_calendars: dict[str, TradingCalendar],
     now: datetime,
+    *,
+    base_calendar: TradingCalendar | None = None,
+    account_markets: dict[str, Market] | None = None,
+    ledger_id: str = '',
+    rollover_witnesses: tuple = (),
 ) -> bool:
     """Validate the pre-economic baseline projection without reimplementing its financial proofs."""
     _require(
@@ -222,7 +285,18 @@ def _check_baseline(
         == before,
         'baseline preparation modified economic or unrelated state',
     )
-    prior = _prior_closes(before, catalog, fees, calendar, account_calendars, now)
+    prior = _prior_closes(
+        before,
+        catalog,
+        fees,
+        calendar,
+        account_calendars,
+        now,
+        base_calendar=base_calendar,
+        account_markets=account_markets,
+        ledger_id=ledger_id,
+        rollover_witnesses=rollover_witnesses,
+    )
     if not prior:
         _require(prepared == before, 'no complete verified prior close; baseline cannot be invented')
         return False
@@ -243,6 +317,10 @@ def _check_baseline(
         now=now,
         trade_date=before.trading_day,
         trusted_sources=frozenset((SOURCE_ID,)),
+        base_calendar=base_calendar,
+        catalog=catalog,
+        ledger_id=ledger_id,
+        rollover_witnesses=rollover_witnesses,
     )
     splits = tuple(sorted((row.account_ref, row.net_pnl) for row in prior))
     _require(evidence.account_previous_close == splits, 'baseline must equal the unchanged prior-close evidence')
@@ -401,6 +479,10 @@ def require_correction_projection(
     manual_budget=None,
     valuation_calendar=None,
     mxf_fee_per_contract=None,
+    base_calendar: TradingCalendar | None = None,
+    account_markets: dict[str, Market] | None = None,
+    ledger_id: str = '',
+    rollover_witnesses: tuple = (),
 ) -> None:
     """Validate a purely in-memory proposal. The sole existing reducer must supply financial values."""
     now = decision.decision_at
@@ -439,7 +521,19 @@ def require_correction_projection(
     if entry_calendar is not None:
         product_day = entry_calendar.day_session(before.trading_day)
         _require(now < product_day.closes_at, 'wait for next instrument trading day')
-    baseline = _check_baseline(before, prepared, catalog, fees, calendar, per_account, now)
+    baseline = _check_baseline(
+        before,
+        prepared,
+        catalog,
+        fees,
+        calendar,
+        per_account,
+        now,
+        base_calendar=base_calendar or valuation_calendar,
+        account_markets=account_markets,
+        ledger_id=ledger_id,
+        rollover_witnesses=rollover_witnesses,
+    )
     expected_books = prepared.manual_books
     allowed_automatic = (prepared.automatic, pause(prepared.automatic, 'owner_ledger_correction'))
     if risk_quotes is not None:
@@ -462,7 +556,14 @@ def require_correction_projection(
             # Do not validate a proposed halt against itself. Rebuild the exact
             # prior book flags, then require the unchanged manual loss authority.
             neutral = replace(view.state, manual_books=prepared.manual_books, daily_locks=prepared.daily_locks)
-            manual = SimpleNamespace(**dict(vars(view), state=neutral), gateways=account_refs, fees=fees, mxf_fee_per_contract=mxf_fee_per_contract)
+            manual = SimpleNamespace(
+                **dict(vars(view), state=neutral),
+                gateways=account_refs,
+                fees=fees,
+                mxf_fee_per_contract=mxf_fee_per_contract,
+                rollover_ledger_id=ledger_id,
+                rollover_witnesses=rollover_witnesses,
+            )
             manual_expected = manual_loss_after_correction(manual, manual_budget)
             expected_books = manual_expected.manual_books
             _require(set(manual_expected.daily_locks) <= set(proposed.daily_locks), 'manual loss latch was omitted')

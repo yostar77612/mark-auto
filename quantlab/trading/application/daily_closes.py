@@ -293,37 +293,90 @@ def daily_close_evidence(engine: 'TradingEngine', target_day: date) -> DailyBase
 
 def sealed_close_evidence(engine, target_day, calendar, references, calendar_for_account):
     """Verify sealed ledger facts only, with account calendars supplied by the caller."""
+    from .rollover_witness import (
+        RolloverKind,
+        _account_market_cached,
+        engine_ledger_id,
+        engine_witnesses,
+        judge_envelope_rollover,
+        judging_calendar,
+    )
+
     index = calendar.index(target_day)
     if index == 0:
         raise DomainError('daily_close_unverified', 'no prior verified DAY')
     previous = calendar.days[index - 1]
+    witnesses = engine_witnesses(engine)
+    ledger_id = engine_ledger_id(engine)
     closes = []
+    rolled_added = None
     for reference in references:
         close = next((row for row in engine.state.daily_account_closes if (row.account_ref, row.trade_date) == (reference, previous)), None)
         account_calendar = calendar_for_account(reference)
-        if (
-            close is None
-            or close.invalidated
-            or close.source_id != SOURCE_ID
-            or _changed(engine, close)
-            or (close.calendar_id, close.calendar_version) != (account_calendar.calendar_id, account_calendar.version)
-            or close.as_of != account_calendar.day_session(previous).closes_at
-        ):
+        if close is None or close.invalidated or close.source_id != SOURCE_ID or _changed(engine, close):
             raise DomainError('daily_close_unverified', 'each account needs an unchanged verified prior close')
+        judged = judging_calendar(
+            base_calendar=engine.calendar,
+            catalog=engine.catalog,
+            current_calendar=account_calendar,
+            sealed_calendar_id=close.calendar_id,
+            sealed_calendar_version=close.calendar_version,
+            sealed_day=previous,
+            target_day=target_day,
+            ledger_id=ledger_id,
+            account_ref=reference,
+            market=_account_market_cached(engine, reference),
+            allowed_kinds=frozenset((RolloverKind.PREVIOUS_DAY,)),
+            witnesses=witnesses,
+        )
+        if judged is None or close.as_of != judged.day_session(previous).closes_at:
+            raise DomainError('daily_close_unverified', 'each account needs an unchanged verified prior close')
+        if (close.calendar_id, close.calendar_version) != (account_calendar.calendar_id, account_calendar.version):
+            matched = next(
+                row
+                for row in witnesses
+                if row.ledger_id == ledger_id
+                and row.account_ref == reference
+                and row.sealed_calendar_id == close.calendar_id
+                and row.sealed_calendar_version == close.calendar_version
+                and row.sealed_day == previous
+                and row.target_day == target_day
+                and row.kind is RolloverKind.PREVIOUS_DAY
+            )
+            added = frozenset(matched.added_instrument_ids)
+            if rolled_added is None:
+                rolled_added = added
+            elif rolled_added != added:
+                raise DomainError('daily_close_unverified', 'account rollover witnesses disagree')
         closes.append(close)
     if not closes:
         raise DomainError('daily_close_unverified', 'confirmed account closes required')
+    evidence_calendar = calendar
+    if rolled_added is not None:
+        judged_envelope = judge_envelope_rollover(
+            base_calendar=engine.calendar,
+            catalog=engine.catalog,
+            current_calendar=calendar,
+            sealed_day=previous,
+            target_day=target_day,
+            ledger_id=ledger_id,
+            witnesses=witnesses,
+            expected_added=rolled_added,
+        )
+        if judged_envelope is None:
+            raise DomainError('daily_close_unverified', 'ledger-wide rollover witness required')
+        evidence_calendar = judged_envelope
     return DailyBaselineEvidence(
         Environment.BROKER_SIMULATION,
         references,
         previous,
         target_day,
-        calendar.calendar_id,
-        calendar.version,
+        evidence_calendar.calendar_id,
+        evidence_calendar.version,
         engine.fees.version,
         fee_fingerprint(engine.fees),
         sum((row.net_pnl for row in closes), ZERO),
-        calendar.day_session(previous).closes_at,
+        evidence_calendar.day_session(previous).closes_at,
         SOURCE_ID,
         account_previous_close=tuple((row.account_ref, row.net_pnl) for row in closes),
     )

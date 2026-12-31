@@ -89,14 +89,45 @@ def _healthy(engine, reported=frozenset()) -> None:
 
 def assert_book_proofs(engine) -> None:
     """The confirmed virtual books and their baselines of today. Reads only."""
+    if getattr(engine, 'rollover_pending', False):
+        raise DomainError('close_rollover_checking')
     supported = tuple(spec for spec in engine.catalog.instruments if spec.market is Market.STOCK or is_index_future_contract(spec))
-    context = resolve_session(automatic_day_calendar(engine.calendar, supported), engine.clock.now())
+    calendar = automatic_day_calendar(engine.calendar, supported)
+    context = resolve_session(calendar, engine.clock.now())
     if context.trade_date != engine.state.trading_day:
         raise DomainError('account_daily_baseline_required', 'ledger day must be synchronized before accepting its closing evidence')
     allocations = shared_sim_allocations(engine)
     if not set(_accounts(engine)) <= {row.account_ref for row in allocations}:
         raise DomainError('manual_book_not_enabled', 'every automatic account needs a confirmed virtual book')
     automatic_daily_pnl(engine)  # Every shared book needs its own current dated baseline.
+    evidence = engine.state.automatic_daily_evidence
+    if (
+        evidence is not None
+        and evidence.trade_date == context.trade_date
+        and (evidence.calendar_id, evidence.calendar_version) != (calendar.calendar_id, calendar.version)
+    ):
+        from .rollover_witness import engine_ledger_id, engine_witnesses
+        from .sessions import BASELINE_ISSUE, validate_baseline
+
+        try:
+            validate_baseline(
+                evidence,
+                environment=engine.configuration.environment,
+                account_refs=tuple(engine.gateways),
+                calendar=calendar,
+                fees=engine.fees,
+                now=engine.clock.now(),
+                trade_date=context.trade_date,
+                trusted_sources=frozenset((evidence.source_id,)),
+                base_calendar=engine.calendar,
+                catalog=engine.catalog,
+                ledger_id=engine_ledger_id(engine),
+                rollover_witnesses=engine_witnesses(engine),
+            )
+        except DomainError as error:
+            if error.code == BASELINE_ISSUE:
+                raise DomainError('account_daily_baseline_required', error.detail) from None
+            raise
 
 
 def _entry_proofs(engine) -> None:
@@ -135,6 +166,8 @@ def _assert_entry_window(engine) -> None:
 def _missing_close(engine) -> DomainError | None:
     """Apply yesterday's sealed closes to a book with minute strategies only, or say why they cannot be used."""
     from .daily_execution import baseline_due, prepare_daily_baseline
+    from .manual_book import release_manual_day_wait
+    from .rollover_witness import engine_witnesses
 
     if baseline_due(engine):
         try:
@@ -143,6 +176,8 @@ def _missing_close(engine) -> DomainError | None:
             if engine.storage_failed:
                 raise
             return error
+    elif engine_witnesses(engine):
+        release_manual_day_wait(engine)
     return None
 
 

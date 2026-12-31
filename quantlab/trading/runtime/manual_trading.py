@@ -42,6 +42,7 @@ from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.contracts import BrokerOrder
 from quantlab.trading.ports.manual import ManualAccountObservation
 from .manual_resources import ManualResourceStore
+from .rollover_runtime import RolloverCoordinator, has_calendar_mismatch
 from .sinopac_transition import selection_over_capacity
 
 MANUAL_ACTIONS = frozenset(
@@ -62,6 +63,16 @@ _USABLE_SECONDS = 29  # every rule downstream takes account facts of at most 30 
 _WAKE_SECONDS = 3.0
 logger = logging.getLogger(__name__)
 ATTEMPT_SOURCE = 'APP_CONFIRMED_SIM_MANUAL_ATTEMPT_KEY_PERMISSION_UNVERIFIED'
+
+
+def _same_catalog(left, right):
+    if left is None or len(left.instruments) != len(right.instruments):
+        return False
+    by_id = {spec.instrument_id: spec for spec in left.instruments}
+    return all(
+        spec.instrument_id in by_id and replace(spec, effective_at=by_id[spec.instrument_id].effective_at) == by_id[spec.instrument_id]
+        for spec in right.instruments
+    )
 
 
 def _needs_next_future(instruments):
@@ -254,6 +265,8 @@ class ManualRuntime:
         self.stream_refusals = (None, {})
         self._coordinator_quote_fault = object()  # Fences account batches collected before a writer-side quote refusal.
         self.resource_store = ManualResourceStore(bundle)
+        self.rollover = RolloverCoordinator(self)
+        self._observed_bases: list[tuple[datetime, object]] = []
         self.owner.on_account_query = lambda market: self.queries.reserve(futures=market is Market.INDEX_FUTURE)
         self.reads = PositionReads(self._now, AccountQueries(self._now))  # every connection starts anew, on the count on disk
         self.rounds = QuoteRounds()
@@ -472,6 +485,7 @@ class ManualRuntime:
         self.stream_refusals = (adapter, {})
         catalog = Catalog(tuple(row.spec for row in retained.bindings))
         engine = self.bundle.engine
+        existing_engine = engine is not None
         with self.bundle.lock:
             if self.bundle.closing or self.bundle.resources_closed:
                 raise DomainError('state_conflict', 'manual runtime is closing')
@@ -504,9 +518,12 @@ class ManualRuntime:
             obligations.update(row.account_ref for row in engine.state.positions)
             if not obligations <= set(markets):
                 raise DomainError('startup_workspace_incompatible', 'manual obligations lost account market facts')
+            old_catalog = engine.catalog if existing_engine else None
             engine.gateways = {ref: gateway for ref in set(accounts) | obligations}
             engine.manual_markets = {ref: markets[ref] for ref in engine.gateways}
             engine.configuration, engine.catalog, engine.calendar, engine.fees = configuration, catalog, first.calendar, first.fees
+            engine.rollover_witnesses = ()
+            engine.rollover_pending = has_calendar_mismatch(engine)
             engine.mxf_fee_per_contract = first.mxf_fee_per_contract
             engine.automatic_capabilities = {row.account_ref: row for resource in resources for row in resource.capabilities}
             engine.automatic_entry_check = lambda: self._check_automatic_maintenance(engine)
@@ -546,9 +563,23 @@ class ManualRuntime:
             service = ManualTradingService(
                 engine, validate_scope=self.validate_scope, limits=limits, cost_source=first.fee_source, margin_source=first.margin_source
             )
+            if (
+                existing_engine
+                and not _same_catalog(old_catalog, catalog)
+                and not engine.storage_failed
+                and not engine.state.engine_closed
+                and not engine.state.automatic.auto_paused
+            ):
+                from quantlab.trading.application.automatic import pause_automatic
+
+                pause_automatic(engine, 'manual_restarted')
+            obs_at = max(binding.spec.effective_at for binding in retained.bindings)
+            if not self._observed_bases or self._observed_bases[-1] != (obs_at, first.calendar):
+                self._observed_bases = [*self._observed_bases[-63:], (obs_at, first.calendar)]
             self.bundle.version_offset = max(self.bundle.version_offset, old_version + 1 - engine.state.version)
             self.bundle.engine, self.bundle.facade = engine, LocalFacade(engine)
             self.service, self.adapter = service, adapter
+        self.rollover.reset()
 
     def _resources(self, selected):
         try:
@@ -1026,6 +1057,7 @@ class ManualRuntime:
                 and _needs_next_future(self.bundle.engine.catalog.instruments)
             ):
                 self._renew_facts(stamp, self._resources(selected))
+            self.rollover.sync()
             engine, adapter, service = self.bundle.engine, self.adapter, self.service
             with engine.lock:
                 cursors = {row.account_ref: row.sequence for row in engine.state.cursors}
@@ -1202,6 +1234,7 @@ class ManualRuntime:
                 self.protective_stamp = None
                 self.error = ''
                 self.reads.settled()
+            self.rollover.sync()
         except DomainError as error:
             if monotonic() - self.logged.get(error.code, float('-inf')) >= _REPEATED_REFUSAL_LOG_SECONDS:  # this runs twice a second
                 self.logged[error.code] = monotonic()

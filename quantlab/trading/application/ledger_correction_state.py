@@ -23,6 +23,7 @@ from .events import fill_state
 from .manual_book import CAPACITY_SOURCE, manual_loss_after_correction
 from .ledger_correction_evidence import PriceSource
 from .ledger_correction_projection import _prior_closes, require_correction_projection
+from .rollover_witness import engine_ledger_id, engine_witnesses
 from .state import LocalOrder
 
 GAP = 'account_daily_baseline_required'
@@ -41,8 +42,30 @@ class _CorrectionFill:
     sequence: int = 0
 
 
+def _correction_markets(engine, refs):
+    markets = {}
+    cached = getattr(engine, 'manual_markets', {})
+    for ref in refs:
+        books = tuple(row for row in engine.state.manual_books if row.account_ref == ref)
+        market = books[0].market if len(books) == 1 and books[0].market is not None else cached.get(ref)
+        if market in (Market.STOCK, Market.INDEX_FUTURE):
+            markets[ref] = market
+    return markets
+
+
 def _prepare(engine, before, calendar, calendars, now):
-    prior = _prior_closes(before, engine.catalog, engine.fees, calendar, calendars, now)
+    prior = _prior_closes(
+        before,
+        engine.catalog,
+        engine.fees,
+        calendar,
+        calendars,
+        now,
+        base_calendar=engine.calendar,
+        account_markets=_correction_markets(engine, calendars),
+        ledger_id=engine_ledger_id(engine),
+        rollover_witnesses=engine_witnesses(engine),
+    )
     if not prior:
         return before, False
     evidence = sealed_close_evidence(engine, before.trading_day, calendar, tuple(calendars), calendars.__getitem__)
@@ -156,11 +179,17 @@ def propose_correction(engine, decision, read):
         raise DomainError('reconciliation_required', 'correction account missing')
     # This valuation view deliberately has no gateway, authority, storage,
     # journal or lock. Every operation below is local to this candidate.
+    markets = _correction_markets(engine, refs)
+    ledger_id = engine_ledger_id(engine)
+    witnesses = engine_witnesses(engine)
     view = SimpleNamespace(
         state=before,
         configuration=engine.configuration,
         calendar=engine.calendar,
         catalog=engine.catalog,
+        manual_markets=markets,
+        rollover_ledger_id=ledger_id,
+        rollover_witnesses=witnesses,
         clock=SimpleNamespace(now=lambda: decision.decision_at),
         # A recent timestamp alone cannot turn a delayed/unverified price into
         # today's PnL. Missing valuations retain the prior mark and stop.
@@ -215,6 +244,10 @@ def propose_correction(engine, decision, read):
         manual_budget=budget,
         valuation_calendar=engine.calendar,
         mxf_fee_per_contract=engine.mxf_fee_per_contract,
+        base_calendar=engine.calendar,
+        account_markets=markets,
+        ledger_id=ledger_id,
+        rollover_witnesses=witnesses,
     )
     return proposed
 
@@ -266,6 +299,8 @@ def propose_scoped_correction(engine, selected_state, decision, read, *, context
         state=selected_state,
         gateways=tuple(engine.gateways),
         manual_markets=dict(getattr(engine, 'manual_markets', {})),
+        rollover_ledger_id=engine_ledger_id(engine),
+        rollover_witnesses=engine_witnesses(engine),
         risk=lambda: SimpleNamespace(policy=policy),
         calendar=engine.calendar,
         configuration=engine.configuration,

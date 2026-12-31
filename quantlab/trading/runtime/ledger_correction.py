@@ -20,6 +20,7 @@ from quantlab.trading.application.ledger_correction_projection import _prior_clo
 from quantlab.trading.application.ledger_correction_state import _correction_calendar, correction_evidence_calendar, propose_correction
 from quantlab.trading.application.ledger_correction_survey import CorrectionSurveys, ServerContext
 from quantlab.trading.application.manual_contracts import ManualScope
+from quantlab.trading.application.rollover_witness import engine_ledger_id, engine_witnesses
 from quantlab.trading.domain.automatic_calendar import automatic_day_calendar
 from quantlab.trading.domain.models import Environment, Market, Quote, Side
 from quantlab.trading.domain.validation import DomainError, integer
@@ -253,6 +254,9 @@ class _Valuation:
     gateways: tuple
     manual_markets: object
     quotes: object
+    rollover_ledger_id: str
+    rollover_witnesses: tuple
+    rollover_pending: bool
 
     @classmethod
     def capture(cls, engine):
@@ -267,6 +271,9 @@ class _Valuation:
             tuple(sorted(engine.gateways)),
             MappingProxyType(dict(engine.manual_markets)),
             MappingProxyType(dict(engine.quotes)),
+            engine_ledger_id(engine),
+            engine_witnesses(engine),
+            bool(getattr(engine, 'rollover_pending', False)),
         )
 
     def at(self, now):
@@ -281,6 +288,9 @@ class _Valuation:
             gateways=self.gateways,
             manual_markets=self.manual_markets,
             quotes=self.quotes,
+            rollover_ledger_id=self.rollover_ledger_id,
+            rollover_witnesses=self.rollover_witnesses,
+            rollover_pending=self.rollover_pending,
             clock=SimpleNamespace(now=lambda: now),
             risk=lambda: SimpleNamespace(policy=SimpleNamespace(total_budget=budget)),
         )
@@ -297,6 +307,9 @@ class _Valuation:
             and self.gateways == tuple(sorted(engine.gateways))
             and self.manual_markets == engine.manual_markets
             and self.quotes == engine.quotes
+            and self.rollover_ledger_id == engine_ledger_id(engine)
+            and self.rollover_witnesses == engine_witnesses(engine)
+            and self.rollover_pending == bool(getattr(engine, 'rollover_pending', False))
             and sampled <= current
         )
         # No price may quietly age past the 30-second eligibility boundary while
@@ -323,7 +336,18 @@ def _view(engine, state, evidence, read, token, now):
     )
     calendar = automatic_day_calendar(engine.calendar, _supported(engine))
     calendars = {ref: _correction_calendar(engine, ref) for ref in engine.gateways}
-    baseline = _prior_closes(state, engine.catalog, engine.fees, calendar, calendars, now)
+    baseline = _prior_closes(
+        state,
+        engine.catalog,
+        engine.fees,
+        calendar,
+        calendars,
+        now,
+        base_calendar=engine.calendar,
+        account_markets=dict(engine.manual_markets),
+        ledger_id=engine_ledger_id(engine),
+        rollover_witnesses=engine_witnesses(engine),
+    )
     index = calendar.index(state.trading_day)
     recovery = calendar.days[index + 1] if not baseline and index + 1 < len(calendar.days) else None
     receipt = read.receipt
