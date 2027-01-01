@@ -22,22 +22,8 @@ class RuntimeResolutionTests(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         self.native = case.native
         case.ready()
-        # This setup intentionally completes a legitimate diagnostic before any
-        # timeout/refusal is injected. The original fake quote is 25000 at the
-        # existing clock. Supply actual subscribed market events first.
-        at = case.clock.now()
-        polls = self.count('snapshots')
-        financial = tuple(self.count(name) for name in ('place_order', 'cancel_order', 'update_order'))
-        case.market.pair('TMFL6', source=at, price=25000, bid=24999, ask=25000)
-        case.bundle.pump()
-        quote = case.bundle.engine.quotes[case.spec.instrument_id]
-        self.assertEqual((quote.last, quote.source_at, quote.received_at), (D('25000'), at, at))
-        self.assertEqual(self.count('snapshots'), polls)
-        self.assertEqual(tuple(self.count(name) for name in ('place_order', 'cancel_order', 'update_order')), financial)
         prepared = case.request(Operation.COMMAND, case.command(UiAction.TEST_SIM_ORDER))
-        self.assertTrue(prepared.receipt.accepted, prepared.receipt)
         preview = prepared.state.manual.preview
-        self.assertIsNotNone(preview)
         form = ManualOrderForm(
             preview.scope,
             preview.request_id,

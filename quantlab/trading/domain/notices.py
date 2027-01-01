@@ -142,7 +142,6 @@ class Snapshot:
     faulted: tuple[str, ...] = ()  # the background loops that met an unexpected exception since the last look
     market_connected: bool = False
     settlements: frozenset[date] | None = None  # the days that close at 13:30
-    subscription_failures: frozenset[str] = frozenset()  # positively refused subscription of a non-flat position
 
 
 @dataclass(frozen=True)
@@ -194,16 +193,10 @@ def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str
     for subject, code in dict.fromkeys(facts.sending):
         if (code, subject) not in known:
             add(code, subject, position=UNKNOWN, confirm=SENDING)
-    # A native refusal is confirmed loss of coverage, unlike ordinary market
-    # silence. It needs no grace period, active session, or account refresh.
-    for subject in sorted(facts.subscription_failures):
-        add('QUOTE_INTERRUPTED', subject, position=YES, level=URGENT, confirm=timedelta(0))
     if facts.quotes is None:
         undecided.update(QUOTES)
     elif facts.in_session:
         for subject, protective in facts.quotes:
-            if subject in facts.subscription_failures:
-                continue
             add('QUOTE_INTERRUPTED', subject, position=YES, level=URGENT if protective else WARNING)
         for subject, protective in facts.locked:
             add('QUOTE_LIMIT_LOCKED', subject, position=YES, level=URGENT if protective else WARNING)

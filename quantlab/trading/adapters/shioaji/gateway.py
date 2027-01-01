@@ -27,9 +27,7 @@ from quantlab.trading.ports.interfaces import Clock
 from quantlab.trading.ports.tick_stream import TickLoss
 from quantlab.trading.ports.manual import ManualAccountObservation, UnmappedBrokerOrder
 from . import market_data
-from .execution_stream import ExecutionStream, Result, unavailable
 from .sdk_facade import ShioajiSDKFacade
-from .shared_session import SharedFacadeView
 from .tick_stream import ShioajiTickStream, watch_tick
 from .stock_grid import validate_stock_grid
 from .mapping import account_from_sdk, order_from_sdk, position_from_sdk, sdk_order_fields, settlement_from_sdk, stock_sdk_quantity
@@ -90,10 +88,6 @@ class ShioajiAdapter:
         self.read_only, self.execution_enabled, self.share_unit = read_only, execution_enabled, share_unit
         self.session_resolver = session_resolver
         self.quote_version = quote_version
-        self._execution_stream: ExecutionStream | None = None
-        # The execution runtime may value positions before its first query round.
-        # Do not let that early read issue an implicit snapshot.
-        self._stream_requested = environment is Environment.BROKER_SIMULATION and isinstance(client, SharedFacadeView) and not read_only
         self.connected = False
         self.disconnected_at: datetime | None = None
         self.subscription_limit = market_settings.subscription_limit
@@ -119,8 +113,6 @@ class ShioajiAdapter:
             if isinstance(client, ShioajiSDKFacade)
             else None
         )
-        if self._stream_requested and self.tick_stream is not None:
-            self.tick_stream.defer_diagnostics = True
         if set(self.accounts) != set(self.allocations) or set(self.accounts) != set(self.capabilities):
             raise DomainError('validation_failed', 'explicit account configuration incomplete')
         for account_ref, capability in self.capabilities.items():
@@ -175,8 +167,6 @@ class ShioajiAdapter:
         return True
 
     def disconnect(self) -> None:
-        if self._execution_stream is not None:
-            self._session_down()  # fence the fast-path cache before slow native detach
         try:
             if self.client.logout() is False:
                 raise DomainError('outcome_unknown', 'broker logout unconfirmed')
@@ -188,8 +178,6 @@ class ShioajiAdapter:
         if self.connected:
             self.disconnected_at = self.clock.now()
         self.connected = False
-        if self._execution_stream is not None and not self._execution_stream.closed:
-            self._execution_stream.invalidate()
 
     def _account(self, account_ref: str) -> object:
         if not self.connected or account_ref not in self.accounts:
@@ -567,54 +555,11 @@ class ShioajiAdapter:
     def unsubscribe(self, subscription_id: str) -> None:
         market_data.unsubscribe(self, subscription_id)
 
-    def sync_quote_streams(self, ordered_ids: tuple[str, ...], protected: frozenset[str] = frozenset()) -> dict[str, DomainError]:
-        """Slow query worker only. Never replace the independent bar subscription."""
-        if self.environment is not Environment.BROKER_SIMULATION:
-            return dict.fromkeys((*ordered_ids, *protected), unavailable())
-        self._stream_requested = True
-        try:
-            if self._execution_stream is None:
-                if not self.connected or self.quote_version != 'v1' or self.session_resolver is None or not isinstance(self.client, SharedFacadeView):
-                    raise unavailable()
-                self._execution_stream = ExecutionStream(self, self.client.execution_quote_view(), self._session_down)
-            if self.tick_stream is not None:
-                self.tick_stream.defer_diagnostics = True
-                self.tick_stream.flush_diagnostics()
-            return self._execution_stream.sync(ordered_ids, protected)
-        except DomainError as exc:
-            return dict.fromkeys((*ordered_ids, *protected), exc)
-        except Exception:
-            return dict.fromkeys((*ordered_ids, *protected), unavailable())
-
-    def stream_quotes(self, ordered_ids: tuple[str, ...]) -> dict[str, Result]:
-        """Fast path: no SDK operations, account query lock or bar deque reads."""
-        return self._execution_stream.latest(ordered_ids) if self._execution_stream is not None else dict.fromkeys(ordered_ids, unavailable())
-
-    def drain_quote_older_trades(self, ordered_ids: tuple[str, ...]) -> dict[str, datetime]:
-        """Known regular older trades, for a bounded worker log only."""
-        if self.environment is not Environment.BROKER_SIMULATION or self._execution_stream is None:
-            return {}
-        return self._execution_stream.drain_older_trades(ordered_ids)
-
-    def quote_book_activity(self, ordered_ids: tuple[str, ...]) -> dict[str, datetime]:
-        """Cache-only notice evidence; never refreshes an executable Quote."""
-        if self.environment is not Environment.BROKER_SIMULATION or self._execution_stream is None:
-            return {}
-        return self._execution_stream.book_activity(ordered_ids)
-
-    def bootstrap_quotes(self, ordered_ids: tuple[str, ...], *, deadline: float | None = None) -> dict[str, Result]:
-        return self._execution_stream.bootstrap(ordered_ids, deadline) if self._execution_stream is not None else {}
-
     def latest(self, instrument_id: str) -> Quote | None:
-        if self._stream_requested:
-            value = self.stream_quotes((instrument_id,))[instrument_id]
-            if isinstance(value, DomainError):
-                raise value
-            return value
         return market_data.latest(self, instrument_id)
 
     def latest_many(self, instrument_ids: tuple[str, ...]) -> dict[str, Quote | DomainError | None]:
-        return self.stream_quotes(instrument_ids) if self._stream_requested else market_data.latest_many(self, instrument_ids)
+        return market_data.latest_many(self, instrument_ids)
 
     def drain_ticks(self, max_items: int) -> tuple[Tick, ...]:
         return market_data.drain_ticks(self, max_items)

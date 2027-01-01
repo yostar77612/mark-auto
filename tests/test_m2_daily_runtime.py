@@ -51,34 +51,6 @@ class TapeTerminal:
             self.on_bars(instrument, bars, now, now.date())
 
 
-class AppliedQuoteTape:
-    """Explicit fixture port: normalized input has already entered engine.quote.
-
-    DailyNativeFixture.quote and the DS18 ModelFixture.set_time apply their
-    deliberate application-level tapes before the public pump. No second event,
-    timestamp refresh, SDK query or new trading authority is synthesized here.
-    This fixture is not evidence of native M14 subscription/price acceptance.
-    """
-
-    def __init__(self, bundle, fixture):
-        self.bundle, self.engine, self.runtime = bundle, fixture.engine, bundle.manual_runtime
-        assert type(self.runtime) is SimpleNamespace
-        assert self.runtime.owner is bundle.sinopac_connection
-        assert self.runtime.adapter is fixture.case.adapter
-        assert self.engine is bundle.engine
-        self.reads = 0
-        self.last = ()
-
-    def pump_quotes(self, engine):
-        assert engine is self.engine is self.bundle.engine
-        assert self.bundle.manual_runtime is self.runtime
-        # A closed or storage-failed engine must never ask its port for input.
-        assert not (self.bundle.closing or engine.state.engine_closed or engine.storage_failed)
-        with engine.lock:
-            self.last = tuple(engine.quotes.items())
-        self.reads += 1
-
-
 def public_bundle(fixture):
     """Use the actual host method with native owner/core and explicit port inputs."""
     bundle = object.__new__(RuntimeBundle)
@@ -90,8 +62,6 @@ def public_bundle(fixture):
     bundle.market_terminal = TapeTerminal()
     bundle.alerts = SimpleNamespace(poll=lambda: ())
     bundle.manual_runtime.adapter = fixture.case.adapter
-    bundle.applied_quote_tape = AppliedQuoteTape(bundle, fixture)
-    bundle.manual_runtime.pump_quotes = bundle.applied_quote_tape.pump_quotes
     runtime = AutomaticRuntime(bundle)
     bundle.automatic_runtime = runtime
     fixture.bundle, fixture.runtime = bundle, runtime
@@ -705,20 +675,6 @@ class BuiltDailyRuntimeTests(unittest.TestCase):
 
         owner.resource_factory = resources
         fixture.ready()
-        # The original positive diagnostic at the exact opening had the
-        # explicit fake venue price 25000/bid24999. Supply it once through the
-        # already acknowledged execution stream, before any bar subscription.
-        at = clock.now()
-        self.assertIsNone(bundle.manual_runtime.automatic_subscription)
-        polls = sum(row[0] == 'snapshots' for row in fixture.native._seen)
-        mutations = ('place_order', 'cancel_order', 'update_order')
-        before = tuple(row[0] for row in fixture.native._seen if row[0] in mutations)
-        self.assertTrue(fixture.market.pair('TMFL6', source=at, price=25000, bid=24999, ask=25000))
-        bundle.pump()
-        quote = bundle.engine.quotes[spec.instrument_id]
-        self.assertEqual((quote.last, quote.source_at, quote.received_at), (D('25000'), at, at))
-        self.assertEqual(sum(row[0] == 'snapshots' for row in fixture.native._seen), polls)
-        self.assertEqual(tuple(row[0] for row in fixture.native._seen if row[0] in mutations), before)
         prepared = fixture.request(Operation.COMMAND, fixture.command(UiAction.TEST_SIM_ORDER))
         self.assertTrue(prepared.receipt.accepted, prepared.receipt)
         preview = prepared.state.manual.preview

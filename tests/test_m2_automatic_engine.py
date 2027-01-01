@@ -3,7 +3,7 @@
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal as D
-from threading import RLock
+from threading import Lock, RLock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -33,7 +33,7 @@ from quantlab.trading.domain.strategy import StrategyParameters
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime.automatic import AutomaticRuntime
 from quantlab.trading.runtime.build import synthetic_history
-from quantlab.trading.runtime.manual_trading import ManualExecutionGateway, _OrderCacheFence
+from quantlab.trading.runtime.manual_trading import ManualExecutionGateway
 from quantlab.trading.runtime.provenance import compute_profile
 
 SIM = Environment.BROKER_SIMULATION
@@ -62,7 +62,7 @@ class AutomaticEngineTests(unittest.TestCase):
         self.engine.profile = compute_profile()
         self.engine.history = synthetic_history(self.engine.catalog, self.engine.calendar)
         self.engine.quotes = {key: replace(quote, source='SHIOAJI') for key, quote in self.engine.quotes.items()}
-        gateway = ManualExecutionGateway(case.adapter, _OrderCacheFence())
+        gateway = ManualExecutionGateway(case.adapter, Lock())
         self.engine.gateways = {ref: gateway for ref in self.engine.gateways}
         accounts = tuple(SinopacAccountView(ref, '***' + ref, next(iter(case.adapter.capabilities[ref].markets)), True, True) for ref in self.engine.gateways)
         self.owner_view = SinopacConnectionView(environment=SIM, phase='CONNECTED', generation=case.scope.connection_generation, revision=3, accounts=accounts)

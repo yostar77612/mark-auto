@@ -38,8 +38,6 @@ import test_manual_trading as fixtures
 from test_trading_adapters import MutableClock, instrument
 from test_trading_sdk_facade import Unit
 from tests.market_time_fixtures import wall_ns
-from m14_original_market import OriginalMarket
-from quantlab.trading.domain.auto_cycle import quote_usable
 
 D = Decimal
 
@@ -59,7 +57,6 @@ class Rounds:
 
 class ManualRuntimeIntegrationTests(unittest.TestCase):
     sdk_class = fixtures.ManualSDK
-    native_streaming = True
 
     def setUp(self):
         self.temp = TemporaryDirectory(dir=Path.cwd())
@@ -138,7 +135,6 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
             ]
 
         self.native.snapshots = snapshots
-        self.market = OriginalMarket(self.native, self.clock, module) if self.native_streaming else None
 
     def request(self, operation, command=None, account=None):
         value = Request(
@@ -176,10 +172,6 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
 
     def test_actual_dispatch_diagnostic_canceled_then_normal_order_and_no_financial_projection(self):
         self.ready()
-        # The venue trades its valid 25000 price after the actual native ACK.
-        self.clock.value += timedelta(seconds=5)
-        self.market.pair()
-        self.bundle.poll_ports()
         prepared = self.request(Operation.COMMAND, self.command(UiAction.TEST_SIM_ORDER))
         self.assertTrue(prepared.receipt.accepted, prepared.receipt)
         preview = prepared.state.manual.preview
@@ -238,192 +230,89 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
 
     def test_a_refused_quote_keeps_the_facts_of_the_broker_and_logs_its_reason_once(self):
         self.ready()
-        self.clock.value += timedelta(seconds=5)
-        self.market.pair()
-        self.bundle.poll_ports()
-        engine = self.bundle.engine
-        before = engine.quotes[self.spec.instrument_id]
-        self.assertTrue(quote_usable(before, self.clock.now()))
-        orders_before = tuple(self.native.trades)
-        polls_before = sum(row[0] == 'snapshots' for row in self.native._seen)
+        before = self.bundle.engine.quotes[self.spec.instrument_id]
+        good = self.native.snapshots
+        self.native.snapshots = lambda contracts, **_: [
+            SimpleNamespace(code=item.code, ts=wall_ns(self.clock.now()), buy_price=24999, sell_price=0, close=25000) for item in contracts
+        ]
         with self.assertLogs('quantlab.trading.runtime.manual_trading', 'WARNING') as logs:
             for _ in range(3):
-                self.clock.value += timedelta(seconds=2)
-                self.market.pair(ask=0)
+                self.clock.value += timedelta(seconds=2)  # a contract without a position is asked for every two seconds
                 self.bundle.poll_ports()
-        (line,) = (line for line in logs.output if self.spec.instrument_id in line)
+        (line,) = (line for line in logs.output if self.spec.instrument_id in line)  # some cases hold a stock as well
         self.assertIn(f'Quote refused: {self.spec.instrument_id} validation_failed (ask)', line)
         self.assertEqual(self.bundle.manual_runtime.error, '')
-        # An invalid book is authoritative. The pinned snapshot version retained its old quote;
-        # the execution stream must not leave a formerly good price executable.
-        self.assertIsNone(engine.quotes.get(self.spec.instrument_id))
-        self.assertFalse(quote_usable(engine.quotes.get(self.spec.instrument_id), self.clock.now()))
-        self.assertEqual(self.bundle.manual_runtime.quote_refusals[self.spec.instrument_id], 'limit_locked')
-        self.assertEqual(tuple(self.native.trades), orders_before)
-        self.assertEqual(sum(row[0] == 'snapshots' for row in self.native._seen), polls_before)
-        self.assertEqual(self.market.deliveries[('TMFL6', 'bid_ask')], 4)
-        self.assertEqual(self.market.deliveries[('TMFL6', 'tick')], 4)
+        self.assertEqual(self.bundle.engine.quotes[self.spec.instrument_id], before)  # it ages and is refused as stale
+        self.native.snapshots = good
 
     def test_an_older_snapshot_is_skipped_and_neither_halts_nor_renews_the_newer_quote(self):
         self.ready()
         self.clock.value += timedelta(seconds=5)  # the session of the fixture opens at its first moment
-        self.market.pair()
         self.bundle.poll_ports()
-        key, engine, start = self.spec.instrument_id, self.bundle.engine, self.clock.now()
+        key, engine, good, start = self.spec.instrument_id, self.bundle.engine, self.native.snapshots, self.clock.now()
         before, version = engine.quotes[key], engine.state.version
         self.assertEqual(before.source_at, start)
-        self.assertTrue(quote_usable(before, start))
-        orders_before = tuple(self.native.trades)
-        polls_before = sum(row[0] == 'snapshots' for row in self.native._seen)
-        # Five genuinely delayed, older exchanges reach the native callback, not the engine.
+        # The broker answers with the trade of half a second before it, for longer than a quote may be used.
+        self.native.snapshots = lambda contracts, **_: [
+            SimpleNamespace(code=item.code, ts=wall_ns(start - timedelta(milliseconds=500)), buy_price=24000, sell_price=24001, close=24000)
+            for item in contracts
+        ]
         with self.assertLogs('quantlab.trading.runtime.manual_trading', 'WARNING') as logs:
             for _ in range(5):
                 self.clock.value += timedelta(seconds=8)
-                self.market.pair(source=start - timedelta(milliseconds=500), price=24000, bid=24000, ask=24001)
                 self.bundle.poll_ports()
         self.assertEqual(self.bundle.manual_runtime.error, '')
         self.assertTrue(engine.state.reconciled)
         self.assertFalse(any(row.halted for row in engine.state.manual_books))
         self.assertEqual(engine.state.version, version)
-        self.assertEqual(engine.quotes[key], before)
+        self.assertEqual(engine.quotes[key], before)  # source and receipt are 40 seconds old: refused by the 30 second rule
         self.assertEqual(len([line for line in logs.output if f'{key} stale_quote (older than the quote before it)' in line]), 1)
-        self.assertFalse(quote_usable(engine.quotes[key], self.clock.now()))
-        self.assertEqual(self.market.deliveries[('TMFL6', 'tick')], 6)
-        self.assertEqual(self.market.deliveries[('TMFL6', 'bid_ask')], 6)
+        self.native.snapshots = good
         self.clock.value += timedelta(seconds=2)
-        self.market.pair()
         self.bundle.poll_ports()
         self.assertEqual(engine.quotes[key].source_at, self.clock.now())
         moment = self.clock.now()
-        refreshed = engine.quotes[key]
         self.clock.value += timedelta(seconds=2)
-        self.market.pair(source=moment, price=24500, bid=24500, ask=24501)
+        self.native.snapshots = lambda contracts, **_: [
+            SimpleNamespace(code=item.code, ts=wall_ns(moment), buy_price=24500, sell_price=24501, close=24500) for item in contracts
+        ]
         self.bundle.poll_ports()
-        # A same-lane conflicting duplicate cannot rewrite an already accepted trade or book.
-        self.assertEqual(engine.quotes[key], refreshed)
-        self.market.emit('TMFL6', 'bid_ask', self.clock.now(), bid=24500, ask=24501)
-        self.bundle.poll_ports()
-        self.assertEqual((engine.quotes[key].source_at, engine.quotes[key].last, engine.quotes[key].received_at), (moment, D('25000'), refreshed.received_at))
-        self.assertEqual((engine.quotes[key].bid, engine.quotes[key].ask), (D('24500'), D('24501')))
-        self.clock.value += timedelta(seconds=2)
-        self.market.pair(price=24500, bid=24500, ask=24501)
-        self.bundle.poll_ports()
-        self.assertEqual((engine.quotes[key].source_at, engine.quotes[key].last), (self.clock.now(), D('24500')))
-        self.assertEqual(tuple(self.native.trades), orders_before)
-        self.assertEqual(sum(row[0] == 'snapshots' for row in self.native._seen), polls_before)
+        self.assertEqual((engine.quotes[key].source_at, engine.quotes[key].last), (moment, D('24500')))  # the same time is not older
 
     def test_only_the_older_time_is_skipped_any_other_refusal_of_the_engine_still_halts(self):
         self.ready()
-        self.clock.value += timedelta(seconds=5)
-        self.market.pair()
-        self.bundle.poll_ports()
         self.clock.value += timedelta(seconds=2)
-        self.market.pair(price=25001, bid=25000, ask=25001)
-        with patch.object(self.bundle.engine, 'quote', side_effect=DomainError('stale_quote', 'another source')) as refused:
+        with patch.object(self.bundle.engine, 'quote', side_effect=DomainError('stale_quote', 'another source')):
             self.bundle.poll_ports()
-        refused.assert_called()
         self.assertEqual(self.bundle.manual_runtime.error, 'stale_quote')
         self.assertTrue(all(row.halted for row in self.bundle.engine.state.manual_books))
 
-        # M14 adds an independent coordinator ingestion path. Prove that the
-        # same unexpected quote refusal halts at that real entrypoint, without
-        # waiting for another worker query or opening a new admission window.
-        other = type(self)()
-        self.addCleanup(other.doCleanups)
-        other.setUp()
-        other.ready()
-        other.clock.value += timedelta(seconds=5)
-        other.market.pair()
-        other.bundle.poll_ports()
-        other.clock.value += timedelta(seconds=2)
-        other.market.pair(price=25001, bid=25000, ask=25001)
-        before = tuple(other.native.trades)
-        with patch.object(other.bundle.engine, 'quote', side_effect=DomainError('stale_quote', 'another source')) as refused:
-            _coordinate(other.bundle, Rounds(lambda: None))
-        refused.assert_called()
-        self.assertEqual(other.bundle.manual_runtime.error, 'stale_quote')
-        self.assertTrue(all(row.halted for row in other.bundle.engine.state.manual_books))
-        self.assertFalse(other.bundle.engine.state.reconciled)
-        self.assertFalse(other.bundle.engine.manual_observations)
-        self.assertFalse(other.state().manual.can_submit)
-        self.assertEqual(tuple(other.native.trades), before)
-
-    def _five_contracts(self, case):
-        items = {'TMFL6': case.native.item}
-        specs, bindings = [case.spec], list(case.resources.bindings)
-        for index, code in enumerate(('TMFA7', 'TMFB7', 'TMFC7', 'TMFD7')):
-            items[code] = SimpleNamespace(**{**vars(case.native.info), 'code': code})
-            specs.append(replace(case.spec, instrument_id=f'TMF:OTHER{index}'))
-            bindings.append(InstrumentBinding(specs[-1], code))
-        case.native._contracts = SimpleNamespace(get=lambda code: items[code], info=lambda item: case.native.info if item.code == 'TMFL6' else item)
-        case.resources = replace(case.resources, catalog=Catalog(tuple(specs)), bindings=tuple(bindings))
-        return items, specs
-
     def test_a_round_asks_once_for_all_instruments_and_a_failure_keeps_the_facts_of_the_broker(self):
-        items, specs = self._five_contracts(self)
+        items = {'TMFL6': self.native.item}
+        specs, bindings = [self.spec], list(self.resources.bindings)
+        for index, code in enumerate(('TMFA7', 'TMFB7', 'TMFC7', 'TMFD7')):
+            items[code] = SimpleNamespace(**{**vars(self.native.info), 'code': code})
+            specs.append(replace(self.spec, instrument_id=f'TMF:OTHER{index}'))
+            bindings.append(InstrumentBinding(specs[-1], code))
+        self.native._contracts = SimpleNamespace(get=lambda code: items[code], info=lambda item: self.native.info if item.code == 'TMFL6' else item)
+        self.resources = replace(self.resources, catalog=Catalog(tuple(specs)), bindings=tuple(bindings))
         self.ready()
-        asks = [row for row in self.native._seen if row[0] == 'snapshots']
-        self.assertEqual(len(asks), 1)
-        self.assertCountEqual([item.code for item in asks[0][1][0]], items)
-        expected_leases = {(code, topic) for code in items for topic in ('tick', 'bid_ask')}
-        self.assertEqual(self.market.active, expected_leases)
-        self.assertEqual(dict(self.market.acquired), dict.fromkeys(expected_leases, 1))
-        prices = {code: 25000 + 10 * index for index, code in enumerate(items)}
         self.native._seen.clear()
-        orders_before = tuple(self.native.trades)
         for _ in range(3):
             self.clock.value += timedelta(seconds=2)
-            for code, price in prices.items():
-                self.market.pair(code, price=price, bid=price - 1, ask=price)
             self.bundle.poll_ports()
-        self.assertEqual(len([row for row in self.native._seen if row[0] == 'snapshots']), 0)
+        asked = [row for row in self.native._seen if row[0] == 'snapshots']
+        self.assertEqual(len(asked), 3)
         self.assertEqual({key: quote.source_at for key, quote in self.bundle.engine.quotes.items()}, {spec.instrument_id: self.clock.now() for spec in specs})
-        self.assertEqual(
-            {spec.instrument_id: self.bundle.engine.quotes[spec.instrument_id].last for spec, price in zip(specs, prices.values())},
-            {spec.instrument_id: D(price) for spec, price in zip(specs, prices.values())},
-        )
-        self.assertEqual(dict(self.market.deliveries), dict.fromkeys(expected_leases, 3))
         before = dict(self.bundle.engine.quotes)
-        # Ordinary rounds must not even try a failed snapshot RPC.
-        with patch.object(self.native, 'snapshots', side_effect=TimeoutError('private')) as failed:
-            self.clock.value += timedelta(seconds=2)
-            self.bundle.poll_ports()
-        self.assertEqual(failed.call_count, 0)
-        self.assertEqual(self.bundle.manual_runtime.error, '')
-        self.assertEqual(self.bundle.engine.quotes, before)
-        self.assertEqual(tuple(self.native.trades), orders_before)
-
-        # Spend the actual once-only bootstrap in a fresh authenticated fake venue.
-        other = type(self)()
-        self.addCleanup(other.doCleanups)
-        other.setUp()
-        items, specs = self._five_contracts(other)
         with (
-            patch.object(other.native, 'snapshots', side_effect=TimeoutError('private')) as failed,
+            patch.object(self.native, 'snapshots', side_effect=TimeoutError('private')) as failed,
             self.assertLogs('quantlab.trading.runtime.manual_trading', 'WARNING') as logs,
         ):
-            other.ready()
-            args = failed.call_args
-            self.assertEqual(failed.call_count, 1)
-            self.assertCountEqual([item.code for item in args.args[0]], items)
-            self.assertEqual(len([line for line in logs.output if any(spec.instrument_id in line for spec in specs)]), 5)
-            self.assertEqual(other.bundle.manual_runtime.error, '')
-            self.assertEqual(other.bundle.engine.quotes, {})
-            self.assertEqual(other.native.trades, [])
-            other.clock.value += timedelta(seconds=2)
-            for code, price in prices.items():
-                other.market.pair(code, price=price, bid=price - 1, ask=price)
-            other.bundle.poll_ports()
-            self.assertEqual(failed.call_count, 1)
-        self.assertEqual({key: q.source_at for key, q in other.bundle.engine.quotes.items()}, {spec.instrument_id: other.clock.now() for spec in specs})
-        self.assertEqual(
-            {spec.instrument_id: other.bundle.engine.quotes[spec.instrument_id].last for spec in specs},
-            {spec.instrument_id: D(price) for spec, price in zip(specs, prices.values())},
-        )
-        self.assertEqual(dict(other.market.deliveries), dict.fromkeys(expected_leases, 1))
-        self.assertEqual(other.market.active, expected_leases)
-        self.assertEqual(dict(other.market.acquired), dict.fromkeys(expected_leases, 1))
-        self.assertEqual(other.native.trades, [])
+            self.clock.value += timedelta(seconds=2)
+            self.bundle.poll_ports()
+        self.assertEqual((failed.call_count, len(logs.output), self.bundle.manual_runtime.error), (1, 5, ''))
+        self.assertEqual(self.bundle.engine.quotes, before)
 
     def test_cached_aliases_cannot_materialize_after_key_loss_on_valid_empty_ledger(self):
         from quantlab.trading.adapters.storage.ledger import Ledger
@@ -708,9 +597,6 @@ class ManualRuntimeIntegrationTests(unittest.TestCase):
 
     def test_authenticated_pipe_uses_real_handler_and_releases_owned_connection(self):
         self.ready()
-        self.clock.value += timedelta(seconds=5)
-        self.market.pair()
-        self.bundle.poll_ports()
         key = b'offline-owned-manual-pipe-auth-key'
         handlers = _Handlers(self.bundle, key)
         server, client = Pipe(duplex=True)

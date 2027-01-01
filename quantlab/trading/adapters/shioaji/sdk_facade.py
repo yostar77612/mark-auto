@@ -198,35 +198,18 @@ class ShioajiSDKFacade:
     def market_kbars(self, contract: object, start: str, end: str) -> object:
         return _callable(self._client, 'kbars')(contract=contract, start=start, end=end, timeout=self.history_timeout_ms)
 
-    def _quote_arguments(self, contract: object, quote_type: str, version: object, *, market: bool = False) -> dict[str, object]:
-        if market and quote_type == 'bid_ask':
-            if sdk_text(sdk_value(contract, 'security_type')) != 'STK':
-                raise DomainError('validation_failed', 'bidask supports stocks only')
-            quote_type, allowed = 'bidask', ('bidask',)
-        elif market:
-            allowed = ('tick', 'quote')
-        else:
-            _contract_identity(contract)
-            allowed = ('tick', 'bid_ask', 'quote')
-        return {'quote_type': self._enum('QuoteType', quote_type, allowed), 'version': self._enum('QuoteVersion', version, ('v1',))}
-
-    def _prepare_subscription(self, subscribe_name: str, unsubscribe_name: str, item: object, fields: dict[str, object]) -> tuple[Callable, Callable]:
-        # Resolve both methods before starting a physical lease. Returning these
-        # callables means enum and capability failures cannot be mistaken for
-        # a remotely attempted subscription. Do not interpret vendor exceptions
-        # as proof that nothing happened after either call has been entered.
-        start = _callable(self._client, subscribe_name)
-        _callable(self._client, unsubscribe_name)
-        return lambda: start(item, **fields), lambda: _callable(self._client, unsubscribe_name)(item, **fields)
-
     def market_subscribe(self, contract: object, *, remove: bool = False) -> None:
         quote_type = 'quote' if sdk_text(sdk_value(contract, 'security_type')) == 'IND' else 'tick'
-        fields = self._quote_arguments(contract, quote_type, 'v1', market=True)
-        _callable(self._client, 'unsubscribe' if remove else 'subscribe')(contract, **fields)
+        kind = self._enum('QuoteType', quote_type, ('tick', 'quote'))
+        version = self._enum('QuoteVersion', 'v1', ('v1',))
+        _callable(self._client, 'unsubscribe' if remove else 'subscribe')(contract, quote_type=kind, version=version)
 
     def market_subscribe_bidask(self, contract: object, *, remove: bool = False) -> None:
-        fields = self._quote_arguments(contract, 'bid_ask', 'v1', market=True)
-        _callable(self._client, 'unsubscribe' if remove else 'subscribe')(contract, **fields)
+        if sdk_text(sdk_value(contract, 'security_type')) != 'STK':
+            raise DomainError('validation_failed', 'bidask supports stocks only')
+        kind = self._enum('QuoteType', 'bidask', ('bidask',))
+        version = self._enum('QuoteVersion', 'v1', ('v1',))
+        _callable(self._client, 'unsubscribe' if remove else 'subscribe')(contract, quote_type=kind, version=version)
 
     def usage(self) -> object:
         return _callable(self._client, 'usage')()
@@ -277,12 +260,16 @@ class ShioajiSDKFacade:
         return _rows(_callable(self._client, 'snapshots')(contracts, timeout=self.query_timeout_ms))
 
     def subscribe(self, contract: object, *, quote_type: str, version: object) -> None:
-        fields = self._quote_arguments(contract, quote_type, version)
-        _callable(self._client, 'subscribe')(contract, **fields)
+        _contract_identity(contract)
+        kind = self._enum('QuoteType', quote_type, ('tick', 'bid_ask', 'quote'))
+        actual_version = self._enum('QuoteVersion', version, ('v1',))
+        _callable(self._client, 'subscribe')(contract, quote_type=kind, version=actual_version)
 
     def unsubscribe(self, contract: object, *, quote_type: str, version: object) -> None:
-        fields = self._quote_arguments(contract, quote_type, version)
-        _callable(self._client, 'unsubscribe')(contract, **fields)
+        _contract_identity(contract)
+        kind = self._enum('QuoteType', quote_type, ('tick', 'bid_ask', 'quote'))
+        actual_version = self._enum('QuoteVersion', version, ('v1',))
+        _callable(self._client, 'unsubscribe')(contract, quote_type=kind, version=actual_version)
 
     def Order(self, **kwargs: object) -> object:
         # SDK 1.7.9 exports Order and attaches the same constructor as api.Order.

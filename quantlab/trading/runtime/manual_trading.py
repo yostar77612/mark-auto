@@ -5,7 +5,6 @@ Snapshots and command scope validation never query the SDK or broker finances.
 """
 
 from collections.abc import Mapping
-from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -35,7 +34,7 @@ from quantlab.trading.application.quote_rounds import QuoteRounds
 from quantlab.trading.application.state import ACTIVE
 from quantlab.trading.domain.account_quota import watched
 from quantlab.trading.domain.market_quota import engine_bytes_ahead
-from quantlab.trading.domain.models import Environment, Market, OrderStatus, Quote
+from quantlab.trading.domain.models import Environment, Market, OrderStatus
 from quantlab.trading.domain.notices import LIMIT_LOCKED
 from quantlab.trading.domain.strategy import index_future_product
 from quantlab.trading.domain.validation import DomainError
@@ -98,44 +97,33 @@ def _update_automatic_margin_sources(engine, resources):
     engine.unverified_automatic_margins = frozenset(unverified)
 
 
-@dataclass
-class _OrderCacheFence:
-    lock: Lock = field(default_factory=Lock)
-    revision: int = 0
-
-
 class ManualExecutionGateway:
     """Serialize adapter cache mutation; financial observations stay unavailable."""
 
-    def __init__(self, adapter, fence):
-        self.adapter, self.fence = adapter, fence
+    def __init__(self, adapter, lock):
+        self.adapter, self.lock = adapter, lock
 
     def inspect(self, account_ref):
         return self.adapter.inspect(account_ref)
 
     def submit(self, plan, local_order_id):
-        with self.fence.lock:
-            self.fence.revision += 1
+        with self.lock:
             return self.adapter.submit(plan, local_order_id)
 
     def cancel(self, local_order_id):
-        with self.fence.lock:
-            self.fence.revision += 1
+        with self.lock:
             return self.adapter.cancel(local_order_id)
 
     def amend(self, local_order_id, price, quantity=None):
-        with self.fence.lock:
-            self.fence.revision += 1
+        with self.lock:
             return self.adapter.amend(local_order_id, price, quantity)
 
     def adopt_order(self, local_order_id, broker_order_ref):
-        with self.fence.lock:
-            self.fence.revision += 1
+        with self.lock:
             self.adapter.adopt_order(local_order_id, broker_order_ref)
 
     def release_unsent(self, local_order_id):
-        with self.fence.lock:
-            self.fence.revision += 1
+        with self.lock:
             self.adapter.release_unsent(local_order_id)
 
     def snapshot(self, account_ref):
@@ -148,83 +136,8 @@ class ManualExecutionGateway:
         raise DomainError('manual_account_observation_required', 'use the complete manual observation batch')
 
     def disconnect(self):
-        with self.fence.lock:
-            self.fence.revision += 1
+        with self.lock:
             self.adapter.disconnect()
-
-
-class _ObservationClient:
-    """A detached reader has no financial, order, login or subscription operation."""
-
-    def __init__(self, native, check):
-        self.native, self.check = native, check
-
-    def update_status(self, *, account):
-        self.check()
-        return self.native.update_status(account=account)
-
-    def list_trades(self):
-        self.check()
-        return self.native.list_trades()
-
-    def trade_cache_health(self, *, account):
-        self.check()
-        return self.native.trade_cache_health(account=account)
-
-    def list_positions(self, *, account, unit):
-        self.check()
-        return self.native.list_positions(account=account, unit=unit)
-
-
-class _ObservationRound:
-    """Stage only the cache mutations of a read-only, account-scoped observation.
-
-    The query worker is the sole producer. Native waits may overlap an admitted
-    command; the completed batch can never overwrite that command's cache.
-    The same PositionReads counts native calls, including failed/discarded ones.
-    """
-
-    def __init__(self, adapter, fence, *, current=None, deadline=None):
-        self.adapter, self.fence = adapter, fence
-        self.current, self.deadline, self.obsolete = current, deadline, False
-        with fence.lock:
-            self.revision = fence.revision
-            self.orders = dict(adapter.orders)  # also detects M13 owner correction mappings
-            self.sequence = adapter.sequence
-            self.event_count = len(adapter.event_log)
-            reader = self.reader = copy(adapter)
-            reader.read_only, reader.execution_enabled = True, False
-            reader.client = _ObservationClient(adapter.client, self._check_read)
-            reader.orders = dict(self.orders)
-            reader.trades = dict(adapter.trades)
-            reader.positions_read = dict(adapter.positions_read)
-            reader.account_sequences = dict(adapter.account_sequences)
-            reader.event_log = list(adapter.event_log)
-
-    def _check_read(self):
-        if not self.adapter.connected or self.revision != self.fence.revision or self.current is not None and not self.current():
-            self.obsolete = True
-            raise DomainError('state_conflict', 'obsolete account reader')
-        if self.deadline is not None and monotonic() >= self.deadline:
-            raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
-
-    def invalidate_failed_positions(self):
-        adapter = self.adapter
-        with self.fence.lock:
-            for ref in tuple(adapter.positions_read):
-                if ref not in self.reader.positions_read:
-                    adapter.positions_read.pop(ref, None)
-
-    def publish(self):
-        adapter, reader = self.adapter, self.reader
-        with self.fence.lock:
-            if not adapter.connected or self.fence.revision != self.revision or adapter.sequence != self.sequence or adapter.orders != self.orders:
-                return False
-            adapter.orders, adapter.trades = reader.orders, reader.trades
-            adapter.positions_read, adapter.account_sequences = reader.positions_read, reader.account_sequences
-            adapter.sequence = reader.sequence
-            adapter.event_log.extend(reader.event_log[self.event_count :])
-            return True
 
 
 _EMPTY_REFUSALS: Mapping[str, str] = MappingProxyType({})
@@ -241,8 +154,6 @@ class _NoticeFacts:
     unrecognized: bool = False
     error: str = ''
     adopted_as_of: Mapping[str, datetime] = field(default_factory=lambda: _EMPTY_ADOPTED)
-    subscription_failures: frozenset[str] = frozenset()
-    account_publication: object = field(default_factory=object, repr=False, compare=False)
 
 
 class ManualRuntime:
@@ -258,12 +169,9 @@ class ManualRuntime:
         self.unrecognized = False  # the last round met a position of a contract that is not in the catalog; for the notices too
         self.last_scopes = {}
         self.refresh_lock = Lock()
-        self.order_fence = _OrderCacheFence()
-        self.port_lock = self.order_fence.lock  # M13 owner-correction mappings share the original short cache fence.
+        self.port_lock = Lock()
         self._notice_lock = Lock()
         self.automatic_subscription = None
-        self.stream_refusals = (None, {})
-        self._coordinator_quote_fault = object()  # Fences account batches collected before a writer-side quote refusal.
         self.resource_store = ManualResourceStore(bundle)
         self.rollover = RolloverCoordinator(self)
         self._observed_bases: list[tuple[datetime, object]] = []
@@ -481,8 +389,7 @@ class ManualRuntime:
         self._clear_notice_facts()
         adapter.read_positions = self.reads.wanted
         self.automatic_subscription = None
-        gateway = ManualExecutionGateway(adapter, self.order_fence)
-        self.stream_refusals = (adapter, {})
+        gateway = ManualExecutionGateway(adapter, self.port_lock)
         catalog = Catalog(tuple(row.spec for row in retained.bindings))
         engine = self.bundle.engine
         existing_engine = engine is not None
@@ -563,7 +470,6 @@ class ManualRuntime:
             limits = tuple(
                 ManualPriceLimit(row.instrument_id, row.lower, row.upper, row.observed_at, row.source) for resource in resources for row in resource.limits
             )
-            engine.quotes.clear()  # No price survives replacement of its authenticated source.
             self.stamp = stamp
             self.protective_stamp = None
             service = ManualTradingService(
@@ -710,191 +616,6 @@ class ManualRuntime:
             self._warn('account queries', 'Futures account queries of today are nearly used up (%s left): no new positions', self.reads.queries.left())
         return frozenset(held)
 
-    @staticmethod
-    def _stream_priority(engine, instruments, held):
-        # At most the front and next eligible contract for each active near-month
-        # rule; neither an unrelated future nor a disabled strategy gets priority.
-        active = set()
-        roots = set()
-        for row in engine.state.strategies:
-            if row.state != 'ACTIVE':
-                continue
-            active.update((row.form.instrument_id, row.form.roll_contract_id))
-            if row.parameters is not None and row.parameters.instrument_rule in ('MXF_NEAR', 'TMF_NEAR'):
-                roots.add(row.parameters.instrument_rule[:3])
-        for root in roots:
-            candidates = (
-                spec
-                for spec in engine.catalog.instruments
-                if spec.market is Market.INDEX_FUTURE
-                and spec.expiry is not None
-                and spec.expiry >= engine.state.trading_day
-                and (product := index_future_product(spec)) is not None
-                and product.root == root
-            )
-            active.update(spec.instrument_id for spec in sorted(candidates, key=lambda spec: (spec.expiry, spec.instrument_id))[:2])
-        available = set(instruments)
-        return tuple(sorted(held - available)) + tuple(sorted(instruments, key=lambda code: 0 if code in held else 1 if code in active else 2))
-
-    def pump_quotes(self, engine):
-        """The coordinator reads only this connection's latest quotes, before checking exits.
-
-        No account query, subscription or snapshot here. Missing/invalid market
-        data explicitly withdraws prior prices; an unhealthy observation remains
-        market-only and cannot authorize an order.
-        """
-        if engine.configuration.environment is not Environment.BROKER_SIMULATION:
-            return
-        with self.bundle.lock, engine.lock, self.owner.lock:
-            if engine is not self.bundle.engine or self.bundle.manual_runtime is not self:
-                return
-            adapter, stamp = self.adapter, self.stamp
-            if adapter is None or stamp is None or not adapter.connected or stamp != self._live_connected_stamp():
-                engine.quotes.clear()
-                return
-            instruments = tuple(row.instrument_id for row in engine.catalog.instruments)
-            notice_before = self.notice_facts
-            try:
-                self._pump_quotes_locked(engine, adapter, stamp, instruments)
-            except DomainError as error:
-                # An engine refusal used to pass through refresh's failure
-                # path. The coordinator must not merely continue with earlier
-                # admission authority. Halt through the same existing service
-                # while these reentrant locks still exclude all commands.
-                self._coordinator_quote_fault = object()
-                self._failed(error.code)
-                self._record_notice_error(error.code, expected_stamp=stamp, expected_facts=notice_before)
-                self._warn(error.code, 'Broker facts refused: %s', error.code)
-                raise
-
-    def notice_book_activity(self, engine, stamp, instrument_ids):
-        """Non-executable evidence of current market book activity for notices.
-
-        Like the rest of the reader, never take an engine/owner lock or query
-        the SDK. The same published owner and live adapter must surround the
-        short quote-cache read; no seed, price or observation is refreshed.
-        """
-        adapter, service = self.adapter, self.service
-        if (
-            service is None
-            or engine is not service.engine
-            or engine is not self.bundle.engine
-            or engine.configuration.environment is not Environment.BROKER_SIMULATION
-            or self.stamp is None
-            or stamp != self.stamp
-            or stamp != self._live_connected_stamp()
-            or adapter is None
-            or not adapter.connected
-        ):
-            return {}
-        read_activity = getattr(adapter, 'quote_book_activity', None)
-        rows = read_activity(instrument_ids) if callable(read_activity) else {}
-        if (
-            not isinstance(rows, dict)
-            or service is not self.service
-            or adapter is not self.adapter
-            or not adapter.connected
-            or engine is not self.bundle.engine
-            or stamp != self.stamp
-            or stamp != self._live_connected_stamp()
-        ):
-            return {}
-        return rows
-
-    def _note_older_trade(self, adapter, stamp, code, prior, answer, older_at):
-        """The original deduplicated stale-source diagnostic, not a refusal.
-
-        An older native trade can be dropped by QuoteJoin before reaching
-        engine.quote. Only an actual rejected trade in this same physical
-        source/session can replace the old diagnostic from snapshot polling.
-        """
-        if not (
-            isinstance(older_at, datetime)
-            and older_at.utcoffset() is not None
-            and isinstance(prior, Quote)
-            and isinstance(answer, Quote)
-            and prior.instrument_id == answer.instrument_id == code
-            and prior.source == answer.source == 'SHIOAJI'
-            and prior.quality == answer.quality == 'VERIFIED'
-            and older_at < prior.source_at <= answer.source_at
-            and adapter is self.adapter
-            and adapter.connected
-            and stamp == self.stamp == self._live_connected_stamp()
-            and adapter.session_resolver is not None
-        ):
-            return
-        try:
-            resolver, now = adapter.session_resolver, self._now()
-            session = prior.trade_date, prior.session
-            if (
-                prior.received_at > now
-                or session != (answer.trade_date, answer.session)
-                or resolver.session_at(code, older_at) != session
-                or resolver.session_at(code, now) != session
-            ):
-                return
-        except DomainError:
-            return
-        if adapter is self.adapter and adapter.connected and stamp == self.stamp == self._live_connected_stamp():
-            self._quote_refused(code, DomainError('stale_quote', 'older than the quote before it'))
-
-    def _pump_quotes_locked(self, engine, adapter, stamp, instruments, *, market_only=False, deadline=None):
-        source, rejected = self.stream_refusals
-        failures = frozenset(rejected) if source is adapter else frozenset()
-        try:
-            answers = adapter.stream_quotes(instruments)
-        except DomainError:
-            engine.quotes.clear()  # no trustworthy result from this batch
-            raise
-        # Diagnostics may be unavailable independently of the executable
-        # result. An error here cannot defer or authorize execution.
-        try:
-            older_trades = adapter.drain_quote_older_trades(instruments)
-            if not isinstance(older_trades, dict):
-                older_trades = {}
-        except Exception:
-            older_trades = {}
-        refusals = {}
-        for code in instruments:
-            if deadline is not None and monotonic() >= deadline:
-                raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
-            if not adapter.connected:
-                engine.quotes.clear()
-                return
-            answer = rejected[code] if code in failures else answers.get(code)
-            if answer is None or isinstance(answer, DomainError):
-                engine.quotes.pop(code, None)
-                if isinstance(answer, DomainError):
-                    refusals[code] = LIMIT_LOCKED if isinstance(answer, OneSidedQuote) else answer.code
-                    self._quote_refused(code, answer)
-                continue
-            prior = engine.quotes.get(code)
-            if code in older_trades:
-                try:
-                    self._note_older_trade(adapter, stamp, code, prior, answer, older_trades[code])
-                except Exception:
-                    pass  # Non-executable diagnostic failures never delay normal protection.
-            if prior == answer:
-                continue  # neither a new decision nor a new timestamp
-            if prior is not None and answer.source_at < prior.source_at:
-                self._quote_refused(code, DomainError('stale_quote', 'older than the quote before it'))
-                continue
-            if deadline is not None and monotonic() >= deadline:
-                raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
-            try:
-                if market_only or self.error:
-                    engine.remember_quote(answer)
-                else:
-                    engine.quote(answer)
-            except DomainError:
-                # Do not leave a prior (or partially accepted) price for the
-                # instrument whose engine ingestion was refused.
-                engine.quotes.pop(code, None)
-                raise
-        prior = self.notice_facts
-        if prior.stamp != stamp or prior.quote_refusals != refusals or prior.subscription_failures != failures:
-            self._publish_notice_facts(stamp, quote_refusals=refusals, subscription_failures=failures)
-
     def _running(self, adapter, instrument_id):
         """Its session is running, about to open or just over, by the calendar that decides whether a quote is accepted."""
         now = self.owner.clock.now()
@@ -944,9 +665,7 @@ class ManualRuntime:
             self.observed = facts.observed
             self.unrecognized = facts.unrecognized
 
-    def _publish_notice_facts(
-        self, stamp, *, observed=None, quote_refusals=None, unrecognized=None, error=None, adopted_as_of=None, subscription_failures=None
-    ):
+    def _publish_notice_facts(self, stamp, *, observed=None, quote_refusals=None, unrecognized=None, error=None, adopted_as_of=None):
         """Called only under bundle/engine/owner locks after deadline and owner/selection re-verification."""
         with self._notice_lock:
             prior = self.notice_facts
@@ -964,12 +683,7 @@ class ManualRuntime:
             next_adopted = (
                 prior.adopted_as_of if adopted_as_of is None and same else _EMPTY_ADOPTED if adopted_as_of is None else MappingProxyType(dict(adopted_as_of))
             )
-            next_failures = (prior.subscription_failures if same else frozenset()) if subscription_failures is None else subscription_failures
-            # A cache-only quote update must not veto an in-flight real account
-            # error. Any *account* publication, even of equal facts, gets a new fence.
-            market_only = same and observed is unrecognized is error is adopted_as_of is None
-            fence = prior.account_publication if market_only else object()
-            facts = _NoticeFacts(stamp, next_observed, next_refusals, next_unrecognized, next_error, next_adopted, next_failures, fence)
+            facts = _NoticeFacts(stamp, next_observed, next_refusals, next_unrecognized, next_error, next_adopted)
             self.notice_facts = facts
             self.quote_refusals = dict(next_refusals)
             self.observed = next_observed
@@ -1025,13 +739,13 @@ class ManualRuntime:
             prior = self.notice_facts
             if prior.stamp is None or prior.stamp != self.stamp:
                 return
-            if expected_facts is not None and prior.account_publication is not expected_facts.account_publication:
+            if expected_facts is not None and prior is not expected_facts:
                 return
             if expected_stamp is not None and prior.stamp != expected_stamp:
                 return
             if self._live_connected_stamp() != prior.stamp:
                 return
-            updated = replace(prior, error=code, adopted_as_of=_EMPTY_ADOPTED, account_publication=object())
+            updated = replace(prior, error=code, adopted_as_of=_EMPTY_ADOPTED)
             if self._live_connected_stamp() != prior.stamp:
                 return
             self.notice_facts = updated
@@ -1069,65 +783,38 @@ class ManualRuntime:
                 cursors = {row.account_ref: row.sequence for row in engine.state.cursors}
                 instruments = tuple(row.instrument_id for row in engine.catalog.instruments)
                 observed_version = engine.state.version
-                quote_fault = self._coordinator_quote_fault
                 automatic_futures = (
                     tuple(spec.instrument_id for spec in engine.catalog.instruments if spec.market is Market.INDEX_FUTURE)
                     if any(row.parameters is not None and row.form.market is Market.INDEX_FUTURE for row in engine.state.strategies)
                     else ()
                 )
                 held = self._begin_round(engine, instruments)
-                priority = self._stream_priority(engine, instruments, held)
-                accounts = tuple(engine.gateways)
             # Every wait below runs outside the writer and composition locks.
             observations = []
             observation_error = None
-            rejected = adapter.sync_quote_streams(priority, protected=held)
-            self.stream_refusals = (adapter, rejected)
-            if monotonic() >= deadline:
-                raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
-            adapter.bootstrap_quotes(tuple(code for code in priority if code not in rejected), deadline=deadline)
-            if automatic_futures and self.automatic_subscription != automatic_futures:
-                # Bar acquisition is independent of the account observation.
-                # Never roll back a protected tick lease for an unrelated failure.
-                active = set(self.automatic_subscription or ())
-                for key in priority:
-                    if key not in automatic_futures or key in active or key in rejected:
-                        continue
-                    if monotonic() >= deadline:
-                        raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
-                    try:
-                        if not adapter.subscribe((key,)).active:
-                            raise DomainError('market_data_not_connected')
-                    except DomainError as error:
-                        self._warn(('bars', key), 'Minute stream refused for %s (%s)', key, error.code)
-                        self.bundle.automatic_runtime.market_gap()
-                    else:
-                        active.add(key)
-                self.automatic_subscription = tuple(key for key in automatic_futures if key in active)
-            projection = _ObservationRound(
-                adapter,
-                self.order_fence,
-                current=lambda: self.adapter is adapter and self._live_connected_stamp() == stamp,
-                deadline=deadline,
-            )
-            try:
-                for ref in accounts:
-                    if monotonic() >= deadline:
-                        raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
-                    observations.append(projection.reader.observe_manual(ref, cursors.get(ref, 0)))
-            except DomainError as error:
-                observation_error = error
-            finally:
-                # The actual read was spent; even on timeout or discard its failure
-                # must not resurrect an earlier position cache.
-                projection.invalidate_failed_positions()
+            prior_facts = self.notice_facts
+            refusals = {key: value for key, value in prior_facts.quote_refusals.items() if key in instruments} if prior_facts.stamp == stamp else {}
+            with self.port_lock:
+                if automatic_futures and self.automatic_subscription != automatic_futures:
+                    receipt = adapter.subscribe(automatic_futures)
+                    if not receipt.active:
+                        raise DomainError('market_data_not_connected')
+                    self.automatic_subscription = automatic_futures
+                try:
+                    for ref in engine.gateways:
+                        if monotonic() >= deadline:
+                            raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
+                        observations.append(adapter.observe_manual(ref, cursors.get(ref, 0)))
+                except DomainError as error:
+                    observation_error = error
+                if monotonic() >= deadline:
+                    raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
+                quotes = self._ask_quotes(adapter, instruments, held, refusals)
             current, current_selected, current_shared = self._accepted()
             if stamp != (current.generation, current.revision, current_selected, current_shared):
                 raise DomainError('state_conflict', 'observation belongs to an obsolete owner')
             if monotonic() >= deadline:
                 raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
-            if projection.obsolete or quote_fault is not self._coordinator_quote_fault:
-                return  # A new command, connection or writer refusal superseded this read.
             if observation_error is not None:
                 with self.bundle.lock:
                     if self.bundle.closing:
@@ -1152,17 +839,25 @@ class ManualRuntime:
                         ):
                             post_lock_discarded = True
                             raise DomainError('state_conflict')
-                        try:
-                            self._pump_quotes_locked(engine, adapter, stamp, instruments, market_only=True, deadline=deadline)
-                        except DomainError:
+                        for quote in quotes:
                             if monotonic() >= deadline:
                                 post_lock_discarded = True
-                            raise
+                                raise observation_error
+                            prior = engine.quotes.get(quote.instrument_id)
+                            if prior is not None and quote.source_at < prior.source_at:
+                                # The newer one stays with its own times and ages as before. Any other refusal still halts.
+                                self._quote_refused(quote.instrument_id, DomainError('stale_quote', 'older than the quote before it'))
+                            elif prior != quote:
+                                if monotonic() >= deadline:
+                                    post_lock_discarded = True
+                                    raise observation_error
+                                engine.remember_quote(quote)
                         if monotonic() >= deadline:
                             post_lock_discarded = True
                             raise observation_error
                         self._publish_notice_facts(
                             stamp,
+                            quote_refusals=refusals,
                             unrecognized=observation_error.detail == UNRESOLVED_POSITION,
                             error=observation_error.code,
                             adopted_as_of=_EMPTY_ADOPTED,
@@ -1187,18 +882,22 @@ class ManualRuntime:
                 ):
                     post_lock_discarded = True
                     raise DomainError('state_conflict')
-                if engine.state.version != observed_version or quote_fault is not self._coordinator_quote_fault:
+                if engine.state.version != observed_version:
                     engine.manual_protective_observations = {}
                     return  # A command committed after collection began; refresh again.
-                if not projection.publish():
-                    engine.manual_protective_observations = {}
-                    return  # A gateway write or correction mapping superseded this batch.
-                try:
-                    self._pump_quotes_locked(engine, adapter, stamp, instruments, deadline=deadline)
-                except DomainError:
+                for quote in quotes:
                     if monotonic() >= deadline:
                         post_lock_discarded = True
-                    raise
+                        raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
+                    prior = engine.quotes.get(quote.instrument_id)
+                    if prior is not None and quote.source_at < prior.source_at:
+                        # The newer one stays with its own times and ages as before. Any other refusal still halts.
+                        self._quote_refused(quote.instrument_id, DomainError('stale_quote', 'older than the quote before it'))
+                    elif prior != quote:
+                        if monotonic() >= deadline:
+                            post_lock_discarded = True
+                            raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
+                        engine.quote(quote)
                 if monotonic() >= deadline:
                     post_lock_discarded = True
                     raise DomainError('manual_account_observation_required', 'bounded manual observation deadline')
@@ -1209,6 +908,7 @@ class ManualRuntime:
                     self._publish_notice_facts(
                         stamp,
                         observed=tuple(observations),
+                        quote_refusals=refusals,
                         unrecognized=False,
                     )
                     self.facts_awake.clear()
@@ -1220,6 +920,7 @@ class ManualRuntime:
                     self._publish_notice_facts(
                         stamp,
                         observed=tuple(observations),
+                        quote_refusals=refusals,
                         unrecognized=False,
                         error=adopt_error.code,
                         adopted_as_of=_EMPTY_ADOPTED,
@@ -1231,15 +932,14 @@ class ManualRuntime:
                 self._publish_notice_facts(
                     stamp,
                     observed=tuple(observations),
+                    quote_refusals=refusals,
                     unrecognized=False,
                     error='',
                     adopted_as_of={ref: row.as_of for ref, row in engine.manual_observations.items()},
                 )
-                # Complete the healthy publication in the same writer turn.
-                # A subsequent coordinator refusal must not be cleared here.
-                self.protective_stamp = None
-                self.error = ''
-                self.reads.settled()
+            self.protective_stamp = None
+            self.error = ''
+            self.reads.settled()
             self.rollover.sync()
         except DomainError as error:
             if monotonic() - self.logged.get(error.code, float('-inf')) >= _REPEATED_REFUSAL_LOG_SECONDS:  # this runs twice a second

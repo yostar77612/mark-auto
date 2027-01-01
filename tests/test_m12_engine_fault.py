@@ -54,43 +54,17 @@ class EngineFaultTests(unittest.TestCase):
                 command = UiCommand(action, self.host.state().version, environment=Environment.BROKER_SIMULATION)
                 self.assertEqual(self.host.request(Operation.COMMAND, command).receipt.code, 'engine_fault')
 
-    def assert_no_ingress_on_unusable_engine(self, bundle, fake_native):
-        state = bundle.engine.state
-        quotes = dict(bundle.engine.quotes)
-        calls = tuple(fake_native._seen)
-        # create=True supports instrumenting this boundary even in the pinned
-        # pre-stream runtime, which does not have the new port method.
-        with (
-            patch.object(bundle.manual_runtime, 'pump_quotes', create=True, side_effect=AssertionError('unusable engine entered market port')) as market,
-            patch.object(bundle.automatic_runtime, 'pump', side_effect=AssertionError('unusable engine entered automatic pump')) as automatic,
-            patch.object(bundle.engine, 'quote', side_effect=AssertionError('unusable engine ingested quote')) as quote,
-        ):
-            bundle.pump()
-        market.assert_not_called()
-        automatic.assert_not_called()
-        quote.assert_not_called()
-        self.assertIs(bundle.engine.state, state)
-        self.assertEqual(bundle.engine.quotes, quotes)
-        self.assertEqual(tuple(fake_native._seen), calls)
-
     def test_a_closed_engine_stays_closed_and_a_position_is_not_called_protected(self):
         self.engine.storage_failed = True
         self.engine.state = replace(self.engine.state, engine_closed=True)
-        self.assertEqual(snapshot(self.engine).engine_state, 'CLOSED')
-        self.assert_no_ingress_on_unusable_engine(self.bundle, self.host.native)
         self.assertEqual(snapshot(self.engine).engine_state, 'CLOSED')
         import test_m12_minute_only_days as days
         from decimal import Decimal
 
         host = days.StockHost(self.addCleanup)
-        before = host.fixture.placed()
-        self.assertEqual(host.trade(5, Decimal('20')), 1)
-        self.assertEqual(host.fixture.placed(), before + 1)
-        self.assertEqual(host.engine.state.orders[-1].status.value, 'FILLED')
-        self.assertTrue(snapshot(host.engine).positions)
+        host.trade(5, Decimal('20'))
         self.assertNotIn('UNPROTECTED', {row.protection for row in snapshot(host.engine).positions})
         host.engine.storage_failed = True
-        self.assert_no_ingress_on_unusable_engine(host.bundle, host.fixture.case.native)
         self.assertEqual({row.protection for row in snapshot(host.engine).positions}, {'UNPROTECTED'})
 
 

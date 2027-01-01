@@ -12,6 +12,7 @@ from unittest.mock import patch
 import unittest
 
 import full_day_rehearsal as rehearsal
+from market_time_fixtures import wall_ns
 from test_trading_adapters import instrument
 from test_trading_full_day_notices import DAY, LOGGER, SPEC, Day
 from desktop_app.strings.m12_notices import ENTRIES
@@ -19,7 +20,7 @@ from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.application.manual_book import MANUAL_PREFIX
 from quantlab.trading.application.daily_state import DailyIntent
-from quantlab.trading.domain.auto_cycle import EvaluationCursor, quote_usable
+from quantlab.trading.domain.auto_cycle import EvaluationCursor
 from quantlab.trading.domain.models import HoldingKind, HoldingPolicy, Market, PositionLot
 from quantlab.trading.domain.validation import DomainError
 
@@ -319,7 +320,6 @@ class StockQuoteTests(Day):
         app = self.app = rehearsal.installed(self, notices=True)
         app.before_open(DAY)
         self.engine, self.strategy, self.last = app.engine, 'swing', None
-        self.native_answer = None
 
     def look(self):
         engine, key, runtime = self.engine, self.STOCK.instrument_id, self.app.bundle.manual_runtime
@@ -340,20 +340,7 @@ class StockQuoteTests(Day):
         source_refusals = runtime.notice_facts.quote_refusals
         refusals = {key: source_refusals[SPEC]} if SPEC in source_refusals else {}
         projected = replace(runtime.notice_facts, quote_refusals=refusals)
-        # Match the original projection, but copy the real product's observed activity of
-        # the future to the stock-notice projection. No artificial market timestamps.
-        original = runtime.notice_book_activity
-
-        def activity(projected_engine, stamp, instruments):
-            with patch.object(self.app.bundle, 'engine', engine):
-                observed = original(engine, stamp, (SPEC,))
-            return {key: observed[SPEC]} if SPEC in observed and key in instruments else {}
-
-        with (
-            patch.object(self.app.bundle, 'engine', shown),
-            patch.object(runtime, 'notice_facts', projected),
-            patch.object(runtime, 'notice_book_activity', activity),
-        ):
+        with patch.object(self.app.bundle, 'engine', shown), patch.object(runtime, 'notice_facts', projected):
             self.app.look()
 
     def watch(self, start, end, traded=None):
@@ -363,18 +350,7 @@ class StockQuoteTests(Day):
         while now < until:
             app.clock.value = now
             last = traded(now) if traded is not None else now
-            prior = self.last
-            app.broker.last_trade = self.last = max(last, prior) if prior is not None else last
-            # A thin venue publishes fewer trade events; frequent book updates must
-            # not manufacture newer trades or refresh the executable receipt.
-            broker = app.broker
-            if not broker.quotes_down and broker.quote_fault is None and not broker.offline:
-                bid, ask, price, ahead = self.native_answer if self.native_answer is not None else (broker.price - 1, broker.price + 1, broker.price, 0)
-                stamp = now + timedelta(seconds=ahead)
-                market = app.original_market
-                market.emit(rehearsal.CODE, 'bid_ask', stamp, bid=bid, ask=ask)
-                if self.last != prior or ahead:
-                    market.emit(rehearsal.CODE, 'tick', self.last + timedelta(seconds=ahead), price=price)
+            app.broker.last_trade = self.last = max(last, self.last) if self.last is not None else last  # never an earlier one again
             app.query()
             self.look()
             now += timedelta(seconds=2)
@@ -437,26 +413,20 @@ class StockQuoteTests(Day):
             with self.subTest(last=last):
                 self.begin()
                 self.engine.quotes.clear()
-                broker = self.app.broker
-                calls = ('place_order', 'update_order', 'cancel_order')
-                before_calls = [row[0] for row in broker._seen if row[0] in calls]
-                before_requests, before_arrived = broker.requests, len(broker.arrived)
-                with patch.object(broker, 'snapshots', wraps=broker.snapshots) as snapshot_calls:
-                    self.watch((8, 58), (9, 17), lambda now, last=last: last)
-                    snapshot_calls.assert_not_called()
+                self.watch((8, 58), (9, 17), lambda now, last=last: last)
                 (row,) = self.quotes()
-                # A historical timestamp without proven current-session provenance cannot certify a quiet feed.
-                self.assertEqual((row.code, row.level), ('QUOTE_INTERRUPTED', 'URGENT'))
+                self.assertEqual((row.code, row.level), ('QUOTE_UNTRADED', 'WARNING'))
                 self.assertTrue(rehearsal.taipei(DAY, 9, 5) <= row.started_at <= rehearsal.taipei(DAY, 9, 6))
-                self.assertFalse(quote_usable(self.engine.quotes.get(SPEC), self.app.clock.now()))
-                self.assertEqual([row[0] for row in broker._seen if row[0] in calls], before_calls)
-                self.assertEqual((broker.requests, len(broker.arrived)), (before_requests, before_arrived))
                 self.app.close()
 
     def answers(self, bid, ask, last, ahead=0):
         """What the broker says of the contract from now on."""
 
-        self.native_answer = bid, ask, last, ahead
+        def snapshots(contracts, timeout=30000, cb=None):
+            stamp = wall_ns(self.app.clock.now() + timedelta(seconds=ahead))
+            return [SimpleNamespace(code=item.code, ts=stamp, buy_price=bid, sell_price=ask, close=last) for item in contracts]
+
+        self.app.broker.snapshots = snapshots
 
     def test_quotes_refused_since_the_start_are_an_interruption(self):
         for name, answer in (

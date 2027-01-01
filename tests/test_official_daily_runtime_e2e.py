@@ -148,20 +148,6 @@ class ConnectedOfficialFixture:
         case.native.snapshots = snapshots
         case.ready()  # Actual _materialize, real Ledger, empty confirmed future book.
         self.engine = self.bundle.engine
-        # These are the two explicit positive fake-venue prices at the original
-        # 09:01 fixture moment. Use actual registered post-subscribe events,
-        # never the query timestamp as the time of a trade.
-        at = self.clock.now()
-        polls = sum(row[0] == 'snapshots' for row in case.native._seen)
-        orders = self.placed()
-        case.market.pair('TMFL6', source=at, price=25000, bid=24999, ask=25000)
-        case.market.pair('6225', source=at, stock=True, price=self.price, bid=self.price - D('.05'), ask=self.price)
-        self.bundle.pump()
-        for instrument_id, price in ((case.spec.instrument_id, D('25000')), (self.spec.instrument_id, self.price)):
-            quote = self.engine.quotes[instrument_id]
-            owner.assertEqual((quote.last, quote.source_at, quote.received_at), (price, at, at))
-        owner.assertEqual(sum(row[0] == 'snapshots' for row in case.native._seen), polls)
-        owner.assertEqual(self.placed(), orders)
         state = case.request(Operation.SNAPSHOT, account=self.stock_ref).state
         scope = state.manual.scope
         command = replace(
@@ -211,37 +197,8 @@ class ConnectedOfficialFixture:
         self.clock.value = at
         if price is not None:
             self.price = price
-            # Explicit venue change at this exact test time, not on every refresh.
-            self.case.market.pair('6225', stock=True, price=self.price, bid=self.price - D('.05'), ask=self.price)
         self.bundle.poll_ports()
         self.owner_test.assertEqual(self.bundle.manual_runtime.error, '')
-
-    def emit_next_open_future(self):
-        """One explicit known future tape event, never a refresh-time stamp."""
-        at = self.clock.now()
-        self.owner_test.assertEqual(at, OPEN + timedelta(seconds=1))
-        # The pre-M14 fixture's known future price at this same opening was
-        # 25000 with bid 24999. Emit only through its registered native stream.
-        self.case.market.pair('TMFL6', source=at, price=25000, bid=24999, ask=25000)
-
-    def assert_next_open_tape(self):
-        at = OPEN + timedelta(seconds=1)
-        self.owner_test.assertEqual(self.clock.now(), at)
-        for instrument_id, price in ((self.case.spec.instrument_id, D('25000')), (self.spec.instrument_id, D('12'))):
-            quote = self.engine.quotes[instrument_id]
-            self.owner_test.assertEqual((quote.last, quote.source_at, quote.received_at), (price, at, at))
-        for reference in (self.future_ref, self.stock_ref):
-            proof = sinopac_preflight_facts(self.bundle, reference)
-            self.owner_test.assertIs(proof.realtime, True)
-            self.owner_test.assertIs(proof.service_open, True)
-        # Naturally sealed prior-day closes, not a manually seeded new baseline.
-        for reference, spec in ((self.future_ref, self.case.spec), (self.stock_ref, self.spec)):
-            prior = tuple(row for row in self.engine.state.daily_account_closes if (row.account_ref, row.trade_date) == (reference, SIGNAL_DAY))
-            self.owner_test.assertEqual(len(prior), 1)
-            self.owner_test.assertFalse(prior[0].invalidated)
-            self.owner_test.assertEqual(prior[0].as_of, calendar_for_instrument(self.engine.calendar, spec).day_session(SIGNAL_DAY).closes_at)
-            self.owner_test.assertIn(spec.instrument_id, prior[0].closing_quote_refs)
-            self.owner_test.assertTrue(any(row.account_ref == reference and row.trade_date == OPEN.date() for row in self.engine.state.account_daily_baselines))
 
     def deploy(self):
         self.import_through(date(2025, 6, 11))
@@ -294,25 +251,8 @@ class ConnectedOfficialFixture:
             self.engine.catalog.instruments, key=lambda row: calendar_for_instrument(self.engine.calendar, row).day_session(SIGNAL_DAY).closes_at
         ):
             session = calendar_for_instrument(self.engine.calendar, spec).day_session(SIGNAL_DAY)
-            at = session.closes_at - timedelta(seconds=1)
+            self.refresh(session.closes_at - timedelta(seconds=1))
             price = self.price if spec.market is Market.STOCK else D('25000')
-            # This is the same explicit final-minute venue tape and same
-            # close-minus-one-second moment used by the original fixture.
-            # One real registered regular tick/book inside the existing bar,
-            # not a fabricated closing mark or a new account-query round.
-            self.clock.value = at
-            calls = tuple(self.case.native._seen)
-            if spec.market is Market.STOCK:
-                self.case.market.pair('6225', source=at, stock=True, price=price, bid=price - D('.05'), ask=price)
-            else:
-                self.case.market.pair('TMFL6', source=at, price=price, bid=price - D('1'), ask=price)
-            self.owner_test.assertEqual(tuple(self.case.native._seen), calls)
-            self.refresh(at)
-            closing_quote = self.engine.quotes[spec.instrument_id]
-            self.owner_test.assertEqual((closing_quote.last, closing_quote.source_at, closing_quote.received_at), (price, at, at))
-            self.owner_test.assertEqual(
-                (closing_quote.trade_date, closing_quote.session, closing_quote.source, closing_quote.quality), (SIGNAL_DAY, 'DAY', 'SHIOAJI', 'VERIFIED')
-            )
             bars = tuple(
                 LiveBar(
                     spec.instrument_id,
@@ -331,18 +271,7 @@ class ConnectedOfficialFixture:
             )
             self.clock.value = session.closes_at
             self.bundle.automatic_runtime._enqueue(bars)
-            calls_at_close = tuple(self.case.native._seen)
             self.bundle.pump()
-            self.owner_test.assertEqual(tuple(self.case.native._seen), calls_at_close)
-            marks = tuple(
-                row for row in self.engine.state.daily_closing_quotes if row.trade_date == SIGNAL_DAY and row.quote.instrument_id == spec.instrument_id
-            )
-            self.owner_test.assertEqual(len(marks), 1)
-            self.owner_test.assertEqual(marks[0].quote, closing_quote)
-            self.owner_test.assertEqual((marks[0].bar.start, marks[0].bar.end, marks[0].bar.close), (session.opens_at, session.closes_at, price))
-            self.owner_test.assertTrue(marks[0].bar.final)
-            self.owner_test.assertFalse(marks[0].bar.incomplete)
-            self.owner_test.assertEqual(marks[0].bar.volume, sum(bar.volume for bar in bars))
             self.refresh(session.closes_at + timedelta(seconds=1))
             self.bundle.pump()
         self.owner_test.assertFalse(self.engine.state.automatic.auto_paused, self.engine.state.automatic)
@@ -376,26 +305,7 @@ class OfficialDailyRuntimeEndToEndTests(unittest.TestCase):
         self.assertEqual((intents[0].phase, intents[0].target_trade_date), ('READY', OPEN.date()))
         self.assertEqual(fixture.placed(), fixture.initial_orders)
         fixture.refresh(OPEN + timedelta(seconds=1), D('12'))
-        polls = sum(row[0] == 'snapshots' for row in fixture.case.native._seen)
-        mutations = ('place_order', 'cancel_order', 'update_order')
-        before = tuple(row[0] for row in fixture.case.native._seen if row[0] in mutations)
-        # The actual stock event alone is insufficient at the next open.
-        self.assertIs(sinopac_preflight_facts(fixture.bundle, fixture.stock_ref).realtime, True)
-        self.assertIs(sinopac_preflight_facts(fixture.bundle, fixture.future_ref).realtime, False)
         fixture.bundle.pump()
-        self.assertEqual(fixture.placed(), fixture.initial_orders)
-        self.assertEqual(tuple(row[0] for row in fixture.case.native._seen if row[0] in mutations), before)
-        self.assertTrue(fixture.engine.state.automatic.daily.waiting_session)
-        self.assertEqual(fixture.engine.state.automatic.daily.intents[0].phase, 'READY')
-        self.assertFalse(fixture.engine.state.automatic.auto_paused)
-        self.assertEqual(sum(row[0] == 'snapshots' for row in fixture.case.native._seen), polls)
-        # Deliver the separately known future event at the unchanged opening
-        # instant. No extra account poll, no clock movement and no cache insert.
-        fixture.emit_next_open_future()
-        fixture.bundle.pump()
-        fixture.assert_next_open_tape()
-        self.assertEqual(sum(row[0] == 'snapshots' for row in fixture.case.native._seen), polls)
-        self.assertEqual(tuple(row[0] for row in fixture.case.native._seen if row[0] in mutations), (*before, 'place_order'))
         self.assertEqual(fixture.placed(), fixture.initial_orders + 1, fixture.engine.state.automatic)
         order = fixture.engine.state.orders[-1]
         self.assertEqual((order.status, order.plan.limit_price, order.plan.quantity), (OrderStatus.ACCEPTED, D('12'), 1000))
@@ -410,17 +320,8 @@ class OfficialDailyRuntimeEndToEndTests(unittest.TestCase):
         fixture.deploy()
         fixture.close()
         fixture.refresh(OPEN + timedelta(seconds=1), D('12'))
-        # This negative must still have complete current real market inputs;
-        # it is refusing late data, not merely lacking a future quote.
-        polls = sum(row[0] == 'snapshots' for row in fixture.case.native._seen)
-        mutation_names = ('place_order', 'cancel_order', 'update_order')
-        before = tuple(row[0] for row in fixture.case.native._seen if row[0] in mutation_names)
-        fixture.emit_next_open_future()
         fixture.import_through(SIGNAL_DAY)
         fixture.bundle.pump()
-        fixture.assert_next_open_tape()
-        self.assertEqual(sum(row[0] == 'snapshots' for row in fixture.case.native._seen), polls)
-        self.assertEqual(tuple(row[0] for row in fixture.case.native._seen if row[0] in mutation_names), before)
         self.assertEqual(fixture.engine.state.automatic.daily.intents, ())
         self.assertEqual(fixture.placed(), fixture.initial_orders)
         self.assertFalse(fixture.engine.state.automatic.auto_paused)

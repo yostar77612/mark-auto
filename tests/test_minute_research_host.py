@@ -21,7 +21,7 @@ from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime.bootstrap import build_runtime
 from quantlab.trading.runtime.config import RuntimeLaunch
-from quantlab.trading.runtime.manual_trading import ManualExecutionGateway, _OrderCacheFence
+from quantlab.trading.runtime.manual_trading import ManualExecutionGateway
 from quantlab.trading.runtime.sinopac_aliases import workspace_alias_key
 from quantlab.trading.runtime.sinopac_resources import generated_resources
 from tests.test_minute_research import fixture
@@ -111,7 +111,7 @@ class MinuteHostTests(unittest.TestCase):
         self.adapter.attach_authenticated()
         self.bundle.engine.catalog = self.resources.catalog
         self.bundle.engine.fees = self.resources.fees
-        self.bundle.engine.gateways = {accounts[0].alias: ManualExecutionGateway(self.adapter, _OrderCacheFence(lock=RLock()))}
+        self.bundle.engine.gateways = {accounts[0].alias: ManualExecutionGateway(self.adapter, RLock())}
         self.strategy = replace(strategy, form=replace(strategy.form, instrument_id=self.spec.instrument_id, account_ref=accounts[0].alias))
         evidence = HistoricalContractEvidence(
             self.spec,

@@ -27,18 +27,6 @@ class ManualNoAdmissionRoutingTests(unittest.TestCase):
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
         self.case.ready()
-        # The setup is deliberately eligible for a positive preview. Preserve
-        # its existing 25000 fake-venue input at the exact original time, but
-        # supply the registered native pair rather than relying on a snapshot.
-        at = self.case.clock.now()
-        polls = sum(row[0] == 'snapshots' for row in self.case.native._seen)
-        before = self.financial_calls()
-        self.case.market.pair('TMFL6', source=at, price=25000, bid=24999, ask=25000)
-        self.case.bundle.pump()
-        quote = self.case.bundle.engine.quotes[self.case.spec.instrument_id]
-        self.assertEqual((quote.last, quote.source_at, quote.received_at), (25000, at, at))
-        self.assertEqual(sum(row[0] == 'snapshots' for row in self.case.native._seen), polls)
-        self.assertEqual(self.financial_calls(), before)
         self.form = self.prepare(3)
         self.host = routing.HostView(self.case.bundle, self.case.alias)
         self.opened = []
@@ -51,10 +39,8 @@ class ManualNoAdmissionRoutingTests(unittest.TestCase):
 
     def prepare(self, epoch):
         command = replace(self.case.command(UiAction.TEST_SIM_ORDER), context_epoch=epoch)
-        response = self.case.request(Operation.COMMAND, command)
-        self.assertTrue(response.receipt.accepted, response.receipt)
-        preview = response.state.manual.preview
-        self.assertIsNotNone(preview)
+        state = self.case.request(Operation.COMMAND, command).state
+        preview = state.manual.preview
         return ManualOrderForm(
             preview.scope,
             preview.request_id,

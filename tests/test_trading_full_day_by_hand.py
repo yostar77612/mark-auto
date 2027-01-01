@@ -34,7 +34,7 @@ class ByHand(InFlightTests, SentExitTests):
         app = self.app
         for _ in range(count // 2):
             app.clock.value += timedelta(seconds=2)
-            app.native_market_tick(19895)  # only the execution venue; no unrelated display/index event
+            app.broker.price = 19895
             app.cycle()
 
     def urgent(self):

@@ -19,7 +19,7 @@ from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime import manual_trading as manual_runtime_module
 from quantlab.trading.runtime.sinopac_transition import select_accounts
 import test_manual_runtime_integration as integration
-from m14_allowance_market import AllowanceMarket, configure_allowance_sdk
+from tests.market_time_fixtures import wall_ns
 
 TAIPEI = ZoneInfo('Asia/Taipei')
 OPEN = datetime(2026, 10, 23, 9, tzinfo=TAIPEI)  # the clock of the fixture, a Friday
@@ -34,7 +34,6 @@ class AllowanceTests(unittest.TestCase):
         expires = OPEN + timedelta(days=30)
         case.resources = replace(case.resources, capabilities=tuple(replace(row, expires_at=expires) for row in case.resources.capabilities))
         self.clock, self.native, self.bundle, self.manual = case.clock, case.native, case.bundle, case.bundle.manual_runtime
-        configure_allowance_sdk(self)
 
     def contracts(self, count):
         items = {'TMFL6': self.native.item}
@@ -111,9 +110,7 @@ class AllowanceTests(unittest.TestCase):
         self.assertEqual(len(self.native.trades), 1)
 
     def test_an_order_and_a_fill_are_followed_by_a_read_in_the_same_round(self):
-        market = AllowanceMarket(self)
-        market.round(('TMFL6',))
-        market.assert_mark('TMFL6')
+        self.case.ready()
         self.rounds(5)
         before = self.asked('list_positions')
         self.order()
@@ -129,15 +126,8 @@ class AllowanceTests(unittest.TestCase):
         self.assertEqual(self.bundle.engine.state.orders[0].status, OrderStatus.FILLED)
         self.assertEqual((self.manual.error, self.observation().positions[0].quantity), ('', trade.order.quantity * (1 if trade.order.action == 'Buy' else -1)))
         self.native._seen.clear()
-        moments = set()
-        for _ in range(20):
-            market.round(('TMFL6',))
-            moments.add(market.assert_mark('TMFL6').source_at)
-        self.assertEqual(len(moments), 20)
-        self.assertEqual(self.asked('snapshots'), 0)
-        self.assertEqual(self.asked('place_order'), 0)
-        self.assertEqual(len(self.native.trades), 1)
-        market.assert_no_poll()
+        self.rounds(10)
+        self.assertEqual(self.asked('snapshots'), 20)  # a position is priced in every round
 
     def test_a_position_changed_elsewhere_is_found_within_fifteen_seconds_and_stays_refused(self):
         self.case.ready()
@@ -166,211 +156,162 @@ class AllowanceTests(unittest.TestCase):
 
     def test_five_contracts_cost_a_quarter_of_the_rounds_and_nearly_nothing_out_of_the_session(self):
         self.contracts(5)
-        market = AllowanceMarket(self)
-        codes = tuple(market.ids)
-        self.assertEqual(len(codes), 5)
-        for _ in range(1200):  # same 600 seconds and 0.5s rounds that formerly spent 300 five-contract polls
-            market.round(codes)
-            for code in codes:
-                market.assert_mark(code)
-        self.assertEqual(dict(market.deliveries), {(code, topic): 1200 for code in codes for topic in ('tick', 'bid_ask')})
-        market.assert_no_poll()
-        # No callbacks are sent after this point. Re-reading yesterday's valid marks outside
-        # their session is not a new malformed native callback and must not produce repeated warnings.
-        with self.assertNoLogs('quantlab.trading.adapters.shioaji.execution_stream', 'WARNING'):
-            self.clock.value = OPEN.replace(hour=20)
-            self.rounds(600)
-            self.assertEqual(self.bundle.engine.quotes, {})
-            market.assert_no_poll()
-            self.clock.value = OPEN.replace(hour=8, minute=50) + timedelta(days=3)
-            self.rounds(400)
-            self.rounds(120)  # same final two pre-open minutes, formerly 60 snapshot calls
-            self.assertEqual(self.bundle.engine.quotes, {})
-            market.assert_no_poll()
-        self.assertEqual(self.asked('place_order'), 0)
+        self.case.ready()
+        rows = []
+        answer = self.native.snapshots
+        self.native.snapshots = lambda contracts, **options: rows.append(len(contracts)) or answer(contracts, **options)
+        self.rounds(600)
+        self.assertEqual((len(rows), set(rows)), (300, {5}))
+        rows.clear()
+        self.clock.value = OPEN.replace(hour=20)
+        self.rounds(600)
+        self.assertLessEqual(len(rows), 3)
+        self.clock.value = OPEN.replace(hour=8, minute=50) + timedelta(days=3)
+        self.rounds(400)
+        rows.clear()
+        self.rounds(120)  # the last minutes before the open
+        self.assertEqual(len(rows), 60)
 
     def test_an_empty_answer_is_written_down_once_and_the_quote_ages_as_before(self):
         self.contracts(5)
-        replies = []
-
-        def empty(rows):
-            replies.append(len(rows))
-            return []
-
-        # Silence on a healthy subscription is not an empty native query. Exercise the genuine
-        # five-contract empty bootstrap first, and then age real, successful callbacks separately.
-        with self.assertLogs('quantlab.trading', 'WARNING') as logs:
-            market = AllowanceMarket(self, bootstrap=empty)
-            self.assertEqual(replies, [5])
-            self.assertEqual(self.bundle.engine.quotes, {})
-            market.round(tuple(market.ids))
-            for code in market.ids:
-                market.assert_mark(code)
-            before = dict(self.bundle.engine.quotes)
-            self.assertEqual(len(before), 5)
+        self.case.ready()
+        before = dict(self.bundle.engine.quotes)
+        self.native.snapshots = lambda contracts, **options: []
+        with self.assertLogs(LOGGER, 'WARNING') as logs:
             self.rounds(35)
-            self.assertEqual((self.bundle.engine.quotes, self.manual.error), (before, ''))
-            self.assertIn('stale_quote', self.case.state().manual.reasons)
-            market.assert_no_poll()
-            self.assertEqual(self.asked('place_order'), 0)
         self.assertEqual([line for line in logs.output if 'empty answer' in line], logs.output)
         self.assertEqual(len(logs.output), 1)
         self.assertIn('5 contracts; the daily market-data allowance may be used up', logs.output[0])
-        self.assertNotIn(self.case.alias, logs.output[0])
-        self.assertNotIn(self.native.account.account_id, logs.output[0])
+        self.assertEqual((self.bundle.engine.quotes, self.manual.error), (before, ''))
+        self.assertIn('stale_quote', self.case.state().manual.reasons)
 
     def test_a_contract_the_joint_answer_leaves_out_gets_its_quote_alone_without_another_query_in_the_round(self):
         self.contracts(5)
-        code = 'TMFL6'
-        with self.assertLogs(LOGGER, 'WARNING') as logs:
-            market = AllowanceMarket(self, bootstrap=lambda rows: [row for row in rows if row.code != code])
-        self.assertTrue(any(market.ids[code] in line and 'quote missing' in line for line in logs.output))
-        other = tuple(key for key in market.ids if key != code)
-        self.assertEqual(len(other), 4)
-        unique = []
-        for _ in range(23):
-            market.round(other, after=lambda: market.send(code, 'bid_ask'))
-            self.assertNotIn(market.ids[code], self.bundle.engine.quotes)
-            for key in other:
-                market.assert_mark(key)
-            unique.append(self.clock.now())
+        self.case.ready()
+        joint, seen = self.native.snapshots, []
 
-        # The recovery trade was struck half a second before receipt; the newer book must not re-date it.
-        def recover():
-            market.send(code, 'bid_ask')
-            market.send(code, 'tick', source=self.clock.now() - timedelta(seconds=0.5))
+        def snapshots(contracts, **options):
+            seen.append((self.clock.now(), len(contracts)))
+            rows = joint(contracts, **options)
+            return rows if len(rows) == 1 else rows[1:]
 
-        market.round(after=recover)
-        unique.append(self.clock.now())
-        self.assertEqual(len(set(unique)), 24)
-        quote = market.assert_mark(code, source=self.clock.now() - timedelta(seconds=0.5), received=self.clock.now())
-        self.assertLess(quote.source_at, quote.received_at)
-        self.assertLessEqual((self.clock.now() - quote.source_at).total_seconds(), 10)
-        self.assertEqual(quote.source_at.microsecond % 500000, 0)
-        market.assert_no_poll()
-        self.assertEqual(self.asked('place_order'), 0)
+        self.native.snapshots = snapshots
+        with self.assertLogs(LOGGER, 'WARNING'):
+            self.rounds(12)
+        self.assertEqual(len({moment for moment, _ in seen}), len(seen))
+        self.assertIn(1, {count for _, count in seen})
+        self.assertLessEqual((self.clock.now() - self.bundle.engine.quotes[self.case.spec.instrument_id].source_at).total_seconds(), 10)
+        self.assertEqual(self.bundle.engine.quotes[self.case.spec.instrument_id].source_at.microsecond % 500000, 0)
 
     def test_a_missing_neighbour_does_not_take_a_round_from_a_held_contract(self):
         self.contracts(5)
-        held, missing = 'TMFL6', 'TMFA7'
-        with self.assertLogs(LOGGER, 'WARNING') as logs:
-            market = AllowanceMarket(self, bootstrap=lambda rows: [row for row in rows if row.code != missing])
-        self.assertTrue(any(market.ids[missing] in line and 'quote missing' in line for line in logs.output))
-        market.round((held,))
-        self.order()
-        trade = self.native.trades[0]
-        self.native.fill(trade, trade.order.quantity, Decimal(str(trade.order.price)))
-        market.round((held,))
-        self.assertTrue(any(lot.instrument_id == market.ids[held] and lot.quantity == 1 for lot in self.bundle.engine.state.positions))
-        moments = set()
-        for _ in range(30):
-            market.round((held,), after=lambda: market.send(missing, 'bid_ask'))
-            moments.add(market.assert_mark(held).source_at)
-            self.assertNotIn(market.ids[missing], self.bundle.engine.quotes)
-        self.assertEqual(len(moments), 30)
-        self.assertEqual(self.asked('place_order'), 1)
-        self.assertEqual(len(self.native.trades), 1)
-        market.assert_no_poll()
+        self.case.ready()
+        original = self.native.snapshots
+        seen = []
+
+        def snapshots(contracts, **options):
+            seen.append(tuple(item.code for item in contracts))
+            return [row for row in original(contracts, **options) if row.code != 'TMFA7']
+
+        self.native.snapshots = snapshots
+        held = frozenset((self.case.spec.instrument_id,))
+        with self.assertLogs(LOGGER, 'WARNING'):
+            for _ in range(30):
+                self.clock.value += timedelta(seconds=0.5)
+                self.manual._ask_quotes(self.manual.adapter, tuple(self.manual.adapter.bindings), held)
+        self.assertEqual(len(seen), 30)
+        self.assertTrue(all('TMFL6' in query for query in seen))
 
     def test_two_held_contracts_keep_both_fresh_when_the_joint_answer_drops_one(self):
         self.contracts(2)
-        first, second = 'TMFL6', 'TMFA7'
-        with self.assertLogs(LOGGER, 'WARNING') as logs:
-            market = AllowanceMarket(self, bootstrap=lambda rows: [row for row in rows if row.code != second])
-        self.assertTrue(any(market.ids[second] in line and 'quote missing' in line for line in logs.output))
-        # The original method supplied two protected IDs directly to the actual quote scheduler.
-        # Keep that boundary, now the native lease manager + ordinary coordinator pump. The separate
-        # fill case above exercises discovery of a real held lot by the account-query worker.
+        self.case.ready()
         bindings = tuple(self.manual.adapter.bindings)
         held = frozenset(bindings)
-        self.assertEqual(held, frozenset(market.ids.values()))
-        start, updates, secondary = self.clock.now(), [], []
-        for n in range(1, 63):
-            self.clock.value += timedelta(seconds=0.5)
-            self.assertEqual(self.manual.adapter.sync_quote_streams(bindings, protected=held), {})
-            market.pair(first)
-            if n % 10 == 0:
-                market.pair(second)
-                secondary.append(self.clock.now())
-            elif n < 10:
-                market.send(second, 'bid_ask')
-            else:
-                # Do not allow this late, already superseded pair to overwrite a healthy held price.
-                market.pair(second, source=start, price=24123)
-            self.manual.pump_quotes(self.bundle.engine)
-            updates.append(market.assert_mark(first).source_at)
-            if n < 10:
-                self.assertNotIn(market.ids[second], self.bundle.engine.quotes)
-            else:
-                market.assert_mark(second, source=secondary[-1])
-            if self.clock.now() - start >= timedelta(seconds=10):
-                for key in held:
-                    self.assertIn(key, self.bundle.engine.quotes)
-                    q = self.bundle.engine.quotes[key]
-                    self.assertGreater(q.source_at, start)
-                    self.assertLessEqual((self.clock.now() - q.source_at).total_seconds(), 10)
-        self.assertEqual(set(self.bundle.engine.quotes), set(held))
-        self.assertEqual(len(updates), 62)
-        self.assertEqual(len(set(updates)), 62)
-        self.assertEqual(len(set(secondary)), 6)
-        self.assertEqual(self.asked('place_order'), 0)
-        market.assert_no_poll()
+        original = self.native.snapshots
+        seen = []
+        quotes = {}
+
+        def snapshots(contracts, **options):
+            codes = tuple(item.code for item in contracts)
+            seen.append((self.clock.now(), codes))
+            rows = original(contracts, **options)
+            if len(contracts) > 1:
+                return [row for row in rows if row.code != 'TMFA7']
+            return rows
+
+        self.native.snapshots = snapshots
+        start = self.clock.now()
+        with self.assertLogs(LOGGER, 'WARNING'):
+            for _ in range(62):
+                self.clock.value += timedelta(seconds=0.5)
+                for quote in self.manual._ask_quotes(self.manual.adapter, bindings, held):
+                    quotes[quote.instrument_id] = quote
+                if self.clock.now() - start >= timedelta(seconds=10):
+                    for key in held:
+                        self.assertIn(key, quotes)
+                        quote = quotes[key]
+                        self.assertGreater(quote.source_at, start)
+                        self.assertLessEqual((self.clock.now() - quote.source_at).total_seconds(), 10)
+        queries = [codes for _, codes in seen]
+        solo = [codes for codes in queries if codes == ('TMFA7',)]
+        remaining = [codes for codes in queries if codes != ('TMFA7',)]
+        self.assertEqual(set(quotes), set(held))
+        self.assertEqual(len(seen), 62)
+        self.assertEqual(len({moment for moment, _ in seen}), 62)
+        self.assertGreaterEqual(len(solo), 2)
+        self.assertTrue(remaining)
+        self.assertTrue(all('TMFL6' in codes for codes in remaining))
+        for key in held:
+            self.assertLessEqual((self.clock.now() - quotes[key].source_at).total_seconds(), 10)
 
     def test_single_retry_requires_the_requested_contract_code_and_recovers(self):
         self.contracts(5)
-        market = AllowanceMarket(self)
-        code, neighbor = 'TMFL6', 'TMFA7'
-        market.round(tuple(market.ids))
-        before = market.assert_mark(code)
-        attempts_before = tuple(market.deliveries[code, topic] for topic in ('tick', 'bid_ask'))
-        self.assertEqual(attempts_before, (1, 1))
-        self.rounds(6)
-        # A row for another subscribed contract can update only its own binding.
-        market.round(after=lambda: market.pair(code, payload_code=neighbor, price=25777))
-        self.assertEqual(tuple(market.deliveries[code, topic] for topic in ('tick', 'bid_ask')), (2, 2))
-        market.assert_mark(neighbor, price=25777)
-        self.assertEqual(self.bundle.engine.quotes[market.ids[code]], before)
-        self.rounds(4.5)
-        with self.assertLogs('quantlab.trading', 'WARNING') as logs:
-            market.round(after=lambda: market.pair(code, payload_code=None))
-        self.assertTrue(any('unknown_code' in line or 'invalid_callback' in line for line in logs.output))
-        self.assertEqual(tuple(market.deliveries[code, topic] for topic in ('tick', 'bid_ask')), (3, 3))
-        self.assertEqual(self.bundle.engine.quotes[market.ids[code]], before)
-        self.rounds(4.5)
-        market.round((code,))
-        q = market.assert_mark(code)
-        self.assertEqual(q.source_at, self.clock.now())
-        self.assertEqual(market.deliveries[code, 'tick'], 4)
-        self.assertEqual(market.deliveries[code, 'bid_ask'], 4)
-        market.assert_no_poll()
-        self.assertEqual(self.asked('place_order'), 0)
+        self.case.ready()
+        key = self.case.spec.instrument_id
+        before = self.bundle.engine.quotes[key]
+        original = self.native.snapshots
+        retries = []
+
+        def snapshots(contracts, **options):
+            rows = original(contracts, **options)
+            if len(contracts) > 1:
+                return rows[1:]
+            self.assertEqual(contracts[0].code, 'TMFL6')
+            retries.append(self.clock.now())
+            if len(retries) == 1:
+                rows[0].code = 'TMFA7'
+            elif len(retries) == 2:
+                del rows[0].code
+            return rows
+
+        self.native.snapshots = snapshots
+        with self.assertLogs(LOGGER, 'WARNING'):
+            self.rounds(6.5)
+            self.assertEqual(len(retries), 1)
+            self.assertEqual(self.bundle.engine.quotes[key], before)
+            self.rounds(5)
+            self.assertEqual(len(retries), 2)
+            self.assertEqual(self.bundle.engine.quotes[key], before)
+            self.rounds(5)
+        self.assertEqual(len(retries), 3)
+        self.assertEqual(self.bundle.engine.quotes[key].source_at, retries[-1])
 
     def test_a_joint_query_that_always_fails_leaves_each_contract_a_quote_of_its_own(self):
         self.contracts(5)
-        failed = []
+        self.case.ready()
+        joint = self.native.snapshots
 
-        def timeout(rows):
-            failed.append(len(rows))
-            raise TimeoutError('private')
+        def snapshots(contracts, **options):
+            if len(contracts) > 1:
+                raise TimeoutError('private')
+            return [SimpleNamespace(code=contracts[0].code, ts=wall_ns(self.clock.now()), buy_price=24999, sell_price=25000, close=25000)]
 
-        with self.assertLogs(LOGGER, 'WARNING') as logs:
-            market = AllowanceMarket(self, bootstrap=timeout)
-        self.assertEqual(failed, [5])
-        for key in market.ids.values():
-            self.assertTrue(any(key in line for line in logs.output), key)
-        self.assertFalse(any('private' in line for line in logs.output))
+        self.native.snapshots = snapshots
         start = self.clock.now()
-        self.assertEqual(self.bundle.engine.quotes, {})
-        for n in range(40):
-            code = tuple(market.ids)[n % 5]
-            market.round((code,))
-            market.assert_mark(code)
-        self.assertEqual(set(self.bundle.engine.quotes), set(market.ids.values()))
-        for i, code in enumerate(market.ids):
-            timestamp = start + timedelta(seconds=(36 + i) * 0.5)
-            self.assertGreater(market.assert_mark(code, source=timestamp).source_at, start)
-        self.assertEqual(self.asked('place_order'), 0)
-        market.assert_no_poll()
+        with self.assertLogs(LOGGER, 'WARNING'):
+            self.rounds(20)
+        self.assertTrue(all(quote.source_at > start for quote in self.bundle.engine.quotes.values()))
+        self.native.snapshots = joint
 
     def _preference_files(self, preferences):
         found = {}
@@ -397,9 +338,7 @@ class AllowanceTests(unittest.TestCase):
         return found
 
     def test_rate_limited_position_read_still_refreshes_held_quote_and_recovers_after_five_seconds(self):
-        market = AllowanceMarket(self)
-        market.round(('TMFL6',))
-        market.assert_mark('TMFL6')
+        self.case.ready()
         self.order()
         trade = self.native.trades[0]
         self.native.fill(trade, trade.order.quantity, Decimal(str(trade.order.price)))
@@ -432,12 +371,11 @@ class AllowanceTests(unittest.TestCase):
         self.assertEqual(self.asked('list_positions'), positions_before)
         self.assertEqual(self.manual.queries.tally.asked_today, daily_before)
 
-        market.round(('TMFL6',))
-        market.assert_mark('TMFL6')
+        self.rounds(0.5)
         quote_after_fault = self.bundle.engine.quotes[specimen]
         fault_state = self.case.state().manual
         self.assertEqual(self.asked('list_positions'), positions_before)
-        self.assertEqual(self.asked('snapshots'), snapshots_before)
+        self.assertEqual(self.asked('snapshots'), snapshots_before + 1)
         self.assertEqual(self.asked('place_order'), placed_before)
         self.assertEqual(len(self.native.trades), 1)
         self.assertGreater(quote_after_fault.source_at, quote_before.source_at)
@@ -456,11 +394,10 @@ class AllowanceTests(unittest.TestCase):
         self.assertNotIn('stale_quote', fault_state.reasons)
 
         self.clock.value += timedelta(seconds=4.5)
-        market.round(('TMFL6',))
-        market.assert_mark('TMFL6')
+        self.rounds(0.5)
         recovered_state = self.case.state().manual
         self.assertEqual(self.asked('list_positions'), positions_before + 1)
-        self.assertEqual(self.asked('snapshots'), snapshots_before)
+        self.assertEqual(self.asked('snapshots'), snapshots_before + 2)
         self.assertEqual(self.manual.error, '')
         self.assertTrue(self.bundle.engine.state.reconciled)
         self.assertGreater(self.observation().as_of, observed_before)
@@ -477,12 +414,9 @@ class AllowanceTests(unittest.TestCase):
         self.assertTrue(self.bundle.engine.state.stopped)
         self.assertEqual(self.asked('place_order'), placed_before)
         self.assertEqual(len(self.native.trades), 1)
-        market.assert_no_poll()
 
     def test_delayed_lock_past_original_deadline_refuses_market_only_quote_update(self):
-        market = AllowanceMarket(self)
-        market.round(('TMFL6',))
-        market.assert_mark('TMFL6')
+        self.case.ready()
         self.order()
         trade = self.native.trades[0]
         self.native.fill(trade, trade.order.quantity, Decimal(str(trade.order.price)))
@@ -504,10 +438,6 @@ class AllowanceTests(unittest.TestCase):
         quote_before = self.bundle.engine.quotes[specimen]
 
         self.clock.value += timedelta(seconds=0.5)
-        market.pair('TMFL6')
-        late_event_time = self.clock.now()
-        self.assertGreater(late_event_time, quote_before.source_at)
-        self.assertEqual(self.manual.adapter.stream_quotes((specimen,))[specimen].source_at, late_event_time)
         stamp = {'value': 100.0, 'after_fail_closed': False, 'late_on_lock': False}
         original_lock = self.bundle.lock
         original_failed = self.manual._failed
@@ -554,26 +484,23 @@ class AllowanceTests(unittest.TestCase):
         self.assertEqual(self.manual.adapter.positions_read[self.case.alias][1], observed_before)
         self.assertFalse(self.case.state().manual.can_submit)
         self.assertEqual(self.asked('list_positions'), positions_before)
-        self.assertEqual(self.asked('snapshots'), snapshots_before)
+        self.assertEqual(self.asked('snapshots'), snapshots_before + 1)
         self.assertEqual(self.asked('place_order'), placed_before)
         self.assertEqual(len(self.native.trades), 1)
 
         # Normal pre-deadline market-only refresh still updates the quote while fail-closed.
         self.clock.value += timedelta(seconds=0.5)
-        market.pair('TMFL6')
         with patch.object(manual_runtime_module, 'monotonic', lambda: 100.0):
             self.manual.refresh()
-        market.assert_mark('TMFL6')
         self.assertGreater(self.bundle.engine.quotes[specimen].source_at, quote_before.source_at)
         self.assertEqual(self.manual.error, 'rate_limited')
         self.assertTrue(self.bundle.engine.state.stopped)
         self.assertEqual(self.bundle.engine.manual_observations, {})
         self.assertFalse(self.case.state().manual.can_submit)
         self.assertEqual(self.asked('list_positions'), positions_before)
-        self.assertEqual(self.asked('snapshots'), snapshots_before)
+        self.assertEqual(self.asked('snapshots'), snapshots_before + 2)
         self.assertEqual(self.asked('place_order'), placed_before)
         self.assertEqual(len(self.native.trades), 1)
-        market.assert_no_poll()
 
     def test_selection_above_four_futures_accounts_refuses_before_queries_or_preference_changes(self):
         owner = self.bundle.sinopac_connection

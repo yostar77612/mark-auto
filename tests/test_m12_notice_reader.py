@@ -39,7 +39,7 @@ from quantlab.trading.runtime.notice_exits import ExitWatch
 from quantlab.trading.runtime.notice_reader import NoticeReader
 from quantlab.trading.runtime.notices import LoopFaults, attach_notices
 from quantlab.trading.runtime.sinopac_calendar import built_in_calendar
-from tests.offline_notice_engine import OfflineDailyNoticeEngine, RECEIPT
+from tools.owned_trading_engine import OwnedEngineProcesses
 
 D = Decimal
 ROOT = Path(__file__).resolve().parents[1]
@@ -661,7 +661,7 @@ class RealEngineTests(unittest.TestCase):
     def test_a_screen_asks_a_real_engine_process(self):
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(folder.cleanup)
-        with OfflineDailyNoticeEngine():
+        with OwnedEngineProcesses():
             facade = trading_runtime.ensure_engine(Path(folder.name).resolve() / 'isolated')
             self.assertIn(facade.notices(NoticeQuery()).state, ('WAITING', 'RECORDING'))
             deadline = monotonic() + 20
@@ -670,8 +670,6 @@ class RealEngineTests(unittest.TestCase):
             self.assertEqual((board.state, board.code, board.notices), ('RECORDING', '', ()))
             for kind in ('HISTORY', 'SUMMARY', 'CLOSES'):
                 self.assertEqual(facade.notices(NoticeQuery(kind)).state, 'RECORDING')
-        receipt = Path(folder.name) / 'isolated' / RECEIPT
-        self.assertEqual(receipt.read_text(encoding='ascii'), 'OFFLINE_DAILY_REFUSED')
 
 
 class IndexFreshnessTests(unittest.TestCase):
@@ -806,12 +804,13 @@ class NoticePublicationGuardTests(unittest.TestCase):
         return case, reader
 
     @staticmethod
-    def _deliver_one_sided_book(case):
-        # A real current-lease tick/book with an absent bid. The reader itself is untouched.
-        from quantlab.trading.adapters.shioaji.market_data import OneSidedQuote
+    def _one_sided_snapshots(clock):
+        from tests.market_time_fixtures import wall_ns
 
-        case.market.pair(bid=0)
-        case.assertIsInstance(case.bundle.manual_runtime.adapter.stream_quotes((case.spec.instrument_id,))[case.spec.instrument_id], OneSidedQuote)
+        def snapshots(contracts, timeout=30000, cb=None):
+            return [SimpleNamespace(code=item.code, ts=wall_ns(clock.now()), buy_price=0, sell_price=25000, close=25000) for item in contracts]
+
+        return snapshots
 
     def test_post_lock_deadline_expiry_rejects_observed_refusals_and_unrecognized(self):
         from quantlab.trading.runtime import manual_trading as manual_module
@@ -819,13 +818,14 @@ class NoticePublicationGuardTests(unittest.TestCase):
         case, reader = self._ready_case()
         bundle, manual, clock, native = case.bundle, case.bundle.manual_runtime, case.clock, case.native
         original_lock = bundle.lock
+        original_snapshots = native.snapshots
         before_facts = manual.notice_facts
         self.assertEqual((before_facts.stamp, before_facts.quote_refusals, before_facts.unrecognized), (manual.stamp, {}, False))
 
         # 1. Successful account read + mismatch + OneSidedQuote, but lock wait crosses the 8s deadline.
         clock.value += timedelta(seconds=16)
         native.list_positions = lambda *args, **kwargs: [SimpleNamespace(code='TMFL6', direction='Buy', quantity=1, price=25000)]
-        self._deliver_one_sided_book(case)
+        native.snapshots = self._one_sided_snapshots(clock)
         stamp = {'now': 100.0, 'delayed': False}
 
         class ExpireOnBundleLock:
@@ -855,7 +855,6 @@ class NoticePublicationGuardTests(unittest.TestCase):
         # 2. Failed account read with UNRESOLVED_POSITION + OneSidedQuote, lock wait crosses 8s after _failed().
         clock.value += timedelta(seconds=16)
         native.list_positions = lambda *args, **kwargs: [SimpleNamespace(code='UNKNOWN99', direction='Buy', quantity=1, price=25000)]
-        self._deliver_one_sided_book(case)
         stamp2 = {'now': 100.0, 'after_failed': False, 'delayed': False}
         original_failed = manual._failed
 
@@ -891,9 +890,9 @@ class NoticePublicationGuardTests(unittest.TestCase):
         self.assertIs(reader._unrecognized(), False)
 
         # 3. Positive control: within 8s deadline on the verified current owner, genuine mismatch still alerts.
+        native.snapshots = original_snapshots
         native.list_positions = lambda *args, **kwargs: [SimpleNamespace(code='TMFL6', direction='Buy', quantity=1, price=25000)]
         clock.value += timedelta(seconds=16)
-        case.market.pair()
         with patch.object(manual_module, 'monotonic', lambda: 100.0):
             manual.refresh()
         self.assertEqual(manual.error, 'reconciliation_required')
@@ -914,7 +913,7 @@ class NoticePublicationGuardTests(unittest.TestCase):
                 # Produce verified mismatch + OneSidedQuote on the first owner/selection.
                 clock.value += timedelta(seconds=16)
                 native.list_positions = lambda *args, **kwargs: [SimpleNamespace(code='TMFL6', direction='Buy', quantity=1, price=25000)]
-                self._deliver_one_sided_book(case)
+                native.snapshots = self._one_sided_snapshots(clock)
                 manual.refresh()
                 self.assertEqual(reader._mismatched(bundle.engine, bundle.engine.state), ((case.spec.instrument_id, True),))
                 self.assertEqual(manual.quote_refusals.get(case.spec.instrument_id), 'limit_locked')
@@ -946,7 +945,7 @@ class NoticePublicationGuardTests(unittest.TestCase):
         before_facts = manual.notice_facts
         clock.value += timedelta(seconds=16)
         native.list_positions = lambda *args, **kwargs: [SimpleNamespace(code='UNKNOWN99', direction='Buy', quantity=1, price=25000)]
-        self._deliver_one_sided_book(case)
+        native.snapshots = self._one_sided_snapshots(clock)
         original_lock = bundle.lock
         original_failed = manual._failed
         state = {'after_failed': False, 'switched': False}
@@ -996,11 +995,6 @@ class NoticePublicationGuardTests(unittest.TestCase):
         stamp_b = ('fake-login-b', stamp_a[1] + 1, ('sinopac-other-account',), SimpleNamespace(callback_errors=0))
         self.assertEqual(reader._broker_stamp, stamp_a)
 
-        # The known fixture price must come from actual post-ACK events. Let it age
-        # naturally before the held projection; no synthetic fresh price or receipt.
-        clock.value += timedelta(seconds=5)
-        case.market.pair()
-        bundle.poll_ports()
         # Construct a held position and stale quote so _quotes() evaluates refusals deterministically.
         day = engine.state.trading_day
         opens = engine.calendar.day_session(day).opens_at
@@ -1008,9 +1002,8 @@ class NoticePublicationGuardTests(unittest.TestCase):
         policy = HoldingPolicy(HoldingKind.INTRADAY, 0, 0)
         lot = PositionLot('lot-1', case.alias, spec_id, 'strat-1', 1, policy, 1, D('25000'), day, 0, holding_origin_trade_date=day)
         held_state = replace(engine.state, positions=(lot,))
-        stale_quote = engine.quotes[spec_id]
-        self.assertGreaterEqual(clock.now() - stale_quote.source_at, timedelta(minutes=2))
-        self.assertGreaterEqual(clock.now() - stale_quote.received_at, timedelta(minutes=2))
+        stale_quote = replace(engine.quotes[spec_id], source_at=clock.value - timedelta(minutes=2), received_at=clock.value - timedelta(minutes=2))
+        engine.quotes[spec_id] = stale_quote
 
         class InterveningPublicationProxy:
             """Publishes Owner B's complete facts immediately when Owner A reads notice_facts (no sleeps)."""

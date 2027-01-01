@@ -315,10 +315,15 @@ class _CombinedRehearsal(rehearsal.Rehearsal):
         return shadow.recorder.store.days(strategy_id, strategy_version(strategy_id))
 
     def tick(self, price: int):
-        self.native_market_tick(price)
+        self.broker.price = price
         if self.broker.offline:
             return
         now = self.clock.now()
+        if 'fop' in self.broker.callbacks:
+            trial = now.astimezone(TAIPEI).time() < time(8, 45)
+            self.broker.callbacks['fop'](
+                'TAIFEX', rehearsal.SimpleNamespace(code=rehearsal.CODE, datetime=rehearsal.wall_clock(now), close=price, volume=1, simtrade=trial)
+            )
         if self.feed.trading and self.feed.connected:
             local = now.astimezone(TAIPEI)
             trade_day = local.date()

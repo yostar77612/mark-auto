@@ -589,13 +589,9 @@ class RuntimeBundle:
                 return UiReceipt(False, 'journal_failed', '')
             if self.transitioning and command.action not in (UiAction.STOP_NEW, UiAction.SHUTDOWN_ENGINE):
                 return UiReceipt(False, 'state_conflict', '')
-            # STOP and shutdown do not use the candidate/research runtime;
-            # do not cold-import it with an urgent simulation control waiting.
-            # The other actions/environments keep their original initialization.
-            if self.launch.environment is not Environment.BROKER_SIMULATION or command.action not in (UiAction.STOP_NEW, UiAction.SHUTDOWN_ENGINE):
-                from .auto_strategy import attach_auto_runtime
+            from .auto_strategy import attach_auto_runtime
 
-                attach_auto_runtime(self)
+            attach_auto_runtime(self)
             facade, offset = self.facade, self.version_offset
             current = facade.snapshot().version + offset
             if command.expected_version != current:
@@ -820,8 +816,8 @@ class RuntimeBundle:
         if self.closing or engine is None or engine.state.engine_closed or engine.storage_failed:
             return
         if self.manual_runtime is not None:
-            # Cache-only market ingestion is independent of the account query worker.
-            self.manual_runtime.pump_quotes(engine)
+            # Manual SIM never schedules strategies, automatic exits or legacy
+            # financial reconciliation. Only the query worker adopts reports.
             from quantlab.trading.application.sessions import synchronize_session
 
             with engine.lock:
