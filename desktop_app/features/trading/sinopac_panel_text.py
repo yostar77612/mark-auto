@@ -58,6 +58,10 @@ def reason_text(code):
         'stale_quote': ui_text('m2m.stale_quote'),
         'session_closed': ui_text('m2m.session_closed'),
         'capability_missing': ui_text('m2m.not_ready'),
+        'fee_schedule_invalid': ui_text('ux2.settings.fee_schedule_invalid'),
+        'fee_schedule_unverified': ui_text('ux2.settings.fee_schedule_unverified'),
+        'fee_calendar_coverage_missing': ui_text('ux2.settings.fee_calendar_coverage_missing'),
+        'fee_no_pending_change': ui_text('ux2.settings.fee_no_pending_change'),
     }.get(code, ui_text('m2.connection.operation_failed'))
 
 
@@ -151,3 +155,28 @@ def maintenance_text(view, *, reachable=True):
     if check.can_open_new:
         rows.append(ui_text('m2.maintenance.ready'))
     return '\n'.join(rows)
+
+
+def current_fees_text(view):
+    settings = view.settings
+    return ui_text('ux2.settings.fees_current').format(
+        settings.fee_discount,
+        settings.minimum_fee,
+        settings.tmf_fee_per_contract,
+        settings.mxf_fee_per_contract,
+    )
+
+
+def pending_fees_text(view):
+    pending = view.pending_fees
+    if pending is not None:
+        return ui_text('ux2.settings.fees_pending').format(
+            pending.effective_day.isoformat(),
+            pending.fee_discount,
+            pending.minimum_fee,
+            pending.tmf_fee_per_contract,
+            pending.mxf_fee_per_contract,
+        )
+    if view.fee_schedule_error:
+        return reason_text(view.fee_schedule_error)
+    return ui_text('ux2.settings.fees_no_pending')

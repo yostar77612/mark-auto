@@ -176,9 +176,14 @@ def discard_candidate(owner, candidate, market, authenticated=True):
 
 def connect_candidate(owner, ticket):
     dispose(owner)  # An unconfirmed old logout must stop a new login.
-    status = owner.maintenance.key_status(owner.configuration.key_ref, owner.clock.now().astimezone(ZoneInfo('Asia/Taipei')).date())
-    if status.state == 'EXPIRED':
-        raise DomainError('api_key_expired')
+    try:
+        status = owner.maintenance.key_status(owner.configuration.key_ref, owner.clock.now().astimezone(ZoneInfo('Asia/Taipei')).date())
+    except DomainError as error:
+        if error.code not in ('settings_unavailable', 'validation_failed'):
+            raise
+    else:
+        if status.state == 'EXPIRED':
+            raise DomainError('api_key_expired')
     facade = owner.factory(owner.configuration.environment)
     if not isinstance(facade, ShioajiSDKFacade) or facade.environment is not owner.configuration.environment:
         raise DomainError('capability_missing', 'factory broker environment mismatch')

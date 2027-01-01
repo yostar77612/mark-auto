@@ -20,7 +20,7 @@ from quantlab.trading.application.context import Catalog, ExecutionConfiguration
 from quantlab.trading.application.contracts import SettingsForm
 from quantlab.trading.application.engine import TradingEngine
 from quantlab.trading.domain.calendar import TradingCalendar
-from quantlab.trading.domain.costs import FeeSchedule
+from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.models import CapabilitySnapshot, Environment, Market
 from quantlab.trading.domain.strategy import CompletedBar
 from quantlab.trading.domain.validation import DomainError
@@ -133,6 +133,9 @@ class BrokerRuntime:
         reference_inspector: FilesystemReferenceInspector | None = None,
         historical_bars: dict[str, tuple[CompletedBar, ...]] | None = None,
         automatic_entry_check: Callable[[], None] | None = None,
+        mxf_fee_per_contract: Decimal = DEFAULT_MXF_FEE_PER_CONTRACT,
+        fee_timeline=None,
+        fee_schedule_unreadable: bool = False,
     ) -> TradingEngine:
         """Assemble selected typed resources without login or execution arming.
 
@@ -164,6 +167,9 @@ class BrokerRuntime:
             reference_inspector=reference_inspector,
             historical_bars=historical_bars,
             automatic_entry_check=automatic_entry_check,
+            mxf_fee_per_contract=mxf_fee_per_contract,
+            fee_timeline=fee_timeline,
+            fee_schedule_unreadable=fee_schedule_unreadable,
         )
 
     def connect_read_only(self) -> ConnectionState:
@@ -319,9 +325,36 @@ def connect_profile_engine(launch, resources, *, factory: BrokerClientFactory | 
             runtime.adapter.subscribe(subscriptions)
         journal = Ledger(launch.root / 'broker-trading-v2.sqlite', 'broker-platform-' + launch.environment.value, clock.now())
         runner = SpawnResearchRunner()
+        from .sinopac_settings import SinopacSettingsStore
         from .stock_maintenance import StockMaintenanceStore, official_expiry_dates
 
         maintenance = StockMaintenanceStore(launch.root)
+        try:
+            mirror = SinopacSettingsStore(launch.root).load_fee_mirror()
+            schedule_expected = bool(mirror and mirror.schedule_existed)
+        except DomainError:
+            schedule_expected = False
+        fee_state = maintenance.schedule_state(clock.now().astimezone(ZoneInfo('Asia/Taipei')).date(), schedule_expected=schedule_expected)
+
+        def _check_maintenance():
+            today = clock.now().astimezone(ZoneInfo('Asia/Taipei')).date()
+            try:
+                maintenance.pre_open(
+                    resources.calendar,
+                    today,
+                    settings.broker_secret_ref,
+                    futures_required=bool(settings.futures_account_ref),
+                ).require_automatic_entry()
+            except DomainError as error:
+                if error.code == 'api_key_expiry_unknown' and schedule_expected:
+                    current_fee = maintenance.schedule_state(today, schedule_expected=True)
+                    if current_fee.error_code:
+                        raise DomainError(current_fee.error_code) from None
+                raise
+            current_fee = maintenance.schedule_state(today, schedule_expected=schedule_expected)
+            if current_fee.error_code:
+                raise DomainError(current_fee.error_code)
+
         engine = runtime.compose_engine(
             journal,
             clock,
@@ -332,12 +365,9 @@ def connect_profile_engine(launch, resources, *, factory: BrokerClientFactory | 
             research_runner=runner,
             reference_inspector=FilesystemReferenceInspector((resources.profile.source_path.parent,)),
             historical_bars=dict(resources.history),
-            automatic_entry_check=lambda: maintenance.pre_open(
-                resources.calendar,
-                clock.now().astimezone(ZoneInfo('Asia/Taipei')).date(),
-                settings.broker_secret_ref,
-                futures_required=bool(settings.futures_account_ref),
-            ).require_automatic_entry(),
+            automatic_entry_check=_check_maintenance,
+            fee_timeline=fee_state.timeline,
+            fee_schedule_unreadable=bool(fee_state.error_code),
         )
         engine.official_expiries = official_expiry_dates()
         engine._persist(

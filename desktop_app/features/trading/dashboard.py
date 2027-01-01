@@ -70,6 +70,10 @@ class DashboardWidget(QWidget):
         layout.addWidget(self.data_help)
         self.today = self._label('dashboard_today', ui_text('dashboard.today'))
         layout.addWidget(self.today)
+        self.fee_change_note = self._label('dashboard_fee_change_note', ui_text('ux2.settings.fees_changed_today'))
+        self.fee_change_note.setText(ui_text('ux2.settings.fees_changed_today'))
+        self.fee_change_note.hide()
+        layout.addWidget(self.fee_change_note)
         self.strategy_summary = self._label('overview_strategy_summary', ui_text('v2.strategies'))
         layout.addWidget(self.strategy_summary)
         self.auto_summary = self._label('overview_auto_card', ui_text('m3.overview_card'))
@@ -170,6 +174,7 @@ class DashboardWidget(QWidget):
         )
         self.data_help.set_content(short, display.data_status_text(state))
         self.today.setText(display.today_summary_text(state))
+        self.fee_change_note.setVisible(state.sinopac_connection.fee_changed_today)
         if tables_current:
             # Same-context market revisions change quote cells, not row identities.
             for table, values, columns in (

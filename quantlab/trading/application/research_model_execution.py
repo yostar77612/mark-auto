@@ -71,7 +71,13 @@ CANONICAL_TMF_EXPIRY = date(2000, 1, 1)
 CANONICAL_TMF_EFFECTIVE_AT = datetime(2000, 1, 1, tzinfo=timezone.utc)
 DECISION_SETTLE_DELAY = timedelta(minutes=10)
 # 'journal_failed': the entry itself used up the space kept for exits. A failed write raises before it is looked up here.
-NON_PAUSING_INTRADAY_CODES = ('research_model_size_zero', 'research_model_session_incomplete', 'research_model_margin_insufficient', 'journal_failed')
+NON_PAUSING_INTRADAY_CODES = (
+    'research_model_size_zero',
+    'research_model_session_incomplete',
+    'research_model_margin_insufficient',
+    'journal_failed',
+    'fee_schedule_invalid',
+)
 
 
 def _session_close_at(day: date, settlement: bool) -> datetime:

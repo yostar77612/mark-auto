@@ -307,6 +307,7 @@ class TradingWindow(QMainWindow):
         account_risk=None,
         auto_build=None,
         auto_strategy=None,
+        cancel_pending_fees: bool = False,
         stop_title: StopTitle | None = None,
     ) -> None:
         if auto_build is not None or auto_strategy is not None:
@@ -344,6 +345,7 @@ class TradingWindow(QMainWindow):
                 account_risk=account_risk,
                 auto_build=auto_build,
                 auto_strategy=auto_strategy,
+                cancel_pending_fees=cancel_pending_fees,
             ),
             stop_title,
         )
@@ -675,7 +677,8 @@ class TradingWindow(QMainWindow):
             return
         view = self.broker_panel.view
         if receipt.accepted:
-            self._feedback(connection_line(command.action, view, self._known_error), command)
+            line = ui_text('ux2.settings.fees_cancelled') if command.cancel_pending_fees else connection_line(command.action, view, self._known_error)
+            self._feedback(line, command)
         else:  # final: what the connection does later is not the answer of this command
             reason = reason_text(receipt.code)
             if reason_text(view.error_code) == reason:
@@ -685,7 +688,7 @@ class TradingWindow(QMainWindow):
     def _follow_connection(self) -> None:
         """An accepted connection command goes on in the background; its line follows it as long as it is there."""
         command = self.feedback_bar.owner
-        if not isinstance(command, UiCommand) or command.action not in CONNECTION_ACTIONS:
+        if not isinstance(command, UiCommand) or command.action not in CONNECTION_ACTIONS or command.cancel_pending_fees:
             return
         if self._operation is not None and self._operation.command is command:
             return  # not answered yet
@@ -1114,7 +1117,15 @@ class TradingWindow(QMainWindow):
     def _engine_facts(state: UiState) -> tuple:
         """What the engine derives for the screen without an event of its own. It only decides whether to draw again."""
         protection = tuple((item.lot_id, item.protection) for item in state.positions)
-        return state.engine_state, state.reconciliation_verified, state.automatic.state, state.automatic.reasons, state.issues, protection
+        return (
+            state.engine_state,
+            state.reconciliation_verified,
+            state.automatic.state,
+            state.automatic.reasons,
+            state.issues,
+            protection,
+            state.sinopac_connection.fee_changed_today,
+        )
 
     def closeEvent(self, event) -> None:
         if self.auto_strategies.worker is not None:

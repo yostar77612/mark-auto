@@ -33,7 +33,13 @@ from .manual_contracts import (
     ManualScope as ManualScope,
     ManualTradingView,
 )
-from .sinopac_contracts import SinopacAccountView as SinopacAccountView, SinopacConnectionSettings, SinopacConnectionView, SinopacReadiness as SinopacReadiness
+from .sinopac_contracts import (
+    PendingFeeView as PendingFeeView,
+    SinopacAccountView as SinopacAccountView,
+    SinopacConnectionSettings,
+    SinopacConnectionView,
+    SinopacReadiness as SinopacReadiness,
+)
 
 
 @dataclass(frozen=True)
@@ -255,6 +261,7 @@ class UiCommand:
     auto_strategy: AutoStrategyCommand | None = None
     preparation: PreparationConfirm | None = None  # CONFIRM_AUTOMATIC and CLEAR_STATE_CONFLICT
     correction: CorrectionForm | None = None
+    cancel_pending_fees: bool = False
 
 
 @dataclass(frozen=True)

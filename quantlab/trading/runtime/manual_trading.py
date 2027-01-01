@@ -62,6 +62,7 @@ _USABLE_SECONDS = 29  # every rule downstream takes account facts of at most 30 
 _WAKE_SECONDS = 3.0
 logger = logging.getLogger(__name__)
 ATTEMPT_SOURCE = 'APP_CONFIRMED_SIM_MANUAL_ATTEMPT_KEY_PERMISSION_UNVERIFIED'
+_NO_TIMELINE = object()
 
 
 def _same_catalog(left, right):
@@ -194,12 +195,34 @@ class ManualRuntime:
     def _check_automatic_maintenance(self, engine):
         # Called under the engine writer lock; same owner lock order as submission.
         with self.owner.lock:
-            self.owner.maintenance.pre_open(
-                engine.calendar,
-                self.owner.clock.now().astimezone(ZoneInfo('Asia/Taipei')).date(),
-                self.owner.configuration.key_ref,
-                futures_required=any(market is Market.INDEX_FUTURE for market in engine.manual_markets.values()),
-            ).require_automatic_entry()
+            today = self.owner.clock.now().astimezone(ZoneInfo('Asia/Taipei')).date()
+            schedule_reader = getattr(self.owner.maintenance, 'schedule_state', None)
+            expected = bool(getattr(self.owner, 'fee_schedule_expected', False))
+
+            def read_schedule():
+                if not callable(schedule_reader):
+                    return None
+                try:
+                    return schedule_reader(today, schedule_expected=expected)
+                except TypeError:
+                    return schedule_reader(today)
+
+            try:
+                self.owner.maintenance.pre_open(
+                    engine.calendar,
+                    today,
+                    self.owner.configuration.key_ref,
+                    futures_required=any(market is Market.INDEX_FUTURE for market in engine.manual_markets.values()),
+                ).require_automatic_entry()
+            except DomainError as error:
+                if error.code == 'api_key_expiry_unknown' and expected:
+                    fee_state = read_schedule()
+                    if fee_state is not None and fee_state.error_code:
+                        raise DomainError(fee_state.error_code) from None
+                raise
+            fee_state = read_schedule()
+            if fee_state is not None and fee_state.error_code:
+                raise DomainError(fee_state.error_code)
 
     def _accepted(self):
         view = self.owner.snapshot()
@@ -349,7 +372,14 @@ class ManualRuntime:
                 raise DomainError('state_conflict', 'manual runtime is closing')
             retained = self.resource_store.retain(resources)
         first = resources[0]
-        if any(row.calendar != first.calendar or row.fees != first.fees for row in resources):
+        first_timeline = getattr(first, 'fee_timeline', None)
+        if any(
+            row.calendar != first.calendar
+            or row.fees != first.fees
+            or row.mxf_fee_per_contract != first.mxf_fee_per_contract
+            or getattr(row, 'fee_timeline', None) != first_timeline
+            for row in resources
+        ):
             raise DomainError('capability_missing', 'one explicit calendar and fee basis required')
         accounts = {row.alias: row.native for resource in resources for row in resource.accounts}
         if set(accounts) != set(selected):
@@ -408,6 +438,8 @@ class ManualRuntime:
                         configuration=configuration,
                         fees=first.fees,
                         mxf_fee_per_contract=first.mxf_fee_per_contract,
+                        fee_timeline=first_timeline,
+                        fee_schedule_unreadable=bool(getattr(self.owner, 'fee_schedule_error', '')),
                         source_profile=compute_profile(),
                         research_runner=SpawnResearchRunner(),
                     )
@@ -426,12 +458,31 @@ class ManualRuntime:
             if not obligations <= set(markets):
                 raise DomainError('startup_workspace_incompatible', 'manual obligations lost account market facts')
             old_catalog = engine.catalog if existing_engine else None
+            fees_changed = existing_engine and (engine.fees != first.fees or engine.mxf_fee_per_contract != first.mxf_fee_per_contract)
             engine.gateways = {ref: gateway for ref in set(accounts) | obligations}
             engine.manual_markets = {ref: markets[ref] for ref in engine.gateways}
             engine.configuration, engine.catalog, engine.calendar, engine.fees = configuration, catalog, first.calendar, first.fees
             engine.rollover_witnesses = ()
             engine.rollover_pending = has_calendar_mismatch(engine)
             engine.mxf_fee_per_contract = first.mxf_fee_per_contract
+            engine.fee_timeline = first_timeline
+            engine.fee_schedule_unreadable = bool(getattr(self.owner, 'fee_schedule_error', ''))
+            if (
+                fees_changed
+                and not engine.storage_failed
+                and not engine.state.engine_closed
+                and (not engine.state.stopped or not engine.state.automatic.auto_paused)
+            ):
+                from quantlab.trading.application.automatic_state import pause
+
+                engine._persist(
+                    'fee_schedule_activated',
+                    replace(
+                        engine.state,
+                        stopped=True,
+                        automatic=pause(engine.state.automatic, 'reconciled_waiting_resume'),
+                    ),
+                )
             engine.automatic_capabilities = {row.account_ref: row for resource in resources for row in resource.capabilities}
             engine.automatic_entry_check = lambda: self._check_automatic_maintenance(engine)
             engine.contract_history = self.resource_store.first_observation
@@ -518,6 +569,9 @@ class ManualRuntime:
         from quantlab.trading.ports.manual import ManualPriceLimit
 
         engine = self.bundle.engine
+        first_timeline = getattr(resources[0], 'fee_timeline', None)
+        if any(getattr(resource, 'fee_timeline', None) != first_timeline for resource in resources):
+            raise DomainError('capability_missing', 'one explicit calendar and fee basis required')
         bindings = {row.spec.instrument_id: row for resource in resources for row in resource.bindings}
         changed = any(
             resource.calendar != engine.calendar or resource.fees != engine.fees or resource.mxf_fee_per_contract != engine.mxf_fee_per_contract
@@ -539,6 +593,8 @@ class ManualRuntime:
         if stamp != (current.generation, current.revision, selected, shared):
             raise DomainError('state_conflict', 'resource renewal belongs to an obsolete session')
         with engine.lock:
+            engine.fee_timeline = first_timeline
+            engine.fee_schedule_unreadable = bool(getattr(self.owner, 'fee_schedule_error', ''))
             _update_automatic_margin_sources(engine, resources)
             for resource in resources:
                 for row in resource.capabilities:
@@ -771,15 +827,24 @@ class ManualRuntime:
             stamp = view.generation, view.revision, selected, shared
             if stamp != self.stamp:
                 self._materialize(stamp, self._resources(selected))
-            elif any(row.expires_at <= self.owner.clock.now() for row in self.adapter.capabilities.values()) or (
-                self.owner.resource_factory is None
-                and any(row.parameters is not None and row.form.market is Market.INDEX_FUTURE for row in self.bundle.engine.state.strategies)
-                and _needs_next_future(self.bundle.engine.catalog.instruments)
+            elif (
+                any(row.expires_at <= self.owner.clock.now() for row in self.adapter.capabilities.values())
+                or (
+                    self.bundle.engine is not None
+                    and getattr(self.owner, 'fee_timeline', _NO_TIMELINE) is not _NO_TIMELINE
+                    and self.bundle.engine.fee_timeline != self.owner.fee_timeline
+                )
+                or (
+                    self.owner.resource_factory is None
+                    and any(row.parameters is not None and row.form.market is Market.INDEX_FUTURE for row in self.bundle.engine.state.strategies)
+                    and _needs_next_future(self.bundle.engine.catalog.instruments)
+                )
             ):
                 self._renew_facts(stamp, self._resources(selected))
             self.rollover.sync()
             engine, adapter, service = self.bundle.engine, self.adapter, self.service
             with engine.lock:
+                engine.fee_schedule_unreadable = bool(getattr(self.owner, 'fee_schedule_error', ''))
                 cursors = {row.account_ref: row.sequence for row in engine.state.cursors}
                 instruments = tuple(row.instrument_id for row in engine.catalog.instruments)
                 observed_version = engine.state.version

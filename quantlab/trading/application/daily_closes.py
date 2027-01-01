@@ -7,6 +7,7 @@ from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from .codec import dumps
+from .fee_timeline import effective_costs_for_day, effective_fees_for_day
 from .performance import liquidation_value
 from .sessions import DailyBaselineEvidence, fee_fingerprint
 from quantlab.trading.domain.arithmetic import decimal_operation
@@ -93,7 +94,7 @@ def _research_model_keys(engine):
     return frozenset((row.strategy_id, row.version) for row in engine.state.strategies if is_research_model_parameters(row.parameters))
 
 
-def _financial_fingerprint(engine, reference, instrument_id=None):
+def _financial_fingerprint(engine, reference, instrument_id=None, *, trade_date=None):
     es_keys = _research_model_keys(engine)
     lots = tuple(
         (lot.lot_id, lot.instrument_id, lot.quantity, lot.entry_price, lot.realized_pnl, lot.direction)
@@ -109,25 +110,27 @@ def _financial_fingerprint(engine, reference, instrument_id=None):
         and (instrument_id is None or order.plan.instrument_id == instrument_id)
         and (order.plan.strategy_id, order.plan.strategy_version) not in es_keys
     )
-    return _hash((lots, orders, fee_fingerprint(engine.fees)))
+    day_fees = effective_fees_for_day(engine, trade_date)
+    return _hash((lots, orders, fee_fingerprint(day_fees)))
 
 
 def _changed(engine, close):
-    if close.fee_fingerprint != fee_fingerprint(engine.fees):
+    day_fees = effective_fees_for_day(engine, close.trade_date)
+    if close.fee_fingerprint != fee_fingerprint(day_fees):
         return True
     if close.order_digest:
         from .daily_retention import order_digest
 
         if order_digest(engine, close.account_ref, close.as_of) != (close.order_digest, close.order_count):
             return True
-        return close.consumed_on is None and close.ledger_fingerprint != _financial_fingerprint(engine, close.account_ref)
+        return close.consumed_on is None and close.ledger_fingerprint != _financial_fingerprint(engine, close.account_ref, trade_date=close.trade_date)
     previous = dict(close.order_fingerprints)
     current = {order.order_id: order for order in engine.state.orders if order.plan.account_ref == close.account_ref}
     if any(order_id not in current or _order_fingerprint(engine, current[order_id]) != fingerprint for order_id, fingerprint in previous.items()):
         return True
     if any(order_id not in previous and order.plan.decision_at <= close.as_of for order_id, order in current.items()):
         return True
-    return close.consumed_on is None and close.ledger_fingerprint != _financial_fingerprint(engine, close.account_ref)
+    return close.consumed_on is None and close.ledger_fingerprint != _financial_fingerprint(engine, close.account_ref, trade_date=close.trade_date)
 
 
 def _invalidate(engine, keys):
@@ -170,7 +173,9 @@ def _freeze_quotes(engine, reference, bars):
             or quote.source_at > session.closes_at
         ):
             continue
-        row = ClosingQuote(reference, bar.trade_date, session.closes_at, quote, bar, _financial_fingerprint(engine, reference, bar.instrument_id))
+        row = ClosingQuote(
+            reference, bar.trade_date, session.closes_at, quote, bar, _financial_fingerprint(engine, reference, bar.instrument_id, trade_date=bar.trade_date)
+        )
         rows = (*rows, row)
     if rows != engine.state.daily_closing_quotes:
         engine._persist('daily_closing_quotes_captured', replace(engine.state, daily_closing_quotes=rows))
@@ -196,7 +201,7 @@ def _seal_account(engine, reference, day, calendar):
         request.scope.account_ref == reference and not request.outcome_known for request in engine.state.manual_requests
     ):
         return
-    if any(mark.scope_fingerprint != _financial_fingerprint(engine, reference, mark.quote.instrument_id) for mark in marks):
+    if any(mark.scope_fingerprint != _financial_fingerprint(engine, reference, mark.quote.instrument_id, trade_date=day) for mark in marks):
         _invalidate(engine, {(reference, day)})
         return
     quotes = {mark.quote.instrument_id: mark.quote for mark in marks}
@@ -205,6 +210,7 @@ def _seal_account(engine, reference, day, calendar):
     platform_orders = tuple(order for order in orders if (order.plan.strategy_id, order.plan.strategy_version) not in es_keys)
     if any(lot.quantity and lot.instrument_id not in quotes for lot in lots):
         return
+    day_fees, day_mxf = effective_costs_for_day(engine, day)
     pnl = sum((lot.realized_pnl for lot in lots), ZERO) - sum((order.costs for order in platform_orders if not order.plan.reduce_only), ZERO)
     pnl += sum(
         (
@@ -212,8 +218,8 @@ def _seal_account(engine, reference, day, calendar):
                 engine.catalog.resolve(lot.instrument_id),
                 lot,
                 quotes[lot.instrument_id],
-                engine.fees,
-                mxf_fee_per_contract=engine.mxf_fee_per_contract,
+                day_fees,
+                mxf_fee_per_contract=day_mxf,
             )
             for lot in lots
             if lot.quantity
@@ -230,11 +236,11 @@ def _seal_account(engine, reference, day, calendar):
         now,
         pnl,
         (),
-        _financial_fingerprint(engine, reference),
+        _financial_fingerprint(engine, reference, trade_date=day),
         (),
         calendar.calendar_id,
         calendar.version,
-        fee_fingerprint(engine.fees),
+        fee_fingerprint(day_fees),
         closing_quote_refs=tuple(mark.quote.instrument_id for mark in marks),
         order_digest=digest,
         order_count=count,
@@ -253,7 +259,16 @@ def _compact(engine):
     def facts():
         state = engine.state
         ledger = state.orders, state.positions, state.strategies, state.daily_account_closes, state.daily_close_archives, state.daily_closing_quotes
-        return (*ledger, state.automatic.daily.intents, state.trading_day, engine.fees, engine.catalog, engine.calendar)
+        return (
+            *ledger,
+            state.automatic.daily.intents,
+            state.trading_day,
+            engine.fees,
+            getattr(engine, 'mxf_fee_per_contract', None),
+            getattr(engine, 'fee_timeline', None),
+            engine.catalog,
+            engine.calendar,
+        )
 
     proven = getattr(engine, 'closes_proven_from', ())
     if len(proven) == len(facts()) and all(old is new for old, new in zip(proven, facts())):
@@ -268,6 +283,8 @@ def observe_daily_closes(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> 
 
     with engine.lock:
         _assert_provider(engine)
+        if getattr(engine, 'fee_schedule_unreadable', False):
+            return  # The rate of this day cannot be proved: capture, seal and withdraw nothing until the record is repaired.
         _compact(engine)
         guard = getattr(engine, 'automatic_submission_guard', None)
         if not callable(guard):
@@ -366,6 +383,7 @@ def sealed_close_evidence(engine, target_day, calendar, references, calendar_for
         if judged_envelope is None:
             raise DomainError('daily_close_unverified', 'ledger-wide rollover witness required')
         evidence_calendar = judged_envelope
+    prev_fees = effective_fees_for_day(engine, previous)
     return DailyBaselineEvidence(
         Environment.BROKER_SIMULATION,
         references,
@@ -373,8 +391,8 @@ def sealed_close_evidence(engine, target_day, calendar, references, calendar_for
         target_day,
         evidence_calendar.calendar_id,
         evidence_calendar.version,
-        engine.fees.version,
-        fee_fingerprint(engine.fees),
+        prev_fees.version,
+        fee_fingerprint(prev_fees),
         sum((row.net_pnl for row in closes), ZERO),
         evidence_calendar.day_session(previous).closes_at,
         SOURCE_ID,

@@ -184,6 +184,8 @@ def _prior_closes(
     account_markets: dict[str, Market] | None = None,
     ledger_id: str = '',
     rollover_witnesses: tuple = (),
+    fee_timeline=None,
+    mxf_fee_per_contract=None,
 ):
     from .rollover_witness import RolloverKind, judge_envelope_rollover, judging_calendar
 
@@ -191,7 +193,14 @@ def _prior_closes(
     if not index:
         return ()
     prior = calendar.days[index - 1]
-    old = SimpleNamespace(state=before, catalog=catalog, fees=fees)
+    old = SimpleNamespace(
+        state=before,
+        catalog=catalog,
+        fees=fees,
+        mxf_fee_per_contract=mxf_fee_per_contract,
+        fee_timeline=fee_timeline,
+        clock=SimpleNamespace(now=lambda: now),
+    )
     book_markets = {book.account_ref: book.market for book in before.manual_books if book.market is not None}
     markets = dict(book_markets)
     if account_markets:
@@ -272,6 +281,8 @@ def _check_baseline(
     account_markets: dict[str, Market] | None = None,
     ledger_id: str = '',
     rollover_witnesses: tuple = (),
+    fee_timeline=None,
+    mxf_fee_per_contract=None,
 ) -> bool:
     """Validate the pre-economic baseline projection without reimplementing its financial proofs."""
     _require(
@@ -296,6 +307,8 @@ def _check_baseline(
         account_markets=account_markets,
         ledger_id=ledger_id,
         rollover_witnesses=rollover_witnesses,
+        fee_timeline=fee_timeline,
+        mxf_fee_per_contract=mxf_fee_per_contract,
     )
     if not prior:
         _require(prepared == before, 'no complete verified prior close; baseline cannot be invented')
@@ -321,6 +334,8 @@ def _check_baseline(
         catalog=catalog,
         ledger_id=ledger_id,
         rollover_witnesses=rollover_witnesses,
+        fee_timeline=fee_timeline,
+        mxf_fee_per_contract=mxf_fee_per_contract,
     )
     splits = tuple(sorted((row.account_ref, row.net_pnl) for row in prior))
     _require(evidence.account_previous_close == splits, 'baseline must equal the unchanged prior-close evidence')
@@ -483,6 +498,7 @@ def require_correction_projection(
     account_markets: dict[str, Market] | None = None,
     ledger_id: str = '',
     rollover_witnesses: tuple = (),
+    fee_timeline=None,
 ) -> None:
     """Validate a purely in-memory proposal. The sole existing reducer must supply financial values."""
     now = decision.decision_at
@@ -533,6 +549,8 @@ def require_correction_projection(
         account_markets=account_markets,
         ledger_id=ledger_id,
         rollover_witnesses=rollover_witnesses,
+        fee_timeline=fee_timeline,
+        mxf_fee_per_contract=mxf_fee_per_contract,
     )
     expected_books = prepared.manual_books
     allowed_automatic = (prepared.automatic, pause(prepared.automatic, 'owner_ledger_correction'))
@@ -561,6 +579,7 @@ def require_correction_projection(
                 gateways=account_refs,
                 fees=fees,
                 mxf_fee_per_contract=mxf_fee_per_contract,
+                fee_timeline=fee_timeline,
                 rollover_ledger_id=ledger_id,
                 rollover_witnesses=rollover_witnesses,
             )
@@ -621,8 +640,22 @@ def require_correction_projection(
         )
     else:
         _require(not receipts, 'unexpected non-stock correction receivables')
-    original = SimpleNamespace(state=before, catalog=catalog, fees=fees)
-    final = SimpleNamespace(state=proposed, catalog=catalog, fees=fees)
+    original = SimpleNamespace(
+        state=before,
+        catalog=catalog,
+        fees=fees,
+        mxf_fee_per_contract=mxf_fee_per_contract,
+        fee_timeline=fee_timeline,
+        clock=SimpleNamespace(now=lambda: now),
+    )
+    final = SimpleNamespace(
+        state=proposed,
+        catalog=catalog,
+        fees=fees,
+        mxf_fee_per_contract=mxf_fee_per_contract,
+        fee_timeline=fee_timeline,
+        clock=SimpleNamespace(now=lambda: now),
+    )
     # The exact existing close and archive proofs are used, not cloned hashes.
     _require(
         all(

@@ -602,7 +602,9 @@ class AutomaticRuntime:
                 return
             try:
                 reason = self._health_reason(engine)
-                engine.transient_automatic_reason = owner.settings_error  # shown; a pause would hold back the exits a rule decides
+                fee_error = getattr(self.bundle.sinopac_connection, 'fee_schedule_error', '')
+                engine.fee_schedule_unreadable = bool(fee_error)
+                engine.transient_automatic_reason = owner.settings_error or fee_error  # shown; a pause would hold back the exits a rule decides
                 daily = engine.state.automatic.daily
                 if not reason and daily.authorized_run and daily.owner_stamp != self.owner_stamp():
                     raise DomainError('state_conflict', 'automatic run belongs to a different authenticated owner')

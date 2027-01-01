@@ -15,6 +15,7 @@ from quantlab.trading.adapters.shioaji.account_discovery import DiscoveredAccoun
 from quantlab.trading.adapters.shioaji.stock_grid import CLASSIFICATIONS
 from quantlab.trading.application.context import Catalog
 from quantlab.trading.application.research import BROKER_GENERATED_SPEC_VERSION
+from quantlab.trading.application.fee_timeline import FeeTimeline
 from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.calendar import TradingCalendar
 from quantlab.trading.domain.models import CapabilitySnapshot, InstrumentSpec, Market, QuantityUnit
@@ -45,6 +46,7 @@ class SinopacResources:
     margin_source: str = 'exchange-TAIFEX-TMF-initial-35050-TWD-20260812-observed-20261101'
     fee_source: str = 'application-fee-estimate-v1-not-broker-billing'
     mxf_fee_per_contract: Decimal = DEFAULT_MXF_FEE_PER_CONTRACT
+    fee_timeline: FeeTimeline | None = None
 
 
 def _classification(known, code, exchange, now):
@@ -174,6 +176,18 @@ def generated_resources(owner, account_ref, *, include_next=False):
         if include_next:
             pairs = (*pairs, _future_binding(facade, now, 1, root='TMF', contracts=contracts))
         pairs = (*pairs, *_optional_future_bindings(facade, now, root='MXF', include_next=include_next, contracts=contracts))
+    fee_timeline = None
+    schedule_state = getattr(getattr(owner, 'maintenance', None), 'schedule_state', None)
+    if callable(schedule_state):
+        try:
+            today = now.astimezone(ZoneInfo('Asia/Taipei')).date()
+            expected = bool(getattr(owner, 'fee_schedule_expected', False))
+            try:
+                fee_timeline = schedule_state(today, schedule_expected=expected).timeline
+            except TypeError:
+                fee_timeline = schedule_state(today).timeline
+        except DomainError:
+            fee_timeline = None
     discount = owner.configuration.fee_discount
     mxf_fee = owner.configuration.mxf_fee_per_contract
     fees = FeeSchedule.taiwan(
@@ -212,4 +226,5 @@ def generated_resources(owner, account_ref, *, include_next=False):
         (capability,),
         limits,
         mxf_fee_per_contract=mxf_fee,
+        fee_timeline=fee_timeline,
     )
