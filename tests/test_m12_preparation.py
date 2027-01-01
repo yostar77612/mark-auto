@@ -6,8 +6,6 @@ The native SDK is an offline double. Only its fake orders are counted; nothing h
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from hashlib import sha256
-import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -582,13 +580,13 @@ class EvidenceTests(unittest.TestCase):
 
     day = PreparationTests.day
     bundle = PreparationTests.bundle
+    FUTURE = 'mixed-open-future v1'
 
-    def update_the_program(self):
-        """Another build of the producer: every saved research is out of date, nothing else of the book changes."""
-        manifest = self.engine.profile.source_manifest
-        manifest = ((manifest[0][0], 'f' * 64), *manifest[1:])
-        digest = sha256(json.dumps(manifest, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
-        self.engine.profile = replace(self.engine.profile, source_manifest=manifest, source_digest=digest)
+    def outdate_the_future(self):
+        """The research of the future stops matching and nothing else changes: closes, and the research of the stock, stay good."""
+        rows = self.engine.state.strategies
+        research = replace(loads(rows[-1].research_blob), fingerprint='f' * 64)
+        self.host.persist(strategies=(*rows[:-1], replace(rows[-1], research_blob=dumps(research))))
 
     def bar(self, end, price):
         fixture, spec = self.fixture, self.fixture.case.spec
@@ -600,17 +598,16 @@ class EvidenceTests(unittest.TestCase):
         return at
 
     def evidence(self, view):
-        return sorted((row.subject, row.state, row.code) for row in view.items if row.key == 'evidence')
+        return [(row.subject, row.state, row.code) for row in view.items if row.key == 'evidence']
 
     def test_research_the_entry_would_refuse_is_not_reported_as_ready(self):
         host = self.day(lock='')
         self.assertEqual(self.evidence(host.prepare()), [('', 'PASS', '')])
-        self.update_the_program()
+        self.outdate_the_future()
 
         view = host.prepare()
 
-        stale = 'FAIL', 'strategy_evidence_stale'
-        self.assertEqual(self.evidence(view), [('daily-next-session-native v1', *stale), ('mixed-open-future v1', *stale)])
+        self.assertEqual(self.evidence(view), [(self.FUTURE, 'FAIL', 'strategy_evidence_stale')])
         self.assertFalse(view.ready)
         receipt = host.confirm(view)
         self.assertEqual((receipt.accepted, receipt.code), (False, 'strategy_evidence_stale'))
@@ -623,18 +620,31 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(self.engine.state.automatic.auto_paused)
         self.assertIn('strategy_evidence_stale', self.engine.state.automatic.reasons)
 
-    def test_the_named_remedies_clear_it(self):
+    def test_a_changed_term_of_a_contract_is_named(self):
         host = self.day(lock='')
-        self.update_the_program()
-        stock, future = (f'{row.strategy_id}:{row.version}' for row in self.engine.state.strategies)
-        with self.engine.lock:
-            self.engine.disable_strategy(stock)
-            self.engine.validate_strategy(future)
-            run_research(self.engine, future, self.engine.history[self.fixture.case.spec.instrument_id])
-            self.engine.deploy(future)
-        view = host.prepare()
-        self.assertEqual(self.evidence(view), [('', 'PASS', '')])
-        self.assertTrue(view.ready, failed(view))
+        future = self.fixture.case.spec.instrument_id
+        self.engine.catalog = Catalog(
+            tuple(replace(row, tick_size=row.tick_size * 2) if row.instrument_id == future else row for row in self.engine.catalog.instruments)
+        )
+        self.assertEqual(self.evidence(host.prepare()), [(self.FUTURE, 'FAIL', 'strategy_evidence_stale')])
+
+    def test_the_named_remedies_clear_it(self):
+        for remedy in ('disable', 'research again'):
+            with self.subTest(remedy):
+                host = self.day(lock='')
+                self.outdate_the_future()
+                future = self.engine.state.strategies[-1]
+                reference = f'{future.strategy_id}:{future.version}'
+                with self.engine.lock:
+                    if remedy == 'disable':
+                        self.engine.disable_strategy(reference)
+                    else:
+                        self.engine.validate_strategy(reference)
+                        run_research(self.engine, reference, self.engine.history[self.fixture.case.spec.instrument_id])
+                        self.engine.deploy(reference)
+                view = host.prepare()
+                self.assertEqual(self.evidence(view), [('', 'PASS', '')])
+                self.assertTrue(view.ready, failed(view))
 
     def test_a_held_lot_is_warned_about_and_its_exit_still_goes_out(self):
         host = self.day(lock='')
@@ -644,12 +654,12 @@ class EvidenceTests(unittest.TestCase):
         native.fill(native.trades[-1], 1, D('25000'))
         self.fixture.adopt(at + timedelta(seconds=1))
         self.assertTrue(any(row.quantity for row in self.engine.state.positions))
-        self.update_the_program()
+        self.outdate_the_future()
         automatic.pause_automatic(self.engine, 'program_restarted')
 
         view = host.prepare()
 
-        self.assertEqual({row[1:] for row in self.evidence(view)}, {('WARN', 'strategy_evidence_stale')})
+        self.assertEqual(self.evidence(view), [(self.FUTURE, 'WARN', 'strategy_evidence_stale')])
         self.assertTrue(view.ready, failed(view))
         self.assertTrue(host.confirm(view).accepted)
         self.bar((9, 15), D('24998'))
@@ -657,23 +667,24 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(self.engine.state.orders[-1].plan.reduce_only)
 
     def test_the_official_history_is_read_ahead_of_the_locks(self):
+        """The cache that an entry reads from is emptied by every minute bar, so the check takes what was just read."""
         host = self.day(lock='')
-        source, read = self.engine.daily_signal_source, set()
+        source = self.engine.daily_signal_source
         history = source.history
         self.engine.daily_signal_cached_only = True
-
-        def only_what_was_read(instrument_id, calendar, *, through, start=None):
-            return history(instrument_id, calendar, through=through, start=start) if (instrument_id, through, start) in read else None
+        readings = []
 
         def reading(instrument_id, calendar, *, through, start=None):
-            read.add((instrument_id, through, start))
+            readings.append(instrument_id)
+            if len(readings) == 1:
+                raise DomainError('daily_signal_source_unverified', 'official cache changed while verifying history')
             # The engine goes on writing while the history is read; the command is still the one that was current.
             host.persist()
             return history(instrument_id, calendar, through=through, start=start)
 
-        with patch.object(source, 'cached_history', only_what_was_read), patch.object(source, 'history', reading):
+        with patch.object(source, 'cached_history', Mock(return_value=None)), patch.object(source, 'history', reading):
             view = host.prepare()
-            self.assertTrue(read)
+            self.assertEqual(len(readings), 2)
             self.assertEqual(self.evidence(view), [('', 'PASS', '')])
             self.assertTrue(view.ready, failed(view))
             self.assertTrue(host.confirm(view).accepted)

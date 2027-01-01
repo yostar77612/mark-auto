@@ -172,14 +172,30 @@ def prepare_daily_sources(bundle, engine) -> Prepared | None:
     return None if needs is None else _prepare(needs, lambda: _ended(bundle, engine))
 
 
-def warm_evidence_sources(bundle, engine) -> tuple[tuple[tuple[str, int], str], ...]:
-    """Read ahead of the locks what the evidence check of the owner's preparation reads, as a deployment does.
+def _read_evidence_history(source, instrument_id, calendar, basis):
+    """The verified history with its projection prepared, or the code of why there is none."""
+    code = ''
+    for _ in range(2):  # a bar written while the store is being read fails that one reading
+        try:
+            history = source.history(instrument_id, calendar, through=basis.end, start=basis.start)
+            prepare_daily_projection(history, calendar, basis, basis.end)
+            return history
+        except DomainError as error:
+            code = error.code
+            if code not in ('daily_signal_source_unverified', 'official_stock_invalid'):
+                break
+    return code
 
-    The loop above reads nothing for a paused run. Returned is why a strategy could not be read, by its identity.
+
+def read_evidence_histories(bundle, engine) -> tuple:
+    """Read ahead of the locks what the evidence check of the owner's preparation reads, by (strategy_id, version).
+
+    The loop above reads nothing for a paused run. The result goes to the check as it is: the store's cache of it does not
+    survive the next minute bar.
     """
     if not _applies(bundle, engine):
         return ()
-    wanted, failures = [], []
+    wanted = []
     with bundle.lock, engine.lock:
         source = engine.daily_signal_source
         if source is None or _ended(bundle, engine):
@@ -194,13 +210,7 @@ def warm_evidence_sources(bundle, engine) -> tuple[tuple[tuple[str, int], str], 
                     wanted.append(((record.strategy_id, record.version), record.form.instrument_id, calendar, result.daily_basis))
             except DomainError:
                 continue  # the check under the locks meets the same and answers for it
-    for identity, instrument_id, calendar, basis in wanted:
-        try:
-            history = source.history(instrument_id, calendar, through=basis.end, start=basis.start)
-            prepare_daily_projection(history, calendar, basis, basis.end)
-        except DomainError as error:
-            failures.append((identity, error.code))
-    return tuple(failures)
+    return tuple((identity, _read_evidence_history(source, *rest)) for identity, *rest in wanted)
 
 
 class DailySources:

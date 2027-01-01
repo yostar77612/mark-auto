@@ -21,6 +21,7 @@ from test_official_daily_import import calendar, FIXTURES
 
 from quantlab.trading.adapters.shioaji.sdk import InstrumentBinding
 from quantlab.trading.adapters.shioaji.stock_grid import COMMON_STOCK_BANDS, COMMON_STOCK_RULE, StockGridEvidence
+from quantlab.trading.application import automatic, preparation
 from quantlab.trading.application.account_risk import seed_account_baseline
 from quantlab.trading.application.codec import loads
 from quantlab.trading.application.context import Catalog
@@ -440,6 +441,28 @@ class OfficialDailyRuntimeEndToEndTests(unittest.TestCase):
         self.assertEqual(fixture.engine.state.automatic.daily.intents[0].phase, 'READY')
         self.assertFalse(fixture.engine.storage_failed)
         self.assertEqual(fixture.placed(), fixture.initial_orders)
+
+    def test_a_minute_bar_written_during_a_preparation_does_not_make_good_research_look_bad(self):
+        fixture = self.fixture
+        fixture.deploy()
+        automatic.pause_automatic(fixture.engine, 'program_restarted')
+        reconcile = preparation._reconcile
+        start = fixture.clock.now().replace(second=0, microsecond=0) - timedelta(minutes=1)
+        bar = LiveBar(fixture.spec.instrument_id, start, start + timedelta(minutes=1), start.date(), 'DAY', *(D('11.65'),) * 4, 1, final=True)
+
+        def written_meanwhile(engine, history=None):
+            fixture.bundle.kline_store.upsert((bar,), source='LIVE_TICKS')  # what the terminal does for every finished minute
+            return reconcile(engine, history)
+
+        command = UiCommand(
+            UiAction.PREPARE_AUTOMATIC, fixture.engine.state.version + fixture.bundle.version_offset, environment=SIM, account_ref=fixture.stock_ref
+        )
+        with patch.object(preparation, '_reconcile', written_meanwhile):
+            receipt = fixture.bundle.execute(command)
+
+        self.assertTrue(receipt.accepted, receipt)
+        rows = [(row.state, row.code) for row in receipt.preparation.items if row.key == 'evidence']
+        self.assertEqual(rows, [('PASS', '')])
 
 
 if __name__ == '__main__':

@@ -20,6 +20,7 @@ from .preparation_contracts import PreparationConfirm, PreparationItem, Preparat
 from .sessions import resolve_session
 from .state import AppState
 from quantlab.trading.domain.automatic_calendar import TAIPEI, automatic_day_calendar
+from quantlab.trading.domain.daily_signal_data import OfficialDailyHistory
 from quantlab.trading.domain.models import Environment, Market, OrderStatus, Side
 from quantlab.trading.domain.strategy import is_index_future_contract, is_research_model_parameters
 from quantlab.trading.domain.validation import DomainError
@@ -42,8 +43,9 @@ class OwnerFacts:
     code: str  # why the owner is not available
     preflight: tuple[tuple[str, PreflightFacts], ...]
     settings_error: str = ''
-    # Why the official daily history of a strategy could not be read ahead of the locks: (strategy_id, version), code
-    source_errors: tuple[tuple[tuple[str, int], str], ...] = ()
+    # What was read of the official daily history ahead of the locks, by (strategy_id, version): the verified history, or
+    # the code of why there is none. Every minute bar written meanwhile empties the cache that an entry reads from.
+    read_ahead: tuple[tuple[tuple[str, int], 'OfficialDailyHistory | str'], ...] = ()
 
 
 def _code_of(check: Callable[[], object]) -> str:
@@ -173,13 +175,15 @@ def _evidence_items(engine: 'TradingEngine', owner: OwnerFacts) -> list[Preparat
     A held lot keeps the confirmation open, because its exit by signal needs a resumed run: the owner is warned instead.
     """
     active = tuple(row for row in engine.state.strategies if row.parameters is not None and row.state == 'ACTIVE')
-    held, unread, rows = _holds_typed_lot(engine), dict(owner.source_errors), []
+    held, ahead, rows = _holds_typed_lot(engine), dict(owner.read_ahead), []
     for record in active:
-        code = _code_of(partial(engine._assert_strategy_evidence, record))
+        read = ahead.get((record.strategy_id, record.version))
+        history = read if isinstance(read, OfficialDailyHistory) else None
+        code = _code_of(partial(engine._assert_strategy_evidence, record, history=history))
         if not code:
             continue
-        if code == 'daily_signal_not_available':  # under the locks only what was read ahead is there; say why it is not
-            code = unread.get((record.strategy_id, record.version), code)
+        if code == 'daily_signal_not_available' and isinstance(read, str):
+            code = read
         state = 'WARN' if held else 'FAIL' if code in OUTDATED else 'UNKNOWN'
         rows.append(PreparationItem('evidence', state, code, subject=f'{record.form.name} v{record.version}'))
     return rows or [_item('evidence', '') for _ in active[:1]]

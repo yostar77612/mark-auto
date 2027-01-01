@@ -471,7 +471,8 @@ class TradingEngine:
             spec = replace(spec, margin=None)
         return effective_strategy_spec(spec)
 
-    def _assert_strategy_evidence(self, strategy: StrategyRecord) -> None:
+    def _assert_strategy_evidence(self, strategy: StrategyRecord, *, history=None) -> None:
+        """history: official daily history verified just before. Only the preparation passes it; orders read their own."""
         from .research import ResearchResult, research_fingerprint
 
         evidence = loads(strategy.research_blob) if strategy.research_blob else None
@@ -499,7 +500,7 @@ class TradingEngine:
             raise DomainError('strategy_evidence_stale', 'current rules, costs, instrument, calendar or producer do not match research')
         from .daily_signal_data import official_daily_result
 
-        official_daily_result(self, strategy, evidence)
+        official_daily_result(self, strategy, evidence, history=history)
 
     def deploy(self, reference: str) -> None:
         strategy = self.strategy(reference)

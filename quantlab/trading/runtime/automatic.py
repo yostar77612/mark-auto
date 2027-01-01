@@ -19,7 +19,7 @@ from quantlab.trading.domain.models import Environment, HoldingKind, Market, Ord
 from quantlab.trading.domain.strategy import is_index_future_contract
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation
-from .daily_source_cache import DailySources, warm_evidence_sources
+from .daily_source_cache import DailySources, read_evidence_histories
 from .preflight import sinopac_preflight_facts
 
 MAX_QUEUED_BATCHES = 4096
@@ -743,7 +743,7 @@ class AutomaticRuntime:
                 return reason
         return ''
 
-    def _owner_facts(self, source_errors=()):
+    def _owner_facts(self, read_ahead=()):
         """Cached facts of every account. An owner that is not available is an answer here, not a fault."""
         from quantlab.trading.application.preparation import OwnerFacts
 
@@ -753,15 +753,15 @@ class AutomaticRuntime:
         try:
             for reference in sorted(engine.gateways):
                 rows.append((reference, sinopac_preflight_facts(self.bundle, reference)))
-            return OwnerFacts(self.owner_stamp(), '', tuple(rows), settings_error, source_errors)
+            return OwnerFacts(self.owner_stamp(), '', tuple(rows), settings_error, read_ahead)
         except DomainError as error:
-            return OwnerFacts('', error.code, tuple(rows), settings_error, source_errors)
+            return OwnerFacts('', error.code, tuple(rows), settings_error, read_ahead)
 
-    def _preparation(self, engine, command, source_errors):
+    def _preparation(self, engine, command, read_ahead):
         """Runs with the composition, engine and owner locks held, so nothing changes between the checks and the resume."""
         from quantlab.trading.application import preparation
 
-        read = partial(self._owner_facts, source_errors)
+        read = partial(self._owner_facts, read_ahead)
         if command.action is UiAction.PREPARE_AUTOMATIC:
             self.prepared = ''
             view = preparation.prepare(engine, read)
@@ -802,10 +802,10 @@ class AutomaticRuntime:
         try:
             # The official daily history takes seconds to read, so it is read before any lock. The engine writes events
             # meanwhile: a command that was current when it arrived is not refused for that.
-            arrived, source_errors = None, ()
+            arrived, read_ahead = None, ()
             if command.action in (UiAction.PREPARE_AUTOMATIC, UiAction.CONFIRM_AUTOMATIC):
                 arrived = engine.state.version + offset
-                source_errors = warm_evidence_sources(bundle, engine)
+                read_ahead = read_evidence_histories(bundle, engine)
             with bundle.lock, engine.lock, owner.lock if owner is not None else nullcontext():
                 if (
                     bundle.closing
@@ -822,7 +822,7 @@ class AutomaticRuntime:
                 if engine.storage_failed:
                     raise DomainError('engine_fault')  # only a restart helps; every other answer would name a remedy that cannot work
                 if command.action in PREPARATION_ACTIONS:
-                    return self._preparation(engine, command, source_errors)
+                    return self._preparation(engine, command, read_ahead)
                 resolved_reference = ''
                 if command.action is UiAction.DECLARE_DAILY_NOT_SENT:
                     from quantlab.trading.application.daily_resolution import declare_daily_not_sent

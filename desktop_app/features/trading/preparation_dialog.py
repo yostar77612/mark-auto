@@ -244,8 +244,11 @@ class PreparationDialog(QDialog):
                 subject = ui_text('prepare.strategy').format(row.subject) if row.subject else ''
                 heading = {'FAIL': 'prepare.failed', 'WARN': 'prepare.warning'}.get(row.state, 'prepare.unknown')
                 text = ui_text(heading) + account + subject + '\n' + self._text(row.code)
-                if row.key == 'evidence' and row.state != 'UNKNOWN':
-                    text += '\n' + ui_text('prepare.evidence_held' if row.state == 'WARN' else 'prepare.evidence_remedy')
+                if row.key == 'evidence':
+                    remedy = {'FAIL': 'prepare.evidence_remedy', 'WARN': 'prepare.evidence_held'}.get(row.state, 'prepare.evidence_retry')
+                    text += '\n' + ui_text(remedy)
+                    if row.state == 'WARN' and row.code.startswith('daily_signal_'):  # the signal exit reads the same data
+                        text += '\n' + ui_text('prepare.evidence_no_signal_exit')
             elif row.code:
                 text = text + '\n' + self._text(row.code)
             label = _plain(f'preparation_item_{row.key}', text)

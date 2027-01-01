@@ -4244,7 +4244,9 @@
       "prepare.warning": "⚠ 注意（仍可恢復）",
       "prepare.ready_warned": "可以恢復自動交易，但有 {0} 項要注意，請先看下方說明。",
       "prepare.evidence_remedy": "處理方式：到策略頁對這個策略依序按「驗證所選規則」「研究所選策略」，再啟用；暫時不用就按「停用策略」。完成後按「重新檢查」。",
-      "prepare.evidence_held": "目前有策略持倉，所以不擋恢復，讓依訊號的出場能照常執行。但進場時若仍沒通過，整個自動交易會再暫停，包含依訊號的出場；要避免的話，先到策略頁停用這個策略（持倉的出場規則不變），再按「重新檢查」。"
+      "prepare.evidence_held": "目前有策略持倉，為了不卡住出場，仍可以恢復。但進場時若仍沒通過，整個自動交易會再暫停，包含依訊號的出場；要避免的話，先到策略頁停用這個策略（持倉的出場規則不變），再按「重新檢查」。",
+      "prepare.evidence_retry": "處理方式：先按「重新檢查」；一直出現時，到策略頁重新研究，或停用這個策略。",
+      "prepare.evidence_no_signal_exit": "如果這個策略有持倉，問題排除前它依訊號的出場不會判定；停損仍照常送出，請自行留意部位。"
     }
   },
   "aliases": {
@@ -9816,7 +9818,9 @@
       "prepare.warning": "⚠ 注意（仍可恢復）",
       "prepare.ready_warned": "可以恢復自動交易，但有 {0} 項要注意，請先看下方說明。",
       "prepare.evidence_remedy": "處理方式：到策略頁對這個策略依序按「驗證所選規則」「研究所選策略」，再啟用；暫時不用就按「停用策略」。完成後按「重新檢查」。",
-      "prepare.evidence_held": "目前有策略持倉，所以不擋恢復，讓依訊號的出場能照常執行。但進場時若仍沒通過，整個自動交易會再暫停，包含依訊號的出場；要避免的話，先到策略頁停用這個策略（持倉的出場規則不變），再按「重新檢查」。",
+      "prepare.evidence_held": "目前有策略持倉，為了不卡住出場，仍可以恢復。但進場時若仍沒通過，整個自動交易會再暫停，包含依訊號的出場；要避免的話，先到策略頁停用這個策略（持倉的出場規則不變），再按「重新檢查」。",
+      "prepare.evidence_retry": "處理方式：先按「重新檢查」；一直出現時，到策略頁重新研究，或停用這個策略。",
+      "prepare.evidence_no_signal_exit": "如果這個策略有持倉，問題排除前它依訊號的出場不會判定；停損仍照常送出，請自行留意部位。",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
       "ui.campaign_generator.text_1": "模型研究僅支援官方 ChatGPT 訂閱；不提供本機模型或付費 API 備援",
@@ -15385,7 +15389,9 @@
     "prepare.warning",
     "prepare.ready_warned",
     "prepare.evidence_remedy",
-    "prepare.evidence_held"
+    "prepare.evidence_held",
+    "prepare.evidence_retry",
+    "prepare.evidence_no_signal_exit"
   ],
   "alias_order": [
     "ui.research_controls.text_1",
