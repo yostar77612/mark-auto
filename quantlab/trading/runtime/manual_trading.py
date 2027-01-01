@@ -527,6 +527,7 @@ class ManualRuntime:
             engine.mxf_fee_per_contract = first.mxf_fee_per_contract
             engine.automatic_capabilities = {row.account_ref: row for resource in resources for row in resource.capabilities}
             engine.automatic_entry_check = lambda: self._check_automatic_maintenance(engine)
+            engine.contract_history = self.resource_store.first_observation
             from .official_daily_source import OfficialDailyStockSource
             from .stock_maintenance import official_expiry_dates
 

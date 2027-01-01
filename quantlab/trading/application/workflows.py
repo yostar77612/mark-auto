@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -45,6 +45,17 @@ def _store_research(engine: 'TradingEngine', record: 'StrategyRecord', evidence:
     )
 
 
+def observed_since(engine: 'TradingEngine', spec) -> datetime:
+    """Since when research may use data for this contract.
+
+    A broker-read ``effective_at`` is only the time of the latest read, so a restart would discard the history the
+    application has already seen. ``contract_history`` answers with the earliest retained read of the same terms.
+    """
+    history = getattr(engine, 'contract_history', None)
+    first = None if history is None else history(engine.catalog.resolve(spec.instrument_id))
+    return spec.effective_at if first is None else min(first.spec.effective_at, spec.effective_at)
+
+
 def run_research(engine: 'TradingEngine', reference: str, bars: tuple['CompletedBar', ...]) -> None:
     record = engine.strategy(reference)
     if record.state not in ('RULE_VALID', 'RESEARCHED'):
@@ -84,7 +95,8 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
         _store_research(engine, record, RESEARCH_MODEL_EVIDENCE, result)
         return
     spec = engine._strategy_spec(engine.catalog.resolve(record.form.instrument_id), record)
-    training = tuple(bar for bar in bars if spec.effective_at <= bar.opened_at and bar.available_at < now)
+    since = observed_since(engine, spec)
+    training = tuple(bar for bar in bars if since <= bar.opened_at and bar.available_at < now)
     calendar, fees, profile = engine._strategy_calendar(record, spec.instrument_id), engine.fees, engine.profile
     official = (
         record.form.environment is Environment.BROKER_SIMULATION
@@ -107,7 +119,7 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
                 session.trade_date
                 for session in calendar.sessions
                 if session.kind == 'DAY'
-                and spec.effective_at <= session.opens_at
+                and since <= session.opens_at
                 and session.closes_at < now
                 and session.trade_date < now.astimezone(ZoneInfo('Asia/Taipei')).date()
             )

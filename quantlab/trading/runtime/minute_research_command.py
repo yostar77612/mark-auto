@@ -4,9 +4,14 @@ The strategy record is never changed: the host already stores the result in its 
 this command only returns a short summary. The result cannot enable the strategy.
 """
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 
+from quantlab.trading.application.codec import dumps
 from quantlab.trading.application.contracts import UiCommand, UiReceipt
+from quantlab.trading.application.workflows import observed_since
+from quantlab.trading.domain.minute_contract import HistoricalContractEvidence
 from quantlab.trading.domain.minute_research import MinuteResearchSettings
 from quantlab.trading.domain.models import Environment, HoldingKind, Market
 from quantlab.trading.domain.strategy import is_tmf
@@ -31,9 +36,9 @@ def _summary(settings: MinuteResearchSettings, result) -> str:
     return '|'.join(values)
 
 
-def _settings(spec, calendar, record, now: datetime) -> MinuteResearchSettings:
-    # Only sessions inside the current contract's life: older days would need historical contract evidence.
-    sessions = tuple(s for s in calendar.sessions if s.kind == 'DAY' and spec.effective_at <= s.opens_at and s.closes_at < now)[-MAX_SESSIONS:]
+def _settings(since: datetime, calendar, record, now: datetime) -> MinuteResearchSettings:
+    # Only sessions since the contract was first observed: older days would need historical contract evidence.
+    sessions = tuple(s for s in calendar.sessions if s.kind == 'DAY' and since <= s.opens_at and s.closes_at < now)[-MAX_SESSIONS:]
     if len(sessions) < MIN_SESSIONS:
         raise DomainError('calendar_missing', 'too few closed sessions for the current contract')
     return MinuteResearchSettings(
@@ -44,6 +49,23 @@ def _settings(spec, calendar, record, now: datetime) -> MinuteResearchSettings:
         minimum=0,
         maximum=MAXIMUM_HOLD_MINUTES,
     )
+
+
+def _with_observation(settings, engine, spec, calendar) -> MinuteResearchSettings:
+    """Sessions older than the latest broker read are covered by the retained first read of the same contract."""
+    if calendar.day_session(settings.first_day).opens_at >= spec.effective_at:
+        return settings
+    current = engine.catalog.resolve(spec.instrument_id)
+    first = engine.contract_history(current)
+    evidence = HistoricalContractEvidence(
+        current,
+        first.sdk_code,
+        first.spec.effective_at,
+        calendar.day_session(settings.last_day).closes_at,
+        'markauto-retained-broker-observation',
+        sha256(dumps(first).encode()).hexdigest(),
+    )
+    return replace(settings, historical_contract=evidence)
 
 
 def run_minute_command(bundle, command: UiCommand) -> UiReceipt:
@@ -72,7 +94,8 @@ def run_minute_command(bundle, command: UiCommand) -> UiReceipt:
                     raise DomainError('validation_failed', 'minute research requires a TMF contract')
                 calendar = engine._strategy_calendar(record, spec.instrument_id)
                 now = engine.clock.now()
-                settings = _settings(spec, calendar, record, now)
+                settings = _settings(observed_since(engine, spec), calendar, record, now)
+                settings = _with_observation(settings, engine, spec, calendar)
         receipt = bundle.research_minutes(record, settings, calendar=calendar, deadline=datetime.now(timezone.utc) + BUDGET)
     except DomainError as error:
         return UiReceipt(False, error.code, '')
