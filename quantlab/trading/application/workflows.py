@@ -56,6 +56,21 @@ def observed_since(engine: 'TradingEngine', spec) -> datetime:
     return spec.effective_at if first is None else min(first.spec.effective_at, spec.effective_at)
 
 
+def _since_latest_ex_date(record: 'StrategyRecord', history, days: tuple) -> tuple:
+    """Official events are price ratios only, so what a position held across an ex-date earned is unknown.
+
+    Research therefore covers the sessions from the latest ex-date on, where no position can cross one.
+    A same-day policy never holds across one and keeps every session.
+    """
+    if not history.events or not record.policy.max_days:
+        return days
+    latest = max(event.ex_date for event in history.events)
+    kept = tuple(day for day in days if day >= latest)
+    if len(kept) < record.policy.max_days + 6:  # the coverage research() asks for
+        raise DomainError('stock_history_since_ex_date_short', 'too few completed official days since the latest ex-date')
+    return kept
+
+
 def run_research(engine: 'TradingEngine', reference: str, bars: tuple['CompletedBar', ...]) -> None:
     record = engine.strategy(reference)
     if record.state not in ('RULE_VALID', 'RESEARCHED'):
@@ -128,6 +143,8 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
             daily_history = source.history(spec.instrument_id, calendar, through=days[-1], start=days[0])
             if not isinstance(daily_history, OfficialDailyHistory) or daily_history.observed_at > engine.clock.now():
                 raise DomainError('daily_signal_source_unverified', 'trusted observed official history required')
+            daily_history = daily_history.trim(days[0], days[-1])
+            days = _since_latest_ex_date(record, daily_history, days)
             daily_history = daily_history.trim(days[0], days[-1])
             training = daily_history.raw_completed(calendar)
         arguments = {'source_profile': profile}
