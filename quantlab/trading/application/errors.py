@@ -58,6 +58,9 @@ V2_ERROR_TEXT = {
     'stock_entitlement_unknown': ErrorText(
         '研究持倉跨越尚未確認經濟權益的除權息事件，未產生證據。', '補齊可驗證的現金或股票權益資訊；不得由參考價比率猜測損益。'
     ),
+    'stock_history_since_ex_date_short': ErrorText(
+        '最近一次除權息日之後的官方日 K 不足，暫時不能研究。', '研究只使用最近一次除權息日起的資料；累積到「最長持有天數加 6」個交易日後再研究。'
+    ),
     'official_stock_invalid': ErrorText('官方股票資料未通過驗證，原資料已保留。', '核對上市／上櫃來源格式與日期後重新匯入。'),
     'official_stock_consent_required': ErrorText('尚未同意下載官方股票資料。', '確認來源及日期後明確執行下載。'),
     'official_stock_coverage_missing': ErrorText('股票日線尚未完整涵蓋研究區間。', '補齊至少五年的官方日線與除權息資料，不使用不完整資料產生證據。'),
