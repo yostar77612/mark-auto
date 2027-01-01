@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -362,3 +363,86 @@ class SecondJoinWithoutRestartTests(Base):
             item = app.baseline_item(view)
             self.state_line(app, f'may-after-trade logins={app.broker.login_count()} baseline={item.state}/{item.code} failed={failed(view)}')
             self.assertEqual(item.state, 'PASS', failed(view))
+
+
+def morning(case, app):
+    app.restart(rehearsal.taipei(D2, 9, 10), wait_rollover=True, run_diagnostic=False)
+    app.clock.value += timedelta(seconds=3)
+    app.emit_all_quotes()
+    app.cycle()
+    app.resume_manual_all()
+    app.clock.value += timedelta(seconds=3)
+    app.emit_all_quotes()
+    app.diagnostic()
+    app.clock.value += timedelta(seconds=3)
+    app.emit_all_quotes()
+    app.cycle()
+    view = case.assert_ready_rolled(app, 'morning')
+    case.assertTrue(app.confirm(view).accepted)
+
+
+class SyntheticActivity(Base):
+    """The comparison is a pure function of one captured snapshot: vary only the ledger history in it."""
+
+    def test_activity_matrix(self):
+        app = self.running_d2()
+        morning(self, app)
+        app.resource_transform = _add_month_to_resources(app, offset=2)
+        app.advance_and_renew(rehearsal.taipei(D2, 10, 0), wait_rollover=True)
+        coordinator = app.bundle.manual_runtime.rollover
+        coordinator.wait()
+        coordinator.reset()
+        snap, _ = coordinator._capture()
+        self.assertIsNotNone(snap)
+        states = rollover_runtime._read_resource_journal(snap.journal_path)
+        seen = rollover_runtime._first_seen_time(states, 'TMF:202704')
+        account = app.fut_alias
+        order = snap.orders[-1]
+        second = timedelta(seconds=1)
+
+        def order_at(moment, **extra):
+            return replace(
+                order,
+                order_id='synthetic',
+                plan=replace(order.plan, instrument_id='TMF:202704', decision_at=moment, deadline=moment + timedelta(minutes=5)),
+                **extra,
+            )
+
+        def request_at(moment):
+            return SimpleNamespace(
+                scope=SimpleNamespace(account_ref=account), plan=SimpleNamespace(instrument_id='TMF:202704', decision_at=moment), order_id=''
+            )
+
+        def quote(day, moment):
+            return SimpleNamespace(
+                account_ref=account,
+                trade_date=day,
+                quote=SimpleNamespace(instrument_id='TMF:202704', source_at=moment),
+                bar=SimpleNamespace(instrument_id='TMF:202704'),
+            )
+
+        def lot(day):
+            return SimpleNamespace(account_ref=account, instrument_id='TMF:202704', holding_origin=day, entry_trade_date=day, quantity=1, lot_id='synthetic')
+
+        yesterday = rehearsal.taipei(D1, 10, 0)
+        cases = {
+            'control': ({}, ['PREVIOUS_DAY', 'SAME_DAY']),
+            'order after listing': (dict(orders=(*snap.orders, order_at(seen + second))), ['PREVIOUS_DAY']),
+            'order before listing': (dict(orders=(*snap.orders, order_at(seen - second))), []),
+            'order on sealed day': (dict(orders=(*snap.orders, order_at(yesterday))), []),
+            'request after listing': (dict(manual_requests=(*snap.manual_requests, request_at(seen + second))), ['PREVIOUS_DAY']),
+            'request before listing': (dict(manual_requests=(*snap.manual_requests, request_at(seen - second))), []),
+            'request on sealed day': (dict(manual_requests=(*snap.manual_requests, request_at(yesterday))), []),
+            'quote after listing': (dict(closing_quotes=(*snap.closing_quotes, quote(D2, seen + second))), ['PREVIOUS_DAY']),
+            'quote before listing': (dict(closing_quotes=(*snap.closing_quotes, quote(D2, seen - second))), []),
+            'quote on sealed day': (dict(closing_quotes=(*snap.closing_quotes, quote(D1, yesterday))), []),
+            'lot from sealed day': (dict(positions=(*snap.positions, lot(D1))), []),
+            'lot today without order': (dict(positions=(*snap.positions, lot(D2))), ['PREVIOUS_DAY']),
+            'order before listing and after': (dict(orders=(*snap.orders, order_at(seen - second), order_at(seen + second))), []),
+        }
+        for name, (change, expected) in cases.items():
+            with self.subTest(name):
+                account_rows = rollover_runtime.compute_rollover_witnesses(replace(snap, **change))
+                envelope = [w.kind.value for w in account_rows if w.account_ref is None]
+                print('STATE matrix', name, '->', envelope, 'account', [w.kind.value for w in account_rows if w.account_ref], flush=True)
+                self.assertEqual(envelope, expected)
