@@ -35,6 +35,9 @@ def default_factory(environment):
 
 
 class SinopacConnection:
+    # Defaults of the fee record for an owner that has not read any yet.
+    _fee_schedule_known, _synced_fee_mirror = False, None
+
     def __init__(
         self,
         root,
