@@ -14,6 +14,7 @@ from quantlab.trading.adapters.shioaji.sdk import InstrumentBinding, sdk_decimal
 from quantlab.trading.adapters.shioaji.account_discovery import DiscoveredAccount
 from quantlab.trading.adapters.shioaji.stock_grid import CLASSIFICATIONS
 from quantlab.trading.application.context import Catalog
+from quantlab.trading.application.research import BROKER_GENERATED_SPEC_VERSION
 from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT, FeeSchedule
 from quantlab.trading.domain.calendar import TradingCalendar
 from quantlab.trading.domain.models import CapabilitySnapshot, InstrumentSpec, Market, QuantityUnit
@@ -91,7 +92,7 @@ def _stock_binding(facade, now, known):
         Decimal(1),
         bands[0].tick,
         '2330',
-        'shioaji-1.7.9-generated-v1',
+        BROKER_GENERATED_SPEC_VERSION,
         'shioaji-ContractV2-and-public-ISIN',
         now,
         exchange=exchange,
@@ -135,7 +136,7 @@ def _future_binding(facade, now, offset=0, *, root='TMF', contracts=None):
         product.multiplier,
         tick,
         root,
-        'shioaji-1.7.9-generated-v1',
+        BROKER_GENERATED_SPEC_VERSION,
         f'shioaji-ContractV2-{root}',
         now,
         expiry=sdk_value(info, 'delivery_date'),

@@ -7,6 +7,7 @@ from threading import Event
 import json
 import unittest
 
+from quantlab.trading.adapters.storage.minute_receipts import EncodedMinuteReceiptStore
 from quantlab.trading.application.codec import dumps, loads
 from quantlab.trading.application.minute_receipt import MinuteResearchReceipt
 from quantlab.trading.application.minute_research import research_minutes
@@ -134,3 +135,62 @@ class FixedModelHostTests(unittest.TestCase):
             host.run_host(settings=fixed_settings(host.settings), cancel=cancel)
         self.assertFalse(host.receipt_path.exists())
         self.assertIsNone(host.bundle.minute_research_active)
+
+    def test_legacy_broker_spec_receipt_reopens_and_wrong_fingerprint_is_rejected(self):
+        host = self.fixture
+        receipt = host.run_host(settings=fixed_settings(host.settings))
+        material = (
+            receipt.strategy.form,
+            receipt.strategy.definition,
+            receipt.strategy.policy,
+            receipt.spec,
+            receipt.calendar,
+            receipt.fees,
+            receipt.result.dataset_id,
+            receipt.source_profile,
+        )
+        if receipt.strategy.parameters is not None:
+            material = (*material, receipt.strategy.parameters)
+        legacy_base = sha256(dumps(material).encode()).hexdigest()
+        legacy_fingerprint = sha256(('minute-research-v1:' + legacy_base).encode()).hexdigest()
+        self.assertNotEqual(legacy_fingerprint, receipt.result.fingerprint)
+
+        new_payload = dumps(receipt)
+        self.assertEqual(new_payload.count(receipt.result.fingerprint), 1)
+        legacy_payload = new_payload.replace(receipt.result.fingerprint, legacy_fingerprint)
+
+        legacy_path = host.root / 'research' / 'legacy-receipts.sqlite3'
+        raw_store = EncodedMinuteReceiptStore(legacy_path)
+        try:
+            raw_store.append(legacy_payload)
+        finally:
+            raw_store.close()
+
+        reopened = MinuteReceiptStore(legacy_path, datetime.now(timezone.utc))
+        try:
+            self.assertEqual(len(reopened.receipts), 1)
+            self.assertEqual(reopened.read(1).result.fingerprint, legacy_fingerprint)
+            self.assertEqual(reopened.read(1).spec, receipt.spec)
+            reopened.append(receipt, datetime.now(timezone.utc))
+        finally:
+            reopened.close()
+
+        reopened_again = MinuteReceiptStore(legacy_path, datetime.now(timezone.utc))
+        try:
+            self.assertEqual(len(reopened_again.receipts), 2)
+            self.assertEqual(reopened_again.read(1).result.fingerprint, legacy_fingerprint)
+            self.assertEqual(reopened_again.read(2), receipt)
+        finally:
+            reopened_again.close()
+
+        wrong_path = host.root / 'research' / 'wrong-fingerprint.sqlite3'
+        wrong_payload = new_payload.replace(receipt.result.fingerprint, '0' * 64)
+        bad_store = EncodedMinuteReceiptStore(wrong_path)
+        try:
+            bad_store.append(wrong_payload)
+        finally:
+            bad_store.close()
+
+        with self.assertRaises(DomainError) as rejected:
+            MinuteReceiptStore(wrong_path, datetime.now(timezone.utc))
+        self.assertEqual(rejected.exception.code, 'source_invalid_evidence')

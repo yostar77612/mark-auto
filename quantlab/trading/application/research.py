@@ -1,6 +1,7 @@
 """Deterministic training-only research with shared fees, calendar and policies."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
 from typing import TYPE_CHECKING
@@ -182,6 +183,11 @@ def research(
     )
 
 
+# Version stamped by the broker resource reader, where effective_at is an observation time.
+BROKER_GENERATED_SPEC_VERSION = 'shioaji-1.7.9-generated-v1'
+_BROKER_SPEC_FINGERPRINT_EFFECTIVE_AT = datetime(2000, 1, 1, tzinfo=timezone.utc)
+
+
 def research_fingerprint(
     strategy: StrategyRecord,
     spec: InstrumentSpec,
@@ -191,7 +197,11 @@ def research_fingerprint(
     source_profile: ProducerProfile | None,
     *,
     extra_material: tuple[object, ...] = (),
+    keep_effective_at: bool = False,
 ) -> str:
+    # Broker-read specs stamp effective_at with the read time, not a contract effective date.
+    if not keep_effective_at and spec.version == BROKER_GENERATED_SPEC_VERSION:
+        spec = replace(spec, effective_at=_BROKER_SPEC_FINGERPRINT_EFFECTIVE_AT)
     material = (strategy.form, strategy.definition, strategy.policy, spec, calendar, fees, dataset, source_profile)
     if strategy.parameters is not None:
         material = (*material, strategy.parameters)

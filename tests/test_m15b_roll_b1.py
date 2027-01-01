@@ -849,5 +849,147 @@ class M15bPreparationDialogRolloverUiTests(unittest.TestCase):
         self.assertIn(ERROR_TABLE['close_rollover_accepted'].explanation, self._visible_text(dialog))
 
 
+class ProductionOrderRolloverRehearsal(RolloverRehearsal):
+    """Match ManualRuntime._resources: include next month only once the engine holds a typed strategy."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.resource_reads: list[tuple[bool, tuple[str, ...]]] = []
+
+    def _make_resources(self, owner, account_ref: str):
+        engine = self.bundle.engine if self.bundle is not None else None
+        has_typed = engine is not None and any(
+            row.parameters is not None and row.form.market is Market.INDEX_FUTURE and row.form.account_ref == account_ref for row in engine.state.strategies
+        )
+        previous = self.include_next
+        self.include_next = previous and has_typed
+        try:
+            res = super()._make_resources(owner, account_ref)
+        finally:
+            self.include_next = previous
+        if account_ref == self.fut_alias:
+            self.resource_reads.append((previous and has_typed, tuple(binding.spec.instrument_id for binding in res.bindings)))
+        return res
+
+
+class M15bResearchEvidenceAfterRestartTests(unittest.TestCase):
+    """Minute research stays current when only the time the broker contract was read moves."""
+
+    @staticmethod
+    def _restart_and_login(app: RolloverRehearsal, at: datetime) -> None:
+        app.restart(at)
+        app.clock.value += timedelta(seconds=3)
+        app.emit_all_quotes()
+        app.cycle()
+        app.prepare()
+        app.resume_manual_all()
+        app.clock.value += timedelta(seconds=3)
+        app.emit_all_quotes()
+        app.diagnostic()
+
+    def _confirm_and_enter_first_bar(self, app: RolloverRehearsal, reload_day: date, entry_spec, *, moment: datetime | None = None) -> None:
+        app.clock.value += timedelta(seconds=3)
+        app.emit_all_quotes()
+        app.cycle()
+        view = app.prepare()
+        self.assertTrue(view.ready, failed(view))
+        self.assertTrue(app.confirm(view).accepted)
+
+        sent = app.broker.requests
+        moment = moment or rehearsal.taipei(reload_day, 9, 20)
+        for at in (moment - timedelta(seconds=3), moment):
+            app.clock.value = at
+            app.emit_all_quotes()
+            app.cycle()
+        session = calendar_for_instrument(app.engine.calendar, entry_spec).day_session(reload_day)
+        existing_starts = {
+            bar.start for bar in getattr(app.engine, 'automatic_minute_bars', {}).get(entry_spec.instrument_id, ()) if bar.trade_date == reload_day
+        }
+        bars = tuple(bar for bar in _make_minute_bars(entry_spec.instrument_id, session, D('29000')) if bar.end <= moment and bar.start not in existing_starts)
+        automatic.on_completed_bars(app.engine, bars)
+
+        self.assertFalse(app.engine.state.automatic.auto_paused, app.engine.state.automatic.reasons)
+        self.assertEqual(app.broker.requests, sent + 1)
+
+    def _first_entry_after_reload(self, researched_day: date, reload_day: date, reload) -> None:
+        app = RolloverRehearsal(self, start_day=researched_day)
+        app.setup_day0()
+        record = next(row for row in app.engine.state.strategies if row.parameters is not None)
+        researched = app.engine.catalog.resolve(record.form.instrument_id)
+        app.seal_day(researched_day)
+        reload(app, rehearsal.taipei(reload_day, 9, 5))
+        current = app.engine.catalog.resolve(record.form.instrument_id)
+        self.assertGreater(current.effective_at, researched.effective_at)
+        self.assertEqual(replace(current, effective_at=researched.effective_at), researched)
+        self._confirm_and_enter_first_bar(app, reload_day, current)
+
+    def test_first_entry_after_a_restart_is_not_stale(self):
+        self._first_entry_after_reload(D1, D2, self._restart_and_login)
+
+    def test_first_entry_after_a_month_rollover_is_not_stale(self):
+        self._first_entry_after_reload(D0, D1, lambda app, at: app.advance_and_renew(at))
+
+    def test_tmf_near_first_entry_after_expiry_restart_is_not_stale(self):
+        app = RolloverRehearsal(self, start_day=D0, include_next=False, mxf=False)
+        app.setup_day0()
+        record = next(row for row in app.engine.state.strategies if row.parameters is not None)
+        self.assertEqual((record.form.instrument_id, record.parameters.instrument_rule), ('TMF:202701', 'TMF_NEAR'))
+        researched = app.engine.catalog.resolve('TMF:202701')
+        app.seal_day(D0)
+
+        self._restart_and_login(app, rehearsal.taipei(D1, 9, 5))
+        self.assertEqual(app.engine.catalog.resolve('TMF:202701'), researched)
+        entry_spec = app.engine.catalog.resolve('TMF:202702')
+        self._confirm_and_enter_first_bar(app, D1, entry_spec)
+        self.assertEqual(app.engine.state.orders[-1].plan.instrument_id, 'TMF:202702')
+
+    def test_next_month_strategy_evidence_is_current_after_restart_before_renewal(self):
+        app = ProductionOrderRolloverRehearsal(self, start_day=D1, include_next=True, mxf=False)
+        app.setup_day0(deploy=False)
+        self.assertEqual(tuple(spec.instrument_id for spec in app.engine.catalog.instruments), ('TMF:202702',))
+        seed_form = StrategyForm(
+            'm15b-seed-draft',
+            Market.INDEX_FUTURE,
+            HoldingKind.CUSTOM,
+            0,
+            10,
+            Side.BUY,
+            'TMF:202702',
+            app.fut_alias,
+            SIM,
+            D('90000'),
+            D('.02'),
+            'BUY_AND_HOLD',
+        )
+        app.engine.create_strategy(seed_form, StrategyParameters('5m', D('.001'), D('90000'), instrument_rule='EXACT'))
+        app.advance_and_renew(rehearsal.taipei(D1, 9, 5))
+        self.assertIn('TMF:202703', {spec.instrument_id for spec in app.engine.catalog.instruments})
+        app.deploy_minute_strategy()
+        record = next(row for row in app.engine.state.strategies if row.state == 'ACTIVE' and row.parameters is not None)
+        self.assertEqual(record.form.instrument_id, 'TMF:202703')
+        researched_next = app.engine.catalog.resolve('TMF:202703')
+        app.seal_day(D1)
+
+        app.resource_reads.clear()
+        app.restart(rehearsal.taipei(D2, 9, 6))
+        self.assertEqual(app.resource_reads, [(False, ('TMF:202702',))])
+        self.assertEqual(app.engine.catalog.resolve('TMF:202703'), researched_next)
+        restarted_record = next(row for row in app.engine.state.strategies if row.state == 'ACTIVE' and row.parameters is not None)
+        app.engine._assert_strategy_evidence(restarted_record)
+
+        app.clock.value += timedelta(seconds=3)
+        app.emit_all_quotes()
+        app.cycle()
+        app.prepare()
+        app.resume_manual_all()
+        app.clock.value += timedelta(seconds=3)
+        app.emit_all_quotes()
+        app.diagnostic()
+        entry_spec = app.engine.catalog.resolve('TMF:202703')
+        self._confirm_and_enter_first_bar(app, D2, entry_spec, moment=rehearsal.taipei(D2, 9, 10))
+        self.assertEqual(app.resource_reads, [(False, ('TMF:202702',))])
+        self.assertEqual(app.engine.state.orders[-1].plan.instrument_id, 'TMF:202703')
+
+
 if __name__ == '__main__':
     unittest.main()

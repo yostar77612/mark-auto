@@ -1,7 +1,7 @@
 """M2 typed strategy lifecycle and isolated capital against a real offline port."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -17,10 +17,13 @@ from quantlab.trading.application.engine import TradingEngine
 from quantlab.trading.application.events import poll_events, reconcile
 from quantlab.trading.application.execution import ExecutionService
 from quantlab.trading.application.facade import LocalFacade
-from quantlab.trading.application.research import research_fingerprint
+from quantlab.trading.application.research import BROKER_GENERATED_SPEC_VERSION, ResearchResult, research_fingerprint
+from quantlab.trading.application.stock_research import PRODUCER, StockResearchArtifact, StockTaxTreatment, artifact_material
+from quantlab.trading.application.stock_research_service import EVENT_KIND, StockResearchService
 from quantlab.trading.application.workflows import resume, run_research
 from quantlab.trading.domain.costs import FeeSchedule
-from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderPlan, OrderStatus, Quote, Side
+from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderPlan, OrderStatus, PriceBand, Quote, Side
+from quantlab.trading.domain.strategy import ResearchEvidence
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.runtime.build import synthetic_calendar, synthetic_catalog, synthetic_history
 from quantlab.trading.runtime.provenance import compute_profile
@@ -542,6 +545,117 @@ class StrategyManagementTests(unittest.TestCase):
             self.engine.submit(plan, self.engine.strategy(reference).policy, 'live-entry')
         self.assertEqual(rejected.exception.code, 'production_orders_disabled')
         self.assertEqual(self.broker.submission_count, 0)
+
+    def test_broker_generated_spec_fingerprint_ignores_only_effective_at(self):
+        reference = self.create()
+        record = self.engine.strategy(reference)
+        for source_spec in (
+            self.engine.catalog.resolve('TAIFEX:TMF:202612'),
+            self.engine.catalog.resolve('TWSE:2330'),
+        ):
+            broker_spec = replace(source_spec, version=BROKER_GENERATED_SPEC_VERSION)
+            later = replace(broker_spec, effective_at=broker_spec.effective_at + timedelta(days=2))
+            with self.subTest(instrument=source_spec.instrument_id):
+                self.assertEqual(
+                    research_fingerprint(record, later, self.calendar, self.fees, 'dataset', self.engine.profile),
+                    research_fingerprint(record, broker_spec, self.calendar, self.fees, 'dataset', self.engine.profile),
+                )
+
+    def test_broker_generated_spec_fingerprint_tracks_real_material_changes(self):
+        reference = self.create()
+        record = self.engine.strategy(reference)
+        broker_spec = replace(self.engine.catalog.resolve('TAIFEX:TMF:202612'), version=BROKER_GENERATED_SPEC_VERSION)
+        base = research_fingerprint(record, broker_spec, self.calendar, self.fees, 'dataset', self.engine.profile)
+        for label, spec_variant, calendar, fees, dataset in (
+            ('tick', replace(broker_spec, tick_size=D('2')), self.calendar, self.fees, 'dataset'),
+            ('price_bands', replace(broker_spec, price_bands=(PriceBand(D('0'), None, D('1')),)), self.calendar, self.fees, 'dataset'),
+            ('tick_rule', replace(broker_spec, tick_rule_id='changed-tick-rule-v2'), self.calendar, self.fees, 'dataset'),
+            ('multiplier', replace(broker_spec, multiplier=D('50')), self.calendar, self.fees, 'dataset'),
+            ('lot_size', replace(broker_spec, lot_size=2), self.calendar, self.fees, 'dataset'),
+            ('margin', replace(broker_spec, margin=D('25000')), self.calendar, self.fees, 'dataset'),
+            ('expiry', replace(broker_spec, expiry=date(2026, 12, 17)), self.calendar, self.fees, 'dataset'),
+            ('version', replace(broker_spec, version='shioaji-1.7.9-generated-v2'), self.calendar, self.fees, 'dataset'),
+            ('source', replace(broker_spec, source='other-broker-source'), self.calendar, self.fees, 'dataset'),
+            ('calendar', broker_spec, replace(self.calendar, version='changed-calendar-v2'), self.fees, 'dataset'),
+            ('fees', broker_spec, self.calendar, replace(self.fees, futures_fee_per_contract=D('30')), 'dataset'),
+            ('dataset', broker_spec, self.calendar, self.fees, 'dataset-changed'),
+        ):
+            with self.subTest(change=label):
+                self.assertNotEqual(research_fingerprint(record, spec_variant, calendar, fees, dataset, self.engine.profile), base)
+
+    def test_non_broker_spec_fingerprint_retains_effective_at(self):
+        reference = self.create()
+        record = self.engine.strategy(reference)
+        for spec in (
+            self.engine.catalog.resolve('TAIFEX:TMF:202612'),
+            replace(self.engine.catalog.resolve('TAIFEX:TMF:202612'), version='other-spec-v1'),
+        ):
+            later = replace(spec, effective_at=spec.effective_at + timedelta(days=1))
+            with self.subTest(version=spec.version):
+                self.assertNotEqual(
+                    research_fingerprint(record, later, self.calendar, self.fees, 'dataset', self.engine.profile),
+                    research_fingerprint(record, spec, self.calendar, self.fees, 'dataset', self.engine.profile),
+                )
+
+    def test_stock_research_history_accepts_legacy_broker_spec_while_engine_rejects_it(self):
+        reference = self.command(UiAction.CREATE_STRATEGY, strategy=self.form()).reference
+        record = replace(self.engine.strategy(reference), evidence='', evidence_hash='', research_blob='')
+        broker_spec = replace(
+            self.engine.catalog.resolve('TWSE:2330'),
+            version=BROKER_GENERATED_SPEC_VERSION,
+            effective_at=self.clock.now(),
+        )
+        dataset_id = 'a' * 64
+        legacy_fp = sha256(
+            dumps((record.form, record.definition, record.policy, broker_spec, self.calendar, self.fees, dataset_id, self.engine.profile)).encode()
+        ).hexdigest()
+        new_fp = research_fingerprint(record, broker_spec, self.calendar, self.fees, dataset_id, self.engine.profile)
+        self.assertNotEqual(legacy_fp, new_fp)
+
+        strategy_hash = sha256(dumps((record.form, record.policy)).encode()).hexdigest()
+        treatment = StockTaxTreatment('STOCK')
+
+        def make_artifact(fp: str) -> StockResearchArtifact:
+            result = ResearchResult(
+                record.strategy_id,
+                record.version,
+                dataset_id,
+                PRODUCER,
+                'TRAINING',
+                D('0'),
+                D('0'),
+                D('0'),
+                (),
+                10,
+                fp,
+                self.engine.profile.profile_id,
+                self.engine.profile.source_digest,
+            )
+            material = artifact_material(result, (), (), self.fees, treatment, record, broker_spec, self.calendar, self.engine.profile)
+            evidence = ResearchEvidence(
+                'BACKTEST', strategy_hash, dataset_id, PRODUCER, self.clock.now(), 'TRAINING', sha256(dumps(material).encode()).hexdigest()
+            )
+            return StockResearchArtifact(evidence, result, self.fees, treatment, (), (), record, broker_spec, self.calendar, self.engine.profile)
+
+        legacy_artifact = make_artifact(legacy_fp)
+        new_artifact = make_artifact(new_fp)
+        journal = GuardJournal()
+        journal.append(EVENT_KIND, dumps(legacy_artifact), self.clock.now(), expected_sequence=0)
+        journal.append(EVENT_KIND, dumps(new_artifact), self.clock.now(), expected_sequence=1)
+        self.assertEqual(StockResearchService(None, journal, None, None, None).history(), (legacy_artifact, new_artifact))
+
+        bad_journal = GuardJournal()
+        bad_journal.append(EVENT_KIND, dumps(make_artifact('0' * 64)), self.clock.now(), expected_sequence=0)
+        with self.assertRaises(DomainError) as rejected:
+            StockResearchService(None, bad_journal, None, None, None).history()
+        self.assertEqual(rejected.exception.code, 'source_invalid_evidence')
+
+        self.engine.catalog = Catalog(tuple(broker_spec if s.instrument_id == 'TWSE:2330' else s for s in self.engine.catalog.instruments))
+        self.engine._assert_strategy_evidence(replace(record, research_blob=dumps(new_artifact.result)))
+        legacy_record = replace(record, research_blob=dumps(legacy_artifact.result))
+        with self.assertRaises(DomainError) as stale:
+            self.engine._assert_strategy_evidence(legacy_record)
+        self.assertEqual(stale.exception.code, 'strategy_evidence_stale')
 
 
 if __name__ == '__main__':

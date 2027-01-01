@@ -537,6 +537,11 @@ class ManualRuntime:
             engine.daily_signal_data_views = {}
             if self.bundle.research_strategies is not None and configuration.environment is Environment.BROKER_SIMULATION:
                 engine.research_model_source = self.bundle.research_strategies
+            if not existing_engine:
+                # A newly created engine treats retained non-stock contracts as unverified until a resource vouches for them.
+                engine.unverified_automatic_margins = frozenset(
+                    binding.spec.instrument_id for binding in retained.bindings if binding.spec.market is not Market.STOCK
+                )
             _update_automatic_margin_sources(engine, resources)
             if self.bundle.automatic_runtime is not None:
                 engine.automatic_observation_validator = self.bundle.automatic_runtime.validate_observation
