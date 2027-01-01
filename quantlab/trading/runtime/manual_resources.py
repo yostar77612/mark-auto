@@ -1,6 +1,6 @@
 """Retain only masked account markets and bindings needed by manual obligations."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from quantlab.trading.adapters.shioaji.sdk import InstrumentBinding
@@ -38,6 +38,10 @@ class ManualResourceState:
 register(ManualResourceState, InstrumentBinding)
 
 
+def _same_terms(left: InstrumentBinding, right: InstrumentBinding) -> bool:
+    return left.sdk_code == right.sdk_code and replace(right.spec, effective_at=left.spec.effective_at) == left.spec
+
+
 class ManualResourceStore:
     """Lazy owned Ledger; construction performs no IO or provider discovery."""
 
@@ -45,6 +49,20 @@ class ManualResourceStore:
         self.bundle = bundle
         self.journal = self.state = None
         self.sequence = 0
+        self._first: dict[str, InstrumentBinding] = {}
+
+    def first_observation(self, spec: InstrumentSpec) -> InstrumentBinding | None:
+        """The earliest retained read of these contract terms. Every broker read restamps ``spec.effective_at``."""
+        first = self._first.get(spec.instrument_id)
+        if first is None or replace(spec, effective_at=first.spec.effective_at) != first.spec:
+            return None
+        return first
+
+    def _observe(self, state):
+        for binding in state.bindings:
+            first = self._first.get(binding.spec.instrument_id)
+            if first is None or not _same_terms(first, binding):
+                self._first[binding.spec.instrument_id] = binding
 
     def retain(self, resources):
         if self.journal is None:
@@ -55,6 +73,7 @@ class ManualResourceStore:
                 if not isinstance(value, ManualResourceState):
                     raise DomainError('startup_workspace_incompatible', 'manual resource journal changed')
                 self.state, self.sequence = value, event.sequence
+                self._observe(value)
         bindings = {row.spec.instrument_id: row for row in self.state.bindings} if self.state else {}
         markets = dict(self.state.markets) if self.state else {}
         for resource in resources:
@@ -68,4 +87,5 @@ class ManualResourceStore:
         if value != self.state:
             event = self.journal.append('manual_resources_observed', dumps(value), datetime.now(timezone.utc), expected_sequence=self.sequence)
             self.state, self.sequence = value, event.sequence
+            self._observe(value)
         return value
