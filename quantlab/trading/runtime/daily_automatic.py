@@ -32,7 +32,10 @@ def route_daily(runtime, engine, batches, *, ready=True, models=None):
     engine.transient_automatic_reason = ''
     try:
         stamp = runtime.owner_stamp()
-        engine.transient_automatic_reason = runtime.bundle.sinopac_connection.settings_error
+        connection = runtime.bundle.sinopac_connection
+        fee_error = getattr(connection, 'fee_schedule_error', '')
+        engine.fee_schedule_unreadable = bool(fee_error)
+        engine.transient_automatic_reason = connection.settings_error or fee_error
         daily = engine.state.automatic.daily
         if daily.authorized_run and daily.owner_stamp != stamp:
             raise DomainError('state_conflict', 'saved run belongs to another authenticated owner')

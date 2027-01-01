@@ -212,6 +212,7 @@ class RuntimeBundle:
                 resource_factory=self.resource_factory,
                 environment=self.launch.environment,
                 clock=self.sinopac_clock,
+                ledger_state_reader=self._fee_ledger_probe,
             )
         else:
             self.market_connection = MarketConnection(self.launch.root)
@@ -265,6 +266,13 @@ class RuntimeBundle:
                 self.high_water = checkpoint.high_water
                 self.version_sequence = event.sequence
             self.version_offset = max(0, self.high_water + 1 - self.facade.snapshot().version)
+
+    def _fee_ledger_probe(self):
+        from .stock_maintenance import probe_engine_ledger
+
+        with self.lock:
+            engine = self.engine
+        return probe_engine_ledger(engine, self.launch.root)
 
     def research_stocks(self, reference: str, start: date, end: date, *, stock_kind: str, day_trade=False, cancelled=lambda: False):
         """Explicit local research over this host's M1 store and selected strategy.
@@ -560,6 +568,10 @@ class RuntimeBundle:
             except DomainError as error:
                 entry = ERROR_TABLE.get(error.code, ERROR_TABLE['operation_failed'])
                 return UiReceipt(False, error.code, entry.explanation + ' ' + entry.action)
+        if isinstance(command, UiCommand) and (
+            type(command.cancel_pending_fees) is not bool or (command.cancel_pending_fees and command.action is not UiAction.SAVE_AND_CONNECT_SINOPAC)
+        ):
+            return UiReceipt(False, 'validation_failed', '')
         if isinstance(command, UiCommand) and command.action in SINOPAC_ACTIONS:
             with self.lock:
                 if self.closing or self.closed or command.expected_version != self.facade.snapshot().version + self.version_offset:
@@ -571,7 +583,7 @@ class RuntimeBundle:
 
                 return disconnect_legacy(self)
             receipt = self.sinopac_connection.execute(command)
-            if receipt.accepted and self.market_terminal is not None:
+            if receipt.accepted and self.market_terminal is not None and not command.cancel_pending_fees:
                 self.market_terminal.active = True
             return receipt
         if isinstance(command, UiCommand) and (

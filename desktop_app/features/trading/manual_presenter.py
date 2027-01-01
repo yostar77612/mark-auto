@@ -82,6 +82,7 @@ def reason_text(code):
         'stale_quote': ui_text('m2m.stale_quote'),
         'session_closed': ui_text('m2m.session_closed'),
         'settings_unavailable': ui_text('m2.connection.settings_unavailable'),
+        'fee_schedule_invalid': ui_text('ux2.settings.fee_schedule_invalid'),
         'calendar_missing': ui_text('m2m.calendar_missing'),
         'instrument_unresolved': ui_text('m2m.instrument_unknown'),
         'classification_unavailable': ui_text('m2m.instrument_unknown'),

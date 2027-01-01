@@ -88,6 +88,12 @@ V2_ERROR_TEXT = {
     'settings_unavailable': ErrorText(
         '設定檔暫時無法讀取或寫入，自動新倉已停止。', '確認磁碟空間，以及設定檔沒有損壞或被其他程式佔用；恢復後先完成對帳，再由使用者恢復自動交易。'
     ),
+    'fee_schedule_invalid': ErrorText('手續費生效紀錄損壞或與設定不一致，原檔已保留。', '不會猜測歷史費率，也無法儲存新的費率變更；請保留設定檔並核對紀錄。'),
+    'fee_schedule_unverified': ErrorText(
+        '無法確認所有既有收盤封存與現行費率一致，暫不能建立費率生效紀錄。', '原檔已保留；請確認帳本已載入且既有收盤基準完整後再重試。'
+    ),
+    'fee_calendar_coverage_missing': ErrorText('交易日曆沒有下一個交易日的資料，無法排定手續費生效日。', '請先更新已驗證的交易日曆後再儲存費率變更。'),
+    'fee_no_pending_change': ErrorText('目前沒有尚未生效的手續費變更可取消。', '現行費率維持不變。'),
     'engine_fault': ErrorText('交易引擎遇到錯誤，已停止送出所有委託，包含停損與平倉。', '有部位或委託時，先到券商端核對並處理；再重新啟動程式並完成對帳。'),
     'automatic_market_gap': ErrorText('自動交易行情序列或連線世代已改變。', '完成對帳與行情檢查後，再由使用者恢復。'),
     'intraday_force_exit': ErrorText('已到當沖強制平倉時間，自動新倉已停止。', '核對平倉委託及剩餘部位；只有已確認取消的委託才可重送。'),

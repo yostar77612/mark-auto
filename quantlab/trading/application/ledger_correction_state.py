@@ -65,6 +65,8 @@ def _prepare(engine, before, calendar, calendars, now):
         account_markets=_correction_markets(engine, calendars),
         ledger_id=engine_ledger_id(engine),
         rollover_witnesses=engine_witnesses(engine),
+        fee_timeline=getattr(engine, 'fee_timeline', None),
+        mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
     )
     if not prior:
         return before, False
@@ -204,6 +206,7 @@ def propose_correction(engine, decision, read):
         },
         fees=engine.fees,
         mxf_fee_per_contract=engine.mxf_fee_per_contract,
+        fee_timeline=getattr(engine, 'fee_timeline', None),
     )
     prepared, baseline = _prepare(view, before, calendar, calendars, decision.decision_at)
     state = reduce_correction(view, prepared, decision, calendars[decision.account_ref])
@@ -248,6 +251,7 @@ def propose_correction(engine, decision, read):
         account_markets=markets,
         ledger_id=ledger_id,
         rollover_witnesses=witnesses,
+        fee_timeline=getattr(engine, 'fee_timeline', None),
     )
     return proposed
 
@@ -309,6 +313,7 @@ def propose_scoped_correction(engine, selected_state, decision, read, *, context
         quotes=engine.quotes,
         fees=engine.fees,
         mxf_fee_per_contract=engine.mxf_fee_per_contract,
+        fee_timeline=getattr(engine, 'fee_timeline', None),
     )
     candidate = propose_correction(view, decision, read)
     restored = replace(candidate, account_ref=original.account_ref)

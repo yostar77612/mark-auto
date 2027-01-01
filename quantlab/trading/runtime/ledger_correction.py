@@ -257,6 +257,7 @@ class _Valuation:
     rollover_ledger_id: str
     rollover_witnesses: tuple
     rollover_pending: bool
+    fee_timeline: object = None
 
     @classmethod
     def capture(cls, engine):
@@ -274,6 +275,7 @@ class _Valuation:
             engine_ledger_id(engine),
             engine_witnesses(engine),
             bool(getattr(engine, 'rollover_pending', False)),
+            getattr(engine, 'fee_timeline', None),
         )
 
     def at(self, now):
@@ -285,6 +287,7 @@ class _Valuation:
             calendar=self.calendar,
             fees=self.fees,
             mxf_fee_per_contract=self.mxf_fee_per_contract,
+            fee_timeline=self.fee_timeline,
             gateways=self.gateways,
             manual_markets=self.manual_markets,
             quotes=self.quotes,
@@ -303,6 +306,7 @@ class _Valuation:
             and self.calendar is engine.calendar
             and self.fees is engine.fees
             and self.mxf_fee_per_contract == engine.mxf_fee_per_contract
+            and self.fee_timeline == getattr(engine, 'fee_timeline', None)
             and self.budget == engine.risk().policy.total_budget
             and self.gateways == tuple(sorted(engine.gateways))
             and self.manual_markets == engine.manual_markets
@@ -347,6 +351,8 @@ def _view(engine, state, evidence, read, token, now):
         account_markets=dict(engine.manual_markets),
         ledger_id=engine_ledger_id(engine),
         rollover_witnesses=engine_witnesses(engine),
+        fee_timeline=getattr(engine, 'fee_timeline', None),
+        mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
     )
     index = calendar.index(state.trading_day)
     recovery = calendar.days[index + 1] if not baseline and index + 1 < len(calendar.days) else None

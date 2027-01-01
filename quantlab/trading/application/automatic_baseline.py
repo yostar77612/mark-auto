@@ -45,6 +45,8 @@ def automatic_baseline_rows(engine: 'TradingEngine', evidence: DailyBaselineEvid
             catalog=engine.catalog,
             ledger_id=engine_ledger_id(engine),
             rollover_witnesses=engine_witnesses(engine),
+            fee_timeline=getattr(engine, 'fee_timeline', None),
+            mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
         )
         if engine.state.trading_day != context.trade_date:
             raise DomainError('account_daily_baseline_required', 'calendar rollback requires investigation')

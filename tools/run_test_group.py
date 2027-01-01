@@ -131,6 +131,23 @@ CORE_SHARD_OVERRIDES = {
     'test_m15b_roll_retry_review': 'rehearsal',
     'test_m15b_roll_b2_refusals': 'full-day-matrix',
     'test_m15b_roll_review': 'full-day-matrix',
+    # core-modules-v13: the M15-B fee modules (about 200 s of tests) would all have landed in 'remaining'; they are
+    # split over three slices that had room. No test limit or timeout changes.
+    'test_m15b_fee_review5_rulings': 'full-day-by-hand',
+    'test_m15b_fee_generated_resources': 'full-day-by-hand',
+    'test_m15b_fee_connect_only': 'full-day-by-hand',
+    'test_m15b_fee_lifecycle': 'full-day-matrix',
+    'test_m15b_fee_review': 'full-day-matrix',
+    'test_m15b_fee_protection': 'full-day-matrix',
+    'test_m15b_fee_review_clock': 'rehearsal-daily',
+    'test_m15b_fee_review_more': 'rehearsal-daily',
+    'test_m15b_fee_review_damage': 'rehearsal-daily',
+    'test_m15b_fee_mutants': 'rehearsal-daily',
+    'test_m15b_fee_review_capture': 'rehearsal-daily',
+    'test_m15b_fee_review_unloaded': 'rehearsal-daily',
+    'test_m15b_fee_review_control': 'rehearsal-daily',
+    'test_m15b_fee_schedule': 'rehearsal-daily',
+    'test_m15b_fee_pause_codes': 'rehearsal-daily',
 }
 CORE_SHARDS = (
     'desktop',
@@ -143,7 +160,7 @@ CORE_SHARDS = (
     'full-day-by-hand',
     'full-day-matrix',
 )
-CORE_SHARD_PLAN = 'core-modules-v12'
+CORE_SHARD_PLAN = 'core-modules-v13'
 # c054 Windows remaining log: these two additional UI modules account for
 # approximately 118 seconds. Keep them whole and retain the fifteen-minute cap.
 LEGACY_DESKTOP_MODULES = frozenset(

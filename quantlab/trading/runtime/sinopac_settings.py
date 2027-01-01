@@ -1,5 +1,6 @@
 """Reference-only connection preferences; old optional forms never gate startup."""
 
+from dataclasses import dataclass
 from decimal import Decimal
 from hashlib import sha256
 import logging
@@ -15,6 +16,17 @@ from quantlab.trading.adapters.shioaji.account_discovery import account_digest, 
 from .sinopac_aliases import workspace_alias_key
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class MirroredFeePreferences:
+    """Verified active fee rates and schedule-existence marker mirrored in settings.json."""
+
+    discount: Decimal
+    minimum_fee: Decimal
+    tmf_fee_per_contract: Decimal
+    mxf_fee_per_contract: Decimal
+    schedule_existed: bool = True
 
 
 class EngineSettingsFile(SettingsStore):
@@ -148,7 +160,61 @@ class SinopacSettingsStore:
             raise DomainError('validation_failed', 'connection preference types') from None
         return settings, tuple(selected)
 
-    def save(self, settings, selected):
+    @staticmethod
+    def _parse_fee_mirror(body) -> MirroredFeePreferences | None:
+        raw = body.get('sinopac_fee_mirror_v1')
+        if (
+            not isinstance(raw, dict)
+            or set(raw) != {'discount', 'minimum_fee', 'tmf_fee_per_contract', 'mxf_fee_per_contract', 'schedule_existed'}
+            or type(raw['schedule_existed']) is not bool
+        ):
+            return None
+        try:
+            discount = Decimal(raw['discount'])
+            minimum_fee = Decimal(raw['minimum_fee'])
+            tmf_fee = Decimal(raw['tmf_fee_per_contract'])
+            mxf_fee = Decimal(raw['mxf_fee_per_contract'])
+            SinopacConnectionSettings(
+                fee_discount=discount,
+                minimum_fee=minimum_fee,
+                tmf_fee_per_contract=tmf_fee,
+                mxf_fee_per_contract=mxf_fee,
+            )
+        except (ValueError, TypeError, ArithmeticError, DomainError):
+            return None
+        return MirroredFeePreferences(discount, minimum_fee, tmf_fee, mxf_fee, raw['schedule_existed'])
+
+    def load_fee_mirror(self) -> MirroredFeePreferences | None:
+        with self.lock:
+            return self._parse_fee_mirror(self.store.load())
+
+    def save_fee_mirror(self, mirror: MirroredFeePreferences) -> None:
+        if not isinstance(mirror, MirroredFeePreferences):
+            raise DomainError('validation_failed', 'typed fee mirror required')
+        encoded = {
+            'discount': str(mirror.discount),
+            'minimum_fee': str(mirror.minimum_fee),
+            'tmf_fee_per_contract': str(mirror.tmf_fee_per_contract),
+            'mxf_fee_per_contract': str(mirror.mxf_fee_per_contract),
+            'schedule_existed': mirror.schedule_existed,
+        }
+        with self.lock:
+            body = self.store.load()
+            changed = body.get('sinopac_fee_mirror_v1') != encoded
+            raw = body.get('sinopac_connection_v1')
+            discount_text = str(mirror.discount)
+            discount_changed = isinstance(raw, dict) and raw.get('fee_discount') != discount_text
+            if not changed and not discount_changed:
+                return
+            body = dict(body)
+            body['sinopac_fee_mirror_v1'] = encoded
+            if discount_changed:
+                updated_raw = dict(raw)
+                updated_raw['fee_discount'] = discount_text
+                body['sinopac_connection_v1'] = updated_raw
+            self.store.save(body)
+
+    def save(self, settings, selected, *, fee_mirror: MirroredFeePreferences | None = None):
         with self.lock:
             body, _ = self._body()
             if selected and body.get('sinopac_alias_reconciliation_v2', False):
@@ -161,6 +227,16 @@ class SinopacSettingsStore:
                 'fee_discount': str(settings.fee_discount),
                 'selected': list(selected),
             }
+            if fee_mirror is not None:
+                if not isinstance(fee_mirror, MirroredFeePreferences):
+                    raise DomainError('validation_failed', 'typed fee mirror required')
+                body['sinopac_fee_mirror_v1'] = {
+                    'discount': str(fee_mirror.discount),
+                    'minimum_fee': str(fee_mirror.minimum_fee),
+                    'tmf_fee_per_contract': str(fee_mirror.tmf_fee_per_contract),
+                    'mxf_fee_per_contract': str(fee_mirror.mxf_fee_per_contract),
+                    'schedule_existed': fee_mirror.schedule_existed,
+                }
             self.store.save(body)
 
     def check_selection(self, selected):

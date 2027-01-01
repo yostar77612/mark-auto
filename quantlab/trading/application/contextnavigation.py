@@ -228,7 +228,9 @@ class CompositeFacade:
             return _failure('validation_failed')
         if command.correction is not None and command.action not in (UiAction.SURVEY_LEDGER_CORRECTION, UiAction.CONFIRM_LEDGER_CORRECTION):
             return _failure('validation_failed')
-        if type(command.manual_no_admission) is not bool:
+        if type(command.manual_no_admission) is not bool or type(command.cancel_pending_fees) is not bool:
+            return _failure('validation_failed')
+        if command.cancel_pending_fees and command.action is not UiAction.SAVE_AND_CONNECT_SINOPAC:
             return _failure('validation_failed')
         if command.manual_no_admission:
             with self._lock:
@@ -331,37 +333,52 @@ class CompositeFacade:
         expected_revision = current.revision - self._connection_offset
         expected_generation = current.generation
         if command.action is UiAction.SAVE_AND_CONNECT_SINOPAC:
-            if command.sinopac_settings is None:
-                raise DomainError('validation_failed', 'connection settings required')
-            target = command.sinopac_settings.environment
-            if connection is None:
-                previous_book = book.snapshot()
-                if (
-                    previous_book.market_data_error == 'logout_unconfirmed'
-                    or previous_book.market_connection in ('CONNECTED', 'CONNECTING')
-                    and (previous_book.market_data_settings.enabled or previous_book.environment is not Environment.LOCAL)
-                ):
-                    receipt = book.execute(UiCommand(UiAction.DISCONNECT_SINOPAC, previous_book.version))
-                    if not receipt.accepted:
-                        raise DomainError('outcome_unknown', 'legacy session logout unconfirmed')
-            if connection is not None and connection.snapshot().environment is not target:
-                previous = connection.snapshot()
-                receipt = connection.execute(
-                    UiCommand(UiAction.DISCONNECT_SINOPAC, previous.version, connection_revision=expected_revision, connection_generation=expected_generation)
-                )
-                after = connection.snapshot().sinopac_connection
-                if not receipt.accepted or after.phase != 'DISCONNECTED' or after.error_code:
-                    raise DomainError('outcome_unknown', 'previous session logout unconfirmed')
-            if connection is None or connection.snapshot().environment is not target:
-                opener = getattr(self.contexts, 'open_sinopac', None)
-                if not callable(opener):
-                    raise DomainError('capability_missing', 'unified connection host unavailable')
-                connection = opener(target)
-                native = connection.snapshot().sinopac_connection
-                expected_revision, expected_generation = native.revision, native.generation
-                with self._writes, self._lock:
-                    self._connection = connection
-                    self._connection_offset = max(0, self._connection_high + 1 - native.revision)
+            if command.cancel_pending_fees:
+                if connection is None:
+                    opener = getattr(self.contexts, 'open_sinopac', None)
+                    if not callable(opener):
+                        raise DomainError('capability_missing', 'unified connection host unavailable')
+                    target = command.sinopac_settings.environment if command.sinopac_settings is not None else Environment.BROKER_SIMULATION
+                    connection = opener(target)
+                    native = connection.snapshot().sinopac_connection
+                    expected_revision, expected_generation = native.revision, native.generation
+                    with self._writes, self._lock:
+                        self._connection = connection
+                        self._connection_offset = max(0, self._connection_high + 1 - native.revision)
+            else:
+                if command.sinopac_settings is None:
+                    raise DomainError('validation_failed', 'connection settings required')
+                target = command.sinopac_settings.environment
+                if connection is None:
+                    previous_book = book.snapshot()
+                    if (
+                        previous_book.market_data_error == 'logout_unconfirmed'
+                        or previous_book.market_connection in ('CONNECTED', 'CONNECTING')
+                        and (previous_book.market_data_settings.enabled or previous_book.environment is not Environment.LOCAL)
+                    ):
+                        receipt = book.execute(UiCommand(UiAction.DISCONNECT_SINOPAC, previous_book.version))
+                        if not receipt.accepted:
+                            raise DomainError('outcome_unknown', 'legacy session logout unconfirmed')
+                if connection is not None and connection.snapshot().environment is not target:
+                    previous = connection.snapshot()
+                    receipt = connection.execute(
+                        UiCommand(
+                            UiAction.DISCONNECT_SINOPAC, previous.version, connection_revision=expected_revision, connection_generation=expected_generation
+                        )
+                    )
+                    after = connection.snapshot().sinopac_connection
+                    if not receipt.accepted or after.phase != 'DISCONNECTED' or after.error_code:
+                        raise DomainError('outcome_unknown', 'previous session logout unconfirmed')
+                if connection is None or connection.snapshot().environment is not target:
+                    opener = getattr(self.contexts, 'open_sinopac', None)
+                    if not callable(opener):
+                        raise DomainError('capability_missing', 'unified connection host unavailable')
+                    connection = opener(target)
+                    native = connection.snapshot().sinopac_connection
+                    expected_revision, expected_generation = native.revision, native.generation
+                    with self._writes, self._lock:
+                        self._connection = connection
+                        self._connection_offset = max(0, self._connection_high + 1 - native.revision)
         if connection is None:
             raise DomainError('capability_missing', 'connection owner unavailable')
         state = connection.snapshot()
