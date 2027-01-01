@@ -243,6 +243,24 @@ class PreparationDialogTests(unittest.TestCase):
                 self.assertEqual(dialog.status.text(), ui_text('prepare.unanswered'))
         self.window.facade = self.facade
 
+    def test_stale_research_names_the_strategy_and_the_way_out(self):
+        stale = 'preparation_item_evidence', 'strategy_evidence_stale'
+        entry = ERROR_TABLE[stale[1]]
+        for state, ready, heading, remedy in (
+            ('FAIL', False, 'prepare.failed', 'prepare.evidence_remedy'),
+            ('WARN', True, 'prepare.warning', 'prepare.evidence_held'),
+        ):
+            with self.subTest(state):
+                dialog = self.open(ready=ready, items=(PreparationItem('evidence', state, stale[1], subject='波段 v2'),))
+                row = next(label.text() for label in dialog.items.findChildren(QLabel) if label.objectName() == stale[0])
+                self.assertTrue(row.startswith(ui_text(heading) + ui_text('prepare.strategy').format('波段 v2')), row)
+                self.assertIn(entry.explanation + ' ' + entry.action, row)
+                self.assertIn(ui_text(remedy), row)
+                self.assertEqual(dialog.confirm_button.isEnabled(), ready)
+                expected = ui_text('prepare.ready_warned' if ready else 'prepare.not_ready').format(1)
+                self.assertIn(expected, dialog.status.text())
+                dialog.close()
+
     def test_what_needs_work_comes_first_and_is_told_apart_by_words(self):
         items = (
             PreparationItem('connection', 'PASS'),

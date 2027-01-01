@@ -172,6 +172,37 @@ def prepare_daily_sources(bundle, engine) -> Prepared | None:
     return None if needs is None else _prepare(needs, lambda: _ended(bundle, engine))
 
 
+def warm_evidence_sources(bundle, engine) -> tuple[tuple[tuple[str, int], str], ...]:
+    """Read ahead of the locks what the evidence check of the owner's preparation reads, as a deployment does.
+
+    The loop above reads nothing for a paused run. Returned is why a strategy could not be read, by its identity.
+    """
+    if not _applies(bundle, engine):
+        return ()
+    wanted, failures = [], []
+    with bundle.lock, engine.lock:
+        source = engine.daily_signal_source
+        if source is None or _ended(bundle, engine):
+            return ()
+        for record in engine.state.strategies:
+            if record.state != 'ACTIVE' or not uses_official_daily(record):
+                continue
+            try:
+                result = loads(record.research_blob) if record.research_blob else None
+                if isinstance(result, ResearchResult) and result.daily_basis is not None:
+                    calendar = engine._strategy_calendar(record, record.form.instrument_id)
+                    wanted.append(((record.strategy_id, record.version), record.form.instrument_id, calendar, result.daily_basis))
+            except DomainError:
+                continue  # the check under the locks meets the same and answers for it
+    for identity, instrument_id, calendar, basis in wanted:
+        try:
+            history = source.history(instrument_id, calendar, through=basis.end, start=basis.start)
+            prepare_daily_projection(history, calendar, basis, basis.end)
+        except DomainError as error:
+            failures.append((identity, error.code))
+    return tuple(failures)
+
+
 class DailySources:
     """The preparation beside the trading loop. Only the trading loop calls it, and one preparation runs at a time."""
 

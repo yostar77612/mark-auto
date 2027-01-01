@@ -30,6 +30,7 @@ ITEMS = {
     'loss': 'prepare.item.loss',
     'baseline': 'prepare.item.baseline',
     'strategy': 'prepare.item.strategy',
+    'evidence': 'prepare.item.evidence',
     'state': 'prepare.item.state',
     'manual': 'prepare.item.manual',
 }
@@ -220,8 +221,12 @@ class PreparationDialog(QDialog):
         view = self.view
         if message or view is None:
             return message
-        failed = sum(row.state != 'PASS' for row in view.items)
-        result = ui_text('prepare.ready') if view.ready else ui_text('prepare.not_ready').format(failed)
+        failed = sum(row.state not in ('PASS', 'WARN') for row in view.items)
+        warned = sum(row.state == 'WARN' for row in view.items)
+        if not view.ready:
+            result = ui_text('prepare.not_ready').format(failed)
+        else:
+            result = ui_text('prepare.ready_warned').format(warned) if warned else ui_text('prepare.ready')
         return result + ' ' + ui_text('prepare.checked_at').format(position_time(view.checked_at.isoformat()))
 
     def _render(self, message: str = '') -> None:
@@ -236,7 +241,11 @@ class PreparationDialog(QDialog):
             text = ui_text('prepare.passed')
             if row.state != 'PASS':
                 account = ui_text('prepare.account').format(self._account(row.account_ref)) if row.account_ref else ''
-                text = ui_text('prepare.failed' if row.state == 'FAIL' else 'prepare.unknown') + account + '\n' + self._text(row.code)
+                subject = ui_text('prepare.strategy').format(row.subject) if row.subject else ''
+                heading = {'FAIL': 'prepare.failed', 'WARN': 'prepare.warning'}.get(row.state, 'prepare.unknown')
+                text = ui_text(heading) + account + subject + '\n' + self._text(row.code)
+                if row.key == 'evidence' and row.state != 'UNKNOWN':
+                    text += '\n' + ui_text('prepare.evidence_held' if row.state == 'WARN' else 'prepare.evidence_remedy')
             elif row.code:
                 text = text + '\n' + self._text(row.code)
             label = _plain(f'preparation_item_{row.key}', text)

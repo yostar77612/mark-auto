@@ -6,6 +6,8 @@ The native SDK is an offline double. Only its fake orders are counted; nothing h
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from hashlib import sha256
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -31,6 +33,7 @@ from quantlab.trading.application.events import reconcile
 from quantlab.trading.application.facade import LocalFacade
 from quantlab.trading.application.preparation_contracts import PreparationConfirm, PreparationItem
 from quantlab.trading.application.sessions import synchronize_session
+from quantlab.trading.application.workflows import run_research
 from quantlab.trading.domain.auto_cycle import EvaluationCursor
 from quantlab.trading.domain.models import Environment, Market, OrderStatus, PositionLot
 from quantlab.trading.domain.validation import DomainError
@@ -448,7 +451,9 @@ class PreparationTests(unittest.TestCase):
                 view = host.prepare()
                 self.assertTrue(view.ready)
                 host.persist(**change)
-                self.assertEqual(host.confirm(view).code, 'manual_stop_active' if name == 'stop' else 'preparation_changed')
+                # A record whose evidence no longer matches is named by the item itself, like a manual stop.
+                named = {'stop': 'manual_stop_active', 'strategy': 'daily_signal_basis_mismatch'}
+                self.assertEqual(host.confirm(view).code, named.get(name, 'preparation_changed'))
                 self.assert_not_resumed()
                 self.engine._persist('fixture_back', replace(state, version=self.engine.state.version))
 
@@ -570,6 +575,123 @@ class PreparationTests(unittest.TestCase):
             self.assertTrue(host.confirm(view).accepted)
         stopper.join(5)
         self.assertTrue(stopped and self.engine.state.stopped and self.engine.state.automatic.auto_paused)
+
+
+class EvidenceTests(unittest.TestCase):
+    """The preparation makes the check that the first entry makes, and says so before the owner resumes."""
+
+    day = PreparationTests.day
+    bundle = PreparationTests.bundle
+
+    def update_the_program(self):
+        """Another build of the producer: every saved research is out of date, nothing else of the book changes."""
+        manifest = self.engine.profile.source_manifest
+        manifest = ((manifest[0][0], 'f' * 64), *manifest[1:])
+        digest = sha256(json.dumps(manifest, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+        self.engine.profile = replace(self.engine.profile, source_manifest=manifest, source_digest=digest)
+
+    def bar(self, end, price):
+        fixture, spec = self.fixture, self.fixture.case.spec
+        day = self.engine.state.trading_day
+        at = fixture.session(day, spec).opens_at.replace(hour=end[0], minute=end[1])
+        fixture.refresh(at, futures_price=price)
+        bars = tuple(row for row in fixture.minutes(day=day, spec=spec, price=price) if at - timedelta(minutes=5) <= row.start < at)
+        daily.DailyRuntimeTests.deliver(self, bars)
+        return at
+
+    def evidence(self, view):
+        return sorted((row.subject, row.state, row.code) for row in view.items if row.key == 'evidence')
+
+    def test_research_the_entry_would_refuse_is_not_reported_as_ready(self):
+        host = self.day(lock='')
+        self.assertEqual(self.evidence(host.prepare()), [('', 'PASS', '')])
+        self.update_the_program()
+
+        view = host.prepare()
+
+        stale = 'FAIL', 'strategy_evidence_stale'
+        self.assertEqual(self.evidence(view), [('daily-next-session-native v1', *stale), ('mixed-open-future v1', *stale)])
+        self.assertFalse(view.ready)
+        receipt = host.confirm(view)
+        self.assertEqual((receipt.accepted, receipt.code), (False, 'strategy_evidence_stale'))
+        self.assertTrue(self.engine.state.automatic.auto_paused)
+        # What it foretells: resumed all the same, the first entry pauses the whole run on this very reason.
+        self.assertTrue(host.send(UiAction.AUTO_RESUME).accepted)
+        placed = self.fixture.placed()
+        self.bar((9, 10), D('25000'))
+        self.assertEqual(self.fixture.placed(), placed)
+        self.assertTrue(self.engine.state.automatic.auto_paused)
+        self.assertIn('strategy_evidence_stale', self.engine.state.automatic.reasons)
+
+    def test_the_named_remedies_clear_it(self):
+        host = self.day(lock='')
+        self.update_the_program()
+        stock, future = (f'{row.strategy_id}:{row.version}' for row in self.engine.state.strategies)
+        with self.engine.lock:
+            self.engine.disable_strategy(stock)
+            self.engine.validate_strategy(future)
+            run_research(self.engine, future, self.engine.history[self.fixture.case.spec.instrument_id])
+            self.engine.deploy(future)
+        view = host.prepare()
+        self.assertEqual(self.evidence(view), [('', 'PASS', '')])
+        self.assertTrue(view.ready, failed(view))
+
+    def test_a_held_lot_is_warned_about_and_its_exit_still_goes_out(self):
+        host = self.day(lock='')
+        self.assertTrue(host.confirm(host.prepare()).accepted)
+        placed, native = self.fixture.placed(), self.fixture.case.native
+        at = self.bar((9, 10), D('25000'))
+        native.fill(native.trades[-1], 1, D('25000'))
+        self.fixture.adopt(at + timedelta(seconds=1))
+        self.assertTrue(any(row.quantity for row in self.engine.state.positions))
+        self.update_the_program()
+        automatic.pause_automatic(self.engine, 'program_restarted')
+
+        view = host.prepare()
+
+        self.assertEqual({row[1:] for row in self.evidence(view)}, {('WARN', 'strategy_evidence_stale')})
+        self.assertTrue(view.ready, failed(view))
+        self.assertTrue(host.confirm(view).accepted)
+        self.bar((9, 15), D('24998'))
+        self.assertEqual(self.fixture.placed(), placed + 2)
+        self.assertTrue(self.engine.state.orders[-1].plan.reduce_only)
+
+    def test_the_official_history_is_read_ahead_of_the_locks(self):
+        host = self.day(lock='')
+        source, read = self.engine.daily_signal_source, set()
+        history = source.history
+        self.engine.daily_signal_cached_only = True
+
+        def only_what_was_read(instrument_id, calendar, *, through, start=None):
+            return history(instrument_id, calendar, through=through, start=start) if (instrument_id, through, start) in read else None
+
+        def reading(instrument_id, calendar, *, through, start=None):
+            read.add((instrument_id, through, start))
+            # The engine goes on writing while the history is read; the command is still the one that was current.
+            host.persist()
+            return history(instrument_id, calendar, through=through, start=start)
+
+        with patch.object(source, 'cached_history', only_what_was_read), patch.object(source, 'history', reading):
+            view = host.prepare()
+            self.assertTrue(read)
+            self.assertEqual(self.evidence(view), [('', 'PASS', '')])
+            self.assertTrue(view.ready, failed(view))
+            self.assertTrue(host.confirm(view).accepted)
+            self.assertFalse(self.engine.state.automatic.auto_paused)
+
+    def test_a_history_that_cannot_be_read_names_why_and_is_not_ready(self):
+        host = self.day(lock='')
+        self.engine.daily_signal_cached_only = True
+        broken = DomainError('daily_signal_source_unverified', 'fixture')
+        with (
+            patch.object(self.engine.daily_signal_source, 'cached_history', Mock(return_value=None)),
+            patch.object(self.engine.daily_signal_source, 'history', Mock(side_effect=broken)),
+        ):
+            view = host.prepare()
+        self.assertEqual(self.evidence(view), [('daily-next-session-native v1', 'UNKNOWN', 'daily_signal_source_unverified')])
+        self.assertFalse(view.ready)
+        stale = host.send(UiAction.PREPARE_AUTOMATIC, expected_version=0)
+        self.assertEqual((stale.accepted, stale.code), (False, 'state_conflict'))
 
 
 class StuckExitTests(unittest.TestCase):

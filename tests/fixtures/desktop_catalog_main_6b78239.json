@@ -4238,7 +4238,13 @@
       "m13b.success": "帳本更正完成。備份檔名：{0}。自動交易仍是停止。",
       "m13b.next": "若要恢復，請另開「準備今天的自動交易」重新檢查，再由您決定是否恢復。",
       "m13b.notice_what": "帳本記錄的部位多於券商實際部位。",
-      "m13b.notice_action": "請核對帳戶與部位；若券商部位為零或同方向較少，可到交易頁更正帳本。不會送出或取消任何委託。"
+      "m13b.notice_action": "請核對帳戶與部位；若券商部位為零或同方向較少，可到交易頁更正帳本。不會送出或取消任何委託。",
+      "prepare.item.evidence": "研究證據",
+      "prepare.strategy": "（策略 {0}）",
+      "prepare.warning": "⚠ 注意（仍可恢復）",
+      "prepare.ready_warned": "可以恢復自動交易，但有 {0} 項要注意，請先看下方說明。",
+      "prepare.evidence_remedy": "處理方式：到策略頁對這個策略依序按「驗證所選規則」「研究所選策略」，再啟用；暫時不用就按「停用策略」。完成後按「重新檢查」。",
+      "prepare.evidence_held": "目前有策略持倉，所以不擋恢復，讓依訊號的出場能照常執行。但進場時若仍沒通過，整個自動交易會再暫停，包含依訊號的出場；要避免的話，先到策略頁停用這個策略（持倉的出場規則不變），再按「重新檢查」。"
     }
   },
   "aliases": {
@@ -9805,6 +9811,12 @@
       "m13b.next": "若要恢復，請另開「準備今天的自動交易」重新檢查，再由您決定是否恢復。",
       "m13b.notice_what": "帳本記錄的部位多於券商實際部位。",
       "m13b.notice_action": "請核對帳戶與部位；若券商部位為零或同方向較少，可到交易頁更正帳本。不會送出或取消任何委託。",
+      "prepare.item.evidence": "研究證據",
+      "prepare.strategy": "（策略 {0}）",
+      "prepare.warning": "⚠ 注意（仍可恢復）",
+      "prepare.ready_warned": "可以恢復自動交易，但有 {0} 項要注意，請先看下方說明。",
+      "prepare.evidence_remedy": "處理方式：到策略頁對這個策略依序按「驗證所選規則」「研究所選策略」，再啟用；暫時不用就按「停用策略」。完成後按「重新檢查」。",
+      "prepare.evidence_held": "目前有策略持倉，所以不擋恢復，讓依訊號的出場能照常執行。但進場時若仍沒通過，整個自動交易會再暫停，包含依訊號的出場；要避免的話，先到策略頁停用這個策略（持倉的出場規則不變），再按「重新檢查」。",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
       "ui.campaign_generator.text_1": "模型研究僅支援官方 ChatGPT 訂閱；不提供本機模型或付費 API 備援",
@@ -15367,7 +15379,13 @@
     "m13b.success",
     "m13b.next",
     "m13b.notice_what",
-    "m13b.notice_action"
+    "m13b.notice_action",
+    "prepare.item.evidence",
+    "prepare.strategy",
+    "prepare.warning",
+    "prepare.ready_warned",
+    "prepare.evidence_remedy",
+    "prepare.evidence_held"
   ],
   "alias_order": [
     "ui.research_controls.text_1",
