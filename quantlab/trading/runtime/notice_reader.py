@@ -620,6 +620,9 @@ class NoticeReader:
         orders = [order for order in state.orders if (order.plan.strategy_id, order.plan.strategy_version) == key]
         track = next((row for row in state.performance_tracks if (row.strategy_id, row.version) == key), None)
         realized = sum((lot.realized_pnl for lot in lots), _ZERO) - sum((order.costs for order in orders if not order.plan.reduce_only), _ZERO)
+        from quantlab.trading.application.fee_timeline import effective_costs_for_day
+
+        day_fees, day_mxf = effective_costs_for_day(engine, state.trading_day)
         unrealized = _ZERO
         for lot in lots:
             if lot.quantity:
@@ -627,7 +630,7 @@ class NoticeReader:
                 if quote is None:
                     return None
                 spec = engine.catalog.resolve(lot.instrument_id)
-                unrealized += liquidation_value(spec, lot, quote, engine.fees, mxf_fee_per_contract=engine.mxf_fee_per_contract)
+                unrealized += liquidation_value(spec, lot, quote, day_fees, mxf_fee_per_contract=day_mxf)
         equity = realized + unrealized + (track.cashflow_adjustment if track is not None else _ZERO)
         realized += track.realized_adjustment if track is not None else _ZERO
         costs = sum((order.costs for order in orders), _ZERO)

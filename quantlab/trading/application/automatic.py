@@ -130,6 +130,8 @@ def assert_resume_proofs(engine) -> None:
                 catalog=engine.catalog,
                 ledger_id=engine_ledger_id(engine),
                 rollover_witnesses=engine_witnesses(engine),
+                fee_timeline=getattr(engine, 'fee_timeline', None),
+                mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
             )
         except DomainError as error:
             if error.code == BASELINE_ISSUE:
@@ -479,7 +481,9 @@ def on_completed_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> Non
                             code=code,
                         ),
                     )
-                    if result in UNCERTAIN or code and code != 'journal_failed':  # the entry itself used up the space kept for exits
+                    if (
+                        result in UNCERTAIN or code and code not in ('journal_failed', 'fee_schedule_invalid')
+                    ):  # the entry itself used up the space kept for exits
                         pause_automatic(engine, code or 'order_result_unknown')
                         return
 

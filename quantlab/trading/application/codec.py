@@ -51,7 +51,7 @@ def _encode(value: object, depth: int = 0) -> object:
         # Preserve legacy research/receipt/journal bytes when new optional fields stay at defaults.
         omitted = {
             'quantlab.trading.application.manual_contracts.ManualTradingView': (('correction_reductions', ()),),
-            'quantlab.trading.application.contracts.UiCommand': (('correction', None),),
+            'quantlab.trading.application.contracts.UiCommand': (('correction', None), ('cancel_pending_fees', False)),
             'quantlab.trading.application.contracts.UiReceipt': (('correction', None),),
             'quantlab.trading.application.research.ResearchResult': (('daily_basis', None), ('data_period', '')),
             'quantlab.trading.application.minute_research.MinuteResearchResult': (('daily_basis', None), ('data_period', '')),
@@ -66,6 +66,11 @@ def _encode(value: object, depth: int = 0) -> object:
             'quantlab.trading.application.contracts.DailyIntentView': (('side', ''), ('stop_points', None), ('model_reason', '')),
             'quantlab.trading.application.research_strategy_contracts.ResearchStrategyView': (('ds18', None),),
             'quantlab.trading.application.sinopac_contracts.SinopacConnectionSettings': (('mxf_fee_per_contract', Decimal('40')),),
+            'quantlab.trading.application.sinopac_contracts.SinopacConnectionView': (
+                ('pending_fees', None),
+                ('fee_schedule_error', ''),
+                ('fee_changed_today', False),
+            ),
         }.get(key, ())
         return {
             '@': key,

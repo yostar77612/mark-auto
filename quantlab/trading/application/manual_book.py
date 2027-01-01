@@ -211,6 +211,8 @@ def manual_day_ready(engine: 'TradingEngine', book: ManualBook) -> bool:
             catalog=engine.catalog,
             ledger_id=engine_ledger_id(engine),
             rollover_witnesses=engine_witnesses(engine),
+            fee_timeline=getattr(engine, 'fee_timeline', None),
+            mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
         )
         splits = evidence.account_previous_close
         if not splits and len(evidence.account_refs) == 1:

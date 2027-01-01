@@ -45,9 +45,11 @@ def order_digest(engine, account_ref: str, as_of: datetime) -> tuple[str, int]:
 
 def archive_changed(engine, archive: DailyCloseArchive) -> bool:
     """Old late fills/fees/new backdated orders remain visible after row pruning."""
+    from .fee_timeline import effective_fees_for_day
     from .sessions import fee_fingerprint
 
-    return archive.fee_fingerprint != fee_fingerprint(engine.fees) or order_digest(engine, archive.account_ref, archive.as_of) != (
+    day_fees = effective_fees_for_day(engine, archive.trade_date)
+    return archive.fee_fingerprint != fee_fingerprint(day_fees) or order_digest(engine, archive.account_ref, archive.as_of) != (
         archive.order_digest,
         archive.order_count,
     )
@@ -73,7 +75,16 @@ def compact_daily_projection(engine, state):
 
     if engine.configuration.environment is not Environment.BROKER_SIMULATION:
         return state
-    current = SimpleNamespace(state=state, catalog=engine.catalog, fees=engine.fees)
+    if getattr(engine, 'fee_schedule_unreadable', False):
+        return state  # A lost fee record refuses the baseline for now; it must not withdraw a close for good.
+    current = SimpleNamespace(
+        state=state,
+        catalog=engine.catalog,
+        fees=engine.fees,
+        mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
+        fee_timeline=getattr(engine, 'fee_timeline', None),
+        clock=getattr(engine, 'clock', None),
+    )
     changed = {(row.account_ref, row.trade_date) for row in state.daily_close_archives if not row.invalidated and archive_changed(current, row)}
     changed.update((row.account_ref, row.trade_date) for row in state.daily_account_closes if not row.invalidated and _changed(current, row))
     if changed:

@@ -102,7 +102,11 @@ def unrealized_liquidation(engine: 'TradingEngine', lot: PositionLot) -> Decimal
     quote = engine.quotes.get(lot.instrument_id)
     if quote is None or not 0 <= (engine.clock.now() - quote.source_at).total_seconds() <= 30:
         raise DomainError('stale_quote', 'open position valuation is unknown')
-    return liquidation_value(spec, lot, quote, engine.fees, mxf_fee_per_contract=engine.mxf_fee_per_contract)
+    from .fee_timeline import effective_costs_for_day
+
+    day = engine.state.trading_day if getattr(engine, 'fee_timeline', None) is not None else None
+    day_fees, day_mxf = effective_costs_for_day(engine, day)
+    return liquidation_value(spec, lot, quote, day_fees, mxf_fee_per_contract=day_mxf)
 
 
 def _next_track(

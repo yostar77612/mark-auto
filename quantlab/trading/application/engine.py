@@ -17,6 +17,7 @@ from .broker_settings import ReferenceInspector
 from .automatic_state import restart as restart_automatic_state
 from .provenance import ProducerProfile
 from .execution import ExecutionService
+from .fee_timeline import FeeTimeline
 from .live_market import LiveMarketService
 from .performance import seed_track
 from .registry import initialize
@@ -72,6 +73,8 @@ class TradingEngine:
         automatic_entry_check: Callable[[], None] | None = None,
         daily_signal_source: OfficialDailySignalSource | None = None,
         mxf_fee_per_contract: Decimal = DEFAULT_MXF_FEE_PER_CONTRACT,
+        fee_timeline: FeeTimeline | None = None,
+        fee_schedule_unreadable: bool = False,
     ):
         initialize()
         self.journal, self.clock, self.calendar, self.catalog = journal, clock, calendar, catalog
@@ -111,6 +114,10 @@ class TradingEngine:
         self.fees = fees if fees is not None else FeeSchedule()
         decimal_value(mxf_fee_per_contract, 'MXF fee', nonnegative=True)
         self.mxf_fee_per_contract = mxf_fee_per_contract
+        if fee_timeline is not None and not isinstance(fee_timeline, FeeTimeline):
+            raise DomainError('validation_failed', 'typed fee timeline required')
+        self.fee_timeline = fee_timeline
+        self.fee_schedule_unreadable = fee_schedule_unreadable
         self.explicit_cost_schedule = fees is not None
         self.state = AppState(
             trading_day=clock.now().date(),

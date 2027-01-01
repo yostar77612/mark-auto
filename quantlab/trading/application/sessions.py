@@ -125,6 +125,8 @@ def validate_baseline(
     ledger_id: str = '',
     rollover_witnesses: tuple = (),
     rollover_kinds=None,
+    fee_timeline=None,
+    mxf_fee_per_contract: Decimal | None = None,
 ) -> None:
     from .rollover_witness import RolloverKind, judging_calendar
 
@@ -163,7 +165,16 @@ def validate_baseline(
     close = judged.day_session(evidence.previous_trade_date).closes_at
     if evidence.as_of != close or evidence.as_of > aware(now):
         raise DomainError(BASELINE_ISSUE, 'baseline must value the exact prior day close')
-    if evidence.fee_version != fees.version or evidence.fee_fingerprint != fee_fingerprint(fees):
+    expected_fees = fees
+    if fee_timeline is not None:
+        from .fee_timeline import TAIPEI, timeline_consistent_with
+
+        clock_day = now.astimezone(TAIPEI).date()
+        if timeline_consistent_with(fee_timeline, fees, clock_day=max(clock_day, trade_date), state_day=trade_date, mxf_fee_per_contract=mxf_fee_per_contract):
+            prior_fees = fee_timeline.fees_for(evidence.previous_trade_date)
+            if prior_fees is not None:
+                expected_fees = prior_fees
+    if evidence.fee_version != expected_fees.version or evidence.fee_fingerprint != fee_fingerprint(expected_fees):
         raise DomainError(BASELINE_ISSUE, 'baseline cost values changed, including same-version changes')
 
 
@@ -189,6 +200,8 @@ def _matches_committed_baseline(engine: 'TradingEngine', context: SessionContext
             catalog=engine.catalog,
             ledger_id=engine_ledger_id(engine),
             rollover_witnesses=engine_witnesses(engine),
+            fee_timeline=getattr(engine, 'fee_timeline', None),
+            mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
         )
         return True
     except DomainError:
@@ -278,6 +291,8 @@ def _confirm_daily_baseline(engine: 'TradingEngine', evidence: DailyBaselineEvid
         catalog=engine.catalog,
         ledger_id=engine_ledger_id(engine),
         rollover_witnesses=engine_witnesses(engine),
+        fee_timeline=getattr(engine, 'fee_timeline', None),
+        mxf_fee_per_contract=getattr(engine, 'mxf_fee_per_contract', None),
     )
     splits = evidence.account_previous_close
     if not splits and len(evidence.account_refs) == 1:

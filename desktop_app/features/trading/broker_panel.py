@@ -36,6 +36,7 @@ def _certificate_controls(panel, connected):
 
 class BrokerPanel(QWidget):
     save_connect_requested = Signal(object, int, str)
+    cancel_pending_fees_requested = Signal(object, int, str)
     accounts_requested = Signal(object, int, str)
     certificate_requested = Signal(object, int, str)
     disconnect_requested = Signal(int, str)

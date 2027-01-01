@@ -8,8 +8,29 @@ import ntpath
 from quantlab.trading.domain.costs import DEFAULT_MXF_FEE_PER_CONTRACT
 from quantlab.trading.domain.maintenance import PreOpenMaintenance
 from quantlab.trading.domain.models import Environment, Market
-from quantlab.trading.domain.validation import DomainError, decimal_value, identity, integer
+from quantlab.trading.domain.validation import DomainError, decimal_value, identity, integer, trading_date
 from .broker_settings import _secret_reference
+
+
+@dataclass(frozen=True)
+class PendingFeeView:
+    effective_day: date
+    fee_discount: Decimal
+    minimum_fee: Decimal
+    tmf_fee_per_contract: Decimal
+    mxf_fee_per_contract: Decimal = DEFAULT_MXF_FEE_PER_CONTRACT
+    fee_version: str = ''
+
+    def __post_init__(self) -> None:
+        trading_date(self.effective_day)
+        decimal_value(self.fee_discount, 'fee discount', positive=True)
+        if self.fee_discount > 1:
+            raise DomainError('validation_failed', 'fee discount')
+        decimal_value(self.minimum_fee, 'minimum fee', nonnegative=True)
+        decimal_value(self.tmf_fee_per_contract, 'TMF fee', nonnegative=True)
+        decimal_value(self.mxf_fee_per_contract, 'MXF fee', nonnegative=True)
+        if self.fee_version:
+            identity(self.fee_version, 'fee version')
 
 
 @dataclass(frozen=True)
@@ -103,6 +124,9 @@ class SinopacConnectionView:
     api_key_remaining_days: int | None = None
     api_key_expiry_state: str = 'UNKNOWN'
     pre_open: PreOpenMaintenance | None = None
+    pending_fees: PendingFeeView | None = None
+    fee_schedule_error: str = ''
+    fee_changed_today: bool = False
 
     def __post_init__(self) -> None:
         integer(self.revision, 'connection revision')
@@ -136,3 +160,9 @@ class SinopacConnectionView:
             raise DomainError('validation_failed', 'inconsistent API key expiry facts')
         if self.error_code:
             identity(self.error_code, 'connection error')
+        if self.pending_fees is not None and not isinstance(self.pending_fees, PendingFeeView):
+            raise DomainError('validation_failed', 'typed pending fee view required')
+        if self.fee_schedule_error:
+            identity(self.fee_schedule_error, 'fee schedule error')
+        if type(self.fee_changed_today) is not bool:
+            raise DomainError('validation_failed', 'fee change day flag required')

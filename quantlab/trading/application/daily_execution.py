@@ -351,7 +351,7 @@ def dispatch_daily(engine):
                 if error.code in ('daily_signal_invalidated', 'contract_expiry_mismatch'):
                     _store(engine, 'daily_signal_invalidated', pending.invalidate(engine.state.automatic.daily, intent.key, error.code))
                     continue
-                if intent.action == 'ENTRY' and error.code == 'settings_unavailable':
+                if intent.action == 'ENTRY' and error.code in ('settings_unavailable', 'fee_schedule_invalid'):
                     continue  # it stays READY for the next round, and a pause would hold back the saved exits
                 automatic.pause_automatic(engine, error.code)
                 return

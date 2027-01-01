@@ -18,6 +18,15 @@ def install_panel(window, layout):
             UiAction.SAVE_AND_CONNECT_SINOPAC, sinopac_settings=settings, connection_revision=revision, connection_generation=generation
         )
     )
+    window.broker_panel.cancel_pending_fees_requested.connect(
+        lambda settings, revision, generation: window.command(
+            UiAction.SAVE_AND_CONNECT_SINOPAC,
+            sinopac_settings=settings,
+            connection_revision=revision,
+            connection_generation=generation,
+            cancel_pending_fees=True,
+        )
+    )
     window.broker_panel.accounts_requested.connect(
         lambda accounts, revision, generation: window.command(
             UiAction.SELECT_SINOPAC_ACCOUNTS, sinopac_accounts=accounts, connection_revision=revision, connection_generation=generation
