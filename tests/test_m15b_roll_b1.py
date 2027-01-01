@@ -121,13 +121,6 @@ class MultiContractBroker(rehearsal.RehearsalBroker):
         self._contracts = SimpleNamespace(get=self._get_contract, info=lambda item: item, list=self._list_contracts)
         self.external_positions: dict[str, dict[str, int]] = {}
 
-    def subscribe(self, contract, *, quote_type, version):
-        self._reachable()
-        self._record('subscribe', contract.code, quote_type, version)
-        key = (contract.code, quote_type.value)
-        self.execution_topics.add(key)
-        self.original_market.acquired[key] += 1
-
     def _future_rows(self):
         rows = []
         for root, mult in (('TMF', 10), ('MXF', 50)):
@@ -340,7 +333,6 @@ class RolloverRehearsal(rehearsal.Rehearsal):
 
     def start(self, *, wait_rollover: bool = True):
         self.files.forget()
-        self.original_market = self.broker.original_market
         module = SimpleNamespace(
             __version__='1.7.9', Unit=Unit, Order=lambda **fields: SimpleNamespace(**fields), QuoteType=QuoteType, QuoteVersion=QuoteVersion
         )
@@ -373,7 +365,6 @@ class RolloverRehearsal(rehearsal.Rehearsal):
         }
         self.query()
         self._follow_the_fake_clock()
-        self.emit_all_quotes()
         self.trade_and_fill()
         self.query()
         if wait_rollover:
@@ -417,29 +408,14 @@ class RolloverRehearsal(rehearsal.Rehearsal):
     def complete_post_restart_login(self) -> None:
         """Real owner flow after restart: prepare applies rolled-over close, release book halt, run diagnostic test."""
         self.clock.value += timedelta(seconds=3)
-        self.emit_all_quotes()
         self.cycle()
         view = self.prepare()
         self.case.assertEqual((self.baseline_item(view).state, self.baseline_item(view).code), ('PASS', 'close_rollover_accepted'))
         self.resume_manual_all()
         self.clock.value += timedelta(seconds=3)
-        self.emit_all_quotes()
         self.diagnostic()
         self.clock.value += timedelta(seconds=3)
-        self.emit_all_quotes()
         self.cycle()
-
-    def emit_all_quotes(self) -> None:
-        now = self.clock.now()
-        market = self.original_market
-        for code in sorted({c for c, _ in market.active}):
-            stock = code == '2330'
-            px = self.broker.prices.get(code, D('100') if stock else D('29000'))
-            tick = D('0.5') if stock else D('1')
-            if (code, 'bid_ask') in market.active:
-                market.emit(code, 'bid_ask', now, stock=stock, bid=px - tick, ask=px, expected=False)
-            if (code, 'tick') in market.active:
-                market.emit(code, 'tick', now, stock=stock, price=px, expected=False)
 
     def wait_rollover(self, timeout: float = 10.0) -> None:
         self.case.assertTrue(self.bundle.manual_runtime.rollover.wait(timeout=timeout), 'rollover worker timed out')
@@ -466,7 +442,6 @@ class RolloverRehearsal(rehearsal.Rehearsal):
             )
             receipt = self.request(rehearsal.Operation.COMMAND, cmd, account=ref).receipt
             self.case.assertTrue(receipt.accepted, receipt)
-        self.emit_all_quotes()
         self.diagnostic()
         if deploy:
             self.deploy_minute_strategy()
@@ -480,7 +455,6 @@ class RolloverRehearsal(rehearsal.Rehearsal):
         bars = _research_bars(target)
         # Advance clock past training bars so run_research accepts all 18 bars.
         self.clock.value = bars[-1].available_at + timedelta(minutes=1)
-        self.emit_all_quotes()
         self.cycle()
         form = StrategyForm(
             'm15b-fut-5m',
@@ -512,13 +486,11 @@ class RolloverRehearsal(rehearsal.Rehearsal):
                     )
         finally:
             self.engine.research_runner = runner
-        self.emit_all_quotes()
         self.cycle()
 
     def open_feb_position(self, moment: datetime, *, price: Decimal = D('29000'), stop_price: Decimal = D('28900')) -> str:
         self.clock.value = moment
         self.broker.prices['TMFB7'] = price
-        self.emit_all_quotes()
         self.cycle()
         view = self.prepare()
         self.case.assertTrue(view.ready, failed(view))
@@ -545,7 +517,6 @@ class RolloverRehearsal(rehearsal.Rehearsal):
         order_id = self.engine.submit(plan, record.policy, key='m15b-feb-open-key')
         self.broker.fill(self.broker.trades[-1], 1, price, occurred_at=moment + timedelta(seconds=1))
         self.clock.value = moment + timedelta(seconds=2)
-        self.emit_all_quotes()
         self.cycle()
         automatic.pause_automatic(self.engine, 'reconciled_waiting_resume')
         return order_id
@@ -560,7 +531,6 @@ class RolloverRehearsal(rehearsal.Rehearsal):
         }
         for close_at in sorted({sess.closes_at for sess in sessions_by_inst.values()}):
             self.clock.value = close_at - timedelta(seconds=1)
-            self.emit_all_quotes()
             self.cycle()
             self.clock.value = close_at
             for inst_id, sess in sessions_by_inst.items():
@@ -587,12 +557,10 @@ class RolloverRehearsal(rehearsal.Rehearsal):
         self.query()
         self._follow_the_fake_clock()
         self.clock.value += timedelta(seconds=3)
-        self.emit_all_quotes()
         self.cycle()
         if wait_rollover:
             self.wait_rollover()
             self.clock.value += timedelta(seconds=3)
-            self.emit_all_quotes()
             self.cycle()
 
     def prepare(self) -> PreparationView:
@@ -741,7 +709,6 @@ class M15bRolloverB1Tests(unittest.TestCase):
         orders_before_stop = app.broker.requests
         app.broker.prices['TMFB7'] = D('28850')  # below stop_price 28900
         app.clock.value = rehearsal.taipei(D2, 9, 10)
-        app.emit_all_quotes()
         app.cycle()
         self.assertEqual(app.broker.requests - orders_before_stop, 1)
         exit_order = app.engine.state.orders[-1]
@@ -879,17 +846,14 @@ class M15bResearchEvidenceAfterRestartTests(unittest.TestCase):
     def _restart_and_login(app: RolloverRehearsal, at: datetime) -> None:
         app.restart(at)
         app.clock.value += timedelta(seconds=3)
-        app.emit_all_quotes()
         app.cycle()
         app.prepare()
         app.resume_manual_all()
         app.clock.value += timedelta(seconds=3)
-        app.emit_all_quotes()
         app.diagnostic()
 
     def _confirm_and_enter_first_bar(self, app: RolloverRehearsal, reload_day: date, entry_spec, *, moment: datetime | None = None) -> None:
         app.clock.value += timedelta(seconds=3)
-        app.emit_all_quotes()
         app.cycle()
         view = app.prepare()
         self.assertTrue(view.ready, failed(view))
@@ -899,7 +863,6 @@ class M15bResearchEvidenceAfterRestartTests(unittest.TestCase):
         moment = moment or rehearsal.taipei(reload_day, 9, 20)
         for at in (moment - timedelta(seconds=3), moment):
             app.clock.value = at
-            app.emit_all_quotes()
             app.cycle()
         session = calendar_for_instrument(app.engine.calendar, entry_spec).day_session(reload_day)
         existing_starts = {
@@ -978,12 +941,10 @@ class M15bResearchEvidenceAfterRestartTests(unittest.TestCase):
         app.engine._assert_strategy_evidence(restarted_record)
 
         app.clock.value += timedelta(seconds=3)
-        app.emit_all_quotes()
         app.cycle()
         app.prepare()
         app.resume_manual_all()
         app.clock.value += timedelta(seconds=3)
-        app.emit_all_quotes()
         app.diagnostic()
         entry_spec = app.engine.catalog.resolve('TMF:202703')
         self._confirm_and_enter_first_bar(app, D2, entry_spec, moment=rehearsal.taipei(D2, 9, 10))

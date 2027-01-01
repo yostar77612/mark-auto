@@ -46,7 +46,6 @@ class PermanentFailure(rv.Base):
 
     def step(self, app, seconds=3):
         app.clock.value += timedelta(seconds=seconds)
-        app.emit_all_quotes()
         app.cycle()
         app.wait_rollover()
 
@@ -158,14 +157,12 @@ class FailureWhileHistoryChanges(rv.Base):
             app.broker.prices['TMFB7'] = D('28850')
             for _ in range(3):
                 app.clock.value += timedelta(seconds=3)
-                app.emit_all_quotes()
                 app.cycle()
             self.assertEqual(app.broker.requests - mark, 1)
             release.set()
             for _ in range(20):
                 app.wait_rollover()
                 app.clock.value += timedelta(seconds=3)
-                app.emit_all_quotes()
                 app.cycle()
             app.wait_rollover()
         self.state_line(app, f'stale-failure attempts={len(calls)}')

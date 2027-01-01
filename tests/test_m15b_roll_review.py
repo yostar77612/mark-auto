@@ -73,7 +73,6 @@ class Base(unittest.TestCase):
     def open_position(self, app, instrument_id, code, moment):
         app.clock.value = moment
         app.broker.prices[code] = D('29000')
-        app.emit_all_quotes()
         app.cycle()
         record = next(row for row in app.engine.state.strategies if row.parameters is not None)
         spec = app.engine.catalog.resolve(instrument_id)
@@ -97,14 +96,12 @@ class Base(unittest.TestCase):
         app.engine.submit(plan, record.policy, key='review-open-key')
         app.broker.fill(app.broker.trades[-1], 1, D('29000'), occurred_at=app.clock.now())
         app.clock.value += timedelta(seconds=2)
-        app.emit_all_quotes()
         app.cycle()
 
 
 def manual_leg(case, app, instrument_id, code, side, exit_lot_id=''):
     app.broker.prices[code] = D('29000')
     app.clock.value += timedelta(seconds=3)
-    app.emit_all_quotes()
     app.cycle()
     scope = app.state().manual.scope
     price = D('29000') if side is Side.BUY else D('28999')
@@ -154,7 +151,6 @@ def manual_leg(case, app, instrument_id, code, side, exit_lot_id=''):
     case.assertEqual(app.broker.requests, before + 1)
     app.broker.fill(app.broker.trades[-1], 1, price, occurred_at=app.clock.now())
     app.clock.value += timedelta(seconds=3)
-    app.emit_all_quotes()
     app.cycle()
 
 
@@ -170,7 +166,6 @@ def manual_round_trip(case, app, instrument_id, code):
 def relogin_and_check(case, app, label):
     """Owner flow after a new login: look at the rolled baseline, release books, test order, look again."""
     app.clock.value += timedelta(seconds=3)
-    app.emit_all_quotes()
     app.cycle()
     view = app.prepare()
     item = app.baseline_item(view)
@@ -178,10 +173,8 @@ def relogin_and_check(case, app, label):
     case.assertEqual(item.state, 'PASS', (label, failed(view)))
     app.resume_manual_all()
     app.clock.value += timedelta(seconds=3)
-    app.emit_all_quotes()
     app.diagnostic()
     app.clock.value += timedelta(seconds=3)
-    app.emit_all_quotes()
     app.cycle()
     return case.assert_ready_rolled(app, label)
 
@@ -209,7 +202,6 @@ class PendingWindowStopTests(Base):
                 app.broker.prices['TMFB7'] = D('28850')
                 for _ in range(3):
                     app.clock.value += timedelta(seconds=3)
-                    app.emit_all_quotes()
                     app.cycle()
                 self.state_line(app, 'pending-after-stop-trigger')
                 self.assertTrue(app.engine.rollover_pending)
@@ -223,7 +215,6 @@ class PendingWindowStopTests(Base):
         for _ in range(4):
             app.wait_rollover()
             app.clock.value += timedelta(seconds=3)
-            app.emit_all_quotes()
             app.cycle()
         app.wait_rollover()
         self.state_line(app, 'published')
@@ -250,7 +241,6 @@ class PendingWindowStopTests(Base):
                 app.broker.prices['TMFC7'] = D('28850')
                 for _ in range(3):
                     app.clock.value += timedelta(seconds=3)
-                    app.emit_all_quotes()
                     app.cycle()
                 self.state_line(app, 'b3-pending-after-stop')
                 self.assertEqual(app.broker.requests - mark, 1, 'stop must be sent exactly once while pending')
@@ -268,14 +258,11 @@ class MorningLoginThenJoinTests(Base):
         app = self.running_d2()
         app.restart(rehearsal.taipei(D2, 9, 10), wait_rollover=True, run_diagnostic=False)
         app.clock.value += timedelta(seconds=3)
-        app.emit_all_quotes()
         app.cycle()
         app.resume_manual_all()
         app.clock.value += timedelta(seconds=3)
-        app.emit_all_quotes()
         app.diagnostic()
         app.clock.value += timedelta(seconds=3)
-        app.emit_all_quotes()
         app.cycle()
         view = self.assert_ready_rolled(app, 'morning-before-join')
         self.assertTrue(app.confirm(view).accepted)

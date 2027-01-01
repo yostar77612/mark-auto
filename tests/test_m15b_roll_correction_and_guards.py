@@ -45,7 +45,6 @@ class M15bRolloverCorrectionAndGuardsTests(unittest.TestCase):
         app.broker.trades.clear()
         app.broker.external_positions['F'] = {}
         app.clock.value = rehearsal.taipei(D1, 9, 10)
-        app.emit_all_quotes()
         app.query()
         self.assertEqual(app.bundle.manual_runtime.error, 'reconciliation_required')
         orders_mark = app.broker.requests
@@ -93,7 +92,6 @@ class M15bRolloverCorrectionAndGuardsTests(unittest.TestCase):
             # Wait 12 seconds (between 10s gap and 30s expiry), then confirm Case B declared correction.
             app.clock.value += timedelta(seconds=12)
             ns_value[0] += 12_000_000_000
-            app.emit_all_quotes()
             state = app.state()
             scope = state.manual.scope
             confirm_cmd = UiCommand(
@@ -277,7 +275,6 @@ class M15bRolloverCorrectionAndGuardsTests(unittest.TestCase):
 
         # Worker #1's stale ('MXF:202703', 'TMF:202703') result was discarded; worker #2 published all 4 added contracts!
         app.clock.value += timedelta(seconds=3)
-        app.emit_all_quotes()
         app.cycle()
         witnesses = app.engine.rollover_witnesses
         self.assertTrue(witnesses)

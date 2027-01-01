@@ -88,7 +88,6 @@ class M15bRolloverB3AndRulingsTests(unittest.TestCase):
 
         app.wait_rollover()
         app.clock.value += timedelta(seconds=3)
-        app.emit_all_quotes()
         app.cycle()
 
         # SAME_DAY witness published; still stopped until owner explicitly resumes.
@@ -277,7 +276,6 @@ class M15bRolloverB3AndRulingsTests(unittest.TestCase):
 
         app.wait_rollover()
         app.clock.value += timedelta(seconds=3)
-        app.emit_all_quotes()
         app.cycle()
 
         view = app.prepare()
