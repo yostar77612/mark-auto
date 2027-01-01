@@ -6,6 +6,7 @@ of earlier days and resumes. Every function runs under the engine writer lock of
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,7 @@ from .preparation_contracts import PreparationConfirm, PreparationItem, Preparat
 from .sessions import resolve_session
 from .state import AppState
 from quantlab.trading.domain.automatic_calendar import TAIPEI, automatic_day_calendar
+from quantlab.trading.domain.daily_signal_data import OfficialDailyHistory
 from quantlab.trading.domain.models import Environment, Market, OrderStatus, Side
 from quantlab.trading.domain.strategy import is_index_future_contract, is_research_model_parameters
 from quantlab.trading.domain.validation import DomainError
@@ -29,6 +31,8 @@ if TYPE_CHECKING:
 CONFLICT = 'state_conflict'
 EXIT_CLAIMS = ('CLAIMED', 'UNKNOWN')
 NAMED_ISSUES = {CONFLICT: 'state_conflict_latched', 'daily_close_unverified': 'close_withdrawn'}  # here with their own remedy
+OUTDATED = ('strategy_evidence_stale', 'daily_signal_basis_mismatch')  # only new research helps; other reasons may pass later
+ACCEPTED = ('PASS', 'WARN')  # the states that leave the confirmation open
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,9 @@ class OwnerFacts:
     code: str  # why the owner is not available
     preflight: tuple[tuple[str, PreflightFacts], ...]
     settings_error: str = ''
+    # What was read of the official daily history ahead of the locks, by (strategy_id, version): the verified history, or
+    # the code of why there is none. Every minute bar written meanwhile empties the cache that an entry reads from.
+    read_ahead: tuple[tuple[tuple[str, int], 'OfficialDailyHistory | str'], ...] = ()
 
 
 def _code_of(check: Callable[[], object]) -> str:
@@ -152,10 +159,34 @@ def _loss_code(engine: 'TradingEngine') -> str:
     return 'loss_lock_undated' if 'UNDATED' in ages.values() else ''
 
 
+def _holds_typed_lot(engine: 'TradingEngine') -> bool:
+    typed = {(row.strategy_id, row.version) for row in engine.state.strategies if row.parameters is not None}
+    return any(lot.quantity and lot.origin == 'MANAGED' and (lot.strategy_id, lot.strategy_version) in typed for lot in engine.state.positions)
+
+
 def _strategy_code(engine: 'TradingEngine') -> str:
-    typed = {(row.strategy_id, row.version): row for row in engine.state.strategies if row.parameters is not None}
-    held = any(lot.quantity and lot.origin == 'MANAGED' and (lot.strategy_id, lot.strategy_version) in typed for lot in engine.state.positions)
-    return '' if held or any(row.state == 'ACTIVE' for row in typed.values()) else 'preparation_no_strategy'
+    active = any(row.parameters is not None and row.state == 'ACTIVE' for row in engine.state.strategies)
+    return '' if active or _holds_typed_lot(engine) else 'preparation_no_strategy'
+
+
+def _evidence_items(engine: 'TradingEngine', owner: OwnerFacts) -> list[PreparationItem]:
+    """The check that an entry makes, ahead of it, for every strategy that may enter.
+
+    A held lot keeps the confirmation open, because its exit by signal needs a resumed run: the owner is warned instead.
+    """
+    active = tuple(row for row in engine.state.strategies if row.parameters is not None and row.state == 'ACTIVE')
+    held, ahead, rows = _holds_typed_lot(engine), dict(owner.read_ahead), []
+    for record in active:
+        read = ahead.get((record.strategy_id, record.version))
+        history = read if isinstance(read, OfficialDailyHistory) else None
+        code = _code_of(partial(engine._assert_strategy_evidence, record, history=history))
+        if not code:
+            continue
+        if code == 'daily_signal_not_available' and isinstance(read, str):
+            code = read
+        state = 'WARN' if held else 'FAIL' if code in OUTDATED else 'UNKNOWN'
+        rows.append(PreparationItem('evidence', state, code, subject=f'{record.form.name} v{record.version}'))
+    return rows or [_item('evidence', '') for _ in active[:1]]
 
 
 def _manual_stop(engine: 'TradingEngine') -> PreparationItem:
@@ -234,6 +265,7 @@ def _items(engine: 'TradingEngine', owner: OwnerFacts, reconcile_code: str) -> t
         _item('loss', _loss_code(engine)),
         baseline_item,
         _item('strategy', _strategy_code(engine)),
+        *_evidence_items(engine, owner),
         _manual_stop(engine),
     ]
     suppressed = {'daily_baseline_required', baseline} | ({'account_daily_baseline_required'} if baseline == 'close_rollover_checking' else set())
@@ -254,7 +286,7 @@ def _facts_digest(engine: 'TradingEngine', owner: OwnerFacts, items: tuple[Prepa
             state.trading_day,
             owner.stamp,
             tuple(engine.gateways),
-            tuple((row.key, row.state, row.code, row.account_ref) for row in items),
+            tuple((row.key, row.state, row.code, row.account_ref, row.subject) for row in items),
             state.issues,
             state.account_daily_locks,
             state.automatic.research_model_daily_locks,
@@ -345,7 +377,7 @@ def survey(
         engine.state.account_ref,
         engine.state.trading_day,
         engine.clock.now(),
-        all(row.state == 'PASS' for row in items),
+        all(row.state in ACCEPTED for row in items),
         items,
         earlier_locks(engine),
         () if before is None else _stuck_exits(engine, before, absent),
@@ -389,7 +421,7 @@ def prepare(engine: 'TradingEngine', read: Callable[[], OwnerFacts]) -> Preparat
 
 
 def _assert_ready(view: PreparationView, token: str) -> None:
-    failed = next((row for row in view.items if row.state != 'PASS'), None)
+    failed = next((row for row in view.items if row.state not in ACCEPTED), None)
     if failed is not None:
         raise DomainError(failed.code)
     if view.token.partition('.')[0] != token.partition('.')[0]:

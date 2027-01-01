@@ -9,9 +9,10 @@ from quantlab.trading.domain.validation import DomainError, identity
 @dataclass(frozen=True)
 class PreparationItem:
     key: str
-    state: str  # PASS, FAIL or UNKNOWN
+    state: str  # PASS, FAIL, UNKNOWN, or WARN: shown as a problem, but it does not refuse the confirmation
     code: str = ''  # the reason, a key of the error table, which also names the remedy
     account_ref: str = ''  # which account, when there are several
+    subject: str = ''  # which strategy, when the item is about one
 
 
 @dataclass(frozen=True)

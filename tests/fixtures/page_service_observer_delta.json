@@ -948,6 +948,28 @@
             "symbol": "RolloverRehearsal.deploy_minute_strategy"
           },
           "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_m12_preparation.py",
+            "kind": "patch.object",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self.engine.daily_signal_source",
+            "symbol": "EvidenceTests.test_a_history_that_cannot_be_read_names_why_and_is_not_ready"
+          },
+          "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_m12_preparation.py",
+            "kind": "patch.object",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "source",
+            "symbol": "EvidenceTests.test_the_official_history_is_read_ahead_of_the_locks"
+          },
+          "count": 1
         }
       ]
     },

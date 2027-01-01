@@ -172,6 +172,47 @@ def prepare_daily_sources(bundle, engine) -> Prepared | None:
     return None if needs is None else _prepare(needs, lambda: _ended(bundle, engine))
 
 
+def _read_evidence_history(source, instrument_id, calendar, basis):
+    """The verified history with its projection prepared, or the code of why there is none."""
+    code = ''
+    for _ in range(2):  # a bar written while the store is being read fails that one reading
+        try:
+            history = source.history(instrument_id, calendar, through=basis.end, start=basis.start)
+            prepare_daily_projection(history, calendar, basis, basis.end)
+            return history
+        except DomainError as error:
+            code = error.code
+            if code not in ('daily_signal_source_unverified', 'official_stock_invalid'):
+                break
+    return code
+
+
+def read_evidence_histories(bundle, engine) -> tuple:
+    """Read ahead of the locks what the evidence check of the owner's preparation reads, by (strategy_id, version).
+
+    The loop above reads nothing for a paused run. The result goes to the check as it is: the store's cache of it does not
+    survive the next minute bar.
+    """
+    if not _applies(bundle, engine):
+        return ()
+    wanted = []
+    with bundle.lock, engine.lock:
+        source = engine.daily_signal_source
+        if source is None or _ended(bundle, engine):
+            return ()
+        for record in engine.state.strategies:
+            if record.state != 'ACTIVE' or not uses_official_daily(record):
+                continue
+            try:
+                result = loads(record.research_blob) if record.research_blob else None
+                if isinstance(result, ResearchResult) and result.daily_basis is not None:
+                    calendar = engine._strategy_calendar(record, record.form.instrument_id)
+                    wanted.append(((record.strategy_id, record.version), record.form.instrument_id, calendar, result.daily_basis))
+            except DomainError:
+                continue  # the check under the locks meets the same and answers for it
+    return tuple((identity, _read_evidence_history(source, *rest)) for identity, *rest in wanted)
+
+
 class DailySources:
     """The preparation beside the trading loop. Only the trading loop calls it, and one preparation runs at a time."""
 

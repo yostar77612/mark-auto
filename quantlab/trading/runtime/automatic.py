@@ -4,6 +4,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta, timezone
+from functools import partial
 from threading import Lock
 from hashlib import sha256
 from pathlib import Path
@@ -18,7 +19,7 @@ from quantlab.trading.domain.models import Environment, HoldingKind, Market, Ord
 from quantlab.trading.domain.strategy import is_index_future_contract
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation
-from .daily_source_cache import DailySources
+from .daily_source_cache import DailySources, read_evidence_histories
 from .preflight import sinopac_preflight_facts
 
 MAX_QUEUED_BATCHES = 4096
@@ -742,7 +743,7 @@ class AutomaticRuntime:
                 return reason
         return ''
 
-    def _owner_facts(self):
+    def _owner_facts(self, read_ahead=()):
         """Cached facts of every account. An owner that is not available is an answer here, not a fault."""
         from quantlab.trading.application.preparation import OwnerFacts
 
@@ -752,24 +753,25 @@ class AutomaticRuntime:
         try:
             for reference in sorted(engine.gateways):
                 rows.append((reference, sinopac_preflight_facts(self.bundle, reference)))
-            return OwnerFacts(self.owner_stamp(), '', tuple(rows), settings_error)
+            return OwnerFacts(self.owner_stamp(), '', tuple(rows), settings_error, read_ahead)
         except DomainError as error:
-            return OwnerFacts('', error.code, tuple(rows), settings_error)
+            return OwnerFacts('', error.code, tuple(rows), settings_error, read_ahead)
 
-    def _preparation(self, engine, command):
+    def _preparation(self, engine, command, read_ahead):
         """Runs with the composition, engine and owner locks held, so nothing changes between the checks and the resume."""
         from quantlab.trading.application import preparation
 
+        read = partial(self._owner_facts, read_ahead)
         if command.action is UiAction.PREPARE_AUTOMATIC:
             self.prepared = ''
-            view = preparation.prepare(engine, self._owner_facts)
+            view = preparation.prepare(engine, read)
             self.prepared = view.token
             return UiReceipt(True, 'completed', '', preparation=view)
         prepared, self.prepared = self.prepared, ''
         if not prepared or command.preparation is not None and command.preparation.token != prepared:
             raise DomainError('preparation_required')
         if command.action is UiAction.CONFIRM_AUTOMATIC:
-            preparation.confirm(engine, command.preparation, self._owner_facts)
+            preparation.confirm(engine, command.preparation, read)
             return UiReceipt(True, 'completed', '')
         copy = preparation.clear_conflict(engine, command.preparation, lambda: back_up_ledger(engine.journal, engine.ownership_clock()))
         return UiReceipt(True, 'completed', '', copy)
@@ -798,6 +800,12 @@ class AutomaticRuntime:
             manual = bundle.manual_runtime
             return UiReceipt(False, manual is not None and manual.error or 'capability_missing', '')
         try:
+            # The official daily history takes seconds to read, so it is read before any lock. The engine writes events
+            # meanwhile: a command that was current when it arrived is not refused for that.
+            arrived, read_ahead = None, ()
+            if command.action in (UiAction.PREPARE_AUTOMATIC, UiAction.CONFIRM_AUTOMATIC):
+                arrived = engine.state.version + offset
+                read_ahead = read_evidence_histories(bundle, engine)
             with bundle.lock, engine.lock, owner.lock if owner is not None else nullcontext():
                 if (
                     bundle.closing
@@ -806,7 +814,7 @@ class AutomaticRuntime:
                     or bundle.engine is not engine
                     or bundle.sinopac_connection is not owner
                     or bundle.version_offset != offset
-                    or command.expected_version != engine.state.version + offset
+                    or command.expected_version not in (arrived, engine.state.version + offset)
                     or command.account_ref
                     and command.account_ref not in engine.gateways
                 ):
@@ -814,7 +822,7 @@ class AutomaticRuntime:
                 if engine.storage_failed:
                     raise DomainError('engine_fault')  # only a restart helps; every other answer would name a remedy that cannot work
                 if command.action in PREPARATION_ACTIONS:
-                    return self._preparation(engine, command)
+                    return self._preparation(engine, command, read_ahead)
                 resolved_reference = ''
                 if command.action is UiAction.DECLARE_DAILY_NOT_SENT:
                     from quantlab.trading.application.daily_resolution import declare_daily_not_sent
