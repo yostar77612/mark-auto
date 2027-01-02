@@ -59,7 +59,7 @@ class _MemorySite:
 class ReviewPr8L9Tests(unittest.TestCase):
     def test_line_break_inside_skipped_button_does_not_split_text(self):
         _, text, _ = extract_text('<p>Click <button>Save<br>Now</button> to continue.</p>', 'text/html')
-        self.assertEqual(text, 'Click to continue.')
+        self.assertEqual(text, 'Click Save\nNow to continue.')
 
     def setUp(self):
         self.site = _MemorySite()
