@@ -393,12 +393,13 @@ class UnifiedResearch(QObject):
             self._host.setEnabled(False)
         if self._pending_close or self._host is not None and not self._closing:
             self._pending_close = False
-            QTimer.singleShot(0, self._close_after_release)
+            released_host = self._host
+            QTimer.singleShot(0, lambda: self._close_after_release(released_host))
 
-    def _close_after_release(self):
+    def _close_after_release(self, released_host):
         from shiboken6 import isValid
 
-        if not isValid(self.trading) or not self.session._released or self.trading._closing_window:
+        if not isValid(self.trading) or self._host is not released_host or self.trading._closing_window:
             return
         if not self.trading.close() and isValid(self.trading) and self.trading.isVisible():
             self._reopen_after_cancelled_close()

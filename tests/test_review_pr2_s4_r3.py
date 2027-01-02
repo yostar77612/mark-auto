@@ -706,7 +706,7 @@ class S4RewriteAcceptanceTests(unittest.TestCase):
             self.assertTrue(window.isVisible())
             self._assert_research_usable(session, integration, bootstrap)
 
-        # Case E: Positions change during research job question (user accepts job cancel) -> never open window + dead research!
+        # S4-20: Changed positions during the job question invalidate the close confirmation.
         with self.subTest(case='positions_change_during_research_job_question'):
             entries = [CloseEngineState(Environment.LOCAL, True, 'RUNNING', 0, 0, displayed=True, identity=('l', 'p1'))]
             window, session, integration, fake_jobs, bootstrap = self._open_real_research(
@@ -719,13 +719,11 @@ class S4RewriteAcceptanceTests(unittest.TestCase):
                 entries[0] = CloseEngineState(Environment.LOCAL, True, 'RUNNING', 2, 1, displayed=True, identity=('l', 'p1'))
                 return QMessageBox.StandardButton.Yes
 
-            with patch.object(QMessageBox, 'question', side_effect=accept_job_cancel):
-                closed = window.close()
-            if not closed:
-                self.assertTrue(window.isVisible())
-                self._assert_research_usable(session, integration, bootstrap)
-            else:
-                self.assertFalse(window.isVisible())
+            with patch.object(QMessageBox, 'question', side_effect=accept_job_cancel) as question:
+                self.assertFalse(window.close())
+            question.assert_called_once()
+            self.assertTrue(window.isVisible())
+            self._assert_research_usable(session, integration, bootstrap)
 
     def test_s4_13_nested_close_from_updater_while_dialog_open_returns_false_and_cancels_install(self) -> None:
         from desktop_app.features.settings.maintenance import DownloadResult, MaintenancePanel

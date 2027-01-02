@@ -18,6 +18,11 @@ from tests import test_review_pr2_s4_r3 as r3
 from tests.test_trading_graceful_exit import FakeEngine
 
 
+def confirm_close(box, _):
+    print('CLOSE', flush=True)
+    box.button(QMessageBox.StandardButton.Yes).click()
+
+
 def _child(root, mode):
     real_ipc = mode == 'ipc'
     app = QApplication([])
@@ -45,7 +50,7 @@ def _child(root, mode):
             popen = subprocess.Popen
 
             def launch(cmd, **kwargs):
-                return popen([sys.executable, '-B', *cmd[1:]], **kwargs)
+                return popen([cmd[0], '-B', *cmd[1:]], **kwargs)
 
             with patch.object(subprocess, 'Popen', launch):
                 _, process = case._start_standin('owned', positions=1, open_orders=1)
@@ -57,6 +62,7 @@ def _child(root, mode):
     def drive(window):
         nonlocal hung
         window.auto_preflight = None
+        window.research_close_guard = lambda: True
         if real_ipc:
             (engine_root / 'hang.flag').touch()
         hung = True
@@ -66,8 +72,7 @@ def _child(root, mode):
         elif not reading.wait(2):
             app.exit(2)
             return
-        print('CLOSE', time.monotonic(), flush=True)
-        closed, dialog = case._run_modal_action(window.close, lambda box, _: box.button(QMessageBox.StandardButton.Yes).click())
+        closed, dialog = case._run_modal_action(window.close, confirm_close)
         if not closed or dialog['icon'] != QMessageBox.Icon.Warning:
             app.exit(3)
         else:
@@ -98,20 +103,44 @@ def _child(root, mode):
             return result
 
 
+def timed_exit(case, root, args, timeout):
+    """Measure from the flushed close marker through process exit on the parent's clock."""
+    lines = []
+    started = []
+    with subprocess.Popen(
+        [sys.executable, '-B', '-m', *args],
+        env=dict(os.environ, QT_QPA_PLATFORM='offscreen', LOCALAPPDATA=str(root), APPDATA=str(root)),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace',
+    ) as child:
+        def read_output():
+            for line in child.stdout:
+                if line.strip() == 'CLOSE':
+                    started.append(time.monotonic())
+                lines.append(line)
+
+        reader = threading.Thread(target=read_output)
+        reader.start()
+        try:
+            child.wait(timeout=timeout)
+            ended = time.monotonic()
+        finally:
+            if child.poll() is None:
+                child.kill()
+            reader.join()
+    output = ''.join(lines)
+    case.assertEqual(child.returncode, 0, output)
+    case.assertEqual(len(started), 1, output)
+    case.assertLess(ended - started[0], 10)
+    return output
+
+
 class OwnedCloseTests(unittest.TestCase):
     def _check_exit(self, mode):
         root = Path(tempfile.gettempdir()) / uuid.uuid4().hex
         root.mkdir()
         try:
-            child = subprocess.run(
-                [sys.executable, '-B', '-m', 'tests.test_review_pr2_s4_18', mode, root],
-                env=dict(os.environ, QT_QPA_PLATFORM='offscreen'), capture_output=True, text=True, timeout=35,
-            )
-            ended = time.monotonic()
-            self.assertEqual(child.returncode, 0, child.stderr)
-            self.assertIn('ACCEPTED', child.stdout)
-            started = next(float(line.split()[1]) for line in child.stdout.splitlines() if line.startswith('CLOSE '))
-            self.assertLess(ended - started, 10)
+            output = timed_exit(self, root, [__name__, mode, root], timeout=35)
+            self.assertIn('ACCEPTED', output)
         finally:
             shutil.rmtree(root)
 

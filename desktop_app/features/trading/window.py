@@ -1356,5 +1356,5 @@ class TradingWindow(QMainWindow):
                     self.poll.start()
                 if self._research_restore is not None:
                     self._research_restore()
-                if self.automatic_controls.asked is not None:
+                if self.automatic_controls.asked is not None and self._operation is None and self._priority_operation is None:
                     QTimer.singleShot(0, self, self.automatic_controls.operation_finished)

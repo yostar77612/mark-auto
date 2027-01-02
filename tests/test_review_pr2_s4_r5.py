@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QMessageBox
 
 from desktop_app.features.trading import TradingWindow
 from desktop_app.features.trading.shell_parts import CloseEngineState
+from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import UiAction, UiReceipt
 from quantlab.trading.domain.models import Environment
 from tests import test_review_pr2_s4_r3 as r3
@@ -17,6 +18,33 @@ class CloseReleaseTests(unittest.TestCase):
     setUp = r3.S4RewriteAcceptanceTests.setUp
     _open_real_research = r3.S4RewriteAcceptanceTests._open_real_research
     _assert_research_usable = r3.S4RewriteAcceptanceTests._assert_research_usable
+
+    def test_s4_11_queued_reconcile_preserves_busy_after_close_refusal(self):
+        for action in (UiAction.RESEARCH, UiAction.STOP_NEW):
+            with self.subTest(action=action):
+                release = threading.Event()
+                state = r3.base._standin_state('LOCAL', 'local-stock')
+                facade = Mock(snapshot=lambda: state)
+                facade.execute.side_effect = lambda command: (release.wait(5), UiReceipt(True, 'completed', ''))[1]
+                window = TradingWindow(facade, state)
+                self.addCleanup(r3._safe_cleanup_window, self.app, window, release)
+                window.poll.stop()
+                window.show()
+                self.app.processEvents()
+                if action is UiAction.STOP_NEW:
+                    window.refresh()
+                    window.command(action)
+                    self.assertTrue(r3._pump_until(lambda: window._operation is None))
+                    self.assertIsNotNone(window._priority_operation)
+                else:
+                    window.command(action, 'strategy-1:1')
+                window.automatic_controls.reconcile()
+                self.assertIsNotNone(window.automatic_controls.asked)
+                self.assertFalse(window.close())
+                self.app.processEvents()
+                self.assertIn(ui_text('v2.busy'), window.feedback_bar.text)
+                release.set()
+                self.assertTrue(r3._pump_until(lambda: facade.execute.call_count == 2))
 
     def test_s4_16_reconcile_finishes_during_unsaved_settings_cancel(self):
         window, session, integration, jobs, bootstrap = self._open_real_research('settings')

@@ -1,7 +1,6 @@
 """S4-18. Time the desktop through process exit with a slow owned engine."""
 
 from contextlib import ExitStack
-import os
 from pathlib import Path
 import runpy
 import shutil
@@ -13,10 +12,11 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
 from quantlab import update_install
 from tests import test_review_pr2_s4 as base
+from tests.test_review_pr2_s4_18 import confirm_close, timed_exit
 from tests.test_trading_graceful_exit import FakeEngine
 import trading_runtime as runtime
 
@@ -78,7 +78,9 @@ def _desktop(root, transport, delay, update):
         return runtime.IpcFacade(owned)
 
     def drive(window):
+        nonlocal accepted_at
         window.auto_preflight = None
+        window.research_close_guard = lambda: True
         if delay == 'never':
             (owned / 'hang').touch()
         else:
@@ -90,15 +92,13 @@ def _desktop(root, transport, delay, update):
             update_install._pending = update_install.InstallRequest(download / 'fake.exe', '0', root, {})
             close = case.app.property('maintenanceRequestClose')
 
-        def confirm(box, _):
-            print('CONFIRM', time.monotonic(), flush=True)
-            box.button(QMessageBox.StandardButton.Yes).click()
-
-        accepted, _ = case._run_modal_action(close, confirm)
+        accepted, _ = case._run_modal_action(close, confirm_close)
         if delay == 'latehang':
             (owned / 'hang').touch()
-        print('ACCEPTED', accepted, time.monotonic(), flush=True)
+        accepted_at = time.monotonic()
+        print('ACCEPTED', accepted, flush=True)
 
+    accepted_at = None
     with ExitStack() as stack:
         stack.callback(case._cleanup_children)
         stack.enter_context(case._patched_run_window(open_context, drive))
@@ -110,7 +110,8 @@ def _desktop(root, transport, delay, update):
         launch = stack.enter_context(patch.object(update_install, 'launch_pending_install'))
         abort = stack.enter_context(patch.object(runtime, '_abort_update'))
         result = runtime.run_window(root / 'window')
-        print('RETURN', time.monotonic(), flush=True)
+        if not healthy:
+            case.assertGreaterEqual(time.monotonic() - accepted_at, runtime._CLOSE_GRACE_SECONDS - 0.05)
         if update and not healthy:
             abort.assert_called_once_with('update_shutdown_failed')
             launch.assert_not_called()
@@ -138,20 +139,8 @@ class CloseDeadlineTests(unittest.TestCase):
         root = Path(tempfile.gettempdir()) / uuid4().hex
         root.mkdir()
         self.addCleanup(shutil.rmtree, root)
-        child = subprocess.run(
-            [sys.executable, '-B', '-m', __name__, root, transport, delay, str(int(update))],
-            env=dict(os.environ, QT_QPA_PLATFORM='offscreen', LOCALAPPDATA=str(root), APPDATA=str(root)),
-            capture_output=True, text=True, timeout=45,
-        )
-        ended = time.monotonic()
-        self.assertEqual(child.returncode, 0, child.stderr)
-        self.assertIn('ACCEPTED True', child.stdout)
-        confirmed = next(float(line.split()[1]) for line in child.stdout.splitlines() if line.startswith('CONFIRM '))
-        self.assertLess(ended - confirmed, 10)
-        if delay in ('latehang', 'never'):
-            accepted = next(float(line.split()[2]) for line in child.stdout.splitlines() if line.startswith('ACCEPTED '))
-            returned = next(float(line.split()[1]) for line in child.stdout.splitlines() if line.startswith('RETURN '))
-            self.assertGreaterEqual(returned - accepted, runtime._CLOSE_GRACE_SECONDS - 0.05)
+        output = timed_exit(self, root, [__name__, root, transport, delay, str(int(update))], timeout=45)
+        self.assertIn('ACCEPTED True', output)
 
     def matrix(self, transport, update):
         for delay in ('2.5', '3', '4', '0', 'latehang', 'never'):
