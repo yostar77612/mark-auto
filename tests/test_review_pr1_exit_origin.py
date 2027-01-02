@@ -108,7 +108,7 @@ class ExitOriginTests(ReviewSimHarness):
         order = self.exit_orders()[-1]
         self._step(self.clock.now() + timedelta(seconds=40), 25000)
         auto = f'auto:{lot.strategy_id}:{lot.strategy_version}:{lot.instrument_id}:1m'
-        for key in ('owner-correction:observed:x', 'unknown', f'exit:{lot.lot_id}:unknown', f'{auto}:invalid:exit:{lot.lot_id}'):
+        for key in ('owner-correction:observed:x', 'unknown', 'exit:other-lot:unknown', f'{auto}:invalid:exit:other-lot'):
             for status in (OrderStatus.CANCELED, OrderStatus.REJECTED):
                 with self.subTest(key=key, status=status):
                     rows = tuple(replace(order, order_id=str(i), key=key.replace('invalid', f'invalid{i}'), status=status) for i in range(3))
