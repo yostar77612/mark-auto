@@ -212,6 +212,9 @@ class ReviewPr8M6Tests(unittest.TestCase):
                 observed['toasts'] = [t.body for toaster in fake_toasters for t in toaster.sent]
             finally:
                 window.alert_controller.stop()
+                # The stub terminal and unopened market page leave these widgets parentless.
+                window.alert_controller.panel.deleteLater()
+                window.sector_board.deleteLater()
                 window.notice_desk.stop()
                 window.close()
                 window.deleteLater()

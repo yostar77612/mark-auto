@@ -29,6 +29,8 @@ CORE_SLICES = (
     'full-day',
     'full-day-by-hand',
     'full-day-matrix',
+    'close-review',
+    'market-review',
 )
 PRODUCERS = (*CORE_SLICES, 'research')
 

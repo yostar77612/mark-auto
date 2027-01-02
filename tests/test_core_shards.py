@@ -85,7 +85,6 @@ EXPECTED_BALANCE_MODULES = frozenset(
         'test_core_shards',
         'test_e1_minute',
         'test_e1_qualification',
-        'test_es_missing_days',  # core-modules-v9
         'test_idea_research',
         'test_import_graph',
         'test_live_market_service',
@@ -94,11 +93,8 @@ EXPECTED_BALANCE_MODULES = frozenset(
         'test_m2_daily_runtime',
         'test_m2_manual_daily_baseline',
         'test_m3_integration',
-        'test_market_quota',  # core-modules-v9
         'test_market_terminal_ui',
         'test_minute_research_host',
-        'test_observer_symbol_pins',
-        'test_official_daily_large_pump',
         'test_research_analysis',
         'test_ui_snapshot',
         'test_update_install',
@@ -108,7 +104,6 @@ EXPECTED_BALANCE_MODULES = frozenset(
         'test_affected_tests',
         'test_cli',
         'test_linux_core_slices',
-        'test_review_pr7_paper',
         'test_stock_research_after_ex_date',
     }
 )
@@ -122,7 +117,6 @@ EXPECTED_DESKTOP_MODULES = frozenset(
         # core-modules-v7
         'test_ds18_engine',
         'test_m11b_ds18_mxf',
-        'test_m2_daily_native',
         # core-modules-v19
         'test_b4_appearance',
         'test_claude_r3_fresh',
@@ -138,10 +132,8 @@ EXPECTED_DESKTOP_MODULES = frozenset(
 EXPECTED_TRADING_MODULES = frozenset(
     {
         'test_quality_gate_v2_boundaries',
-        'test_research_model_strategies',
         'test_research_strategy_board',
         # core-modules-v9
-        'test_desktop_smoke_isolation',
         'test_duplicate_launch_hotfix',
         'test_m1_market_runtime',
         'test_manual_runtime_integration',
@@ -168,13 +160,9 @@ EXPECTED_CORE_SHARD_OVERRIDES = {
     'test_m15b_roll_b3_and_rulings': 'rehearsal',
     'test_m15b_roll_correction_and_guards': 'rehearsal',
     'test_m15b_roll_retry_review': 'rehearsal',
-    'test_m15b_roll_b2_refusals': 'full-day-by-hand',
-    'test_m15b_roll_review': 'full-day-matrix',
     # core-modules-v13: the M15-B fee modules (about 200 s of tests) would all have landed in 'remaining'; they are
     # split over three slices that had room. No test limit or timeout changes.
     'test_m15b_fee_review5_rulings': 'full-day-by-hand',
-    'test_m15b_fee_generated_resources': 'full-day-by-hand',
-    'test_m15b_fee_connect_only': 'full-day-by-hand',
     'test_m15b_fee_lifecycle': 'full-day-matrix',
     'test_m15b_fee_review': 'full-day-matrix',
     'test_m15b_fee_protection': 'full-day-matrix',
@@ -190,8 +178,6 @@ EXPECTED_CORE_SHARD_OVERRIDES = {
     # core-modules-v15
     'test_review_pr2_l5': 'rehearsal',
     'test_review_pr2_s4': 'full-day-matrix',
-    'test_review_pr2_s4_18': 'rehearsal-daily',
-    'test_review_pr2_s4_close_deadline': 'full-day-by-hand',
     'test_review_pr2_s4_r2': 'rehearsal',
     'test_review_pr2_s4_r3': 'full-day-matrix',
     'test_review_pr2_s4_r5': 'rehearsal-daily',
@@ -206,23 +192,37 @@ EXPECTED_CORE_SHARD_OVERRIDES = {
     # core-modules-v18
     'test_review_pr1_acceptance': 'rehearsal',
     'test_review_pr1_exit_history': 'full-day-by-hand',
-    'test_review_pr1_exit_history_scale': 'full-day-matrix',
     'test_review_pr1_exit_origin': 'rehearsal-daily',
     'test_review_pr1_findings': 'rehearsal',
     'test_review_pr1_l1_combined': 'full-day-by-hand',
-    'test_review_pr1_owner_and_forced_reject': 'rehearsal-daily',
     'test_review_pr1_round2': 'rehearsal',
     'test_review_pr1_s1': 'full-day-by-hand',
-    'test_review_pr1_s2': 'rehearsal-daily',
     'test_review_pr1_s3': 'rehearsal',
     'test_review_pr1_second_read': 'full-day-by-hand',
     'test_review_pr1_submission_recovery': 'rehearsal',
     'test_review_pr1_third_read': 'full-day-by-hand',
     'test_review_pr1_transient': 'rehearsal-daily',
-    'test_review_pr1_unknown_rule': 'rehearsal-daily',
     # core-modules-v19
-    'test_review_pr4_wake': 'rehearsal-daily',
     'test_trading_full_day_notice_shadow_recovery': 'rehearsal',
+    # core-modules-v20: run 53324920962, including the Linux close deadline and both cancelled tails.
+    'test_review_pr2_s4_close_deadline': 'close-review',
+    'test_trading_full_day_notices': 'close-review',
+    'test_m12_late_morning_rounds': 'close-review',
+    'test_m15b_roll_review': 'close-review',
+    'test_m15b_roll_b2_refusals': 'close-review',
+    'test_review_pr7_paper': 'market-review',
+    'test_observer_symbol_pins': 'market-review',
+    'test_trading_lifecycle': 'market-review',
+    'test_research_model_strategies': 'market-review',
+    'test_broker_allowance': 'market-review',
+    'test_desktop_smoke_isolation': 'market-review',
+    'test_m12_notice_ui': 'market-review',
+    'test_review_pr1_exit_history_scale': 'market-review',
+    'test_market_quota': 'market-review',
+    'test_review_pr4_wake': 'market-review',
+    'test_review_pr2_s4_18': 'market-review',
+    'test_es_missing_days': 'rehearsal-daily',
+    'test_m2_daily_native': 'rehearsal-daily',
 }
 EXPECTED_CORE_SHARDS = (
     'desktop',
@@ -234,6 +234,8 @@ EXPECTED_CORE_SHARDS = (
     'full-day',
     'full-day-by-hand',
     'full-day-matrix',
+    'close-review',
+    'market-review',
 )
 
 
@@ -268,6 +270,8 @@ class CoreShardAssignmentTests(unittest.TestCase):
             'test_trading_full_day_by_hand',
             'test_trading_full_day_future',
             'test_trading_full_day_notice_matrix',
+            'test_review_pr2_s4_close_deadline',
+            'test_review_pr7_paper',
             'test_trading_full_day_owner_close',
             'test_trading_future',
         )
@@ -275,7 +279,7 @@ class CoreShardAssignmentTests(unittest.TestCase):
 
     def test_versioned_rule_and_future_modules(self):
         self.assertEqual(group.CORE_SHARDS, EXPECTED_CORE_SHARDS)
-        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v19')
+        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v20')
         self.assertEqual(group.REHEARSAL_PREFIXES, EXPECTED_REHEARSAL_PREFIXES)
         self.assertEqual(group.FULL_DAY_PREFIX, EXPECTED_FULL_DAY_PREFIX)
         self.assertEqual(group.CORE_SHARD_OVERRIDES, EXPECTED_CORE_SHARD_OVERRIDES)
@@ -319,6 +323,8 @@ class CoreShardAssignmentTests(unittest.TestCase):
             'test_trading_full_day_by_hand',
             'test_trading_full_day_by_hand_future',
             'test_trading_full_day_notice_matrix',
+            'test_review_pr2_s4_close_deadline',
+            'test_review_pr7_paper',
             'test_trading_full_day_notice_matrix_future',
             'test_trading_full_day_owner_close',
             'test_trading_full_day_owner_close_future',
@@ -419,6 +425,8 @@ class CoreShardAssignmentTests(unittest.TestCase):
             unittest.TestSuite(_fixture_cases('test_trading_full_day_future')),
             unittest.TestSuite(_fixture_cases('test_trading_full_day_by_hand')),
             unittest.TestSuite(_fixture_cases('test_trading_full_day_notice_matrix')),
+            unittest.TestSuite(_fixture_cases('test_review_pr2_s4_close_deadline')),
+            unittest.TestSuite(_fixture_cases('test_review_pr7_paper')),
         ]
         for suite in bad_suites:
             with self.subTest(ids=[case.id() for case in group.cases(suite)]):
@@ -450,6 +458,8 @@ class CoreShardAssignmentTests(unittest.TestCase):
             'test_trading_full_day_fixture',
             'test_trading_full_day_by_hand',
             'test_trading_full_day_notice_matrix',
+            'test_review_pr2_s4_close_deadline',
+            'test_review_pr7_paper',
             'test_ux2_fixture',
         ):
             module = types.ModuleType(module_name)
@@ -840,6 +850,10 @@ class CoreShardReportTests(unittest.TestCase):
             'test_trading_full_day_by_hand.Fixture.test_b',
             'test_trading_full_day_notice_matrix.Fixture.test_a',
             'test_trading_full_day_notice_matrix.Fixture.test_b',
+            'test_review_pr2_s4_close_deadline.Fixture.test_a',
+            'test_review_pr2_s4_close_deadline.Fixture.test_b',
+            'test_review_pr7_paper.Fixture.test_a',
+            'test_review_pr7_paper.Fixture.test_b',
         ] + sorted(EXPECTED_WINDOWS_CORE_SKIPS)
         research = ['test_research.Fixture.test_a', 'test_walk_forward.Fixture.test_b']
         discovered = core[:2] + research[:1] + core[2:] + research[1:]
@@ -854,7 +868,7 @@ class CoreShardReportTests(unittest.TestCase):
         for index, label in enumerate(EXPECTED_CORE_SHARDS):
             selected = assignments[label]
             identity = {
-                'source_sha256': str(index + 1) * 64,
+                'source_sha256': format(index + 1, 'x') * 64,
                 'head_sha': self.CONTEXT['head_sha'],
                 'executable': 'C:\\runner-' + str(index) + '\\python.exe',
                 'python': '3.11.14 (synthetic Windows fixture)',
@@ -874,7 +888,7 @@ class CoreShardReportTests(unittest.TestCase):
                     'platform': 'win32',
                     'group': 'core',
                     'core_shard': label,
-                    'core_shard_plan': 'core-modules-v19',
+                    'core_shard_plan': 'core-modules-v20',
                     'core_shard_assignments': copy.deepcopy(assignments),
                     'shard_context': dict(self.CONTEXT),
                     'source_sha256_after': self.CONTEXT['source_sha256'],
@@ -910,8 +924,8 @@ class CoreShardReportTests(unittest.TestCase):
         self.assertEqual(result['coverage_scope'], 'original core only; research remains a separate mandatory gate')
         self.assertEqual(result['head_sha'], self.CONTEXT['head_sha'])
         self.assertEqual(result['python_profile'], self.CONTEXT['python_profile'])
-        self.assertEqual(result['core_shard_plan'], 'core-modules-v19')
-        self.assertEqual(result['shards'], 9)
+        self.assertEqual(result['core_shard_plan'], 'core-modules-v20')
+        self.assertEqual(result['shards'], 11)
         self.assertEqual(result['tests_run'], len(reports[0]['partitions']['core']))
         self.assertIs(result['successful'], True)
         self.assertEqual(result['core_ids'], reports[0]['partitions']['core'])
@@ -933,6 +947,8 @@ class CoreShardReportTests(unittest.TestCase):
             'full-day',
             'full-day-by-hand',
             'full-day-matrix',
+            'close-review',
+            'market-review',
             'unknown',
             None,
             True,
@@ -947,7 +963,7 @@ class CoreShardReportTests(unittest.TestCase):
         trading = next(row for row in original if row['core_shard'] == 'trading')
         self.assertEqual(trading['selected_ids'], ['test_trading_synthetic.Fixture.test_a', 'test_trading_synthetic.Fixture.test_b'])
         self.assertEqual(trading['skipped'], [])
-        self.assertEqual(self.validate(original)['shards'], 9)
+        self.assertEqual(self.validate(original)['shards'], 11)
         with self.assertRaises(ValueError):
             self.validate([row for row in original if row['core_shard'] != 'trading'])
         for mode in ('duplicate', 'move', 'omit', 'skip', 'old-plan', 'wrong-attempt', 'wrong-source'):
@@ -978,11 +994,15 @@ class CoreShardReportTests(unittest.TestCase):
             'rehearsal-daily': ['test_m12_exit_before_daily_data.Fixture.test_a', 'test_m12_slow_store.Fixture.test_b'],
             'full-day-by-hand': ['test_trading_full_day_by_hand.Fixture.test_a', 'test_trading_full_day_by_hand.Fixture.test_b'],
             'full-day-matrix': ['test_trading_full_day_notice_matrix.Fixture.test_a', 'test_trading_full_day_notice_matrix.Fixture.test_b'],
+            'close-review': ['test_review_pr2_s4_close_deadline.Fixture.test_a', 'test_review_pr2_s4_close_deadline.Fixture.test_b'],
+            'market-review': ['test_review_pr7_paper.Fixture.test_a', 'test_review_pr7_paper.Fixture.test_b'],
         }
         fallback_target = {
             'rehearsal-daily': 'rehearsal',
             'full-day-by-hand': 'full-day',
             'full-day-matrix': 'full-day',
+            'close-review': 'full-day-by-hand',
+            'market-review': 'paper',
         }
         for label, ids in expected_ids.items():
             row = next(item for item in original if item['core_shard'] == label)
@@ -1407,6 +1427,8 @@ class CoreShardRunnerTests(unittest.TestCase):
             'test_m12_synthetic',
             'test_trading_full_day_by_hand',
             'test_trading_full_day_notice_matrix',
+            'test_review_pr2_s4_close_deadline',
+            'test_review_pr7_paper',
             'test_trading_full_day_owner_close',
             'test_trading_full_day_synthetic',
             'test_research',
@@ -1472,6 +1494,8 @@ g.portable_source_identity = changing
                 ('full-day', ('test_trading_full_day_synthetic',)),
                 ('full-day-by-hand', ('test_trading_full_day_by_hand',)),
                 ('full-day-matrix', ('test_trading_full_day_notice_matrix',)),
+                ('close-review', ('test_review_pr2_s4_close_deadline',)),
+                ('market-review', ('test_review_pr7_paper',)),
             ):
                 result, report = self.run_shard(root, label)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1494,8 +1518,8 @@ g.portable_source_identity = changing
                 self.assertTrue(report['run_completed'])
                 self.assertTrue(report['successful'])
                 ids = report['discovered_ids']
-                self.assertEqual(len(ids), 24)
-                self.assertEqual(sum(not item.startswith('test_trading_full_day_owner_close.') for item in ids), 22)
+                self.assertEqual(len(ids), 28)
+                self.assertEqual(sum(not item.startswith('test_trading_full_day_owner_close.') for item in ids), 26)
                 reports.append(report)
             for report in reports[1:]:
                 for key in ('discovered_ids', 'partitions', 'core_shard_assignments'):
@@ -1602,7 +1626,7 @@ class CoreShardReportFileTests(unittest.TestCase):
             code, summary = self.run_gate(root, downloads)
             self.assertEqual(code, 0)
             self.assertIs(summary['successful'], True)
-            self.assertEqual(summary['shards'], 9)
+            self.assertEqual(summary['shards'], 11)
             self.assertEqual(summary['coverage_scope'], 'original core only; research remains a separate mandatory gate')
             self.assertEqual(summary['run_id'], self.CONTEXT['run_id'])
             self.assertEqual(summary['run_attempt'], self.CONTEXT['run_attempt'])
@@ -1745,7 +1769,7 @@ class CoreShardWorkflowTests(unittest.TestCase):
         expected = [('windows-latest', version, 'core', shard) for version in ('3.11', '3.12') for shard in group.CORE_SHARDS]
         expected += [('windows-latest', version, 'research', '') for version in ('3.11', '3.12')]
         self.assertCountEqual(rows, expected)
-        self.assertEqual(len(rows), 20)
+        self.assertEqual(len(rows), 24)
         self.assertEqual(len(rows), len(set(rows)))
         self.assertIn('timeout-minutes: 15', offline)
         self.assertIn('fail-fast: false', offline)
@@ -1764,11 +1788,13 @@ class CoreShardWorkflowTests(unittest.TestCase):
             'full-day',
             'full-day-by-hand',
             'full-day-matrix',
+            'close-review',
+            'market-review',
         )
         linux_expected = [(version, 'core', name) for version in ('3.11', '3.12') for name in slices]
         linux_expected += [(version, 'research', '') for version in ('3.11', '3.12')]
         self.assertCountEqual(linux_rows, linux_expected)
-        self.assertEqual(len(linux_rows), 20)
+        self.assertEqual(len(linux_rows), 24)
         self.assertIn("format('--core-slice {0}', matrix.core_slice)", linux)
         self.assertIn('timeout-minutes: 15', linux)
         self.assertIn('fail-fast: false', linux)

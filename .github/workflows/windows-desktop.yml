@@ -124,7 +124,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [desktop, paper, remaining, trading, rehearsal, rehearsal-daily, full-day, full-day-by-hand, full-day-matrix, research]
+        shard: [desktop, paper, remaining, trading, rehearsal, rehearsal-daily, full-day, full-day-by-hand, full-day-matrix, close-review, market-review, research]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

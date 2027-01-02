@@ -259,6 +259,8 @@ class FullRegressionEvidenceTests(unittest.TestCase):
             'full-day': ['--group', 'core', '--core-shard', 'full-day'],
             'full-day-by-hand': ['--group', 'core', '--core-shard', 'full-day-by-hand'],
             'full-day-matrix': ['--group', 'core', '--core-shard', 'full-day-matrix'],
+            'close-review': ['--group', 'core', '--core-shard', 'close-review'],
+            'market-review': ['--group', 'core', '--core-shard', 'market-review'],
             'research': ['--group', 'research', '--workers', '2'],
         }
         plan = {name: dict(self.entry) for name in MODULE['SHARDS']}
@@ -357,12 +359,12 @@ class ShardedEvidenceFolderTests(unittest.TestCase):
             def test_one(self):
                 pass
 
-        names = {name: 'test_' + name for name in ('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'r1', 'r2')}
+        names = {name: 'test_' + name for name in ('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'r1', 'r2')}
         suite = unittest.TestSuite([type('Case', (Case,), {'__module__': module})('test_one') for module in names.values()])
         ids = [case.id() for case in suite]
-        core = {shard: [ids[index]] for index, shard in enumerate(MODULE['SHARDS'][:9])}
-        core['remaining'] = [ids[2], ids[9]]
-        research = unittest.TestSuite(list(suite)[10:])
+        core = {shard: [ids[index]] for index, shard in enumerate(MODULE['SHARDS'][:11])}
+        core['remaining'] = [ids[2], ids[11]]
+        research = unittest.TestSuite(list(suite)[12:])
         import tools.run_test_group as runner
 
         with tempfile.TemporaryDirectory() as folder:
@@ -374,17 +376,17 @@ class ShardedEvidenceFolderTests(unittest.TestCase):
                 patch.object(unittest.TestLoader, 'discover', return_value=suite),
                 patch.object(runner, 'partition', return_value={'all': suite, 'core': unittest.TestSuite(), 'research': research}),
                 patch.object(runner, 'core_shard_assignments', return_value=core),
-                patch.object(runner, 'worker_assignments', return_value=[[ids[11]], [ids[10]]]),
+                patch.object(runner, 'worker_assignments', return_value=[[ids[13]], [ids[12]]]),
             ):
                 found, skips, plan = MODULE['discover']()
         self.assertEqual(found, ids)
         self.assertEqual(skips, [])
-        self.assertEqual(plan['research'], {'group': 'research', 'selected': ids[10:], 'executed': [ids[11], ids[10]]})
-        self.assertEqual(plan['remaining'], {'group': 'core', 'selected': [ids[2], ids[9]], 'executed': [ids[2], ids[9]]})
+        self.assertEqual(plan['research'], {'group': 'research', 'selected': ids[12:], 'executed': [ids[13], ids[12]]})
+        self.assertEqual(plan['remaining'], {'group': 'core', 'selected': [ids[2], ids[11]], 'executed': [ids[2], ids[11]]})
 
     def test_new_v10_shards_enforce_missing_extra_order_identity_and_forged_digest(self):
         now = datetime.now(timezone.utc)
-        for shard in ('rehearsal-daily', 'full-day-by-hand', 'full-day-matrix'):
+        for shard in ('rehearsal-daily', 'full-day-by-hand', 'full-day-matrix', 'close-review', 'market-review'):
             with self.subTest(missing_folder=shard):
                 folder = self.root / MODULE['artifact_name'](self.ci, shard)
                 folder.rmdir()

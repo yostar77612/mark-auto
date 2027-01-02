@@ -33,14 +33,12 @@ class LinuxOverflowSliceTests(unittest.TestCase):
             'test_live_market_service',
             'test_m2_daily_runtime',
             'test_m2_manual_daily_baseline',
-            'test_market_quota',
             'test_smoke_timeout_diagnostics',
             'test_trading_application',
             'test_trading_e1_host_tool',
             'test_ui_snapshot',
             # linux-core-whole-modules-v9
             'test_linux_core_slices',
-            'test_review_pr7_paper',
             'test_stock_research_after_ex_date',
         }
     )
@@ -61,13 +59,10 @@ class LinuxOverflowSliceTests(unittest.TestCase):
             'test_market_terminal_ui',
             'test_market_watch_ui',
             'test_minute_research_host',
-            'test_observer_symbol_pins',
             'test_official_daily_large_pump',
             'test_page_services_r1',
             'test_research_analysis',
-            'test_research_model_strategies',
             'test_research_strategy_board',
-            'test_trading_lifecycle',
             'test_wf_wizard',
             # linux-core-whole-modules-v9
             'test_account_queries',
@@ -99,13 +94,17 @@ class LinuxOverflowSliceTests(unittest.TestCase):
                 'full-day',
                 'full-day-by-hand',
                 'full-day-matrix',
+                'close-review',
+                'market-review',
             ),
         )
-        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v9')
+        self.assertEqual(group.LINUX_CORE_PLAN, 'linux-core-whole-modules-v10')
         self.assertEqual(group.LINUX_OVERFLOW_MODULES, self.EXPECTED)
         self.assertEqual(group.LINUX_SECOND_OVERFLOW_MODULES, self.EXPECTED_SECOND)
         self.assertFalse(self.EXPECTED & self.EXPECTED_SECOND)
-        self.assertFalse((self.EXPECTED | self.EXPECTED_SECOND) & set(core_fixture.EXPECTED_CORE_SHARD_OVERRIDES))
+        self.assertEqual(
+            (self.EXPECTED | self.EXPECTED_SECOND) & set(core_fixture.EXPECTED_CORE_SHARD_OVERRIDES), {'test_es_missing_days', 'test_m2_daily_native'}
+        )
         tests = Path(__file__).resolve().parent
         for name, modules in (('overflow', self.EXPECTED), ('overflow-2', self.EXPECTED_SECOND)):
             for module in modules:
@@ -148,7 +147,8 @@ class LinuxOverflowSliceTests(unittest.TestCase):
             self.assertEqual(group.linux_core_slice_for_module(module), 'full-day', module)
         for module, role in core_fixture.EXPECTED_CORE_SHARD_OVERRIDES.items():
             self.assertEqual(group.core_shard_for_module(module), role, module)
-            self.assertEqual(group.linux_core_slice_for_module(module), role, module)
+            expected = {'test_es_missing_days': 'overflow', 'test_m2_daily_native': 'overflow-2'}.get(module, role)
+            self.assertEqual(group.linux_core_slice_for_module(module), expected, module)
         # the Windows side of a moved module is whatever it always was
         self.assertEqual(group.core_shard_for_module('test_e1_minute'), 'paper')  # Windows balance, no effect on Linux
         self.assertEqual(group.core_shard_for_module('test_trading_e1_host_tool'), 'trading')
@@ -202,6 +202,8 @@ class LinuxCoreSliceTests(unittest.TestCase):
                 ('full-day', ('test_trading_full_day_synthetic',)),
                 ('full-day-by-hand', ('test_trading_full_day_by_hand',)),
                 ('full-day-matrix', ('test_trading_full_day_notice_matrix',)),
+                ('close-review', ('test_review_pr2_s4_close_deadline',)),
+                ('market-review', ('test_review_pr7_paper',)),
             ):
                 result, report = self.run_slice(root, name)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -210,7 +212,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
                     self.assertEqual(report[key], expected)
                 self.assertEqual(report['tests_run'], len(expected))
                 self.assertTrue(report['run_completed'])
-                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v9')
+                self.assertEqual(report['core_slice_plan'], 'linux-core-whole-modules-v10')
                 self.assertEqual(report['local_identity_before'], report['local_identity_after'])
                 self.assertEqual(report['source_sha256_after'], report['core_slice_context']['source_sha256'])
                 self.assertEqual(report['core_slice_context']['run_attempt'], '2')
@@ -253,7 +255,7 @@ class LinuxCoreSliceTests(unittest.TestCase):
                 self.assertEqual(report['errors'], [])
 
     def test_invalid_linux_slice_roles_are_rejected_before_discovery(self):
-        for slice_name in ('desktop-trading', 'rehearsal-daily', 'full-day-by-hand', 'full-day-matrix'):
+        for slice_name in ('desktop-trading', 'rehearsal-daily', 'full-day-by-hand', 'full-day-matrix', 'close-review', 'market-review'):
             for platform, arguments in (
                 ('win32', ['--group', 'core']),
                 ('linux', ['--group', 'research']),
