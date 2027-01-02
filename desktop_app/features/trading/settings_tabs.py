@@ -187,9 +187,12 @@ class SettingsTabs(QObject):
     def eventFilter(self, watched, event) -> bool:
         window = self.window
         if event.type() == QEvent.Type.Close and not window.property('allow_close_for_tests'):
-            # A running command already refuses the close by itself.
-            if window._operation is None and window._priority_operation is None and (unsaved := self.unsaved()):
-                if not window._confirm(ui_text('ux2.settings.leave_close').format(self._names(unsaved))):
+            if window._closing_window or window._close_accepted:
+                event.ignore()
+                return True
+            # A running blocking command already refuses the close by itself.
+            if not window._close_blocked() and (unsaved := self.unsaved()):
+                if not window._confirm_during_close(ui_text('ux2.settings.leave_close').format(self._names(unsaved))):
                     event.ignore()
                     return True
         return False

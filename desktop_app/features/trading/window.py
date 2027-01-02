@@ -2,10 +2,14 @@
 
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
+from functools import partial
+from itertools import count
+from queue import Empty, SimpleQueue
+from threading import Event, Thread
 
-from PySide6.QtCore import QThread, QTime, QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QTime, QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QComboBox, QFileDialog, QInputDialog, QMainWindow, QMessageBox, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QComboBox, QFileDialog, QInputDialog, QLabel, QMainWindow, QMessageBox, QVBoxLayout
 
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.notice_contracts import copy_response_provenance, response_provenance
@@ -35,7 +39,7 @@ from desktop_app.features.trading.context_header import install_context_header, 
 from desktop_app.features.trading.notice_ui import NoticeDesk
 from desktop_app.features.trading.notification_settings import add_notification_settings
 from desktop_app.features.trading.trading_page import LIVE_ORDER_ACTIONS, position_quantity, refresh_trading_environment
-from desktop_app.features.trading.shell_parts import STOP_TITLES, StopTitle
+from desktop_app.features.trading.shell_parts import CloseEngineState, STOP_TITLES, StopTitle, build_close_prompt, close_state_counts
 from desktop_app.features.trading.manual_intents import MANUAL_ACTIONS
 from desktop_app.features.trading.minute_research_feedback import minute_capable
 from desktop_app.features.trading.auto_connect import AutoConnect
@@ -45,10 +49,48 @@ from desktop_app.features.trading.sinopac_ui import CONNECTION_ACTIONS, complete
 
 _ENGINE_LOST = 'engine_lost'  # owns the feedback line that says the engine does not answer, until it answers again
 
+# Worker threads run on plain Python daemon threads and post results into a queue drained on the GUI thread.
+# No QThread or cross-thread Qt signal exists, so an accepted close while a status read waits on an unresponsive
+# engine exits cleanly without Qt aborting on a still-running QThread.
+_LIVE_OPERATIONS: dict[int, '_Operation'] = {}
+_OPERATION_RESULTS: SimpleQueue = SimpleQueue()
+_OPERATION_TOKENS = count(1)
+_OPERATION_PUMP: dict[str, object] = {'armed': False, 'app': None}
 
-class _Operation(QThread):
+
+def _arm_operation_pump() -> None:
+    app = id(QApplication.instance())
+    if _OPERATION_PUMP['app'] != app:
+        _OPERATION_PUMP.update(armed=False, app=app)
+    if not _OPERATION_PUMP['armed'] and _LIVE_OPERATIONS:
+        _OPERATION_PUMP['armed'] = True
+        QTimer.singleShot(8, _drain_operations)
+
+
+def _drain_operations() -> None:
+    _OPERATION_PUMP['armed'] = False
+    while True:
+        try:
+            token, ok, command, payload = _OPERATION_RESULTS.get_nowait()
+        except Empty:
+            break
+        operation = _LIVE_OPERATIONS.pop(token, None)
+        if operation is not None:
+            operation._deliver(ok, command, payload)
+    if _LIVE_OPERATIONS:
+        _arm_operation_pump()
+
+
+def _cancel_operation_tokens(tokens: set[int]) -> None:
+    for token in tuple(tokens):
+        _LIVE_OPERATIONS.pop(token, None)
+    tokens.clear()
+
+
+class _Operation(QObject):
     completed = Signal(object, object)
     failed = Signal(str)
+    finished = Signal()
 
     def __init__(self, facade: TradingFacade, command: UiCommand | None, parent, *, refresh_before: bool = False):
         super().__init__(parent)
@@ -61,54 +103,115 @@ class _Operation(QThread):
         self.origin_run: str = ''  # lock-free originating authenticated run observed on NoticeDesk when pressed
         self.origin_context: tuple[str, int] | None = None  # originating (context_id, context_epoch) when pressed
         self.origin_seq: int | None = None  # causal run sequence observed on TradingWindow when pressed
+        self._token: int | None = None
+        self._live_tokens: set[int] | None = None
+        self._done = Event()
+        self._running = False
+        self._finished = False
+        self._cancelled = False
 
-    def run(self) -> None:
+    def start(self, live_tokens: set[int] | None = None) -> None:
+        self._token = next(_OPERATION_TOKENS)
+        self._live_tokens = live_tokens
+        self._running = True
+        self._finished = False
+        self._cancelled = False
+        self._done.clear()
+        _LIVE_OPERATIONS[self._token] = self
+        if live_tokens is not None:
+            live_tokens.add(self._token)
+        _arm_operation_pump()
+        Thread(
+            target=self._run_worker,
+            args=(self._token, self.facade, self.command, self.refresh_before, self._done),
+            name='markauto-trading-op',
+            daemon=True,
+        ).start()
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        if self._token is not None:
+            _LIVE_OPERATIONS.pop(self._token, None)
+            if self._live_tokens is not None:
+                self._live_tokens.discard(self._token)
+        self._running = False
+
+    def isRunning(self) -> bool:
+        return self._running
+
+    def isFinished(self) -> bool:
+        return self._finished
+
+    def isInterruptionRequested(self) -> bool:
+        return self._cancelled
+
+    def wait(self, msecs: int = -1) -> bool:
+        timeout = None if msecs < 0 else max(0.0, msecs / 1000.0)
+        done = self._done.wait(timeout)
+        if done and self._token in _LIVE_OPERATIONS:
+            QTimer.singleShot(0, _drain_operations)
+        return done
+
+    def _deliver(self, ok: bool, command: UiCommand | None, payload) -> None:
+        if self._live_tokens is not None and self._token is not None:
+            self._live_tokens.discard(self._token)
+        self.command = command
+        self._running = False
+        self._finished = True
+        if ok:
+            state, receipt = payload
+            self.completed.emit(state, receipt)
+        else:
+            self.failed.emit(payload)
+        self.finished.emit()
+
+    @staticmethod
+    def _run_worker(token: int, facade: TradingFacade, command: UiCommand | None, refresh_before: bool, done: Event) -> None:
         try:
             observed = None
-            if self.refresh_before and self.command is not None:
-                observed = self.facade.snapshot()
-                self.command = replace(self.command, expected_version=observed.version)
-            if observed is not None and self.command.action is UiAction.SWITCH_CONTEXT and isinstance(self.facade, ContextNavigationPort):
-                receipt = self.facade.navigate_context(
-                    ContextNavigationRequest(
-                        observed.context_id, self.command.context_epoch, self.command.context_id, self.command.environment, self.command.account_ref
-                    )
+            if refresh_before and command is not None:
+                observed = facade.snapshot()
+                command = replace(command, expected_version=observed.version)
+            if observed is not None and command.action is UiAction.SWITCH_CONTEXT and isinstance(facade, ContextNavigationPort):
+                receipt = facade.navigate_context(
+                    ContextNavigationRequest(observed.context_id, command.context_epoch, command.context_id, command.environment, command.account_ref)
                 )
+            elif command is not None and command.action in (UiAction.CREATE_STRATEGY, UiAction.CREATE_TYPED_STRATEGY, UiAction.REVISE_STRATEGY):
+                command, receipt = _Operation._save_draft(facade, command)
             else:
-                receipt = (
-                    self._save_draft()
-                    if self.command is not None and self.command.action in (UiAction.CREATE_STRATEGY, UiAction.CREATE_TYPED_STRATEGY, UiAction.REVISE_STRATEGY)
-                    else (self.facade.execute(self.command) if self.command is not None else None)
-                )
-            state = self.facade.snapshot()
+                receipt = facade.execute(command) if command is not None else None
+            state = facade.snapshot()
         except Exception as error:
             # Only a fixed code or the exception's class name leaves the worker: never the message, which may be private.
             code = ''.join(char for char in str(getattr(error, 'code', '') or '') if char.isalnum() or char in '_.')[:64]
-            self.failed.emit(code or type(error).__name__)
+            _OPERATION_RESULTS.put((token, False, command, code or type(error).__name__))
         else:
-            self.completed.emit(state, receipt)
+            _OPERATION_RESULTS.put((token, True, command, (state, receipt)))
+        finally:
+            done.set()
 
-    def _save_draft(self) -> UiReceipt:
+    @staticmethod
+    def _save_draft(facade: TradingFacade, command: UiCommand) -> tuple[UiCommand, UiReceipt]:
         # A draft is metadata, never deployment or an order. Retain its exact
         # immutable form/context; only an explicit CAS refusal permits one retry.
-        command = self.command
+        stamped = command
         for attempt in range(2):
-            current = self.facade.snapshot()
+            current = facade.snapshot()
             if (
                 command.strategy is None
                 or current.environment is not command.strategy.environment
                 or (command.context_id and current.context_id != command.context_id)
                 or (command.context_epoch is not None and current.context_epoch != command.context_epoch)
             ):
-                return UiReceipt(False, 'state_conflict', '')
-            self.command = replace(command, expected_version=current.version)
-            receipt = self.facade.execute(self.command)
+                return stamped, UiReceipt(False, 'state_conflict', '')
+            stamped = replace(command, expected_version=current.version)
+            receipt = facade.execute(stamped)
             if receipt.accepted or receipt.code != 'state_conflict' or receipt.reference or attempt:
-                return receipt
-            after = self.facade.snapshot()
-            if after.version == self.command.expected_version:
-                return receipt
-        return receipt
+                return stamped, receipt
+            after = facade.snapshot()
+            if after.version == stamped.expected_version:
+                return stamped, receipt
+        return stamped, receipt
 
 
 class TradingWindow(QMainWindow):
@@ -141,6 +244,7 @@ class TradingWindow(QMainWindow):
         auto_preflight=False,
         windows_notices=None,
         save_windows_notices=None,
+        close_inspector=None,
     ):
         super().__init__(parent)
         self.facade = facade
@@ -158,6 +262,11 @@ class TradingWindow(QMainWindow):
         self.research_status_factory = research_status_factory
         self._operation: _Operation | None = None
         self._priority_operation: _Operation | None = None
+        self._live_ops: set[int] = set()
+        self._closing_window = False
+        self._close_accepted = False
+        self._research_restore = None
+        self.destroyed.connect(partial(_cancel_operation_tokens, self._live_ops))
         self._rendered_version: tuple[int, int, int] | None = None
         self._closed_state_origin: tuple[str, str] | None = None
         self._current_runs: dict[str, str] = {}
@@ -173,6 +282,8 @@ class TradingWindow(QMainWindow):
         self._screen_hooked = False
         self._pending_wizard = None
         self.research_close_guard = None
+        self._close_inspector = close_inspector
+        self._next_confirm_warning = False
         self.setObjectName('multi_market_window')
         self.setWindowTitle(ui_text('v2.title'))
         font = self.font()
@@ -192,7 +303,7 @@ class TradingWindow(QMainWindow):
         self.auto_preflight = AutoPreflight() if auto_preflight else None
         self.poll = QTimer(self)
         self.poll.setInterval(1000)
-        self.poll.timeout.connect(self.refresh)
+        self.poll.timeout.connect(self._poll_tick)
         self.poll.start()
         QShortcut(QKeySequence('Ctrl+N'), self, activated=self.new_strategy)
         QShortcut(QKeySequence('F5'), self, activated=self.refresh)
@@ -200,6 +311,7 @@ class TradingWindow(QMainWindow):
         QShortcut(QKeySequence('Ctrl+4'), self, activated=lambda: self.navigation.setCurrentRow(3))
 
     def showEvent(self, event) -> None:
+        self._close_accepted = False
         super().showEvent(event)
         if not self._screen_hooked and self.windowHandle() is not None:
             self.windowHandle().screenChanged.connect(lambda _screen: fit_available_screen(self))
@@ -277,6 +389,10 @@ class TradingWindow(QMainWindow):
         # The narrowest bar has no room for the line, but always for the button beside it.
         self.cancel_research_button.setToolTip(self.research_job.text() + '\n' + ui_text('unified.cancel_research_hint'))
         self.cancel_research_button.setVisible(active)
+
+    def _poll_tick(self) -> None:
+        if not self._closing_window and not self._close_accepted:
+            self.refresh()
 
     def refresh(self) -> None:
         if not (self.auto_connect.step(self) or (self.auto_preflight is not None and self.auto_preflight.step(self))):
@@ -388,7 +504,7 @@ class TradingWindow(QMainWindow):
         if self.strategy_controls.research_feedback is not None:
             self.strategy_controls.research_feedback.started(command, operation)
         self.auto_strategies.started(command)
-        operation.start()
+        operation.start(self._live_ops)
 
     def _render_connection(self, state: UiState) -> UiState:
         previous = self.state
@@ -566,7 +682,7 @@ class TradingWindow(QMainWindow):
         operation.failed.connect(self._priority_failed)
         operation.finished.connect(self._priority_finished)
         self._feedback(ui_text('v2.stop_in_progress'), operation.command)
-        operation.start()
+        operation.start(self._live_ops)
 
     def _priority_completed(self, state: UiState, receipt: UiReceipt | None) -> None:
         self._result(state, receipt, self._priority_operation)
@@ -822,11 +938,16 @@ class TradingWindow(QMainWindow):
             self._feedback(ui_text('v2.select_strategy'))
 
     def _confirm(self, text: str) -> bool:
-        box = QMessageBox(QMessageBox.Icon.Question, ui_text('v2.review_scope'), text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, self)
+        icon = QMessageBox.Icon.Warning if self._next_confirm_warning else QMessageBox.Icon.Question
+        box = QMessageBox(icon, ui_text('v2.review_scope'), text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, self)
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.button(QMessageBox.StandardButton.Yes).setText(ui_text('v2.confirm'))
         box.button(QMessageBox.StandardButton.Cancel).setText(ui_text('v2.cancel'))
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        box.setEscapeButton(QMessageBox.StandardButton.Cancel)
+        text_label = box.findChild(QLabel, 'qt_msgbox_label')
+        if text_label is not None:
+            text_label.setWordWrap(True)
         return box.exec() == QMessageBox.StandardButton.Yes
 
     def deploy_selected(self) -> None:
@@ -1127,33 +1248,116 @@ class TradingWindow(QMainWindow):
             state.sinopac_connection.fee_changed_today,
         )
 
-    def closeEvent(self, event) -> None:
-        if self.auto_strategies.worker is not None:
+    def _close_prompt(self) -> tuple[tuple[CloseEngineState, ...], str, bool]:
+        if callable(self._close_inspector):
+            entries = self._close_inspector(self.state, self._engine_reachable)
+        elif self._engine_reachable and self.state.engine_state == 'CLOSED':
+            entries = ()
+        else:
+            verified, positions, open_orders = close_state_counts(self.state, reachable=self._engine_reachable)
+            entries = (
+                CloseEngineState(
+                    self.state.environment,
+                    will_stop=True,
+                    engine_state=self.state.engine_state,
+                    positions=positions,
+                    open_orders=open_orders,
+                    reachable=self._engine_reachable,
+                    verified=verified,
+                    displayed=True,
+                ),
+            )
+        prompt, warning = build_close_prompt(entries, self.state, reachable=self._engine_reachable)
+        return entries, prompt, warning
+
+    def close(self) -> bool:
+        if self._closing_window or self._close_accepted:
+            return False
+        return super().close()
+
+    def _close_blocked(self) -> bool:
+        operation = self._operation
+        mutating = operation is not None and operation.command is not None and operation.command.action is not UiAction.PREVIEW_PREFLIGHT
+        return self.auto_strategies.worker is not None or mutating or self._priority_operation is not None
+
+    def _close_ready(self) -> bool:
+        if self._close_blocked():
             self._feedback(ui_text('v2.busy'))
-            event.ignore()
-            return
-        if self._operation is not None or self._priority_operation is not None:
-            self._feedback(ui_text('v2.busy'))
-            event.ignore()
-            return
-        close_key = (
-            'v2.close_unverified'
-            if not self.state.financial_facts_verified
-            else 'v2.close_unknown'
-            if not self._engine_reachable
-            else 'v2.close_already_stopped'
-            if self.state.engine_state == 'CLOSED'
-            else 'v2.close_summary'
-        )
-        if not self.property('allow_close_for_tests') and not self._confirm(
-            ui_text(close_key).format(state_label(self.state.engine_state), len(self.state.positions))
-        ):
-            event.ignore()
-            return
-        if self.research_close_guard is not None and not self.research_close_guard():
-            event.ignore()
-            return
+            return False
+        return True
+
+    def _confirm_during_close(self, text: str) -> bool:
+        if self._closing_window or self._close_accepted:
+            return False
+        poll_active = self.poll.isActive()
+        self._closing_window = True
         self.poll.stop()
-        self.notice_desk.stop()
-        self.close_ui_requested.emit()
-        super().closeEvent(event)
+        try:
+            return self._confirm(text)
+        finally:
+            self._closing_window = False
+            if poll_active:
+                self.poll.start()
+
+    def _detach_operations(self) -> None:
+        _cancel_operation_tokens(self._live_ops)
+        for attr in ('_operation', '_priority_operation'):
+            operation = getattr(self, attr)
+            if operation is not None:
+                setattr(self, attr, None)
+                if isinstance(operation, _Operation):
+                    operation.cancel()
+                    operation.deleteLater()
+
+    def _confirm_window_close(self) -> bool:
+        snapshot = self._close_prompt()
+        for _ in range(3):
+            _, prompt, warning = snapshot
+            self._next_confirm_warning = warning
+            try:
+                confirmed = self._confirm(prompt)
+            finally:
+                self._next_confirm_warning = False
+            if not confirmed or not self._close_ready():
+                return False
+            current = self._close_prompt()
+            if current == snapshot:
+                return True
+            snapshot = current
+        self._feedback(ui_text('v2.close_changed'))
+        return False
+
+    def closeEvent(self, event) -> None:
+        if self._closing_window or self._close_accepted:
+            event.ignore()
+            return
+        poll_active = self.poll.isActive()
+        self._closing_window = True
+        self.poll.stop()
+        accepted = False
+        try:
+            # (a) blocking check
+            if not self._close_ready():
+                event.ignore()
+                return
+            # (b) confirmation dialog and (c) post-confirmation blocking check + prompt comparison
+            if not self.property('allow_close_for_tests') and not self._confirm_window_close():
+                event.ignore()
+                return
+            # (d) only then let research and other owners release
+            if self.research_close_guard is not None and not self.research_close_guard():
+                event.ignore()
+                return
+            accepted = True
+            self._close_accepted = True
+            self._detach_operations()
+            self.notice_desk.stop()
+            self.close_ui_requested.emit()
+            super().closeEvent(event)
+        finally:
+            self._closing_window = False
+            if not accepted:
+                if poll_active:
+                    self.poll.start()
+                if self._research_restore is not None:
+                    self._research_restore()

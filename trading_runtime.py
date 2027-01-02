@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 from time import monotonic, sleep
 
 from desktop_app.strings.catalog import ui_text
@@ -24,6 +25,7 @@ from quantlab.trading.runtime.ipc import IpcFacade, read_session
 
 _CLOSE_GRACE_SECONDS = 5.0
 _FALLBACK_CLOSE_GRACE_SECONDS = 2.0
+_CLOSE_INSPECT_TIMEOUT_SECONDS = 2.0
 _ASFW_ANY = 0xFFFFFFFF  # Windows AllowSetForegroundWindow(ASFW_ANY)
 _ACTIVE_INSTANCE: '_V2SingleInstance | None' = None
 
@@ -320,6 +322,119 @@ def _startup_failure_text(exc: BaseException) -> str:
     return ui_text('desktop.v2.engine_startup_failed')
 
 
+def _process_scope(process: subprocess.Popen, fallback_environment: Environment, fallback_account: str) -> tuple[Environment, str]:
+    """Read the explicit environment/account scope from a retained engine child's command line."""
+    args = getattr(process, 'args', ())
+    if isinstance(args, (list, tuple)):
+        try:
+            environment = Environment(args[args.index('--trading-environment') + 1])
+        except (ValueError, IndexError):
+            environment = fallback_environment
+        try:
+            account_ref = str(args[args.index('--trading-account') + 1])
+        except (ValueError, IndexError):
+            account_ref = fallback_account
+        return environment, account_ref
+    return fallback_environment, fallback_account
+
+
+def _snapshots_with_deadline(facades: list[IpcFacade], timeout: float) -> list[object | None]:
+    """Query owned engines' snapshots in parallel under one shared deadline so hung children cannot compound."""
+    results: list[object | None] = [None] * len(facades)
+    workers: list[Thread] = []
+    for index, facade in enumerate(facades):
+
+        def read(slot: int = index, client: IpcFacade = facade) -> None:
+            try:
+                results[slot] = client.snapshot()
+            except Exception:
+                results[slot] = None
+
+        worker = Thread(target=read, name='markauto-close-inspect', daemon=True)
+        worker.start()
+        workers.append(worker)
+    deadline = monotonic() + max(0.0, timeout)
+    for worker in workers:
+        worker.join(max(0.0, deadline - monotonic()))
+    return results
+
+
+def _inspect_close_engines(previous: dict, current_state, current_reachable: bool, *, current_source: str | None = None):
+    """Inspect all engines owned by this window using the exact ownership rule of _close_window_engines."""
+    from desktop_app.features.trading.shell_parts import CloseEngineState, close_state_counts
+
+    owned = []
+    query_indexes: list[int] = []
+    query_facades: list[IpcFacade] = []
+    current_owned = False
+    for root, process in tuple(_STARTED.items()):
+        if previous.get(root) is process:
+            continue
+        environment, account_ref = _process_scope(process, current_state.environment, current_state.account_ref)
+        facade = IpcFacade(root, environment=environment, account_ref=account_ref)
+        source = facade.notice_source()
+        matches_current = (
+            source == current_source if current_source is not None else (environment, account_ref) == (current_state.environment, current_state.account_ref)
+        )
+        current_owned |= matches_current
+        if process.poll() is None:
+            try:
+                session = read_session(root)
+            except (DomainError, OSError, ValueError):
+                session = None
+            if session is not None and session.process_id == process.pid:
+                query_indexes.append(len(owned))
+                query_facades.append(facade)
+        owned.append((process, environment, source, matches_current))
+
+    states: list[object | None] = [None] * len(owned)
+    if query_facades:
+        for slot, state in zip(query_indexes, _snapshots_with_deadline(query_facades, _CLOSE_INSPECT_TIMEOUT_SECONDS)):
+            states[slot] = state
+
+    entries = []
+    for (process, environment, source, matches_current), state in zip(owned, states):
+        exited = process.poll() is not None
+        if exited or state is None:
+            entries.append(
+                CloseEngineState(
+                    environment,
+                    will_stop=not exited,
+                    engine_state='UNKNOWN',
+                    positions=None,
+                    open_orders=None,
+                    reachable=False,
+                    verified=False,
+                    exited=exited,
+                    displayed=matches_current,
+                    identity=(source, process),
+                )
+            )
+        else:
+            verified, positions, open_orders = close_state_counts(state, reachable=True)
+            entries.append(
+                CloseEngineState(
+                    state.environment,
+                    True,
+                    state.engine_state,
+                    positions,
+                    open_orders,
+                    verified=verified,
+                    displayed=matches_current,
+                    identity=(source, process),
+                )
+            )
+    if not current_owned:
+        reachable = current_reachable and current_source != ''
+        verified, positions, open_orders = close_state_counts(current_state, reachable=reachable)
+        entries.append(
+            CloseEngineState(
+                current_state.environment, False, current_state.engine_state, positions, open_orders, reachable, verified, identity=(current_source or '', None)
+            )
+        )
+    return tuple(entries)
+
+
 def _close_window_engines(previous: dict) -> None:
     """Close only retained children launched during this desktop lifetime.
 
@@ -401,6 +516,7 @@ def run_window(
                         profile_path=profile_path,
                         contexts_path=contexts_path,
                         research_bootstrap=research_bootstrap,
+                        startup_previous=previous,
                     )
                 finally:
                     instance.mark_closing()
@@ -492,6 +608,7 @@ def _run_window(
     profile_path: Path | None = None,
     contexts_path: Path | None = None,
     research_bootstrap: Path | None = None,
+    startup_previous: dict | None = None,
 ) -> int:
     # Qt remains optional until the desktop entry is explicitly selected.
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -538,7 +655,8 @@ def _run_window(
     autostart_error = repair_autostart()
     if autostart_error:
         QMessageBox.warning(None, 'MarkAuto', error_message(autostart_error))
-    startup_previous = dict(_STARTED)
+    if startup_previous is None:
+        startup_previous = dict(_STARTED)
     try:
         contexts = RuntimeContextManager(root or default_root(), contexts_path)
         selected, account = contexts.selected_context, account_ref or contexts.selected_account
@@ -618,9 +736,24 @@ def _run_window(
         startup_preferences=StartupPreferences(root or default_root()),
         auto_preflight=True,
         trading_days=built_in_calendar().days,
+        close_inspector=lambda state, reachable: _inspect_close_engines(
+            startup_previous, state, reachable, current_source=facade.book_source(state.context_id, state.context_epoch)
+        ),
         **_presentation_options(root or default_root()),
     )
-    app.setProperty('maintenanceRequestClose', window.close)
+    updater_close_accepted = False
+
+    def request_update_close() -> bool:
+        nonlocal updater_close_accepted
+        updater_close_accepted = False
+        accepted = window.close()
+        if accepted:
+            updater_close_accepted = True
+        else:
+            cancel_pending_install()
+        return accepted
+
+    app.setProperty('maintenanceRequestClose', request_update_close)
     _apply_trading_page_theme(window)
     from desktop_app.research_session import ResearchSession, UnifiedResearch
 
@@ -636,7 +769,12 @@ def _run_window(
     window.show()
     if _ACTIVE_INSTANCE is not None:
         _ACTIVE_INSTANCE.attach_window(window)
-    result = app.exec()
+    try:
+        result = app.exec()
+    finally:
+        app.setProperty('maintenanceRequestClose', None)
+    if not updater_close_accepted:
+        cancel_pending_install()
     # The normal close path already joins original workers and reconciles. An
     # externally requested event-loop exit must not unlock a still-busy session.
     if research.session.window is not None and not research.session._released:
