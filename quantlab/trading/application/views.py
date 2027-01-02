@@ -21,6 +21,7 @@ from .contracts import (
     UiState,
 )
 from .errors import ERROR_TABLE
+from .manual_book import lot_sellable_day, stock_sellable_day
 from .daily_signal_data import daily_signal_views
 from .state import ACTIVE
 from quantlab.trading.domain.models import Environment, HoldingKind, Market, Side
@@ -131,15 +132,17 @@ def _resolved_instruments(engine: 'TradingEngine', state):
     return resolved, blocked
 
 
-def _model_research_summary(record) -> str:
+def _research_summary(record, is_model) -> str:
     if not record.research_blob:
         return ''
     from .codec import loads
-    from .research import ResearchResult
+    from .research import DAILY_PRODUCER, ResearchResult
 
     result = loads(record.research_blob)
     if not isinstance(result, ResearchResult):
         return ''
+    if not is_model:
+        return str(result.stop_count) if result.producer == DAILY_PRODUCER else ''
     return f'{len(result.trades)}|{result.net_pnl:.0f}|{result.drawdown:.0f}|{result.data_period}'
 
 
@@ -260,7 +263,8 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
         else '',
         resolved_instrument_id=instrument,
         entry_block_code=block_code,
-        research_summary=_model_research_summary(s) if is_model else '',
+        research_summary=_research_summary(s, is_model),
+        max_days=s.policy.max_days,
         model_notice_code=model_notice_code,
         expiry_conflict=engine.expiry_conflict(instrument) if raw_block == 'contract_expiry_mismatch' else None,
     )
@@ -338,6 +342,7 @@ def _position_views(engine: 'TradingEngine', state, verified, health):
                 lot.direction,
                 unrealized_pnl=pnl,
                 quote_freshness=freshness.value,
+                sellable_day=lot_sellable_day(engine, state, lot),
             )
         )
     return positions, gross_marks
@@ -568,6 +573,7 @@ def snapshot(engine: 'TradingEngine') -> UiState:
         quote_status=quote_status,
         version=state.version,
         trading_day=state.trading_day.isoformat(),
+        stock_sellable_day=stock_sellable_day(engine.calendar, state.trading_day),
         synthetic_data=state.environment is Environment.LOCAL,
         issues=issues,
         strategies=strategies,

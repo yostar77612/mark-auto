@@ -47,6 +47,7 @@ ERROR_CODES = frozenset(
         'source_invalid_evidence',
         'research_worker_failed',
         'research_timeout',
+        'daily_range_missing',
         'daily_signal_source_unverified',
         'daily_signal_basis_mismatch',
         'daily_signal_not_available',

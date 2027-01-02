@@ -50,6 +50,7 @@ V2_ERROR_TEXT = {
     'daily_signal_unresolved': ErrorText('日 K 執行紀錄仍有未確認結果。', '保持停止新倉，先完成對帳；不會自動重送。'),
     'daily_close_unverified': ErrorText('缺少可驗證的帳戶收盤基準。', '核對收盤報價、完整對帳及日期；不會使用今日損益代替昨收。'),
     'daily_signal_not_authorized': ErrorText('日 K 送單缺少有效的已保存訊號授權。', '先完成對帳與檢查，並由使用者恢復；沒有明確訊號不會下單。'),
+    'daily_range_missing': ErrorText('日 K 缺少最高價、最低價或價格範圍不符。', '請補齊正確的每日開高低收資料，再重新研究。'),
     'daily_signal_source_unverified': ErrorText('日 K 訊號來源尚未驗證。', '先取得與研究一致的官方日 K 證據；不會使用分鐘合成或未知來源開新倉。'),
     'daily_signal_basis_mismatch': ErrorText('研究與執行的日 K 價格基準不一致。', '核對官方來源、還原方式及觀察日期後重新研究，不會拼接不同基準。'),
     'daily_data_preparing': ErrorText('日線資料還沒準備好，日線策略的訊號暫緩判定。', '停損與強制平倉照常；資料準備好後會自動判定，過了下一個開盤就不再補判。'),

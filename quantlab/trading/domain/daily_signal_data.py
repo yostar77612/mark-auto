@@ -96,6 +96,8 @@ def _completed_daily(
     calendar: TradingCalendar,
     bars: tuple[DailyStockBar, ...],
     no_trade_days: tuple[OfficialNoTradeDay, ...] = (),
+    *,
+    include_range: bool = False,
 ) -> tuple[CompletedBar, ...]:
     attested_no_trade = {item.trade_date for item in no_trade_days}
     sessions = tuple(
@@ -106,7 +108,16 @@ def _completed_daily(
     if tuple(row.trade_date for row in sessions) != tuple(bar.trade_date for bar in bars):
         raise DomainError('daily_signal_not_available', 'each expected verified DAY needs its actual official OHLC')
     return tuple(
-        CompletedBar(session.opens_at, session.closes_at, session.closes_at, Decimal(_decimal_text(bar.open)), Decimal(_decimal_text(bar.close)), bar.volume)
+        CompletedBar(
+            session.opens_at,
+            session.closes_at,
+            session.closes_at,
+            Decimal(_decimal_text(bar.open)),
+            Decimal(_decimal_text(bar.close)),
+            bar.volume,
+            Decimal(_decimal_text(bar.high)) if include_range else None,
+            Decimal(_decimal_text(bar.low)) if include_range else None,
+        )
         for session, bar in zip(sessions, bars)
     )
 
@@ -153,7 +164,7 @@ class OfficialDailyHistory:
 
     def raw_completed(self, calendar: TradingCalendar) -> tuple[CompletedBar, ...]:
         """Historical RAW fills; observed_at separately records snapshot availability."""
-        return _completed_daily(calendar, self.bars, self.no_trade_days)
+        return _completed_daily(calendar, self.bars, self.no_trade_days, include_range=True)
 
     def signal_history(self, calendar: TradingCalendar, through: date) -> tuple[CompletedBar, ...]:
         trading_date(through)

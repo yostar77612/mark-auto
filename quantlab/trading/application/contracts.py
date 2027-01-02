@@ -303,6 +303,7 @@ class StrategyView:
     research_summary: str = ''
     model_notice_code: str = ''
     expiry_conflict: tuple[date, date] | None = None  # the last trading day of the broker and of TAIFEX when they differ
+    max_days: int | None = None
 
 
 @dataclass(frozen=True)
@@ -325,6 +326,7 @@ class PositionView:
     direction: Side = Side.BUY
     unrealized_pnl: Decimal | None = None
     quote_freshness: str = 'UNKNOWN'
+    sellable_day: str = ''
 
 
 @dataclass(frozen=True)
@@ -522,6 +524,7 @@ class UiState:
     preflight: tuple[PreflightView, ...] = ()
     automatic: AutomaticView = AutomaticView()
     auto_strategies: tuple[AutoStrategyView, ...] = ()
+    stock_sellable_day: str = ''
 
 
 class TradingFacade(Protocol):

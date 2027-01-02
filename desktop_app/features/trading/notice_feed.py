@@ -7,6 +7,7 @@ Nothing here can reach a broker: it only reads ``NoticeView`` values.
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import logging
+import re
 from zoneinfo import ZoneInfo
 
 from desktop_app.features.trading.shadow_panel import reason_text
@@ -166,6 +167,10 @@ def words(prefix: str, code: str, unknown: str = 'noticeui.unknown_code') -> str
 
 
 def what_text(notice: NoticeView) -> str:
+    if notice.code == 'EXIT_UNSENT':
+        day = notice.subject.partition(' ')[2]
+        if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', day):
+            return ui_text('m4.blocked').format(day)
     if notice.code == 'POSITION_MISMATCH' and read_reduction(notice.subject):
         return ui_text('m13b.notice_what')
     if notice.code in _OWN_WORDS:

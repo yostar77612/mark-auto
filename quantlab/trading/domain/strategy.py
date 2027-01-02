@@ -509,6 +509,8 @@ class CompletedBar:
     open: Decimal
     close: Decimal
     volume: int
+    high: Decimal | None = None
+    low: Decimal | None = None
 
     def __post_init__(self) -> None:
         for value in (self.opened_at, self.ended_at, self.available_at):

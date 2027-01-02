@@ -16,7 +16,7 @@ import logging
 from quantlab.trading.application.ledger_correction_notice import observed_reductions
 from quantlab.trading.application.execution import is_program_exit
 from quantlab.trading.application.notice_contracts import read_reduction, scope_tag
-from quantlab.trading.application.manual_book import MANUAL_PREFIX
+from quantlab.trading.application.manual_book import MANUAL_PREFIX, lot_sellable_day
 from quantlab.trading.application.notice_center import Close, Fill, NoticeCenter, ShadowDay, shadow_day
 from quantlab.trading.application.notice_contracts import ClosingPoint
 from quantlab.trading.application.performance import liquidation_value
@@ -232,6 +232,10 @@ class NoticeReader:
                     found.append((f'{lot.instrument_id} {lot.quantity}', code))
                 elif code:
                     left = notice_exits.remaining(state, lot) if code in _UNFILLED or code == notice_exits.OVERDUE else ''
+                    if code == notice_exits.UNSENT and not lot.sellable_quantity:
+                        day = lot_sellable_day(engine, state, lot)
+                        if day > state.trading_day.isoformat():
+                            left = day
                     found.append((f'{lot.instrument_id} {left}'.rstrip(), code))
         return tuple(dict.fromkeys(found)), tuple(dict.fromkeys(sending)), known
 

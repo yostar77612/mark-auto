@@ -39,6 +39,16 @@ POLICIES = (
 )
 
 
+def stock_sale_summary(state, market, kind, max_days):
+    if market != Market.STOCK or kind == HoldingKind.INTRADAY:
+        return ''
+    lines = [ui_text('m4.sale')]
+    if max_days is not None and max_days < 2:
+        lines.append(ui_text('m4.short').format(max_days))
+    lines.append(ui_text('m4.example').format(state.trading_day, state.stock_sellable_day or ui_text('watch.unknown')))
+    return '\n' + '\n'.join(lines)
+
+
 def value_index(box: QComboBox, value) -> int:
     """findData compares Python objects by identity, so an equal Decimal is missed: compare the values. -1 when absent."""
     return next((index for index in range(box.count()) if box.itemData(index) == value), -1)
@@ -376,6 +386,7 @@ class StrategyWizard(QWizard):
                 self.expiry_action.currentText(),
                 self.roll_contract.currentData() if self.expiry_action.currentData() == 'ROLL' else ui_text('v2.no_roll_target'),
             )
+            + stock_sale_summary(self.state, self.market.currentData(), self.policy.currentData(), self.maximum.value())
         )
 
     def accept(self) -> None:

@@ -8,14 +8,13 @@ from desktop_app.features.trading.research_model_view import (
     is_research_model_view,
     research_model_activate_summary,
     research_model_decision_text,
-    research_model_research_summary_lines,
     research_model_simulation_tooltip,
 )
 from desktop_app.features.trading.strategy_actions import DISABLE_UNDER_MORE, KNOWN_STATES
 from desktop_app.features.trading.widgets import selected_id
-from desktop_app.features.trading.wizard import value_index
+from desktop_app.features.trading.wizard import stock_sale_summary, value_index
 from desktop_app.features.trading.strategy_explain import explain_prompt
-from desktop_app.features.trading.strategy_research_feedback import StrategyResearchFeedback
+from desktop_app.features.trading.strategy_research_feedback import StrategyResearchFeedback, research_summary_text
 from desktop_app.strings.catalog import ui_text
 from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.domain.models import Environment
@@ -120,7 +119,7 @@ class StrategyControls:
                 ui_text('u3.selection_details').format(strategy.name, strategy.version, self.window._environment_label(strategy.environment), signal_text)
                 + ('\n' + extra_reason if extra_reason else '')
             )
-            model_summary = research_model_research_summary_lines(strategy) if is_model else ''
+            model_summary = research_summary_text(strategy)
             self.research_details.setText(self.details.text() + ('\n' + model_summary if model_summary else '') + '\n' + ui_text('u3.research_scope'))
         # Nothing that relies on what the list shows may start while the engine cannot be read; disabling stays possible.
         self.reachable = self.window._engine_reachable
@@ -251,6 +250,7 @@ class StrategyControls:
             text += '\n' + ui_text('v2.expiry_summary').format(
                 ui_text('v2.expiry_roll' if strategy.expiry_action == 'ROLL' else 'v2.expiry_exit'), strategy.roll_contract_id or ui_text('v2.no_roll_target')
             )
+            text += stock_sale_summary(state, strategy.market, strategy.holding_kind, strategy.max_days)
         if not self.window._confirm(text):
             return
         if self.stamp(self.window.state) != stamp or selected_id(self.window.strategies) != identity:
