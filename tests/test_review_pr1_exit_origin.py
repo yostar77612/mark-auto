@@ -9,6 +9,7 @@ from unittest.mock import patch
 from test_review_pr1_s1 import ReviewSimHarness
 
 from quantlab.trading.application import automatic
+from quantlab.trading.application.execution import is_program_exit
 from quantlab.trading.application.ledger_correction_evidence import (
     ExternalTerminalOrder,
     LotReduction,
@@ -114,6 +115,34 @@ class ExitOriginTests(ReviewSimHarness):
                     state = replace(self.engine.state, orders=self.engine.state.orders[:-1] + rows)
                     self.assertFalse(automatic._today_program_exits(state, lot.lot_id))
                     self.assertEqual(self.notice_reader._watch.of(self.engine, state, lot), '')
+
+    def test_night_session_stop_retries_count_toward_rejection_limit(self):
+        _, lot = self.open_and_fill()
+        start = self.clock.now().replace(minute=5)
+        self.case.native.place_mode = 'Failed'
+        for seconds in (0, 30, 60):
+            self._step(start + timedelta(seconds=seconds), 24965)
+        rejected = self.exit_orders(lot.lot_id)
+        self.assertEqual([o.status for o in rejected], [OrderStatus.REJECTED] * 3)
+        self.case.native.place_mode = 'Submitted'
+        for seconds in (90, 359, 360, 390):
+            self._step(start + timedelta(seconds=seconds), 24965)
+            self.assertEqual(len(self.exit_orders(lot.lot_id)), 3 if seconds < 360 else 4)
+        self.assertEqual(self.max_working_exits, 1)
+
+        # The automatic calendar only submits during DAY. Replay the same keys
+        # with decisions on the preceding evening of their trading day.
+        state = self.engine.state
+        shift = timedelta(hours=12)
+        night = tuple(
+            replace(o, plan=replace(o.plan, decision_at=o.plan.decision_at - shift, deadline=o.plan.deadline - shift))
+            for o in rejected
+        )
+        self.clock.value = night[-1].plan.decision_at
+        self.assertNotEqual(self.clock.now().date(), state.trading_day)
+        history = replace(state, orders=tuple(o for o in state.orders if not o.plan.reduce_only) + night)
+        self.assertEqual(self.notice_reader._watch.of(self.engine, history, lot), 'EXIT_REJECTED')
+        self.assertTrue(all(is_program_exit(history, o) for o in night))
 
     def test_failed_then_filled_with_working_retry(self):
         self.setup_sim(futures_capital=D('95000'), use_ledger=True)
