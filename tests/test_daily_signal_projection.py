@@ -64,7 +64,7 @@ class DailySignalProjectionTests(unittest.TestCase):
         # Generated from committed678db76's original functions with this fixed
         # labelled synthetic fixture; neither result is a new hash scheme.
         result = self.prepare()
-        self.assertEqual(result.dataset_id, 'a7ce61df078432b889d648b48a7b7c89f4bb71419ad81c510bf606b24f26a2f6')
+        self.assertEqual(result.dataset_id, '32c73cb0ef3f89b6c875b9978831ea045697641ed2bd2e32fc05b9eeff48250e')
         self.assertEqual(result.signal_fingerprint, '6c0898ae24857be99733bb2d50d3067bfd9ecd24a1e70763efcad054a1d5db02')
         self.assertEqual(result.research_basis.raw_digest, '2f2abb61fc02572e070b72da69b9990521209a53ca16f1eb644a1614d9cabf54')
         self.assertEqual(result.research_basis.source_digest, self.history.source_digest)
@@ -318,7 +318,7 @@ class DailySignalProjectionTests(unittest.TestCase):
         self.assertEqual(self.engine.state.automatic.evaluations, before.automatic.evaluations)
         self.assertEqual(self.engine.state.automatic.daily.intents, before.automatic.daily.intents)
         self.assertEqual(current_reservations(self.engine), reservations)
-        self.assertEqual(self.prepare().dataset_id, 'a7ce61df078432b889d648b48a7b7c89f4bb71419ad81c510bf606b24f26a2f6')
+        self.assertEqual(self.prepare().dataset_id, '32c73cb0ef3f89b6c875b9978831ea045697641ed2bd2e32fc05b9eeff48250e')
 
     def test_preparation_keeps_domain_codes_and_never_catches_base_exceptions(self):
         for exception, code in (

@@ -50,7 +50,7 @@ def _reference_order_trading_day(engine: 'TradingEngine', order):
 
 @decimal_operation
 def reference_snapshot(engine: 'TradingEngine') -> UiState:
-    from quantlab.trading.domain.strategy import is_tmf, resolve_tmf_near
+    from quantlab.trading.domain.strategy import is_research_model_parameters, is_tmf, resolve_tmf_near
     from quantlab.trading.domain.risk import AccountRiskLimits
     from quantlab.trading.application.account_risk import account_net_mark, account_position_count, m2_account_refs
 
@@ -130,6 +130,8 @@ def reference_snapshot(engine: 'TradingEngine') -> UiState:
             else '',
             resolved_instrument_id=resolved[s.strategy_id, s.version],
             entry_block_code=blocked.get((s.strategy_id, s.version), ''),
+            research_summary=views._research_summary(s, is_research_model_parameters(s.parameters)),
+            max_days=s.policy.max_days,
         )
         for s in state.strategies
         if s.state != 'DELETED'
@@ -205,6 +207,7 @@ def reference_snapshot(engine: 'TradingEngine') -> UiState:
                 lot.direction,
                 unrealized_pnl=pnl,
                 quote_freshness=freshness.value,
+                sellable_day=views.lot_sellable_day(engine, state, lot),
             )
         )
     markets = []
@@ -336,6 +339,7 @@ def reference_snapshot(engine: 'TradingEngine') -> UiState:
         quote_status=quote_status,
         version=state.version,
         trading_day=state.trading_day.isoformat(),
+        stock_sellable_day=views.stock_sellable_day(engine.calendar, state.trading_day),
         synthetic_data=state.environment is Environment.LOCAL,
         issues=issues,
         strategies=strategies,

@@ -677,7 +677,9 @@ class OwnerCloseTests(notices.Day):
                 )
                 self.assertEqual(len({bar.start for bar in complete}), len(complete))
                 # One intervening completed minute makes every next training open strictly after prior bar availability.
-                training = tuple(CompletedBar(bar.start, bar.end, bar.end, bar.open, bar.close, bar.volume) for bar in complete[::2])[-12:]
+                training = tuple(
+                    CompletedBar(bar.start, bar.end, bar.end, bar.open, bar.close, bar.volume, high=bar.high, low=bar.low) for bar in complete[::2]
+                )[-12:]
                 self.assertGreaterEqual(len(training), 11)
                 self.assertTrue(all(first.available_at < second.opened_at for first, second in zip(training, training[1:])))
                 previous_history = app.engine.history

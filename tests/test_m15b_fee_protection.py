@@ -39,7 +39,7 @@ def _synthetic_5m_bars(start_day: date, *, count: int = 80, base_price: D = D('1
         ended = opened + timedelta(minutes=5)
         # Oscillating series across 19980..20090 so MA_CROSS and structured rules produce valid trades.
         price = base_price + D((i % 12) * 10)
-        bars.append(CompletedBar(opened, ended, ended, price, price + D('5'), 10))
+        bars.append(CompletedBar(opened, ended, ended, price, price + D('5'), 10, high=price + D('5'), low=price))
     return tuple(bars)
 
 

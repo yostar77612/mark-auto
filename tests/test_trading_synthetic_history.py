@@ -31,7 +31,18 @@ def original_history(catalog, calendar):
             step = Decimal(phase % 12) - Decimal('6')
             opened = spec.shift_ticks(base, int(step))
             closed = spec.shift_ticks(opened, 2 if phase % 7 < 4 else -2)
-            bars.append(CompletedBar(session.opens_at, session.closes_at, session.closes_at + timedelta(seconds=1), opened, closed, 100000))
+            bars.append(
+                CompletedBar(
+                    session.opens_at,
+                    session.closes_at,
+                    session.closes_at + timedelta(seconds=1),
+                    opened,
+                    closed,
+                    100000,
+                    high=max(opened, closed),
+                    low=min(opened, closed),
+                )
+            )
         result[spec.instrument_id] = tuple(bars)
     return result
 
