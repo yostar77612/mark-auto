@@ -31,6 +31,12 @@ class NotificationSettings(QGroupBox):
         self.windows.setChecked(desk.windows_enabled)
         self.windows.toggled.connect(self._toggled)
         layout.addWidget(self.windows)
+        self.alert_windows = QCheckBox(ui_text('noticeui.setting_alert_windows'))
+        self.alert_windows.setObjectName('notice_alert_windows_enabled')
+        self.alert_windows.setAccessibleName(ui_text('noticeui.setting_alert_windows'))
+        self.alert_windows.setChecked(desk.alert_windows_enabled)
+        self.alert_windows.toggled.connect(self._alert_toggled)
+        layout.addWidget(self.alert_windows)
         layout.addWidget(_line('notice_setting_hint', ui_text('noticeui.setting_hint')))
         self.status = _line('notice_setting_status')
         layout.addWidget(self.status)
@@ -38,6 +44,10 @@ class NotificationSettings(QGroupBox):
 
     def _toggled(self, checked: bool) -> None:
         self._result = self.desk.set_windows_enabled(checked)
+        self.refresh()
+
+    def _alert_toggled(self, checked: bool) -> None:
+        self._result = self.desk.set_alert_windows_enabled(checked)
         self.refresh()
 
     def refresh(self) -> None:

@@ -35,4 +35,7 @@ ENTRIES = (
     (0, 488, 'ui.result_snapshot_lines.take_profit', '停利門檻'),
     (0, 489, 'ui.result_snapshot_lines.lower_bound', '下緣'),
     (0, 490, 'ui.result_snapshot_lines.upper_bound', '{0}上緣'),
+    (78, 4288, 'ui.refresh_views.older_research_omitted', '僅顯示最新 {0} 筆研究紀錄，另有 {1} 筆較舊紀錄未列出。'),
+    (78, 4289, 'ui.refresh_views.unreadable_research_omitted', '另有 {0} 個研究檔案損毀無法讀取，已略過並於清單標示。'),
+    (78, 4290, 'ui.refresh_views.unreadable_research_row', '檔案損毀，無法讀取'),
 )

@@ -387,6 +387,10 @@ QFrame#trading_feedback_bar { background:@notification_info@; border-radius:6px;
 QFrame#trading_feedback_bar QLabel { background:transparent; color:@notification_text@; }
 QFrame#trading_feedback_bar QToolButton { background:transparent; color:@notification_text@; border:0; padding:2px 8px; }
 QFrame#trading_feedback_bar QToolButton:focus { border:2px solid @focus_border@; }
+QFrame#trading_alert_banner { background:@notification_info@; border:1px solid @focus_border@; border-radius:6px; }
+QFrame#trading_alert_banner QLabel { background:transparent; color:@notification_text@; }
+QFrame#trading_alert_banner QToolButton { background:transparent; color:@notification_text@; border:0; padding:2px 8px; }
+QFrame#trading_alert_banner QToolButton:focus { border:2px solid @focus_border@; }
 QLabel#trading_environment_notice[engineWarning="true"] { background:@notification_error@; color:@danger@; border:2px solid @danger@; }
 QListWidget#notice_list { background:@input_background@; color:@text@; border:1px solid @button_border@; padding:4px; }
 QListWidget#notice_list:focus { border:1px solid @focus_border@; }

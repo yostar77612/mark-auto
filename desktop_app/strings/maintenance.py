@@ -25,4 +25,16 @@ ENTRIES = (
     (10, 1567, 'maintenance.cancelled', '已取消清理，未刪除任何目錄。'),
     (10, 1568, 'maintenance.cleaned', '已清理 {0} 個程式版本目錄。'),
     (10, 1569, 'maintenance.cleanup_error', '清理已停止；已完整刪除 {0} 個版本目錄，失敗目錄可能僅部分刪除。請核對安裝目錄後再重試。'),
+    (
+        78,
+        4279,
+        'maintenance.confirm_installs',
+        '僅清理下列舊安裝資料夾；保留執行中、捷徑指向與最近一份完整安裝，不處理使用者工作區。\n位置：{0}\n共 {1} 份，預計可釋放 {2}：\n{3}\n確定刪除？',
+    ),
+    (78, 4280, 'maintenance.incomplete_tag', '（未完成安裝）'),
+    (78, 4281, 'maintenance.refused_shortcut', '無法確認開始功能表或桌面捷徑指向，已拒絕清理。未刪除任何資料夾。'),
+    (78, 4282, 'maintenance.refused_link', '安裝目錄含不安全連結或重新解析點，已拒絕清理。未刪除任何資料夾。'),
+    (78, 4283, 'maintenance.refused_name', '安裝目錄或版本名稱不符合規則，已拒絕清理。未刪除任何資料夾。'),
+    (78, 4284, 'maintenance.refused_current', '無法確認目前正在執行的安裝資料夾，已拒絕清理。未刪除任何資料夾。'),
+    (78, 4285, 'maintenance.refused_access', '無法存取安裝目錄，已拒絕清理。未刪除任何資料夾。'),
 )

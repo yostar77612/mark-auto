@@ -51,14 +51,24 @@ class AlertPanelController(QObject):
         notify,
         rise_fall_colors,
         parent=None,
+        *,
+        notify_batch=None,
+        source=None,
     ):
         super().__init__(parent)
-        self._proxy, self._submit, self._notify = AlertProxy(call), submit, notify
+        self._proxy, self._submit, self._notify, self._notify_batch = AlertProxy(call), submit, notify, notify_batch
+        self._source, self._last_source = source, None
         self._queue: deque[Callable[[AlertProxy], None]] = deque()
         self._busy = self._started = self._closed = self._initialized = self._poll_pending = False
         self.actions = _QueuedActions(self._enqueue)
         self.panel = AlertPanel(
-            self.actions, current_instrument, select_instrument, instrument_name=instrument_name, notify=self._notification, rise_fall_colors=rise_fall_colors
+            self.actions,
+            current_instrument,
+            select_instrument,
+            instrument_name=instrument_name,
+            notify=self._notification,
+            rise_fall_colors=rise_fall_colors,
+            notify_batch=self._notification_batch if notify_batch is not None else None,
         )
         self.panel.destroyed.connect(self.stop)
         self.timer = QTimer(self)
@@ -104,7 +114,8 @@ class AlertPanelController(QObject):
 
         def run():
             operation(self._proxy)
-            return self._proxy.rules, self._proxy.events, self._proxy.warning
+            source = self._source() if self._source else None
+            return self._proxy.rules, self._proxy.events, self._proxy.warning, source
 
         def completed(value, error):
             self._busy = False
@@ -114,7 +125,16 @@ class AlertPanelController(QObject):
                 self.panel.warning.setText(ui_text('alert.unavailable'))
                 self.panel.warning.show()
             else:
-                self.actions.rules, self.actions.events, self.actions.warning = value
+                previous = self.actions.events
+                self.actions.rules, self.actions.events, self.actions.warning, source = value
+                if source != self._last_source:
+                    self._initialized = False
+                elif not source and previous and self.actions.events:
+                    # Without engine identity, a disjoint log is a fresh baseline.
+                    ids = {event.event_id for event in previous}
+                    if ids.isdisjoint(event.event_id for event in self.actions.events):
+                        self._initialized = False
+                self._last_source = source
                 self.panel.warning.clear()
                 self.panel.warning.setVisible(bool(self.actions.warning))
                 # refresh emits latest_changed for restored status, but the first
@@ -128,3 +148,7 @@ class AlertPanelController(QObject):
     def _notification(self, text):
         if self._initialized and self._notify is not None:
             self._notify(text)
+
+    def _notification_batch(self, messages):
+        if self._initialized and self._notify_batch is not None:
+            self._notify_batch(messages)

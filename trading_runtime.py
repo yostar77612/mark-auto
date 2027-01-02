@@ -595,6 +595,8 @@ def _presentation_options(root: Path) -> dict:
         'save_performance_columns': lambda values: save('performance_columns', values),
         'windows_notices': saved.get('windows_notices'),
         'save_windows_notices': lambda values: save('windows_notices', values),
+        'alert_windows_notices': saved.get('alert_windows_notices'),
+        'save_alert_windows_notices': lambda values: save('alert_windows_notices', values),
     }
 
 
@@ -680,10 +682,11 @@ def _run_window(
         optional_panels=OPTIONAL_PANELS,
     )
 
-    def notify_alert(message):
-        host = research.session.window
-        if host is not None:
-            host.notify_local(message, completion=True)
+    window = None
+
+    def notify_alert(messages):
+        if window is not None:
+            window.show_price_alerts(messages)
 
     # The alert panel renders restored events while it is constructed, before the
     # terminal that hosts it exists: names fall back to codes, colours to defaults.
@@ -694,8 +697,10 @@ def _run_window(
         lambda: terminal.current_instrument,
         lambda key, occurred_at: terminal.select_instrument(key, occurred_at),
         lambda key: next((item.name for item in (terminal._directory if terminal else ()) if item.instrument_id == key), key.split(':')[-1]),
-        notify_alert,
+        None,
         lambda: rise_fall_colors(terminal),
+        notify_batch=notify_alert,
+        source=getattr(facade, 'notice_source', None),
     )
     terminal = MarketTerminalWidget(
         facade,

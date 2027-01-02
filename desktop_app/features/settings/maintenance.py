@@ -16,7 +16,7 @@ from desktop_app.strings.catalog import ui_text
 from desktop_app.components.async_status import AsyncStatus
 from quantlab import __version__
 from quantlab.build_info import build_commit
-from quantlab.payload_cleanup import execute_payload_cleanup, plan_payload_cleanup
+from quantlab.payload_cleanup import execute_payload_cleanup, plan_payload_cleanup, read_installed_shortcut_targets
 from quantlab.errors import ERROR_TABLE
 from quantlab.update_check import UpdateError, UpdateResult, check_for_update
 
@@ -32,6 +32,40 @@ def installed_payload_root():
     if executable.parent.parent.name != __version__ or executable.parent.parent.parent != root:
         return None
     return root
+
+
+def installed_current_install(root: Path | None) -> Path | None:
+    """Return the running frozen payload directory when it sits directly under root/<version>/."""
+    if root is None or not getattr(sys, 'frozen', False):
+        return None
+    executable = Path(sys.executable)
+    if executable.parent.parent.name != __version__ or executable.parent.parent.parent != root:
+        return None
+    return executable.parent
+
+
+def _format_bytes(size: int) -> str:
+    if size < 1024:
+        return f'{size} B'
+    if size < 1024 * 1024:
+        return f'{size / 1024:.1f} KB'
+    if size < 1024 * 1024 * 1024:
+        return f'{size / (1024 * 1024):.1f} MB'
+    return f'{size / (1024 * 1024 * 1024):.2f} GB'
+
+
+def _refusal_message(reason: str) -> str:
+    if reason == 'shortcut_unreadable':
+        return ui_text('maintenance.refused_shortcut')
+    if reason in ('unsafe_link', 'outside_root', 'unsafe_entry'):
+        return ui_text('maintenance.refused_link')
+    if reason in ('bad_version', 'ambiguous_version', 'bad_install_name', 'invalid_version_directory', 'invalid_install_directory'):
+        return ui_text('maintenance.refused_name')
+    if reason in ('missing_current', 'missing_current_install', 'ambiguous_current_install', 'invalid_current_install'):
+        return ui_text('maintenance.refused_current')
+    if reason == 'filesystem_error':
+        return ui_text('maintenance.refused_access')
+    return ui_text('maintenance.refused')
 
 
 def _check_in_background(queue, version, commit):
@@ -251,19 +285,34 @@ class MaintenancePanel(QWidget):
         if root is None:
             self.async_status.set_state('empty', message=ui_text('maintenance.not_installed'))
             return
-        plan = plan_payload_cleanup(root, __version__)
+        current_install = installed_current_install(root)
+        shortcut_targets = read_installed_shortcut_targets if current_install is not None else None
+        if current_install is not None:
+            plan = plan_payload_cleanup(root, __version__, current_install=current_install, shortcut_targets=shortcut_targets)
+        else:
+            plan = plan_payload_cleanup(root, __version__)
         if plan.reason:
-            self.async_status.set_state('empty', message=ui_text('maintenance.refused'))
+            self.async_status.set_state('empty', message=_refusal_message(plan.reason))
             return
         if not plan.candidates:
             self.async_status.set_state('empty', message=ui_text('maintenance.nothing'))
             return
-        names = '\n'.join(path.name for path in plan.candidates)
-        message = ui_text('maintenance.confirm').format(str(plan.root), names)
+        incomplete = set(getattr(plan, 'incomplete', ()))
+        lines = []
+        for path in plan.candidates:
+            try:
+                label = str(path.relative_to(plan.root)).replace('\\', '/')
+            except ValueError:
+                label = path.name
+            if path in incomplete:
+                label += ' ' + ui_text('maintenance.incomplete_tag')
+            lines.append(label)
+        reclaimable = _format_bytes(getattr(plan, 'reclaimable_bytes', 0))
+        message = ui_text('maintenance.confirm_installs').format(str(plan.root), len(plan.candidates), reclaimable, '\n'.join(lines))
         confirmed = QMessageBox.question(self, ui_text('maintenance.check_payloads'), message, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if confirmed != QMessageBox.Yes:
             self.async_status.set_state('empty', message=ui_text('maintenance.cancelled'))
             return
-        result = execute_payload_cleanup(plan)
-        key = 'maintenance.cleanup_error' if result.reason else 'maintenance.cleaned'
-        self.async_status.set_state('empty', message=ui_text(key).format(len(result.deleted)))
+        result = execute_payload_cleanup(plan, shortcut_targets=shortcut_targets) if current_install is not None else execute_payload_cleanup(plan)
+        template = ui_text('maintenance.cleanup_error') if result.reason else ui_text('maintenance.cleaned')
+        self.async_status.set_state('empty', message=template.format(len(result.deleted)))

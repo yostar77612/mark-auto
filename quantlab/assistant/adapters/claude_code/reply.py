@@ -20,7 +20,11 @@ def _refusal():
     return {'ok': False, 'error': {'code': 'agent_tool_refused', 'params': {}}}
 
 
-INSTRUCTIONS = 'You are an unverified read-only research assistant. Interpret only the supplied text. Never operate, execute code, or request protected data.'
+INSTRUCTIONS = (
+    'You are an unverified read-only research assistant. Interpret only the supplied text. '
+    'Never operate, execute code, or request protected data. '
+    'Keep your answer concise and under 2,500 Chinese characters (8,192 UTF-8 bytes).'
+)
 TIMEOUT_SECONDS = 90
 MAX_PROMPT_BYTES = 4096
 MAX_TEXT_BYTES = 8192
@@ -65,6 +69,13 @@ def _valid(request):
     )
 
 
+def _truncate_utf8(text, limit):
+    encoded = text.encode('utf-8')
+    if len(encoded) <= limit:
+        return text, False
+    return encoded[:limit].decode('utf-8', 'ignore'), True
+
+
 def _answer(done):
     if len(done.stdout.encode('utf-8', 'replace')) > MAX_OUTPUT_BYTES:
         return _refusal()
@@ -77,9 +88,10 @@ def _answer(done):
     if body.get('is_error') is not False or body.get('subtype') != 'success':
         return LOGIN_REQUIRED if '/login' in body['result'] else _refusal()
     text = body['result'].strip()
-    if not text or len(text.encode('utf-8')) > MAX_TEXT_BYTES:
+    if not text:
         return _refusal()
-    return {'ok': True, 'text': text}
+    text, truncated = _truncate_utf8(text, MAX_TEXT_BYTES)
+    return {'ok': True, 'text': text, 'truncated': True} if truncated else {'ok': True, 'text': text}
 
 
 def claude_code_reply(request, *, runner=subprocess.run, which=shutil.which):

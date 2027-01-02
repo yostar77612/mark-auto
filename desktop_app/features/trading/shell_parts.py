@@ -432,3 +432,35 @@ class _Strip(QWidget):
     def moveEvent(self, event):
         super().moveEvent(event)
         self.bar.place()
+
+
+class AlertBanner(QFrame):
+    """Persistent in-window banner for triggered price alerts, physically separate from command feedback."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('trading_alert_banner')
+        self.setAutoFillBackground(True)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 4, 6, 4)
+        self.message = _sentence('trading_alert_message')
+        layout.addWidget(self.message, 1)
+        self.close_button = QToolButton()
+        self.close_button.setObjectName('trading_alert_close')
+        self.close_button.setText('×')
+        self.close_button.setAccessibleName(ui_text('alert.banner_close'))
+        self.close_button.setToolTip(ui_text('alert.banner_close'))
+        self.close_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.close_button.clicked.connect(self.dismiss)
+        layout.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)
+        self.hide()
+
+    def show_alert(self, text: str) -> None:
+        self.message.setText(text)
+        self.message.setAccessibleName(text)
+        self.setVisible(bool(text))
+
+    def dismiss(self) -> None:
+        self.message.clear()
+        self.message.setAccessibleName('')
+        self.hide()

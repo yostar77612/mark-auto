@@ -5,7 +5,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QStackedWidget, 
 
 from desktop_app.features.trading.account_risk_controls import AccountRiskControls
 from desktop_app.features.trading.automatic_status import AutomaticControls
-from desktop_app.features.trading.shell_parts import FeedbackBar, WholeOrNothingLabel
+from desktop_app.features.trading.shell_parts import AlertBanner, FeedbackBar, WholeOrNothingLabel
 from desktop_app.features.trading.widgets import button
 from desktop_app.features.trading.workspace_market import market_page
 from desktop_app.features.trading.workspace_overview import overview_page
@@ -66,6 +66,8 @@ def build(self) -> None:
     body.addWidget(self.navigation)
     body.addWidget(self.pages, 1)
     outer.addLayout(body, 1)
+    self.alert_banner = AlertBanner(root)
+    outer.addWidget(self.alert_banner)
     self.setCentralWidget(root)
     overview_page(self)
     strategy_page(self)

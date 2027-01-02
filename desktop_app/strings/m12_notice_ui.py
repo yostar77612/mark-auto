@@ -92,4 +92,5 @@ ENTRIES = (
     (78, 3993, 'noticeui.line_time_unresolved', '開始時間：{0}｜{1} 收盤時仍未恢復，之後沒有再追蹤'),
     (78, 3994, 'noticeui.reads_refused', '帳戶或連線一直在變動，讀不到通知，目前沒有監看。'),
     (78, 3995, 'noticeui.toast_more', '另外還有：緊急 {0} 則、警告 {1} 則、已恢復 {2} 則，請打開通知清單。'),
+    (78, 4278, 'noticeui.setting_alert_windows', '到價警示跳 Windows 通知'),
 )

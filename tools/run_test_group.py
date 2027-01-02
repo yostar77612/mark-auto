@@ -159,6 +159,13 @@ CORE_SHARD_OVERRIDES = {
     'test_review_pr2_s4_r2': 'rehearsal',
     'test_review_pr2_s4_r3': 'full-day-matrix',
     'test_review_pr2_s4_r5': 'rehearsal-daily',
+    # core-modules-v16: spread PR 8 across existing slices to keep it off paper-remaining.
+    'test_review_pr8_l8': 'rehearsal',
+    'test_review_pr8_l9': 'full-day-matrix',
+    'test_review_pr8_l10': 'rehearsal-daily',
+    'test_review_pr8_l11': 'full-day-by-hand',
+    # PR 2's S4 round-two tests can leave a dummy alert controller active in rehearsal.
+    'test_review_pr8_m6': 'full-day-by-hand',
 }
 CORE_SHARDS = (
     'desktop',
@@ -171,7 +178,7 @@ CORE_SHARDS = (
     'full-day-by-hand',
     'full-day-matrix',
 )
-CORE_SHARD_PLAN = 'core-modules-v15'
+CORE_SHARD_PLAN = 'core-modules-v16'
 # c054 Windows remaining log: these two additional UI modules account for
 # approximately 118 seconds. Keep them whole and retain the fifteen-minute cap.
 LEGACY_DESKTOP_MODULES = frozenset(

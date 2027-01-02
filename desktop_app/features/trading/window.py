@@ -28,6 +28,7 @@ from quantlab.trading.application.contracts import (
 )
 from quantlab.trading.domain.models import Environment
 
+from desktop_app.features.trading.alert_panel import format_alert_batch
 from desktop_app.features.trading.conclusion import engine_status
 from desktop_app.features.trading.labels import policy_label, state_label
 from desktop_app.features.trading.widgets import fit_available_screen, label, selected_id
@@ -246,6 +247,8 @@ class TradingWindow(QMainWindow):
         windows_notices=None,
         save_windows_notices=None,
         close_inspector=None,
+        alert_windows_notices=None,
+        save_alert_windows_notices=None,
     ):
         super().__init__(parent)
         self.facade = facade
@@ -295,7 +298,13 @@ class TradingWindow(QMainWindow):
         build(self)
         install_context_header(self)
         self.feedback_bar.close_button.clicked.connect(self._show_notice)
-        self.notice_desk = NoticeDesk(self, windows_notices=windows_notices, save_windows_notices=save_windows_notices)
+        self.notice_desk = NoticeDesk(
+            self,
+            windows_notices=windows_notices,
+            save_windows_notices=save_windows_notices,
+            alert_windows_notices=alert_windows_notices,
+            save_alert_windows_notices=save_alert_windows_notices,
+        )
         self.notification_settings = add_notification_settings(self, self.notification_settings_layout)
         self.apply_state(initial_state)
         self.auto_connect = AutoConnect(startup_preferences)
@@ -394,6 +403,16 @@ class TradingWindow(QMainWindow):
     def _poll_tick(self) -> None:
         if not self._closing_window and not self._close_accepted:
             self.refresh()
+
+    def show_price_alerts(self, alerts: str | tuple[str, ...]) -> None:
+        """Display triggered price alerts in the window banner and forward to Windows notices."""
+        items = (alerts,) if isinstance(alerts, str) else tuple(alerts)
+        items = tuple(line for line in items if line)
+        if not items:
+            return
+        message = format_alert_batch(items) if len(items) > 3 else '\n'.join(items)
+        self.alert_banner.show_alert(message)
+        self.notice_desk.send_alert_toasts((message,))
 
     def refresh(self) -> None:
         if not (self.auto_connect.step(self) or (self.auto_preflight is not None and self.auto_preflight.step(self))):
