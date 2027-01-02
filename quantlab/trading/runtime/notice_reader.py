@@ -226,6 +226,8 @@ class NoticeReader:
                     sending.append((lot.instrument_id, notice_exits.IN_DOUBT))
                 elif code in _UNFILLED and not answering:
                     known = False
+                elif code == notice_exits.REJECTED:
+                    found.append((f'{lot.instrument_id} {lot.quantity}', code))
                 elif code:
                     left = notice_exits.remaining(state, lot) if code in _UNFILLED or code == notice_exits.OVERDUE else ''
                     found.append((f'{lot.instrument_id} {left}'.rstrip(), code))

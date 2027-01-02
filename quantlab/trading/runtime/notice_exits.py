@@ -11,7 +11,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta
 
 from quantlab.trading.adapters.storage.kline_store import KlineStore
-from quantlab.trading.application.automatic import _history
+from quantlab.trading.application.automatic import _history, _is_owner_submitted
 from quantlab.trading.application.codec import loads
 from quantlab.trading.application.daily_signal_data import uses_official_daily
 from quantlab.trading.application.daily_signal_projection import prepare_daily_projection
@@ -19,7 +19,15 @@ from quantlab.trading.application.research import ResearchResult, exit_signal
 from quantlab.trading.application.research_model_execution import _today_session_complete, is_research_model_record, model_exit_reason
 from quantlab.trading.application.research_strategy_board import ResearchStrategyBoard
 from quantlab.trading.application.state import ACTIVE
-from quantlab.trading.domain.auto_cycle import RETRY_INTERVAL, complete_buckets, force_exit_window, held_bars_over, position_overdue, standing_exit
+from quantlab.trading.domain.auto_cycle import (
+    EXIT_REJECT_THRESHOLD,
+    RETRY_INTERVAL,
+    complete_buckets,
+    force_exit_window,
+    held_bars_over,
+    position_overdue,
+    standing_exit,
+)
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
 from quantlab.trading.domain.models import Environment, Market, OrderStatus
 from quantlab.trading.domain.research_strategies import TAIPEI
@@ -27,6 +35,7 @@ from quantlab.trading.domain.strategy import is_intraday_research_model
 from .official_daily_source import OfficialDailyStockSource
 
 UNSENT, IN_DOUBT, OVERDUE = 'EXIT_UNSENT', 'EXIT_UNKNOWN', 'EXIT_OVERDUE'
+REJECTED = 'EXIT_REJECTED'
 UNFILLED, PARTLY, LEFT_OPEN = 'EXIT_UNFILLED', 'EXIT_PARTLY_FILLED', 'EXIT_LEFT_OPEN'
 SENDING = 'SENDING'
 _ASK_AGAIN = timedelta(minutes=5)  # for a decision whose history is not there yet
@@ -78,19 +87,47 @@ class ExitWatch:
         if working:
             return ''
         today = now.astimezone(TAIPEI).date()
+        program_orders = [order for order in orders if not _is_owner_submitted(state, order)]
+        if state.environment is Environment.BROKER_SIMULATION:
+            today_program = self._today_program_exits(state, program_orders, today)
+            streak = self._rejected_streak(state, today_program, today)
+            if streak >= EXIT_REJECT_THRESHOLD:
+                return REJECTED
+            if streak > 0 and timedelta(0) <= now - today_program[-1].plan.decision_at < RETRY_INTERVAL:
+                return ''
         due = (
             window is not None
             and now >= window.due_at
             or intent is not None
             and (intent.phase in ('EXPIRED', 'INVALIDATED', 'KNOWN_NO_ORDER') or intent.phase == 'READY' and now >= intent.not_before)
-            or bool(orders)
-            and orders[-1].status is OrderStatus.REJECTED
-            and orders[-1].plan.decision_at.astimezone(TAIPEI).date() == today
+            or bool(program_orders)
+            and program_orders[-1].status is OrderStatus.REJECTED
+            and program_orders[-1].plan.decision_at.astimezone(TAIPEI).date() == today
             or self._standing(engine, state, lot, spec, now)
             or typed
             and self._decided(engine, state, lot, record, calendar, now)
         )
         return UNSENT if due else ''
+
+    @staticmethod
+    def _today_program_exits(state, orders, today) -> list:
+        return [
+            order
+            for order in orders
+            if order.plan.environment is Environment.BROKER_SIMULATION
+            and order.plan.decision_at.astimezone(TAIPEI).date() == today
+            and not _is_owner_submitted(state, order)
+        ]
+
+    @staticmethod
+    def _rejected_streak(state, orders, today) -> int:
+        count = 0
+        for order in reversed(ExitWatch._today_program_exits(state, orders, today)):
+            if order.status is OrderStatus.REJECTED:
+                count += 1
+            else:
+                break
+        return count
 
     @staticmethod
     def _sent(state, lot, orders, spec, calendar, window, now: datetime) -> str:
@@ -109,7 +146,7 @@ class ExitWatch:
             return OVERDUE if window is not None else LEFT_OPEN
         if orders[-1].status not in ACTIVE:
             return ''
-        # The forced exit is cancelled and sent again at a new price: that is one exit, waiting since the first of them.
+        # A forced exit cancelled and sent again at a new price is one exit, waiting since the first attempt of that exit.
         first = min((row.plan.decision_at for row in orders if window is not None and row.plan.decision_at >= window.due_at), default=last)
         waited = min(now, trading_until(spec, session)) - max(min(first, last), session.opens_at)
         if waited <= RETRY_INTERVAL:

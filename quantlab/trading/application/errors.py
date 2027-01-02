@@ -83,6 +83,10 @@ V2_ERROR_TEXT = {
         '進場單的狀態不明，自動新倉已停止。', '同一合約的平倉要等券商回報委託狀態，而且仍在可平倉時間內才會送出；請完成對帳、確認進場單狀態後再恢復。'
     ),
     'order_result_unknown': ErrorText('自動委託結果未知。', '保留資金與委託紀錄；對帳確認前不會重送。'),
+    'exit_rejected': ErrorText(
+        '出場單連續多次被券商拒絕，自動新倉已暫停。',
+        '請到券商端確認並處理；程式仍會定期重試出場，完成處理並對帳後再由使用者恢復。',
+    ),
     'automatic_overdue_position': ErrorText('收盤後仍有當沖部位待處理。', '核對券商回報與剩餘部位，保持停止新倉。'),
     'automatic_bar_overflow': ErrorText('自動交易的完成 K 棒佇列已超出容量。', '核對行情與執行狀態，完成對帳後再恢復。'),
     'settings_unavailable': ErrorText(

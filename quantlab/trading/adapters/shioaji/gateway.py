@@ -352,6 +352,8 @@ class ShioajiAdapter:
             return SubmissionReceipt(local_order_id, None, OrderStatus.UNKNOWN, self.clock.now(), False, 'outcome_unknown')
         try:
             normalized = order_from_sdk(trade, local_order_id, plan, binding, self.clock.now())
+            if normalized.status is OrderStatus.SUBMITTING and not normalized.broker_order_ref.strip():
+                return SubmissionReceipt(local_order_id, None, OrderStatus.UNKNOWN, self.clock.now(), False, 'outcome_unknown')
             self.trades[local_order_id], self.orders[local_order_id] = trade, normalized
             self._record(normalized)
         except Exception:

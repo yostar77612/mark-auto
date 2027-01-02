@@ -6,6 +6,7 @@ from . import automatic_state as claims, daily_state as pending
 from .automatic_baseline import automatic_baseline_rows
 from .daily_closes import SOURCE_ID, daily_close_evidence, observe_daily_closes
 from .daily_signal_data import assert_daily_intent_source, official_daily_cursor, stock_daily_window, uses_official_daily
+from .execution import is_awaiting_submit
 from .preflight import PreflightFacts, assert_preflight, record_preflight
 from .research import entry_signal, exit_signal
 from .research_model_execution import is_research_model_record
@@ -367,6 +368,10 @@ def dispatch_daily(engine):
             except DomainError as error:
                 code = error.code
             order = next((row for row in engine.state.orders if row.key == intent.key), None)
+            if not code and not engine.storage_failed and order is not None and is_awaiting_submit(order, engine.clock.now()):
+                intents = tuple(replace(row, order_id=order.order_id) if row.key == intent.key else row for row in engine.state.automatic.daily.intents)
+                _store(engine, 'daily_dispatch_submitting', replace(engine.state.automatic.daily, intents=intents))
+                return
             unknown = (
                 code == 'outcome_unknown'
                 or engine.storage_failed

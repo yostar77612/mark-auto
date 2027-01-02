@@ -8,8 +8,10 @@ from typing import Callable
 from uuid import uuid4
 
 from .codec import dumps
+from .exit_history import forced_exit_receipt_kind
 from .state import ACTIVE, AppState, LocalOrder, replace_order
-from quantlab.trading.domain.models import OrderPlan, OrderStatus, Reservation
+from quantlab.trading.domain.auto_cycle import awaiting_submit_report
+from quantlab.trading.domain.models import Environment, OrderPlan, OrderStatus, Reservation
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.execution_policy import orders_enabled
 from quantlab.trading.ports.contracts import OrderEvent
@@ -77,14 +79,27 @@ class ExecutionService:
                 'remote_persistence_unknown', replace(unknown, stopped=True, reconciled=False, issues=tuple(sorted(set((*unknown.issues, 'outcome_unknown')))))
             )
             raise DomainError('outcome_unknown', 'remote persistence must be reconciled') from None
+        broker_ref = (receipt.broker_order_ref or '').strip()
         status = receipt.status if receipt.outcome_known else OrderStatus.UNKNOWN
-        updated = replace(order, status=status, broker_ref=receipt.broker_order_ref or '')
+        if status is OrderStatus.SUBMITTING and not broker_ref:
+            status = OrderStatus.UNKNOWN
+        updated = replace(order, status=status, broker_ref=broker_ref)
         if status is OrderStatus.REJECTED:
             updated = replace(updated, reservation=replace(updated.reservation, cash=Decimal('0'), risk=Decimal('0'), quantity=0, status=status))
         acknowledged = replace_order(proposed, updated)
         if status is OrderStatus.UNKNOWN:
             acknowledged = replace(acknowledged, stopped=True, reconciled=False, issues=tuple(sorted(set((*acknowledged.issues, 'outcome_unknown')))))
-        self.persist('submission_receipt', acknowledged)
+        receipt_kind = 'submission_receipt'
+        if (
+            plan.environment is Environment.BROKER_SIMULATION
+            and plan.reduce_only
+            and key.startswith('forced-exit:')
+            and broker_ref
+            and '\n' not in broker_ref
+            and '\r' not in broker_ref
+        ):
+            receipt_kind = forced_exit_receipt_kind(order_id, broker_ref)
+        self.persist(receipt_kind, acknowledged)
         return order_id
 
     def _unknown_submission(self, proposed: AppState, order: LocalOrder) -> None:
@@ -154,3 +169,95 @@ def check_event(state: AppState, event: OrderEvent) -> LocalOrder | None:
     if event.cumulative_quantity == order.plan.quantity and event.status is not OrderStatus.FILLED:
         raise DomainError('reconciliation_required', 'full cumulative fill with inconsistent status')
     return order
+
+
+def is_awaiting_submit(order: LocalOrder, now: datetime) -> bool:
+    return awaiting_submit_report(order.status, order.broker_ref, order.plan.decision_at, now)
+
+
+def is_uncertain_order(order: LocalOrder, now: datetime) -> bool:
+    if order.status in (OrderStatus.UNKNOWN, OrderStatus.CANCEL_PENDING):
+        return True
+    return order.status is OrderStatus.SUBMITTING and not is_awaiting_submit(order, now)
+
+
+def has_awaiting_submit(state: AppState, now: datetime) -> bool:
+    return any(is_awaiting_submit(order, now) for order in state.orders)
+
+
+def is_awaiting_manual_request(state: AppState, request, now: datetime) -> bool:
+    if request.outcome_known or request.operation != 'SUBMIT' or request.status != 'SUBMITTING' or not request.order_id:
+        return False
+    order = next((row for row in state.orders if row.order_id == request.order_id), None)
+    return order is not None and is_awaiting_submit(order, now)
+
+
+def expire_pending_submissions(engine, *, account_ref: str = '') -> bool:
+    """Escalate PendingSubmit orders that reached the 10-second limit into UNKNOWN."""
+    now = engine.clock.now()
+    state = engine.state
+    expired = tuple(
+        order
+        for order in state.orders
+        if order.status is OrderStatus.SUBMITTING and (not account_ref or order.plan.account_ref == account_ref) and not is_awaiting_submit(order, now)
+    )
+    if not expired:
+        return False
+    from . import automatic_state as claims, daily_state as daily_claims
+    from .manual_book import halt_manual_state
+    from .manual_contracts import ManualPurpose
+
+    by_id = {order.order_id: order for order in expired}
+    by_key = {order.key: order for order in expired}
+    orders = tuple(replace(order, status=OrderStatus.UNKNOWN) if order.order_id in by_id else order for order in state.orders)
+    manual_touched = False
+    diagnostic_accounts: set[str] = set()
+    requests = []
+    for req in state.manual_requests:
+        matched = by_id.get(req.order_id) or (by_key.get(req.request_id) if not req.order_id else None)
+        if not req.outcome_known and matched is not None:
+            manual_touched = True
+            if req.purpose is ManualPurpose.DIAGNOSTIC_TMF:
+                diagnostic_accounts.add(req.scope.account_ref)
+            requests.append(replace(req, order_id=req.order_id or matched.order_id, status='UNKNOWN', reason='outcome_unknown'))
+        else:
+            requests.append(req)
+    books = tuple(
+        replace(book, test_status='UNKNOWN', test_reason='outcome_unknown') if book.account_ref in diagnostic_accounts else book for book in state.manual_books
+    )
+    auto = state.automatic
+    for attempt in tuple(auto.forced_attempts):
+        matched = by_id.get(attempt.order_id) or by_key.get(attempt.key)
+        if attempt.status is OrderStatus.SUBMITTING and matched is not None:
+            changed = claims.transition_force_attempt(auto, attempt.lot_id, attempt.attempt, OrderStatus.UNKNOWN, order_id=matched.order_id)
+            if changed is not None:
+                auto = changed
+    for intent in tuple(auto.daily.intents):
+        matched = by_id.get(intent.order_id) or by_key.get(intent.key)
+        if intent.phase == 'CLAIMED' and matched is not None:
+            daily = daily_claims.record_result(auto.daily, intent.key, known=False, order_id=matched.order_id, code='outcome_unknown')
+            auto = claims.pause(replace(auto, daily=daily), 'order_result_unknown')
+    updated_evals = []
+    eval_expired = False
+    for row in auto.evaluations:
+        if row.phase == 'CLAIMED' and row.order_id in by_id:
+            eval_expired = True
+            updated_evals.append(replace(row, order_result=OrderStatus.UNKNOWN))
+        else:
+            updated_evals.append(row)
+    if eval_expired:
+        auto = claims.pause(replace(auto, evaluations=tuple(updated_evals)), 'order_result_unknown')
+    proposed = replace(
+        state,
+        orders=orders,
+        manual_requests=tuple(requests),
+        manual_books=books,
+        automatic=auto,
+        stopped=True,
+        reconciled=False,
+        issues=tuple(sorted(set((*state.issues, 'outcome_unknown')))),
+    )
+    if manual_touched:
+        proposed = halt_manual_state(proposed, 'outcome_unknown')
+    engine._persist('submission_report_timeout', proposed)
+    return True
