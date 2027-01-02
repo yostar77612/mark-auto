@@ -333,6 +333,7 @@ class StockQuoteTests(Day):
             clock=engine.clock,
             gateways=engine.gateways,
             manual_observations=engine.manual_observations,
+            ledger_usage=engine.ledger_usage,
             storage_failed=False,
             fees=engine.fees,
             mxf_fee_per_contract=None,
