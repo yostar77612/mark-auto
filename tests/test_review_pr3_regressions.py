@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Condition
-from unittest import TestCase, skipUnless
+from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from quantlab.trading.runtime import context_client, engine_log
@@ -21,7 +21,6 @@ class ToastTests(TestCase):
 
 
 class LogTests(TestCase):
-    @skipUnless(os.name == 'nt', 'Windows pipe semantics')
     def test_empty_pipe_does_not_need_errno_translation(self):
         for closed in (False, True):
             read, write = os.pipe()

@@ -108,6 +108,12 @@ def fixture():
 
 
 class UiTestGateTests(unittest.TestCase):
+    def test_empty_pipe_regression_runs_on_every_platform(self):
+        from tests.test_review_pr3_regressions import LogTests
+
+        self.assertFalse(getattr(LogTests, '__unittest_skip__', False))
+        self.assertFalse(getattr(LogTests.test_empty_pipe_does_not_need_errno_translation, '__unittest_skip__', False))
+
     def test_context_binds_both_ui_packages_and_the_installed_streamlit_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
