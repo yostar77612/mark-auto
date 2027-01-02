@@ -315,6 +315,11 @@ def _submitted_with_broker_ref(engine, order) -> bool:
     return bool(order.broker_ref and history is not None and history.numbered.get(order.order_id) == order.broker_ref)
 
 
+def _needs_owner_confirmation(engine, order) -> bool:
+    # A reference learned by tag is enough to apply fills, never proof of a submission receipt.
+    return 'outcome_unknown' in engine.state.issues and not _submitted_with_broker_ref(engine, order)
+
+
 def _exit_cancel_history(engine) -> dict[str, tuple[int, datetime]]:
     history = getattr(engine, 'exit_history', None)
     if history is None:  # In-memory engines have no journal and supply their event list.
@@ -364,6 +369,8 @@ def _in_forced_exit_window(engine, lot_id: str) -> bool:
 
 
 def _exit_observation_confirmed(engine, lot, last_order, now) -> bool:
+    if _needs_owner_confirmation(engine, last_order):
+        return False
     if not last_order.broker_ref:
         return True
     obs = latest_protective_observation(engine, lot.account_ref)
@@ -712,7 +719,6 @@ def _cancel_late_entries(engine) -> None:
             tried = engine.entry_cancels.get(order.order_id)
             if not window.due_at <= now <= window.closes_at or held and now <= window.retry_cutoff or tried is not None and now - tried < RETRY_INTERVAL:
                 continue
-            engine.entry_cancels[order.order_id] = now
             _cancel_exit(engine, order)
         except DomainError as error:
             if engine.storage_failed:
@@ -721,12 +727,14 @@ def _cancel_late_entries(engine) -> None:
 
 
 def _cancel_exit(engine, order) -> None:
-    if order.status not in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
+    if order.status not in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED) or _needs_owner_confirmation(engine, order):
         return
     guard = getattr(engine, 'automatic_submission_guard', None)
     if not callable(guard):
         raise DomainError('capability_missing', 'current owner execution guard is required')
     now = engine.clock.now()
+    if not order.plan.reduce_only:
+        engine.entry_cancels[order.order_id] = now
 
     def persist(kind: str, proposed) -> None:
         if kind == 'cancel_pending' and order.plan.reduce_only:
@@ -854,7 +862,7 @@ def _force_lot(engine, lot, window) -> None:
             and prev_order.status not in UNCERTAIN
             and (
                 (prev_order.status is OrderStatus.REJECTED and not prev_order.broker_ref)
-                or (_submitted_with_broker_ref(engine, prev_order) and _healthy_broker_order_confirmed(engine, prev_order))
+                or (not _needs_owner_confirmation(engine, prev_order) and _healthy_broker_order_confirmed(engine, prev_order))
             )
         )
         if not confirmed_safe:
