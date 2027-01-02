@@ -255,9 +255,13 @@ class SimulationControl:
             adjusted = []
             for bar in history[job.instrument_id]:
                 if bar.opened_at >= job.action.effective_at:
-                    opened = job.new_spec.round_price((bar.open - job.action.cash_per_old_unit) * factor)
-                    closed = job.new_spec.round_price((bar.close - job.action.cash_per_old_unit) * factor)
-                    bar = replace(bar, open=opened, close=closed)
+                    bar = replace(
+                        bar,
+                        **{
+                            field: job.new_spec.round_price((getattr(bar, field) - job.action.cash_per_old_unit) * factor)
+                            for field in ('open', 'high', 'low', 'close')
+                        },
+                    )
                 adjusted.append(bar)
             history[job.instrument_id] = tuple(adjusted)
         engine.history = history

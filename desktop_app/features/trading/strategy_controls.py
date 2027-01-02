@@ -250,7 +250,14 @@ class StrategyControls:
             text += '\n' + ui_text('v2.expiry_summary').format(
                 ui_text('v2.expiry_roll' if strategy.expiry_action == 'ROLL' else 'v2.expiry_exit'), strategy.roll_contract_id or ui_text('v2.no_roll_target')
             )
-            text += stock_sale_summary(state, strategy.market, strategy.holding_kind, strategy.max_days)
+            params = strategy.parameters
+            text += stock_sale_summary(
+                state,
+                strategy.market,
+                strategy.holding_kind,
+                strategy.max_days,
+                params is not None and params.stock_intraday_enabled and params.stock_intraday_confirmed,
+            )
         if not self.window._confirm(text):
             return
         if self.stamp(self.window.state) != stamp or selected_id(self.window.strategies) != identity:

@@ -13,6 +13,7 @@ nothing yet, and that is not the same as nothing being wrong.
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+import re
 
 from .shadow_events import session_end, session_open
 
@@ -186,7 +187,8 @@ def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str
     if facts.exits is None or not facts.exits_known:
         undecided.update(_EXITS)
     for subject, code in dict.fromkeys(facts.exits or ()):
-        add(code, subject, position=YES if code != 'EXIT_UNKNOWN' else UNKNOWN)
+        blocked = code == 'EXIT_UNSENT' and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', subject.partition(' ')[2])
+        add(code, subject, position=YES if code != 'EXIT_UNKNOWN' else UNKNOWN, level=WARNING if blocked else KINDS[code].level)
     if facts.unknown_orders is None:
         undecided.add('ORDER_UNKNOWN')
     for subject in dict.fromkeys(facts.unknown_orders or ()):

@@ -183,7 +183,7 @@ def research(
                     close(index, position, triggered if triggered is not None else bar.open, triggered is not None)
                     position = None
                     # Only scheduled open exits permit another entry at this open.
-                    can_enter = normal
+                    can_enter = normal and (triggered is None or triggered == bar.open)
         if can_enter and index + max(wait, strategy.policy.max_days) < len(bars) and entry_signal(strategy, history, now):
             ensure_execution_after_signal(history[-1], now)
             if spec.expiry is None or now.date() < spec.expiry:
