@@ -11,7 +11,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta
 
 from quantlab.trading.adapters.storage.kline_store import KlineStore
-from quantlab.trading.application.automatic import _consecutive_rejected, _history, _may_manage
+from quantlab.trading.application.automatic import _consecutive_rejected, _exit_history, _history
 from quantlab.trading.application.execution import is_program_exit
 from quantlab.trading.application.codec import loads
 from quantlab.trading.application.daily_signal_data import uses_official_daily
@@ -72,8 +72,12 @@ class ExitWatch:
         states = {order.status for order in orders} | ({attempt.status} if attempt is not None else set())
         if OrderStatus.UNKNOWN in states or intent is not None and intent.phase == 'UNKNOWN':
             return IN_DOUBT
-        if any(order.plan.exit_lot_id == lot.lot_id and not _may_manage(engine, order) for order in state.orders):
-            return IN_DOUBT
+        for order in state.orders:
+            if order.plan.exit_lot_id != lot.lot_id:
+                continue
+            history = _exit_history(engine)
+            if order.order_id in history.unknown and (not order.broker_ref or history.numbered.get(order.order_id) != order.broker_ref):
+                return IN_DOUBT
         if OrderStatus.SUBMITTING in states or intent is not None and intent.phase == 'CLAIMED':
             return SENDING
         record = next((row for row in state.strategies if (row.strategy_id, row.version) == (lot.strategy_id, lot.strategy_version)), None)

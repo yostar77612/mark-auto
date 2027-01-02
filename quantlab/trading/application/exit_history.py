@@ -19,7 +19,7 @@ def forced_exit_receipt_kind(order_id: str, broker_ref: str) -> str:
 class ExitHistory:
     def __init__(self) -> None:
         self.cancels: dict[str, tuple[int, datetime]] = {}
-        self._pending_cancel: tuple[str, tuple[int, datetime] | None] | None = None
+        self._pending_cancel: str | None = None
         self.unknown: set[str] = set()
         self.numbered: dict[str, str] = {}
 
@@ -27,11 +27,9 @@ class ExitHistory:
         # The single writer records a failed send immediately after cancel_pending.
         pending, self._pending_cancel = self._pending_cancel, None
         if kind == 'cancel_not_sent' and pending:
-            order_id, previous = pending
-            if previous is None:
-                del self.cancels[order_id]
-            else:
-                self.cancels[order_id] = previous
+            # An unsent cancel starts the retry interval without spending a resend.
+            count, latest = self.cancels[pending]
+            self.cancels[pending] = (count - 1, latest)
         elif kind == 'automatic_reconciled':
             self.unknown.clear()
         elif kind.startswith('unknown_orders:'):
@@ -46,9 +44,8 @@ class ExitHistory:
                 return
             if when.utcoffset() is None:
                 return
-            previous = self.cancels.get(order_id)
-            self._pending_cancel = order_id, previous
-            count, latest = previous or (0, when)
+            self._pending_cancel = order_id
+            count, latest = self.cancels.get(order_id, (0, when))
             self.cancels[order_id] = (count + 1, max(latest, when))
         elif kind.startswith(FORCED_EXIT_RECEIPT_PREFIX):
             order_id, sep, broker_ref = kind[len(FORCED_EXIT_RECEIPT_PREFIX) :].partition(':')
