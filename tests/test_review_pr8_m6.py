@@ -394,16 +394,26 @@ class ReviewPr8M6Tests(unittest.TestCase):
         controller.timer.stop()
         submit.finish()
         source = 'other'
-        for key in ('stored', 'live', 'restored', 'new'):
-            if key == 'restored':
-                backend.error = DomainError('operation_failed')
+        for key, error, expected in (
+            ('stored', None, 0),
+            ('live', None, 1),
+            ('busy', 'engine_busy', 2),
+            ('conflict', 'state_conflict', 3),
+            ('restored', 'operation_failed', 3),
+            ('new', None, 4),
+        ):
+            if error:
+                backend.error = DomainError(error)
                 controller.refresh()
                 submit.finish()
                 backend.error = None
+            if key == 'restored':
+                source = 'reconnected'
+                backend.snapshot = AlertSnapshot()
             backend.snapshot = AlertSnapshot(events=(*backend.snapshot.events, _make_event(key)))
             controller.refresh()
             submit.finish()
-            self.assertEqual(len(batches), {'stored': 0, 'live': 1, 'restored': 1, 'new': 2}[key])
+            self.assertEqual(len(batches), expected, key)
 
     def test_m6_6_restart_with_fifty_historical_events_notifies_zero(self):
         window, toaster = self._window()

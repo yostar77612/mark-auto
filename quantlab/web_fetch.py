@@ -167,6 +167,9 @@ class _Extractor(HTMLParser):
     def _hard(self, tag):
         return tag in _HARD_SKIP_TAGS or (tag in _FORM_CONTROLS and self._counts.get('form', 0) > 0)
 
+    def _append(self, text):
+        self.parts.append((text, self._counts.get('form', 0)))
+
     def _pop_to(self, index):
         while len(self._open) > index:
             closed = self._open.pop()
@@ -185,7 +188,7 @@ class _Extractor(HTMLParser):
             self.in_title = True
         if tag in _VOID_TAGS:
             if not self.skip and tag in _BLOCK_TAGS:
-                self.parts.append('\n')
+                self._append('\n')
             return
         if tag in _CONTENT_TAGS and self._sections and not self._hard_skip:
             # Keep tentative body text only if the section has no matching end tag.
@@ -202,7 +205,7 @@ class _Extractor(HTMLParser):
         elif tag in _SECTION_SKIP_TAGS:
             self._sections.append(None)
         elif not self.skip and tag in _BLOCK_TAGS:
-            self.parts.append('\n')
+            self._append('\n')
 
     def handle_endtag(self, tag):
         if tag == 'title':
@@ -220,13 +223,13 @@ class _Extractor(HTMLParser):
                 if tag != 'form' and self._hard(opened) and not self._hard(tag):
                     break
         if not self.skip and tag in _BLOCK_TAGS:
-            self.parts.append('\n')
+            self._append('\n')
 
     def handle_data(self, data):
         if self.in_title:
             self.title.append(data)
         elif not self.skip:
-            self.parts.append(data)
+            self._append(data)
 
 
 def sanitize_text(text):
@@ -241,15 +244,24 @@ def sanitize_text(text):
 
 def extract_text(body, content_type):
     """Return (title, text, password_form)."""
+    return _extract_page(body, content_type)[:3]
+
+
+def _extract_page(body, content_type):
     if content_type == 'text/plain':
-        return '', sanitize_text(body), False
+        text = sanitize_text(body)
+        return '', text, False, text
     parser = _Extractor()
     try:
         parser.feed(body)
         parser.close()
     except (AssertionError, ValueError):
         pass
-    return sanitize_text(''.join(parser.title))[:300], sanitize_text(''.join(parser.parts)), parser.password
+    text = sanitize_text(''.join(part for part, _ in parser.parts))
+    wall_text = text
+    if 'form' in parser._counts:
+        wall_text = sanitize_text(''.join(part for part, depth in parser.parts if not depth)) or text
+    return sanitize_text(''.join(parser.title))[:300], text, parser.password, wall_text
 
 
 def _charset(content_type_header, body):
@@ -400,11 +412,11 @@ class Fetcher:
                 body = body[:MAX_PAGE_BYTES]
                 result['truncated'] = True
             result['bytes'] = len(body)
-            title, text, password = extract_text(body.decode(_charset(header, body), errors='replace'), kind)
-            lowered = text.lower()
+            title, text, password, wall_text = _extract_page(body.decode(_charset(header, body), errors='replace'), kind)
+            lowered = wall_text.lower()
             if password:
                 raise FetchBlocked('login_required')
-            if len(text) < 3000 and any(marker in lowered for marker in _WALL_MARKERS):
+            if len(wall_text) < 3000 and any(marker in lowered for marker in _WALL_MARKERS):
                 raise FetchBlocked('paywall')
             if not text:
                 raise FetchBlocked('empty_text', 'failed')

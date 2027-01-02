@@ -1,6 +1,7 @@
 """PR 8 acceptance tests for L11: newest 100 saved research campaigns, active preservation and corrupt tolerance."""
 
 from contextlib import ExitStack, closing
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -195,6 +196,16 @@ class ReviewPr8L11Tests(unittest.TestCase):
         self.assertIsNotNone(notice)
         self.assertFalse(notice.isHidden())
         self.assertIn('1', notice.text())
+
+    def test_listed_campaign_includes_all_json_files_in_history(self):
+        window, paths = self._window()
+        path, _ = _write_campaign(paths.state, _hex_folder('bb', 0), mtime=1700000000)
+        write_json(path.with_name('analysis.json'), {'kind': 'analysis'})
+        write_json(path.with_name('notes.json'), {'kind': 'notes'})
+        window.refresh_views()
+        entries = json.loads(window.history.toPlainText())
+        self.assertCountEqual([Path(e['file']).name for e in entries], ['campaign.json', 'analysis.json', 'notes.json'])
+        self.assertEqual(window.candidate_choice.count(), 1)
 
     def test_l11_4_fewer_than_100_campaigns_matches_previous_behavior(self):
         window, paths = self._window()

@@ -153,7 +153,8 @@ class ViewCoordinator(PageContext):
             self._remember(self.paper_policy)
         selected_paths, omitted = self._collect_saved_history_paths()
         history, unreadable = [], []
-        for p in selected_paths:
+        files = (p for campaign in selected_paths for p in sorted(campaign.parent.glob('*.json')))
+        for p in files:
             try:
                 content = self.host.callbacks['read_json'](p)
                 if not isinstance(content, dict):

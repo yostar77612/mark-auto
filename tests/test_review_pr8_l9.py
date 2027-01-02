@@ -199,6 +199,20 @@ class ReviewPr8L9Tests(unittest.TestCase):
         plain_title, plain_text, plain_pw = extract_text('Plain text strategy notes.', 'text/plain')
         self.assertEqual((plain_title, plain_text, plain_pw), ('', 'Plain text strategy notes.', False))
 
+    def test_form_prompts_do_not_block_readable_articles(self):
+        for prompt in ('Subscribe to read our newsletter', 'Log in to continue'):
+            with self.subTest(prompt=prompt):
+                self.site.page('/article', f'<p>Market report</p><form>{prompt}</form>')
+                result = self.site.fetch('/article')
+                self.assertEqual(result['state'], 'read')
+                self.assertIn(prompt, result['text'])
+                self.site.page('/wrapped', f'<form>{prompt}</form>')
+                self.assertEqual(self.site.fetch('/wrapped')['error'], 'paywall')
+
+    def test_form_text_does_not_dilute_a_short_paywall(self):
+        self.site.page('/wall', '<p>Subscribe to read</p><form>' + 'x' * 3000 + '</form>')
+        self.assertEqual(self.site.fetch('/wall')['error'], 'paywall')
+
     def test_l9_5_login_paywall_and_script_only_pages_unchanged(self):
         login_html = '<html><body><form><input type="text" name="u"><input type="password" name="p"><p>Sign in to view your account.</p></form></body></html>'
         paywall_html = '<html><body><article><p>Subscribe to continue reading this research report.</p></article></body></html>'

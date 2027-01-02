@@ -122,7 +122,6 @@ class AlertPanelController(QObject):
             if self._closed:
                 return
             if error is not None:
-                self._initialized = False
                 self.panel.warning.setText(ui_text('alert.unavailable'))
                 self.panel.warning.show()
             else:
