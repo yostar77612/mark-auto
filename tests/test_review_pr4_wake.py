@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import full_day_rehearsal as rehearsal
 from desktop_app.strings.catalog import ui_text
@@ -58,6 +58,26 @@ class WakeTests(TestCase):
         self.assertEqual(app.orders()[-1][1:3], ('Sell', 4))
         self.assertEqual(app.broker.net(), 0)
         self.assertTrue(engine.state.automatic.auto_paused)
+
+    def test_sleep_again_during_recovery(self):
+        app, engine = self.app, self.engine
+        reacquire = self.journal.reacquire
+
+        def sleep_after_reacquire(now):
+            pause = reacquire(now)
+            app.lease.seconds += 300
+            return pause
+
+        app.lease.seconds += 300
+        with patch.object(self.journal, 'reacquire', sleep_after_reacquire):
+            app.beat()
+        self.assertTrue(engine.storage_failed)
+        self.assertTrue(engine.lease_expired)
+        app.beat()
+        self.assertFalse(engine.storage_failed)
+        self.assertFalse(engine.lease_expired)
+        self.assertEqual(app.state().engine_state, 'WAITING_RECONCILIATION')
+        self.assertEqual(app.broker.requests, 2)
 
     def test_forced_exit_after_fresh_query(self):
         app = self.app

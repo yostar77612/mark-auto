@@ -187,7 +187,6 @@ class TradingEngine:
             self._recover_writer()
 
     def _recover_writer(self) -> None:
-        self.lease_expired = False
         pause = self.journal.reacquire(self.ownership_clock())
         self.confirmed_observations = None
         self.manual_observations = {}
@@ -197,6 +196,7 @@ class TradingEngine:
         from .manual_trading import restart_manual_books
 
         restart_manual_books(self)
+        self.lease_expired = False
         self.storage_failed = False
         self.recovered_pause = pause
 
