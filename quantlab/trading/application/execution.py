@@ -10,12 +10,40 @@ from uuid import uuid4
 from .codec import dumps
 from .exit_history import forced_exit_receipt_kind
 from .state import ACTIVE, AppState, LocalOrder, replace_order
-from quantlab.trading.domain.auto_cycle import awaiting_submit_report
+from quantlab.trading.domain.auto_cycle import TAIPEI, awaiting_submit_report
 from quantlab.trading.domain.models import Environment, OrderPlan, OrderStatus, Reservation
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.domain.execution_policy import orders_enabled
 from quantlab.trading.ports.contracts import OrderEvent
 from quantlab.trading.ports.interfaces import ExecutionPort
+
+
+def _is_owner_submitted(state, order) -> bool:
+    return any(
+        req.operation == 'SUBMIT' and (req.order_id == order.order_id or (not req.order_id and req.request_id == order.key)) for req in state.manual_requests
+    )
+
+
+def is_program_exit(state: AppState, order: LocalOrder) -> bool:
+    """Only the lot-specific keys issued by exit_lot and its automatic callers qualify."""
+    plan = order.plan
+    lot = plan.exit_lot_id
+    if not plan.reduce_only or not lot or _is_owner_submitted(state, order):
+        return False
+    key = order.key
+    if key.startswith('auto:'):
+        prefix = f'auto:{plan.strategy_id}:{plan.strategy_version}:{plan.instrument_id}:'
+        decision, _, target = key.rpartition(':exit:')
+        if target != lot or not decision.startswith(prefix):
+            return False
+        interval, _, stamp = decision[len(prefix) :].partition(':')
+        try:
+            return interval in ('1m', '5m', '1d') and datetime.fromisoformat(stamp).tzinfo is not None
+        except ValueError:
+            return False
+    prefix, _, number = key.rpartition(':')
+    day = plan.decision_at.astimezone(TAIPEI).date()
+    return number.isdecimal() and prefix in (f'exit:{lot}', f'forced-exit:{lot}', f'exit-retry:{lot}:{day}')
 
 
 class ExecutionService:
@@ -92,8 +120,8 @@ class ExecutionService:
         receipt_kind = 'submission_receipt'
         if (
             plan.environment is Environment.BROKER_SIMULATION
-            and plan.reduce_only
             and key.startswith('forced-exit:')
+            and is_program_exit(state, order)
             and broker_ref
             and '\n' not in broker_ref
             and '\r' not in broker_ref

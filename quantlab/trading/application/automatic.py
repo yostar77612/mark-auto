@@ -9,7 +9,7 @@ from . import automatic_state as claims, daily_state as daily_claims
 from .account_risk import assert_account_resume, observe_account_limits
 from .automatic_capacity import assert_automatic_observation, automatic_daily_pnl, latest_protective_observation, shared_sim_allocations
 from .coordinator import _entry_decision, _exit_decision
-from .execution import ExecutionService, expire_pending_submissions, has_awaiting_submit, is_awaiting_submit
+from .execution import ExecutionService, _is_owner_submitted, expire_pending_submissions, has_awaiting_submit, is_awaiting_submit, is_program_exit
 from .exit_history import ExitHistory, exit_cancel_kind
 from .preflight import assert_preflight
 from .research_model_execution import (
@@ -229,7 +229,11 @@ def _decision_key(cursor: EvaluationCursor) -> str:
 
 
 def _cursor_orders(engine, cursor):
-    return tuple(order for order in engine.state.orders if evaluation_key_matches(order.key, cursor))
+    return tuple(
+        order
+        for order in engine.state.orders
+        if evaluation_key_matches(order.key, cursor) and (not order.plan.reduce_only or is_program_exit(engine.state, order))
+    )
 
 
 def _evaluation_result(engine, cursor, previous_order_id=''):
@@ -245,12 +249,6 @@ def _evaluation_result(engine, cursor, previous_order_id=''):
     return status, selected.order_id
 
 
-def _is_owner_submitted(state, order) -> bool:
-    return any(
-        req.operation == 'SUBMIT' and (req.order_id == order.order_id or (not req.order_id and req.request_id == order.key)) for req in state.manual_requests
-    )
-
-
 def _is_owner_exit_order(state, order) -> bool:
     return _is_owner_submitted(state, order) or any(
         req.operation == 'AMEND' and req.order_id == order.order_id and req.status != 'REJECTED' for req in state.manual_requests
@@ -262,15 +260,15 @@ def _today_program_exits(state, lot_id: str) -> tuple:
     return tuple(
         order
         for order in state.orders
-        if order.plan.reduce_only
-        and order.plan.exit_lot_id == lot_id
+        if order.plan.exit_lot_id == lot_id
+        and is_program_exit(state, order)
         and order.plan.environment is Environment.BROKER_SIMULATION
         and order.plan.decision_at.astimezone(TAIPEI).date() == today
-        and not _is_owner_submitted(state, order)
     )
 
 
 def _today_lot_exits(engine, lot_id: str) -> tuple:
+    """Also require a fresh observation after we cancel an owner's order in the forced window."""
     today = engine.state.trading_day
     cancels = _exit_cancel_history(engine)
     return tuple(
@@ -280,7 +278,7 @@ def _today_lot_exits(engine, lot_id: str) -> tuple:
         and order.plan.exit_lot_id == lot_id
         and order.plan.environment is Environment.BROKER_SIMULATION
         and (
-            order.plan.decision_at.astimezone(TAIPEI).date() == today
+            (is_program_exit(engine.state, order) and order.plan.decision_at.astimezone(TAIPEI).date() == today)
             or (order.order_id in cancels and cancels[order.order_id][1].astimezone(TAIPEI).date() == today)
         )
     )
@@ -456,8 +454,11 @@ def _owned_automatic_order(engine, order, force_keys) -> bool:
     if record.form.environment is not plan.environment or plan.environment is not Environment.BROKER_SIMULATION:
         return False
     prefix = f'auto:{plan.strategy_id}:{plan.strategy_version}:{plan.instrument_id}:{record.parameters.bar_interval}:'
-    exit_owned = plan.reduce_only and bool(plan.exit_lot_id) and order.key.startswith((f'exit:{plan.exit_lot_id}:', f'exit-retry:{plan.exit_lot_id}:'))
-    if not (order.key.startswith(prefix) or order.key in force_keys or exit_owned):
+    if plan.reduce_only and not is_program_exit(engine.state, order):
+        return False
+    if (not plan.reduce_only or order.key.startswith('auto:')) and not order.key.startswith(prefix):
+        return False
+    if order.key.startswith('forced-exit:') and order.key not in force_keys:
         return False
     if plan.instrument_id == record.form.instrument_id:
         return True
@@ -720,10 +721,7 @@ def _submit_managed_exit(engine, lot, send_fn) -> None:
     except DomainError:
         if engine.storage_failed:
             raise
-        created = next(
-            (order for order in reversed(engine.state.orders) if order.order_id not in before_ids and order.plan.exit_lot_id == lot.lot_id),
-            None,
-        )
+        created = next((order for order in reversed(_today_program_exits(engine.state, lot.lot_id)) if order.order_id not in before_ids), None)
         if created is None or created.status is not OrderStatus.REJECTED:
             raise
     _record_exit_rejection_pause(engine, lot.lot_id)
@@ -741,7 +739,7 @@ def _manage_non_forced_exit(engine, lot, record, spec) -> None:
             return
         if any(order.status in UNCERTAIN for order in pending):
             return
-        if any(_is_owner_exit_order(engine.state, order) for order in pending):
+        if any(not is_program_exit(engine.state, order) or _is_owner_exit_order(engine.state, order) for order in pending):
             return
         session = calendar_for_instrument(engine.calendar, spec).day_session(engine.state.trading_day)
         if not session.opens_at <= now < session.closes_at:

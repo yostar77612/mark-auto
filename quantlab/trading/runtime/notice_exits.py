@@ -11,7 +11,8 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta
 
 from quantlab.trading.adapters.storage.kline_store import KlineStore
-from quantlab.trading.application.automatic import _history, _is_owner_submitted
+from quantlab.trading.application.automatic import _consecutive_rejected, _history
+from quantlab.trading.application.execution import is_program_exit
 from quantlab.trading.application.codec import loads
 from quantlab.trading.application.daily_signal_data import uses_official_daily
 from quantlab.trading.application.daily_signal_projection import prepare_daily_projection
@@ -61,12 +62,12 @@ class ExitWatch:
         self._daily: dict[tuple[str, date], bool] = {}  # (lot, trading day) -> whether it was to be closed that day
         self._asked: dict[tuple[str, date], datetime] = {}
 
-    def of(self, engine, state, lot) -> str:
+    def of(self, engine, state, lot, observations=()) -> str:
         """One of the codes above, or '' when nothing is wrong with this position."""
         now = engine.clock.now()
         attempt = next((row for row in state.automatic.forced_attempts if row.lot_id == lot.lot_id), None)
         intent = next((row for row in reversed(state.automatic.daily.intents) if row.action == 'EXIT' and row.lot_id == lot.lot_id), None)
-        orders = [order for order in state.orders if order.plan.exit_lot_id == lot.lot_id]
+        orders = [order for order in state.orders if order.plan.exit_lot_id == lot.lot_id and is_program_exit(state, order)]
         states = {order.status for order in orders} | ({attempt.status} if attempt is not None else set())
         if OrderStatus.UNKNOWN in states or intent is not None and intent.phase == 'UNKNOWN':
             return IN_DOUBT
@@ -78,6 +79,16 @@ class ExitWatch:
         calendar = calendar_for_instrument(engine.calendar, spec)
         window = force_exit_window(lot.policy.kind, spec.market, calendar.day_session(lot.holding_origin)) if typed else None
         working = any(order.status in ACTIVE for order in orders)
+        if working:
+            # A contradictory fill can prevent adoption of the very refresh that reports it.
+            rejected = {order.order_id: order.filled for order in orders if order.status is OrderStatus.REJECTED}
+            if any(
+                row.local_order_id in rejected and row.cumulative_quantity > rejected[row.local_order_id]
+                for observation in observations
+                if observation.account_ref == lot.account_ref
+                for row in observation.orders
+            ):
+                return IN_DOUBT
         if working and window is not None and position_overdue(window, now, lot.quantity):
             return OVERDUE
         if state.environment is Environment.BROKER_SIMULATION:  # the local simulation fills when its owner advances it
@@ -87,10 +98,9 @@ class ExitWatch:
         if working:
             return ''
         today = now.astimezone(TAIPEI).date()
-        program_orders = [order for order in orders if not _is_owner_submitted(state, order)]
         if state.environment is Environment.BROKER_SIMULATION:
-            today_program = self._today_program_exits(state, program_orders, today)
-            streak = self._rejected_streak(state, today_program, today)
+            today_program = [order for order in orders if order.plan.decision_at.astimezone(TAIPEI).date() == today]
+            streak = _consecutive_rejected(today_program)
             if streak >= EXIT_REJECT_THRESHOLD:
                 return REJECTED
             if streak > 0 and timedelta(0) <= now - today_program[-1].plan.decision_at < RETRY_INTERVAL:
@@ -100,34 +110,14 @@ class ExitWatch:
             and now >= window.due_at
             or intent is not None
             and (intent.phase in ('EXPIRED', 'INVALIDATED', 'KNOWN_NO_ORDER') or intent.phase == 'READY' and now >= intent.not_before)
-            or bool(program_orders)
-            and program_orders[-1].status is OrderStatus.REJECTED
-            and program_orders[-1].plan.decision_at.astimezone(TAIPEI).date() == today
+            or bool(orders)
+            and orders[-1].status is OrderStatus.REJECTED
+            and orders[-1].plan.decision_at.astimezone(TAIPEI).date() == today
             or self._standing(engine, state, lot, spec, now)
             or typed
             and self._decided(engine, state, lot, record, calendar, now)
         )
         return UNSENT if due else ''
-
-    @staticmethod
-    def _today_program_exits(state, orders, today) -> list:
-        return [
-            order
-            for order in orders
-            if order.plan.environment is Environment.BROKER_SIMULATION
-            and order.plan.decision_at.astimezone(TAIPEI).date() == today
-            and not _is_owner_submitted(state, order)
-        ]
-
-    @staticmethod
-    def _rejected_streak(state, orders, today) -> int:
-        count = 0
-        for order in reversed(ExitWatch._today_program_exits(state, orders, today)):
-            if order.status is OrderStatus.REJECTED:
-                count += 1
-            else:
-                break
-        return count
 
     @staticmethod
     def _sent(state, lot, orders, spec, calendar, window, now: datetime) -> str:
