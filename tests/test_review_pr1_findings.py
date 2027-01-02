@@ -24,10 +24,10 @@ class ReviewFindings(ReviewSimHarness):
                 state = self.engine.state
                 diagnostic = state.orders[0]
                 plan = replace(diagnostic.plan, decision_at=self.clock.now(), deadline=self.clock.now() + timedelta(seconds=5))
-                pending = replace(diagnostic, plan=plan, status=OrderStatus.SUBMITTING)
+                pending = replace(diagnostic, order_id='pending', key='pending', broker_ref='sdk-pending', plan=plan, status=OrderStatus.SUBMITTING)
                 self.assertTrue(pending.broker_ref)
                 self.assertEqual(pending.plan.instrument_id, lot.instrument_id)
-                self.engine._persist('fixture_pending_test', replace(state, orders=(pending, *state.orders[1:])))
+                self.engine._persist('fixture_pending_test', replace(state, orders=(*state.orders, pending)))
                 self.set_quote(lot.instrument_id, D('24974'), D('24975'), D('24974'))
                 self.pump()
                 self.assertFalse(self.exit_orders())

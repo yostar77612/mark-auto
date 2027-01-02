@@ -57,6 +57,9 @@ class UnknownRuleTests(ReviewSimHarness):
             self.refresh(tolerate_error=True)
             self.pump()
             self.assertEqual(self.engine.state.orders[-1].status, OrderStatus.UNKNOWN)
+        numbered_at_submit = bool(self.engine.state.orders[-1].broker_ref)
+        if forced:
+            self.assertEqual(numbered_at_submit, mode not in ('TIMEOUT', 'crash'))
         if restart:
             self.restart_engine(reconcile=False)
         trade.status.status = 'Submitted'
@@ -69,7 +72,7 @@ class UnknownRuleTests(ReviewSimHarness):
 
         step(31)
         step(32)
-        allowed = mode == 'Submitted' or (forced and mode in ('PendingSubmit', 'restart'))
+        allowed = mode == 'Submitted' or (forced and numbered_at_submit)
         if not allowed:
             self.assertEqual((self.placed(), self.cancels()), counts)
             if restart:

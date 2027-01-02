@@ -382,6 +382,10 @@ def _exit_observation_confirmed(engine, lot, last_order, now) -> bool:
 
 
 def _sync_results(engine, *, observed: bool = False) -> None:
+    if not observed:
+        for lot in engine.state.positions:
+            if lot.quantity and lot.origin == 'MANAGED':
+                _record_exit_rejection_pause(engine, lot.lot_id)
     for row in tuple(engine.state.automatic.evaluations):
         status, order_id = _evaluation_result(engine, row.cursor, row.order_id)
         if status is OrderStatus.UNKNOWN:
@@ -407,7 +411,7 @@ def _sync_results(engine, *, observed: bool = False) -> None:
             continue
         if status is None or status in UNCERTAIN:
             continue
-        if row.phase == 'CLAIMED' or observed:
+        if row.phase == 'CLAIMED' or observed or row.order_result is OrderStatus.UNKNOWN:
             _store(
                 engine,
                 'automatic_evaluation_observed',
@@ -416,15 +420,15 @@ def _sync_results(engine, *, observed: bool = False) -> None:
                     row.cursor,
                     status,
                     order_id=order_id,
-                    observed=observed,
+                    observed=observed or row.order_result is OrderStatus.UNKNOWN,
                 ),
             )
     for intent in tuple(engine.state.automatic.daily.intents):
-        if intent.phase != 'CLAIMED':
+        if intent.phase not in ('CLAIMED', 'UNKNOWN'):
             continue
         order = next((row for row in engine.state.orders if row.key == intent.key and (not intent.order_id or row.order_id == intent.order_id)), None)
         if order is not None and order.status not in UNCERTAIN:
-            daily = daily_claims.record_result(engine.state.automatic.daily, intent.key, known=True, order_id=order.order_id)
+            daily = daily_claims.record_result(engine.state.automatic.daily, intent.key, known=True, order_id=order.order_id, observed=True)
             _store(engine, 'daily_dispatch_observed', replace(engine.state.automatic, daily=daily))
     for row in tuple(engine.state.automatic.forced_attempts):
         order = next((order for order in engine.state.orders if order.key == row.key), None)
@@ -760,8 +764,6 @@ def _awaiting_instrument_report(engine, lot, now) -> bool:
 def _manage_non_forced_exit(engine, lot, record, spec) -> None:
     now = engine.clock.now()
     today_exits = _today_program_exits(engine.state, lot.lot_id)
-    if _consecutive_rejected(today_exits) >= EXIT_REJECT_THRESHOLD:
-        pause_automatic(engine, 'exit_rejected')
     pending = tuple(order for order in engine.state.orders if order.plan.reduce_only and order.plan.exit_lot_id == lot.lot_id and order.status in ACTIVE)
     if pending:
         if any(order.status is OrderStatus.UNKNOWN for order in pending):
@@ -835,7 +837,6 @@ def _manage_non_forced_exit(engine, lot, record, spec) -> None:
 def _force_lot(engine, lot, window) -> None:
     now = engine.clock.now()
     pause_automatic(engine, 'intraday_force_exit')
-    _record_exit_rejection_pause(engine, lot.lot_id)
     if position_overdue(window, now, lot.quantity):
         pause_automatic(engine, 'automatic_overdue_position')
         return

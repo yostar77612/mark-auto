@@ -101,6 +101,14 @@ class ExecutionService:
         if status is OrderStatus.SUBMITTING and not broker_ref:
             status = OrderStatus.UNKNOWN
         updated = replace(order, status=status, broker_ref=broker_ref)
+        if plan.reduce_only and status is OrderStatus.ACCEPTED and receipt.acceptance_sequence:
+            from .events import with_cursor
+
+            # Only this zero-fill exit event is covered by the receipt. Never advance past another report.
+            previous = next((c.sequence for c in state.cursors if c.account_ref == plan.account_ref), 0)
+            if receipt.acceptance_sequence == previous + 1:
+                proposed = with_cursor(proposed, plan.account_ref, receipt.acceptance_sequence)
+                updated = replace(updated, event_sequence=receipt.acceptance_sequence)
         if status is OrderStatus.REJECTED:
             updated = replace(updated, reservation=replace(updated.reservation, cash=Decimal('0'), risk=Decimal('0'), quantity=0, status=status))
         acknowledged = replace_order(proposed, updated)
@@ -219,10 +227,6 @@ def has_awaiting_report(engine, now: datetime) -> bool:
     return any(awaiting_report(engine, order, now) for order in engine.state.orders)
 
 
-def has_awaiting_submit(state: AppState, now: datetime) -> bool:
-    return any(is_awaiting_submit(order, now) for order in state.orders)
-
-
 def is_awaiting_manual_request(state: AppState, request, now: datetime) -> bool:
     if request.outcome_known or request.operation != 'SUBMIT' or request.status != 'SUBMITTING' or not request.order_id:
         return False
@@ -241,12 +245,17 @@ def expire_pending_submissions(engine, *, account_ref: str = '') -> bool:
     )
     if not expired:
         return False
+    engine._persist('submission_report_timeout', unknown_submissions(state, expired))
+    return True
+
+
+def unknown_submissions(state: AppState, submissions: tuple[LocalOrder, ...]) -> AppState:
     from . import automatic_state as claims, daily_state as daily_claims
     from .manual_book import halt_manual_state
     from .manual_contracts import ManualPurpose
 
-    by_id = {order.order_id: order for order in expired}
-    by_key = {order.key: order for order in expired}
+    by_id = {order.order_id: order for order in submissions}
+    by_key = {order.key: order for order in submissions}
     orders = tuple(replace(order, status=OrderStatus.UNKNOWN) if order.order_id in by_id else order for order in state.orders)
     manual_touched = False
     diagnostic_accounts: set[str] = set()
@@ -275,16 +284,9 @@ def expire_pending_submissions(engine, *, account_ref: str = '') -> bool:
         if intent.phase == 'CLAIMED' and matched is not None:
             daily = daily_claims.record_result(auto.daily, intent.key, known=False, order_id=matched.order_id, code='outcome_unknown')
             auto = claims.pause(replace(auto, daily=daily), 'order_result_unknown')
-    updated_evals = []
-    eval_expired = False
     for row in auto.evaluations:
         if row.phase == 'CLAIMED' and row.order_id in by_id:
-            eval_expired = True
-            updated_evals.append(replace(row, order_result=OrderStatus.UNKNOWN))
-        else:
-            updated_evals.append(row)
-    if eval_expired:
-        auto = claims.pause(replace(auto, evaluations=tuple(updated_evals)), 'order_result_unknown')
+            auto = claims.complete_evaluation(auto, row.cursor, OrderStatus.UNKNOWN, order_id=row.order_id, code='outcome_unknown')
     proposed = replace(
         state,
         orders=orders,
@@ -297,5 +299,4 @@ def expire_pending_submissions(engine, *, account_ref: str = '') -> bool:
     )
     if manual_touched:
         proposed = halt_manual_state(proposed, 'outcome_unknown')
-    engine._persist('submission_report_timeout', proposed)
-    return True
+    return proposed

@@ -364,12 +364,10 @@ class ShioajiAdapter:
             # Keep the receipt pending until the engine applies the execution economics.
             observed = _pending_fills(normalized, plan.quantity)
             self.trades[local_order_id], self.orders[local_order_id] = trade, observed
-            # The receipt already records an accepted exit. Only entries need a reservation update.
-            if not plan.reduce_only or observed.status is not OrderStatus.ACCEPTED or observed.cumulative_quantity:
-                self._record(observed)
+            sequence = self._record(observed)
         except Exception:
             return SubmissionReceipt(local_order_id, None, OrderStatus.UNKNOWN, self.clock.now(), False, 'outcome_unknown')
-        return SubmissionReceipt(local_order_id, normalized.broker_order_ref, normalized.status, self.clock.now())
+        return SubmissionReceipt(local_order_id, normalized.broker_order_ref, normalized.status, self.clock.now(), acceptance_sequence=sequence)
 
     def adopt_order(self, local_order_id: str, broker_order_ref: str) -> None:
         """Bind an observed broker order to an unknown local intent. Never sends anything."""
@@ -399,9 +397,9 @@ class ShioajiAdapter:
         )
 
     @decimal_operation
-    def _record(self, order: BrokerOrder, previous: BrokerOrder | None = None) -> None:
+    def _record(self, order: BrokerOrder, previous: BrokerOrder | None = None) -> int:
         if order.status is OrderStatus.SUBMITTING:
-            return
+            return 0
         old_quantity = previous.cumulative_quantity if previous else 0
         old_average = previous.average_price if previous else Decimal('0')
         delta = order.cumulative_quantity - old_quantity
@@ -423,6 +421,7 @@ class ShioajiAdapter:
             'SHIOAJI_QUERY',
         )
         self.event_log.append(event)
+        return sequence if order.status is OrderStatus.ACCEPTED and not order.cumulative_quantity else 0
 
     @decimal_operation
     def _change(self, local_order_id: str, price: Decimal | None, quantity: int | None) -> CommandReceipt:
