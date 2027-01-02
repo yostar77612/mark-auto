@@ -110,8 +110,12 @@ def timed_exit(case, root, args, timeout):
     with subprocess.Popen(
         [sys.executable, '-B', '-m', *args],
         env=dict(os.environ, QT_QPA_PLATFORM='offscreen', LOCALAPPDATA=str(root), APPDATA=str(root)),
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace',
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors='replace',
     ) as child:
+
         def read_output():
             for line in child.stdout:
                 if line.strip() == 'CLOSE':

@@ -740,7 +740,10 @@ def _run_window(
         auto_preflight=True,
         trading_days=built_in_calendar().days,
         close_inspector=lambda state, reachable: _inspect_close_engines(
-            startup_previous, state, reachable, current_source=facade.book_source(state.context_id, state.context_epoch),
+            startup_previous,
+            state,
+            reachable,
+            current_source=facade.book_source(state.context_id, state.context_epoch),
         ),
         **_presentation_options(root or default_root()),
     )

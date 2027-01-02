@@ -183,7 +183,10 @@ class DesktopTextAliasTests(unittest.TestCase):
                 'SYNTHETIC: synthetic data, not real market data. Create an isolated demo and run a backtest? No performance guarantee. Cancel is the default.',
                 '本示範使用合成資料，並非真實行情。要在獨立環境建立示範資料並執行回測嗎？本示範不保證績效。預設選項為取消。',
             ),
-            'quick_start.data': ('SYNTHETIC: synthetic data, not real market data. Creating demo data.', '本示範使用合成資料，並非真實行情。正在建立示範資料。'),
+            'quick_start.data': (
+                'SYNTHETIC: synthetic data, not real market data. Creating demo data.',
+                '本示範使用合成資料，並非真實行情。正在建立示範資料。',
+            ),
             'quick_start.backtest': (
                 'SYNTHETIC: synthetic data, not real market data. Running the default strategy backtest.',
                 '本示範使用合成資料，並非真實行情。正在用預設策略執行回測。',

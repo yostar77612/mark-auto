@@ -345,18 +345,11 @@ def _plan_payload_cleanup(payload_root, current_version, current_install, shortc
             resolved_shortcuts, shortcut_installs = _resolve_shortcut_installs(shortcut_targets, resolved, install_set)
         kept = {running} | shortcut_installs
         rollback_pool = [
-            (version, mtime_ns, attempt.name, attempt)
-            for attempt, (version, mtime_ns) in complete.items()
-            if attempt != running and version <= current
+            (version, mtime_ns, attempt.name, attempt) for attempt, (version, mtime_ns) in complete.items() if attempt != running and version <= current
         ]
         if rollback_pool:
             kept.add(max(rollback_pool)[3])
-        elif (
-            current_install is None
-            and shortcut_targets is None
-            and not complete
-            and all(len(attempts) == 1 for attempts in version_installs.values())
-        ):
+        elif current_install is None and shortcut_targets is None and not complete and all(len(attempts) == 1 for attempts in version_installs.values()):
             older = [version for version in versions if version < current]
             if older:
                 kept.add(version_installs[max(older)][0])

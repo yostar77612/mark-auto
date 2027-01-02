@@ -357,8 +357,14 @@ class ReviewPr8M6Tests(unittest.TestCase):
     def test_context_change_and_reconnect_restore_without_replaying(self):
         backend, submit, batches = Backend(), DeferredSubmit(), []
         controller = AlertPanelController(
-            backend, submit, lambda: 'TWSE:2330', lambda *args: None, lambda key: key, None,
-            lambda: ('#ff0000', '#00ff00'), notify_batch=batches.append,
+            backend,
+            submit,
+            lambda: 'TWSE:2330',
+            lambda *args: None,
+            lambda key: key,
+            None,
+            lambda: ('#ff0000', '#00ff00'),
+            notify_batch=batches.append,
         )
         self.addCleanup(controller.panel.deleteLater)
         self.addCleanup(controller.stop)
@@ -385,8 +391,15 @@ class ReviewPr8M6Tests(unittest.TestCase):
         backend, submit, batches = Backend(), DeferredSubmit(), []
         source = 'empty'
         controller = AlertPanelController(
-            backend, submit, lambda: 'TWSE:2330', lambda *args: None, lambda key: key, None,
-            lambda: ('#ff0000', '#00ff00'), notify_batch=batches.append, source=lambda: source,
+            backend,
+            submit,
+            lambda: 'TWSE:2330',
+            lambda *args: None,
+            lambda key: key,
+            None,
+            lambda: ('#ff0000', '#00ff00'),
+            notify_batch=batches.append,
+            source=lambda: source,
         )
         self.addCleanup(controller.panel.deleteLater)
         self.addCleanup(controller.stop)

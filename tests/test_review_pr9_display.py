@@ -43,8 +43,15 @@ class DisplayTests(unittest.TestCase):
 
     def test_sharpe_and_units(self):
         for value, expected in (
-            ('-0.35', '-0.35'), ('-0.8123', '-0.8123'), ('-0.0001', '-0.0001'), ('-0.00001', '0'),
-            ('-1234.5', '-1,234.5'), ('-1.35', '-1.35'), ('0.35', '0.35'), ('0', '0'), ('1234567', '1,234,567'),
+            ('-0.35', '-0.35'),
+            ('-0.8123', '-0.8123'),
+            ('-0.0001', '-0.0001'),
+            ('-0.00001', '0'),
+            ('-1234.5', '-1,234.5'),
+            ('-1.35', '-1.35'),
+            ('0.35', '0.35'),
+            ('0', '0'),
+            ('1234567', '1,234,567'),
         ):
             with self.subTest(value=value):
                 self.assertEqual(shown(value, 'sharpe'), expected)
@@ -94,7 +101,7 @@ class DisplayTests(unittest.TestCase):
                 if lo == hi:
                     self.assertGreater(high, low)
                 elif lo == '12':
-                    self.assertGreaterEqual(y(lo) - y(hi), rect.height() * .8)
+                    self.assertGreaterEqual(y(lo) - y(hi), rect.height() * 0.8)
                 else:
                     self.assertEqual((low, high), (19994, 20106))
 
@@ -130,10 +137,14 @@ class DisplayTests(unittest.TestCase):
     def embedded(self, root):
         facade = FakeFacade()
         terminal = MarketTerminalWidget(
-            facade, CandlestickChart(compact_header=True), facade.snapshot(),
+            facade,
+            CandlestickChart(compact_header=True),
+            facade.snapshot(),
             layout_store=LayoutStore(panel_ids=PANEL_IDS, default_layout=terminal_preset()),
-            index_chart=CandlestickChart(show_volume=False), panel_factory=WorkspacePanel,
-            colours=theme.rise_fall_colors, style_terminal=theme._apply_terminal_theme,
+            index_chart=CandlestickChart(show_volume=False),
+            panel_factory=WorkspacePanel,
+            colours=theme.rise_fall_colors,
+            style_terminal=theme._apply_terminal_theme,
         )
         outer = TradingWindow(facade, facade.snapshot(), market_watch=terminal)
         outer.poll.stop()
