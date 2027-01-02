@@ -67,6 +67,7 @@ WRONG = {
     'EXIT_LEFT_OPEN': (dict(exits=(('TMF', 'EXIT_LEFT_OPEN'),)), 'TMF'),
     'ORDER_UNKNOWN': (dict(unknown_orders=('TMF',)), 'TMF'),
     'LEDGER_FAILED': (dict(lock='LEDGER'), ''),
+    'LEDGER_USAGE': (dict(ledger_percent=50), ''),
     'ENGINE_FAULT': (dict(lock='FAULT'), ''),
     'ENGINE_STALLED': (dict(lock='STALLED'), ''),
     'BROKER_DISCONNECTED': (dict(broker=DOWN), ''),
@@ -779,7 +780,7 @@ class ContractTests(Folder):
         for position in (YES, NO, UNKNOWN):
             self.assertIn('notice.position.' + position.lower(), texts)
         numbers = [order for _phase, order, _key, _value in ENTRIES]
-        self.assertEqual(numbers, [*range(3996, 4067), 4299, 4300, 4301])
+        self.assertEqual(numbers, [*range(3996, 4067), 4299, 4300, 4301, 4302, 4303, 4304])
         self.assertNotIn('行情查詢正常', ''.join(texts.values()))  # nobody checked that
         self.assertNotIn('網路', texts['notice.what.quote_limit_locked'] + texts['notice.action.watch_price'])
 
