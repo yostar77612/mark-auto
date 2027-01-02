@@ -104,7 +104,12 @@ class ExitWatch:
             if streak >= EXIT_REJECT_THRESHOLD:
                 return REJECTED
             if streak:
-                interval = exit_retry_interval(len(today_program) - 1, streak, forced=window is not None and now >= window.due_at)
+                cancels = getattr(getattr(engine, 'exit_history', None), 'cancels', {})
+                extra_cancels = sum(
+                    max(0, cancel[0] - (1 if row.status is OrderStatus.CANCELED else 0))
+                    for row in today_program if (cancel := cancels.get(row.order_id))
+                )
+                interval = exit_retry_interval(len(today_program) - 1 + extra_cancels, streak, forced=window is not None and now >= window.due_at)
                 if timedelta(0) <= now - today_program[-1].plan.decision_at < interval:
                     return ''
         due = (
