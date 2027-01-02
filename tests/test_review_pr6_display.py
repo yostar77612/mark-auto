@@ -81,8 +81,19 @@ class Display(unittest.TestCase):
         self.assertEqual(
             set(blob['fields']),
             {
-                'strategy_id', 'version', 'dataset_id', 'producer', 'partition', 'net_pnl', 'costs', 'drawdown',
-                'trades', 'observations', 'fingerprint', 'producer_profile', 'source_digest',
+                'strategy_id',
+                'version',
+                'dataset_id',
+                'producer',
+                'partition',
+                'net_pnl',
+                'costs',
+                'drawdown',
+                'trades',
+                'observations',
+                'fingerprint',
+                'producer_profile',
+                'source_digest',
             },
         )
         for event in self.engine.journal.replay():
