@@ -194,6 +194,9 @@ class TradingEngine:
         self.manual_protective_observations = {}
         self.exit_history = ExitHistory()
         self._restore()
+        from .manual_trading import restart_manual_books
+
+        restart_manual_books(self)
         self.storage_failed = False
         self.recovered_pause = pause
 
@@ -251,7 +254,7 @@ class TradingEngine:
         except Exception as exc:
             self.lease_expired = isinstance(exc, LeaseExpired)
             self.storage_failed = True
-            code = exc.code if isinstance(exc, DomainError) else 'journal_failed'
+            code = exc.code if isinstance(exc, DomainError) and not self.lease_expired else 'journal_failed'
             self.state = replace(self.state, stopped=True, reconciled=False, issues=tuple(sorted(set((*self.state.issues, code)))))
             if isinstance(exc, DomainError):
                 raise

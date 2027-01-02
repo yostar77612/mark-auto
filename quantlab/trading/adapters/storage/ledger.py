@@ -89,20 +89,19 @@ class Ledger:
 
     @contextmanager
     def _transaction(self) -> Iterator[None]:
-        with self._writing:  # the heartbeat thread shares this connection with the thread that appends
-            if self.fail_writes:
-                raise DomainError('journal_failed', 'injected storage failure')
-            self._db.execute('BEGIN IMMEDIATE')
-            try:
-                yield
-                self._db.commit()
-            except BaseException:
-                self._db.rollback()
-                raise
+        if self.fail_writes:
+            raise DomainError('journal_failed', 'injected storage failure')
+        self._db.execute('BEGIN IMMEDIATE')
+        try:
+            yield
+            self._db.commit()
+        except BaseException:
+            self._db.rollback()
+            raise
 
     def _acquire(self, now: datetime) -> Fence:
         epoch = self._epoch(now)
-        with self._transaction():
+        with self._writing, self._transaction():
             prior = self._db.execute('SELECT owner,generation,expires FROM owner WHERE scope=?', (self.scope,)).fetchone()
             if prior and prior[2] > epoch:
                 raise DomainError('ownership_conflict', 'another active writer')
@@ -140,27 +139,28 @@ class Ledger:
     def reacquire(self, now: datetime) -> tuple[datetime, datetime]:
         """Recheck the expired generation and the last event we wrote under one writer lock."""
         epoch = self._epoch(now)
-        with self._transaction():
-            row = self._db.execute('SELECT owner,generation,expires FROM owner WHERE scope=?', (self.scope,)).fetchone()
-            if row is None or row[:2] != (self.fence.owner, self.fence.generation) or row[2] > epoch:
-                raise DomainError('ownership_conflict', 'writer changed or still active')
-            events = self.replay_ends()
-            tip = (events[-1].sequence, events[-1].digest) if events else None
-            if tip != self._tip:
-                raise DomainError('state_conflict', 'ledger tip changed')
-            fence = Fence(self.scope, self.fence.owner, self.fence.generation + 1)
-            self._db.execute('UPDATE owner SET generation=?, expires=? WHERE scope=?', (fence.generation, epoch + self.lease_seconds, self.scope))
-        self.fence = fence
+        with self._writing:
+            with self._transaction():
+                row = self._db.execute('SELECT owner,generation,expires FROM owner WHERE scope=?', (self.scope,)).fetchone()
+                if row is None or row[:2] != (self.fence.owner, self.fence.generation) or row[2] > epoch:
+                    raise DomainError('ownership_conflict', 'writer changed or still active')
+                events = self.replay_ends()
+                tip = (events[-1].sequence, events[-1].digest) if events else None
+                if tip != self._tip:
+                    raise DomainError('state_conflict', 'ledger tip changed')
+                fence = Fence(self.scope, self.fence.owner, self.fence.generation + 1)
+                self._db.execute('UPDATE owner SET generation=?, expires=? WHERE scope=?', (fence.generation, epoch + self.lease_seconds, self.scope))
+            self.fence = fence
         return datetime.fromtimestamp(row[2] - self.lease_seconds, now.tzinfo), datetime.fromtimestamp(epoch, now.tzinfo)
 
     def heartbeat(self, now: datetime) -> None:
-        with self._transaction():
+        with self._writing, self._transaction():
             self._validate(now)
 
     def append(self, kind: str, payload: str, now: datetime, *, expected_sequence: int) -> StoredEvent:
         if not kind or type(payload) is not str or len(payload.encode()) > MAX_PAYLOAD_BYTES:
             raise DomainError('validation_failed', 'invalid journal event')
-        with self._transaction():
+        with self._writing, self._transaction():
             self._validate(now)
             row = self._db.execute('SELECT seq,digest FROM events ORDER BY seq DESC LIMIT 1').fetchone()
             sequence, previous = (row[0] + 1, row[1]) if row else (1, '0' * 64)

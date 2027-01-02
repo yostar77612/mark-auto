@@ -793,32 +793,40 @@ class RuntimeBundle:
                 with self.lock:
                     self.connection_threads.discard(current_thread())
 
-    @staticmethod
-    def _renew_journal(journal: Journal, now: datetime) -> None:
-        try:
-            journal.heartbeat(now)
-        except LeaseExpired:
-            journal.reacquire(now)
-
     def heartbeat(self, report: Callable[[Exception], None] = lambda error: None) -> None:
         with self.lock:
-            journals = self.journals
+            journals, engine = self.journals, self.engine
         now = datetime.now(timezone.utc)
-        for journal in journals:
-            try:
-                if self.engine is not None and journal is self.engine.journal:
-                    with self.engine.lock:
-                        self.engine.renew_writer()
-                else:
-                    self._renew_journal(journal, now)
-            except Exception as error:
-                report(error)
-                if self.engine is not None and journal is self.engine.journal:
-                    self.engine.storage_failed = True
-                elif self.launch.environment is Environment.LOCAL and self.engine is not None:
-                    self.engine.storage_failed = True
-                else:
-                    self._control_failure()
+        # Check every owner before reclaiming any expired lease.
+        expired = []
+        for recovering, batch in ((False, journals), (True, expired)):
+            for journal in batch:
+                trade = engine is not None and journal is engine.journal
+                try:
+                    if recovering:
+                        if self.control_failed or (engine.storage_failed and not engine.lease_expired if engine else self.facade.storage_failed):
+                            return
+                        if trade:
+                            with engine.lock:
+                                engine.renew_writer()
+                        else:
+                            journal.reacquire(now)
+                    elif trade and not engine.lease_expired:
+                        with engine.lock:
+                            engine.fence()
+                    else:
+                        journal.heartbeat(now)
+                except LeaseExpired:
+                    if recovering:
+                        raise
+                    expired.append(journal)
+                except Exception as error:
+                    report(error)
+                    if trade or self.launch.environment is Environment.LOCAL:
+                        engine.storage_failed = True
+                        engine.lease_expired = False
+                    else:
+                        self._control_failure()
 
     def poll_market(self) -> None:
         if self.market_terminal is not None and not self.closing:

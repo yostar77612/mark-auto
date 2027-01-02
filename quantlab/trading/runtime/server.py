@@ -26,6 +26,7 @@ from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
 from quantlab.trading.domain.automatic_calendar import TAIPEI
 from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.ports.storage import LeaseExpired
 from .bootstrap import Beside, EngineFactory, RuntimeBundle, build_runtime
 from .config import RuntimeLaunch
 from .control_secret import protect
@@ -373,7 +374,7 @@ class _Handlers:
         except Exception as exc:
             # A dropped connection would read as a dead engine, so every fault is answered.
             typed = isinstance(exc, DomainError)
-            if executed or not typed and request_id:  # before that, the peer merely went away or sent no request
+            if (executed and not isinstance(exc, LeaseExpired)) or not typed and request_id:
                 self.faults.record(exc)
             if executed:
                 response = Response(request_id, receipt=executed[0])  # it took effect; only the state is missing
@@ -401,6 +402,7 @@ class _Handlers:
 
 
 def _needs_power(engine) -> bool:
+    from quantlab.trading.application.manual_book import MANUAL_PREFIX
     from quantlab.trading.application.state import ACTIVE
     from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
     from quantlab.trading.domain.models import Market
@@ -409,7 +411,9 @@ def _needs_power(engine) -> bool:
     if engine is None or engine.state.engine_closed:
         return False
     state = engine.state
-    if any(lot.quantity and lot.origin == 'MANAGED' for lot in state.positions) or any(order.status in ACTIVE for order in state.orders):
+    if any(lot.quantity and lot.origin == 'MANAGED' and not lot.strategy_id.startswith(MANUAL_PREFIX) for lot in state.positions):
+        return True
+    if any(order.status in ACTIVE for order in state.orders):
         return True
     if state.stopped or state.automatic.auto_paused:
         return False
