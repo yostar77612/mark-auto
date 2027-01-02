@@ -130,7 +130,9 @@ def reference_snapshot(engine: 'TradingEngine') -> UiState:
             else '',
             resolved_instrument_id=resolved[s.strategy_id, s.version],
             entry_block_code=blocked.get((s.strategy_id, s.version), ''),
-            research_summary=views._research_summary(s, is_research_model_parameters(s.parameters)),
+            research_summary=views._research_summary(
+                s, is_research_model_parameters(s.parameters), getattr(engine, 'research_stop_counts', {}).get((s.strategy_id, s.version, s.evidence_hash))
+            ),
             max_days=s.policy.max_days,
         )
         for s in state.strategies
