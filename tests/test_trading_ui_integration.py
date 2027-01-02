@@ -595,7 +595,11 @@ class TradingUiIntegrationTests(unittest.TestCase):
             self.assertIn(self.engine.calendar.advance(self.engine.state.trading_day, maximum).isoformat(), view.exit_window)
             self.assertIn(ui_text('v2.long' if direction is Side.BUY else 'v2.short'), self.window.positions.item(row, 1).text())
             self.assertEqual(self.window.positions.item(row, 6).text(), view.entry_day)
-            self.assertEqual(self.window.positions.item(row, 8).text(), view.exit_window)
+            expected_window = view.exit_window
+            if self.engine.catalog.resolve(view.instrument_id).market is Market.STOCK:
+                sale_date = self.engine.calendar.advance(self.engine.state.trading_day, 2).isoformat()
+                expected_window += '\n' + ui_text('m4.date').format(sale_date)
+            self.assertEqual(self.window.positions.item(row, 8).text(), expected_window)
             self.assertEqual(self.window.positions.item(row, 4).text(), view.account_ref)
 
     def test_transfer_performance_separates_executed_profit_from_owned_liquidation_and_drawdown(self):

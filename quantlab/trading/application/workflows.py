@@ -60,9 +60,9 @@ def _since_latest_ex_date(record: 'StrategyRecord', history, days: tuple) -> tup
     """Official events are price ratios only, so what a position held across an ex-date earned is unknown.
 
     Research therefore covers the sessions from the latest ex-date on, where no position can cross one.
-    A same-day policy never holds across one and keeps every session.
+    Daily stock research follows T+2 sellability even for CUSTOM(0, 0).
     """
-    if not history.events or not record.policy.max_days:
+    if not history.events:
         return days
     latest = max(event.ex_date for event in history.events)
     kept = tuple(day for day in days if day >= latest)

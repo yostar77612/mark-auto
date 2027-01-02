@@ -326,7 +326,7 @@ def _toast(notice: NoticeView, recovered: bool) -> Toast:
         return Toast(ui_text('noticeui.toast_title').format(ui_text('noticeui.ended')), '\n'.join(lines), False, notice.notice_id, True)
     what = what_text(notice)
     if notice.level == URGENT and notice.code == 'BACKGROUND_FAULT' and notice.subject == 'TRADING':
-        what = ui_text('notice.task.trading') + '。' + what
+        what = ' '.join((ui_text('notice.task.trading'), what))
     lines = (what, position_text(notice), _notice_action(notice))
     return Toast(ui_text('noticeui.toast_title').format(level_text(notice.level)), '\n'.join(lines), notice.level == URGENT, notice.notice_id)
 
