@@ -181,7 +181,7 @@ class RepoLayoutTests(unittest.TestCase):
     def test_exact_root_layout(self):
         # Judge the TRACKED layout: other tests and tools legitimately leave untracked artifacts
         # (e.g. qt-install-report.json) in the working directory of a CI job.
-        listing = subprocess.run(['git', 'ls-files', '-z'], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        listing = subprocess.run(['git', 'ls-files', '-z'], cwd=ROOT, capture_output=True, encoding='utf-8', check=True).stdout
         tracked = [name for name in listing.split(chr(0)) if name]
         # Reuse the existing tracked-file inventory; no additional Git invocation.
         for name in tracked:

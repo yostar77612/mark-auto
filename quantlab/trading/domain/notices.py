@@ -69,6 +69,7 @@ KINDS: Mapping[str, Kind] = {
     'STRATEGY_DISABLED': Kind(INFO, 'CHECK_STRATEGY'),  # his own doing
     'STRATEGY_EVIDENCE_EXPIRED': Kind(WARNING, 'RERUN_RESEARCH'),
     'SHADOW_STOPPED': Kind(WARNING, 'CHECK_DISK'),
+    'LEDGER_USAGE': Kind(WARNING, 'CHECK_LEDGER'),
     'BACKUP_FAILED': Kind(WARNING, 'CHECK_DISK'),
     'BACKGROUND_FAULT': Kind(WARNING, 'RESTART_WHEN_FLAT'),
     'SHADOW_ENTRY': Kind(INFO, 'NOTHING'),
@@ -141,6 +142,7 @@ class Snapshot:
     shadow: str = ''
     shadow_code: str = ''
     backup: str = ''
+    ledger_percent: int | None = None
     faulted: tuple[str, ...] = ()  # the background loops that met an unexpected exception since the last look
     market_connected: bool = False
     settlements: frozenset[date] | None = None  # the days that close at 13:30
@@ -178,6 +180,10 @@ def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str
     def add(code: str, subject: str = '', *, position: str = facts.position, level: str = '', **more) -> None:
         raised.append(Condition(code, subject, level or KINDS[code].level, position, **more))
 
+    if facts.ledger_percent is None:
+        undecided.add('LEDGER_USAGE')
+    elif facts.ledger_percent >= 50:
+        add('LEDGER_USAGE', level=URGENT if facts.ledger_percent >= 75 else WARNING)
     if facts.lock is None:
         undecided.update(_LOCKS.values())
     elif facts.lock:
@@ -373,7 +379,7 @@ class Episodes:
             self.active[row.key], self.told[row.key] = notice, now
             return [*changes, ('START', notice)]
         worse = row.level == URGENT != notice.level
-        due = row.level == URGENT and not _within(notice.notified_at, now, REPEAT_EVERY)
+        due = row.level == URGENT and row.code != 'LEDGER_USAGE' and not _within(notice.notified_at, now, REPEAT_EVERY)
         moved = row.position != notice.position
         notice = replace(notice, level=URGENT if worse else notice.level, position=row.position, notified_at=now if worse or due else notice.notified_at)
         self.active[row.key] = notice

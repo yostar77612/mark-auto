@@ -342,6 +342,8 @@ def reference_snapshot(engine: 'TradingEngine') -> UiState:
         version=state.version,
         trading_day=state.trading_day.isoformat(),
         stock_sellable_day=views.stock_sellable_day(engine.calendar, state.trading_day),
+        ledger_percent=int(engine.ledger_usage * 100),
+        ledger_days=views._ledger_days(engine, order_days),
         synthetic_data=state.environment is Environment.LOCAL,
         issues=issues,
         strategies=strategies,
