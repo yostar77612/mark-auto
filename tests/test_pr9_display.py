@@ -22,12 +22,14 @@ from desktop_app.features.trading.market_terminal import MarketTerminalWidget
 from desktop_app.features.trading.market_terminal_layout import PANEL_IDS, terminal_preset
 from desktop_app.features.trading.market_terminal_rows import price_number
 from desktop_app.features.trading.market_terminal_widgets import QuoteItem, QuoteTable
+from desktop_app.features.trading.screener_panel import ScreenerPanel
 from desktop_app.research_session import ResearchSession, UnifiedResearch
 from desktop_app.shell import theme
 from desktop_app.strings import compare, quick_start
 from desktop_app.strings.catalog import ui_text
 from quantlab.research_core.adapters.market_layout import LayoutStore
 from quantlab.taifex_expiries import load_expiries
+from quantlab.trading.application.screener_contracts import ScreenerRowView
 from quantlab.trading.domain.watch import FIXED_INDICES, WatchInstrument, WatchKind, watch_future
 from tests.test_chart_data import bar
 from tests.test_market_terminal_ui import FakeFacade, STOCK
@@ -75,6 +77,11 @@ class DisplayTests(unittest.TestCase):
         self.assertEqual(price_number(Decimal('20123'), watch_future('TXFR1')), '20123')
         self.assertEqual(price_number(Decimal('20123'), FIXED_INDICES[0]), '20123.00')
         self.assertEqual(price_number(Decimal('12.345'), STOCK, Decimal('0.1')), '12.345')
+
+    def test_screener_etf_price_above_50(self):
+        panel = ScreenerPanel(None)
+        row = ScreenerRowView('TWSE:0050', '0050', 'ETF', Decimal('187.3'), Decimal('1'))
+        self.assertEqual(panel._row_cells('SURGE', row)[2][0], '187.30')
 
     def test_price_geometry(self):
         chart = CandlestickChart()
