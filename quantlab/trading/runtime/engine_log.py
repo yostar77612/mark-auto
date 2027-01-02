@@ -6,17 +6,17 @@ import logging
 import os
 from pathlib import Path
 import re
-import subprocess
 from tempfile import TemporaryDirectory
 from threading import Condition, Thread
 
 _NAME = 'engine-startup.log'
 _LIMIT = 2 * 1024 * 1024
 _logger = logging.getLogger(__name__)
-_FIELD = re.compile(
-    rb"""(?i)\b(?:account(?:[_ -]?(?:id|no|number))?|person[_ -]?id|api[_ -]?(?:key|secret)|secret(?:[_ -]?key)?|(?:ca[_ -]?)?pass(?:word|wd))["']?[ \t]*[:=][ \t]*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;)}\]]+))"""
+_FIELD = rb"""(?i)\b(?:account(?:[_ -]?(?:id|no|number))?|person[_ -]?id|api[_ -]?(?:key|secret)|secret(?:[_ -]?key)?|(?:ca[_ -]?)?pass(?:word|wd))["']?[ \t]*[:=][ \t]*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;)}\]]+))"""
+_ID = (
+    rb'(\bsinopac-[a-f0-9]{24}\b)|[A-Za-z][1289A-Za-z]\d{8}|\d{7,}|'
+    rb'(?<![\w/\\-])(?![A-Za-z_]+(?![\w/\\+=-]))[A-Za-z0-9_+/=-]{32,128}(?![\w/\\-])'
 )
-_ID = re.compile(rb'[A-Za-z][1289A-Za-z]\d{8}|\d{7,}|(?<![\w/-])[A-Za-z0-9_+/=-]{32,128}(?![\w/-])')
 
 
 def _alias(value: bytes) -> bytes:
@@ -26,12 +26,14 @@ def _alias(value: bytes) -> bytes:
 def _mask(data: bytes, known=()) -> bytes:
     def field(match):
         value = match[match.lastindex]
+        if re.fullmatch(rb'<[a-p]{12}>\.?', value):
+            return match[0]
         return match[0][: match.start(match.lastindex) - match.start()] + _alias(value) + match[0][match.end(match.lastindex) - match.start() :]
 
-    data = _FIELD.sub(field, data)
     for value in known:
         data = data.replace(value, _alias(value))
-    return _ID.sub(lambda m: _alias(m[0]), data)
+    data = re.sub(_FIELD, field, data)
+    return re.sub(_ID, lambda m: m[1] or _alias(m[0]), data)
 
 
 def _write(path: Path, blocks):
@@ -59,7 +61,10 @@ def upgrade(root: Path):
     path = root / _NAME
     marker = root / '.engine-log-v1'
     try:
-        if marker.exists() or not path.is_file():
+        if marker.exists() or not root.is_dir():
+            return
+        if not path.exists():
+            marker.touch()
             return
         with TemporaryDirectory(dir=root) as folder:
             temp = Path(folder) / _NAME
@@ -73,6 +78,20 @@ def upgrade(root: Path):
         marker.touch()
     except OSError as error:
         _logger.warning('Engine log upgrade failed (%s)', type(error).__name__)
+
+
+def _read_registrations(registrations):
+    if os.name != 'nt':
+        return registrations.read()
+    import _winapi
+    import msvcrt
+
+    # A zero-size peek returns (available, bytes_left_in_message).
+    try:
+        available, _ = _winapi.PeekNamedPipe(msvcrt.get_osfhandle(registrations.fileno()), 0)
+    except BrokenPipeError:
+        return b''
+    return registrations.read(available) if available else b''
 
 
 def _drain(stream, registrations, pending, ready):
@@ -91,7 +110,7 @@ def _drain(stream, registrations, pending, ready):
 
     with stream, registrations:
         while chunk := stream.read1(65536):
-            if registered := registrations.read():
+            if registered := _read_registrations(registrations):
                 known.update(registered.splitlines())
                 values = tuple(sorted(known, key=len, reverse=True))
             if discarding:
@@ -130,37 +149,8 @@ def _save(path, pending, ready):
         _logger.warning('Engine log unavailable (%s)', type(error).__name__)
 
 
-def start_logged(root, args, popen=subprocess.Popen):
-    upgrade(root)
-    # An inherited write-only pipe carries exact SDK values separately from diagnostic output.
-    read, write = os.pipe()
-    if os.name == 'nt':
-        import _winapi
-        import msvcrt
-
-        handle = msvcrt.get_osfhandle(write)
-        # PIPE_NOWAIT. os.set_blocking only supports Windows pipes from Python 3.12.
-        for end in (msvcrt.get_osfhandle(read), handle):
-            _winapi.SetNamedPipeHandleState(end, 1, None, None)
-        os.set_handle_inheritable(handle, True)
-        options = dict(startupinfo=subprocess.STARTUPINFO(lpAttributeList={'handle_list': [handle]}), creationflags=subprocess.CREATE_NO_WINDOW)
-    else:
-        os.set_blocking(read, False)
-        os.set_blocking(write, False)
-        handle = write
-        options = dict(pass_fds=(write,))
-    with os.fdopen(write, 'wb'):
-        process = popen(
-            args,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            close_fds=True,
-            env=dict(os.environ, MARKAUTO_LOG_PIPE=str(handle), PYTHONUNBUFFERED='1'),
-            **options,
-        )
+def attach_log(root, process, registrations):
     pending, ready = deque(maxlen=256), Condition()
-    Thread(target=_drain, args=(process.stdout, os.fdopen(read, 'rb', buffering=0), pending, ready), daemon=True).start()
+    Thread(target=_drain, args=(process.stdout, registrations, pending, ready), daemon=True).start()
     process.log_writer = Thread(target=_save, args=(root / _NAME, pending, ready), daemon=True)
     process.log_writer.start()
-    return process
