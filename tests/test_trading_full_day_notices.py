@@ -3,6 +3,7 @@
 The notice loop of runtime/server.py runs on its own thread beside the three others, on the same bundle.
 """
 
+from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -170,13 +171,30 @@ class FaultTests(Day):
         app.run(DAY, self.path, 28, 31)
         self.assertIsNotNone(self.told()['MARKET_INTERRUPTED'].ended_at)
 
-    def test_a_computer_that_stood_still(self):
+    def test_recovered_writer_reports_both_ends_of_the_pause_once(self):
+        self.begin()
+        app = self.app
+        app.beat()
+        start = rehearsal.datetime.fromtimestamp(app.lease.seconds, rehearsal.TAIPEI)
+        app.lease.seconds += 31
+        app.beat()
+        app.run(DAY, self.path, 50, 52)
+        (row,) = (item for item in self.board().notices if item.code == 'ENGINE_RECOVERED')
+        self.assertEqual(row.level, 'INFO')
+        self.assertEqual(row.action_code, 'PREPARE_AND_RESUME')
+        self.assertEqual(row.subject, f'{start:%Y-%m-%d %H:%M:%S} – {start + timedelta(seconds=31):%Y-%m-%d %H:%M:%S}')
+        self.assertFalse({'ENGINE_STALLED', 'LEDGER_FAILED', 'ENGINE_FAULT'} & set(self.told()))
+
+    def test_another_writer_took_over_during_the_pause(self):
         self.begin()
         app = self.app
         app.lease.seconds += 31
-        with self.assertLogs(LOGGER, 'ERROR'):
-            app.beat()
+        journal = app.engine.journal
+        with closing(rehearsal.Ledger(journal.path, journal.scope, app.engine.ownership_clock())):
+            with self.assertLogs(LOGGER, 'ERROR'):
+                app.beat()
         app.run(DAY, self.path, 50, 52)
+        self.assertNotIn('ENGINE_RECOVERED', self.infos())
         row = self.assert_urgent('ENGINE_STALLED')
         self.assertEqual(row.action_code, 'RESTART_AND_RECONCILE')
         self.assertFalse({'LEDGER_FAILED', 'ENGINE_FAULT'} & set(self.told()))
@@ -242,7 +260,8 @@ class FaultTests(Day):
         for clock, alone, with_order in (((10, 0), (), ()), ((13, 36), ('EXIT_UNSENT',), ()), ((13, 46), ('EXIT_UNSENT',), ('EXIT_OVERDUE',))):
             self.app.clock.value = now = rehearsal.taipei(DAY, *clock)
             plan = replace(entry.plan, reduce_only=True, exit_lot_id=lot.lot_id, decision_at=now - timedelta(seconds=30), deadline=now)
-            sent = replace(state, orders=(*state.orders, replace(entry, order_id='exit', status=OrderStatus.ACCEPTED, filled=0, plan=plan)))
+            order = replace(entry, order_id='exit', key=f'exit:{lot.lot_id}:1', status=OrderStatus.ACCEPTED, filled=0, plan=plan)
+            sent = replace(state, orders=(*state.orders, order))
             self.assertEqual(tuple(code for _subject, code in reader._exits(engine, state)[0]), alone, clock)
             self.assertEqual(tuple(code for _subject, code in reader._exits(engine, sent)[0]), with_order, clock)
 
@@ -259,7 +278,7 @@ class FaultTests(Day):
             orders = []
             for index, (sent, status, filled) in enumerate(exits):
                 plan = replace(entry.plan, reduce_only=True, exit_lot_id=lot.lot_id, decision_at=sent, deadline=sent + timedelta(seconds=30))
-                orders.append(replace(entry, order_id=f'exit{index}', key=f'exit{index}', status=status, filled=filled, plan=plan))
+                orders.append(replace(entry, order_id=f'exit{index}', key=f'exit:{lot.lot_id}:{index + 1}', status=status, filled=filled, plan=plan))
             left = replace(lot, quantity=4 - sum(row[2] for row in exits), sellable_quantity=0)
             self.app.clock.value = now
             state = replace(engine.state, orders=(*engine.state.orders, *orders), positions=(left,))

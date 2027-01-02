@@ -27,6 +27,10 @@ def fixture():
         'test_trading_full_day_by_hand.Core.test_b',
         'test_trading_full_day_notice_matrix.Core.test_a',
         'test_trading_full_day_notice_matrix.Core.test_b',
+        'test_review_pr2_s4_close_deadline.Core.test_a',
+        'test_review_pr2_s4_close_deadline.Core.test_b',
+        'test_review_pr7_paper.Core.test_a',
+        'test_review_pr7_paper.Core.test_b',
     ]
     research = ['test_research.Research.test_a']
     parts = {'core': core, 'research': research}
@@ -60,6 +64,8 @@ def fixture():
         'full-day': core[13:14],
         'full-day-by-hand': core[14:16],
         'full-day-matrix': core[16:18],
+        'close-review': core[18:20],
+        'market-review': core[20:22],
         'research': research,
     }
     reports = []
@@ -102,6 +108,12 @@ def fixture():
 
 
 class UiTestGateTests(unittest.TestCase):
+    def test_empty_pipe_regression_runs_on_every_platform(self):
+        from tests.test_review_pr3_regressions import LogTests
+
+        self.assertFalse(getattr(LogTests, '__unittest_skip__', False))
+        self.assertFalse(getattr(LogTests.test_empty_pipe_does_not_need_errno_translation, '__unittest_skip__', False))
+
     def test_context_binds_both_ui_packages_and_the_installed_streamlit_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -138,7 +150,7 @@ class UiTestGateTests(unittest.TestCase):
         values = fixture()
         result = self.verify(*values)
         self.assertTrue(result['successful'])
-        self.assertEqual(result['tests_run'], 19)
+        self.assertEqual(result['tests_run'], 23)
         self.assertEqual(len(result['streamlit_cases']), 5)
         self.assertEqual(
             result['producers'],
@@ -152,6 +164,8 @@ class UiTestGateTests(unittest.TestCase):
                 'full-day',
                 'full-day-by-hand',
                 'full-day-matrix',
+                'close-review',
+                'market-review',
                 'research',
             ],
         )
@@ -167,6 +181,8 @@ class UiTestGateTests(unittest.TestCase):
             'full-day',
             'full-day-by-hand',
             'full-day-matrix',
+            'close-review',
+            'market-review',
             'research',
         ):
             for mode in (
@@ -214,6 +230,8 @@ class UiTestGateTests(unittest.TestCase):
             'rehearsal-daily': 'rehearsal',
             'full-day-by-hand': 'full-day',
             'full-day-matrix': 'full-day',
+            'close-review': 'full-day-by-hand',
+            'market-review': 'overflow',
         }
         for role, dest in fallback_target.items():
             for mode in (
@@ -468,10 +486,12 @@ class UiTestGateTests(unittest.TestCase):
                 ('core', 'full-day'),
                 ('core', 'full-day-by-hand'),
                 ('core', 'full-day-matrix'),
+                ('core', 'close-review'),
+                ('core', 'market-review'),
                 ('research', ''),
             ],
         )
-        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(rows), 12)
         self.assertIn(
             "name: desktop-auth-ui-linux312-${{ matrix.group }}${{ matrix.core_slice && format('-{0}', matrix.core_slice) || '' }}-attempt-${{ github.run_attempt }}",
             producers,

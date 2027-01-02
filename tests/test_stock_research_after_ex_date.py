@@ -118,13 +118,13 @@ class StockResearchAfterExDateTests(unittest.TestCase):
         self.assertTrue(app.do(UiAction.RESEARCH, target_id=reference).accepted)
         self.assertEqual(loads(app.engine.strategy(reference).research_blob).daily_basis.start, FIRST)
 
-    def test_a_same_day_policy_keeps_every_session(self):
+    def test_daily_custom_zero_zero_follows_t_plus_two_sellability(self):
         app, reference = self.started(TODAY, max_days=0, kind=HoldingKind.CUSTOM)
         publish(app, sessions(FIRST, TODAY), (EARLIER_EX_DATE, LATEST_EX_DATE))
 
         app.accepted(UiAction.RESEARCH, target_id=reference)
 
-        self.assertEqual(loads(app.engine.strategy(reference).research_blob).daily_basis.start, FIRST)
+        self.assertEqual(loads(app.engine.strategy(reference).research_blob).daily_basis.start, LATEST_EX_DATE)
 
     def test_evidence_researched_before_an_ex_date_stays_valid_after_it(self):
         app, reference = self.started(date(2027, 1, 14), max_days=1)

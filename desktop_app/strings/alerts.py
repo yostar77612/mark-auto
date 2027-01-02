@@ -74,4 +74,8 @@ ENTRIES = (
     (58, 2750, 'alert.period_5m', '5分'),
     (58, 2751, 'alert.period_15m', '15分'),
     (58, 2752, 'alert.period_1d', '日K'),
+    (78, 4274, 'alert.notice_line', '{0} {1} {2}'),
+    (78, 4275, 'alert.notice_batch', '共觸發 {0} 筆到價警示，最新：{1}'),
+    (78, 4276, 'alert.toast_title', 'MarkAuto｜到價警示'),
+    (78, 4277, 'alert.banner_close', '關閉到價警示提示'),
 )

@@ -342,7 +342,9 @@ class AutomaticRuntime:
             view = owner.snapshot()
             stamp = view.environment, view.generation, view.revision, tuple(sorted(owner.selected)), owner.shared
             if reduce_only:
-                row = engine.manual_observations.get(account_ref) or getattr(engine, 'manual_protective_observations', {}).get(account_ref)
+                from quantlab.trading.application.automatic_capacity import latest_protective_observation
+
+                row = latest_protective_observation(engine, account_ref)
                 self.validate_observation(account_ref, row)
             else:
                 self.validate_entry(account_ref)
@@ -510,8 +512,7 @@ class AutomaticRuntime:
                 or row.policy.night_enabled
                 or row.reservation.account_ref != row.plan.account_ref
                 or row.reservation.instrument_id != row.plan.instrument_id
-                or row.reservation.status is not row.status
-                or row.reservation.quantity
+                or (not row.plan.reduce_only and (row.reservation.status is not row.status or row.reservation.quantity))
                 or row.reservation.cash
                 or row.reservation.risk
                 for row in state.orders
@@ -926,15 +927,25 @@ class AutomaticRuntime:
             # they are kept whatever the health check says; only a resumed run decides on them, and only from then on.
             for _, _, _, bars in batches:
                 automatic.remember_bars(engine, bars)
+            from quantlab.trading.application.execution import expire_pending_submissions, has_awaiting_report
+
+            if any(order.status is OrderStatus.SUBMITTING for order in engine.state.orders):
+                expire_pending_submissions(engine)
+            if hasattr(automatic, '_sync_results') and (
+                any(row.phase == 'CLAIMED' for row in engine.state.automatic.evaluations)
+                or any(intent.phase == 'CLAIMED' for intent in engine.state.automatic.daily.intents)
+            ):
+                automatic._sync_results(engine)
             if has_daily:
                 from .daily_automatic import route_daily
 
-                if route_daily(self, engine, batches, models=prepared.models if prepared is not None else None):
+                ready = route_daily(self, engine, batches, models=prepared.models if prepared is not None else None)
+                if ready:
                     if undecided:
                         automatic.on_completed_bars(engine, tuple(undecided.values()))
                     for _, _, _, bars in batches:
                         automatic.on_completed_bars(engine, bars)
-                elif not engine.state.automatic.auto_paused:
+                if not engine.state.automatic.auto_paused and (not ready or has_awaiting_report(engine, engine.clock.now())):
                     # The engine remembers every minute. One bar of a contract is enough to ask it again in the first round that
                     # is ready; its producer may deliver it only once, and the signal is over when the next bar has ended.
                     undecided.update((bar.instrument_id, bar) for _, _, _, bars in batches for bar in bars)
@@ -954,7 +965,12 @@ class AutomaticRuntime:
             if reason:
                 automatic.pause_automatic(engine, reason)
             if not reason and bundle.launch.environment is Environment.BROKER_SIMULATION:
+                if undecided:
+                    automatic.on_completed_bars(engine, tuple(undecided.values()))
                 for _, _, _, bars in batches:
                     automatic.on_completed_bars(engine, bars)
+                if not engine.state.automatic.auto_paused and has_awaiting_report(engine, engine.clock.now()):
+                    undecided.update((bar.instrument_id, bar) for _, _, _, bars in batches for bar in bars)
+                    self.undecided = ((engine, owner, stamp), undecided) if undecided else None
             automatic.pump_automatic(engine)
             self._observe_closes(engine)

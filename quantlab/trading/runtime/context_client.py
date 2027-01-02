@@ -13,9 +13,10 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+from subprocess import PIPE, STDOUT, Popen
 import sys
 from typing import TYPE_CHECKING
-from threading import RLock, local
+from threading import RLock, Thread, local
 import time
 from uuid import uuid4
 
@@ -23,6 +24,8 @@ from quantlab.trading.application.contracts import ContextOption, UiAction, UiCo
 from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError, identity
 from .config import RuntimeLaunch, RuntimeProfile, load_profile, read_runtime_document
+from .engine_log import upgrade
+from .engine_log import warn as warn_engine_log
 from .ipc import IpcFacade, _SessionIdentity, _capture_authenticated_session, _session_identity, read_session
 
 if TYPE_CHECKING:
@@ -336,6 +339,37 @@ class ContextIpcFacade(IpcFacade):
         return state
 
 
+def start_logged(root, args):
+    upgrade(root)
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    command = [sys.executable]
+    if not getattr(sys, 'frozen', False):
+        command.extend(('-B', str(Path(__file__).resolve().parents[3] / 'desktop.py')))
+    command.extend(('--engine-log', str(root)))
+    writer = Popen(command, stdin=PIPE, stdout=PIPE, stderr=subprocess.DEVNULL, creationflags=flags)
+
+    def wait_for_logger():
+        if status := writer.wait():
+            warn_engine_log(root, f'Engine log process exited ({status})')
+
+    with writer.stdin as pipe:
+        watcher = Thread(target=wait_for_logger, daemon=True)
+        watcher.start()
+        with writer.stdout:
+            ready = writer.stdout.read(1)
+        process = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=pipe if ready else subprocess.DEVNULL,
+            stderr=STDOUT,
+            close_fds=True,
+            env=dict(os.environ, MARKAUTO_LOG_STREAM='1', PYTHONUNBUFFERED='1'),
+            creationflags=flags,
+        )
+    process.log_writer = watcher
+    return process
+
+
 def ensure_engine(root: Path, *, launch: RuntimeLaunch | None = None, configuration_id: str = '') -> IpcFacade:
     root = root.resolve()
     launch = RuntimeLaunch(root) if launch is None else replace(launch, root=launch.root.resolve())
@@ -378,17 +412,15 @@ def ensure_engine(root: Path, *, launch: RuntimeLaunch | None = None, configurat
     if launch.sinopac:
         args.append('--trading-sinopac')
     _mark_launch(root)
-    with (root / 'engine-startup.log').open('ab') as log:
-        process = subprocess.Popen(
-            args, stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0, close_fds=True
-        )
-        with _STATE_LOCK:
-            _CLOSED.pop(root, None)
-            _CLOSED_IDENTITY.pop(root, None)
-            _STARTED[root] = process
+    process = start_logged(root, args)
+    with _STATE_LOCK:
+        _CLOSED.pop(root, None)
+        _CLOSED_IDENTITY.pop(root, None)
+        _STARTED[root] = process
     deadline = time.monotonic() + _STARTUP_SECONDS
     while time.monotonic() < deadline:
         if process.poll() is not None:
+            process.log_writer.join(timeout=2)
             raise DomainError('startup_failed', 'configured runtime did not start; existing data retained')
         try:
             session = read_session(root)
@@ -462,6 +494,9 @@ class RuntimeContextManager:
             if any(entry.launch.root.resolve() == local_root for entry in self._entries.values()):
                 local_root = self.base_root / 'context-engines' / 'local'
             self._entries['local'] = _Entry('local', '', RuntimeLaunch(local_root))
+
+        for root in {self.base_root, *(entry.launch.root for entry in self._entries.values()), *(self.base_root / 'context-engines').glob('*')}:
+            upgrade(root)
 
     def _entry(self, context_id: str, label: str, launch: RuntimeLaunch, *, strict: bool = False) -> _Entry:
         if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,79}', context_id):
@@ -701,5 +736,8 @@ def shutdown(root: Path, *, launch: RuntimeLaunch | None = None, configuration_i
         raise DomainError(receipt.code)
     with _STATE_LOCK:
         process = _STARTED.pop(root.resolve(), None)
-    if process is not None and process.wait(timeout=15) != 0:
-        raise DomainError('operation_failed', 'owned engine did not exit cleanly')
+    if process is not None:
+        status = process.wait(timeout=15)
+        process.log_writer.join(timeout=2)
+        if status != 0:
+            raise DomainError('operation_failed', 'owned engine did not exit cleanly')

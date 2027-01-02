@@ -21,6 +21,7 @@ from .contracts import (
     UiState,
 )
 from .errors import ERROR_TABLE
+from .manual_book import lot_sellable_day, stock_sellable_day
 from .daily_signal_data import daily_signal_views
 from .state import ACTIVE
 from quantlab.trading.domain.models import Environment, HoldingKind, Market, Side
@@ -131,15 +132,21 @@ def _resolved_instruments(engine: 'TradingEngine', state):
     return resolved, blocked
 
 
-def _model_research_summary(record) -> str:
+def _research_summary(record, is_model, stop_count=None) -> str:
     if not record.research_blob:
         return ''
     from .codec import loads
-    from .research import ResearchResult
+    from .research import DAILY_PRODUCER, ResearchResult
 
     result = loads(record.research_blob)
     if not isinstance(result, ResearchResult):
         return ''
+    if not is_model:
+        if result.producer != DAILY_PRODUCER:
+            return ''
+        if stop_count is not None:
+            return str(stop_count)
+        return 'RERUN' if record.state in ('RULE_VALID', 'RESEARCHED') else 'UNAVAILABLE'
     return f'{len(result.trades)}|{result.net_pnl:.0f}|{result.drawdown:.0f}|{result.data_period}'
 
 
@@ -260,7 +267,8 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
         else '',
         resolved_instrument_id=instrument,
         entry_block_code=block_code,
-        research_summary=_model_research_summary(s) if is_model else '',
+        research_summary=_research_summary(s, is_model, getattr(engine, 'research_stop_counts', {}).get((*key, s.evidence_hash))),
+        max_days=s.policy.max_days,
         model_notice_code=model_notice_code,
         expiry_conflict=engine.expiry_conflict(instrument) if raw_block == 'contract_expiry_mismatch' else None,
     )
@@ -338,6 +346,7 @@ def _position_views(engine: 'TradingEngine', state, verified, health):
                 lot.direction,
                 unrealized_pnl=pnl,
                 quote_freshness=freshness.value,
+                sellable_day=lot_sellable_day(engine, state, lot),
             )
         )
     return positions, gross_marks
@@ -495,6 +504,23 @@ def _after_fault(state):
     return replace(state, stopped=True, reconciled=False, automatic=automatic, issues=tuple(sorted({*state.issues, 'engine_fault'})))
 
 
+def _ledger_days(engine: 'TradingEngine', order_days: dict) -> int | None:
+    """Project average space per order at the last 20 completed sessions' order rate."""
+    if engine.journal_nearly_full:
+        return 0
+    if not order_days:
+        return None
+    days = [day for day in engine.calendar.days if day < engine.state.trading_day]
+    dated = [day for day in order_days.values() if day is not None]
+    if len(days) < 20 or not dated or min(dated) > days[-20]:
+        return None
+    recent = sum(days[-20] <= day <= days[-1] for day in dated)
+    if not recent:
+        return None
+    usage = engine.ledger_usage
+    return int((Decimal('0.75') - usage) * len(order_days) * 20 / (usage * recent))
+
+
 @decimal_operation
 def snapshot(engine: 'TradingEngine') -> UiState:
     from quantlab.trading.domain.strategy import is_tmf
@@ -568,6 +594,9 @@ def snapshot(engine: 'TradingEngine') -> UiState:
         quote_status=quote_status,
         version=state.version,
         trading_day=state.trading_day.isoformat(),
+        stock_sellable_day=stock_sellable_day(engine.calendar, state.trading_day),
+        ledger_percent=int(engine.ledger_usage * 100),
+        ledger_days=_ledger_days(engine, order_days),
         synthetic_data=state.environment is Environment.LOCAL,
         issues=issues,
         strategies=strategies,

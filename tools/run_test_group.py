@@ -75,7 +75,6 @@ BALANCE_MODULES = frozenset(
         'test_core_shards',
         'test_e1_minute',
         'test_e1_qualification',
-        'test_es_missing_days',  # core-modules-v9
         'test_idea_research',
         'test_import_graph',
         'test_live_market_service',
@@ -84,15 +83,18 @@ BALANCE_MODULES = frozenset(
         'test_m2_daily_runtime',
         'test_m2_manual_daily_baseline',
         'test_m3_integration',
-        'test_market_quota',  # core-modules-v9
         'test_market_terminal_ui',
         'test_minute_research_host',
-        'test_observer_symbol_pins',
-        'test_official_daily_large_pump',
         'test_research_analysis',
         'test_ui_snapshot',
         'test_update_install',
         'test_wf_wizard',
+        # core-modules-v19
+        'test_account_queries',
+        'test_affected_tests',
+        'test_cli',
+        'test_linux_core_slices',
+        'test_stock_research_after_ex_date',
     }
 )
 # core-modules-v7: 'remaining' (Windows) grew to 524-905 s in five runs of 2026-12-23 and was cancelled at the cap on main
@@ -129,13 +131,9 @@ CORE_SHARD_OVERRIDES = {
     'test_m15b_roll_b3_and_rulings': 'rehearsal',
     'test_m15b_roll_correction_and_guards': 'rehearsal',
     'test_m15b_roll_retry_review': 'rehearsal',
-    'test_m15b_roll_b2_refusals': 'full-day-matrix',
-    'test_m15b_roll_review': 'full-day-matrix',
     # core-modules-v13: the M15-B fee modules (about 200 s of tests) would all have landed in 'remaining'; they are
     # split over three slices that had room. No test limit or timeout changes.
     'test_m15b_fee_review5_rulings': 'full-day-by-hand',
-    'test_m15b_fee_generated_resources': 'full-day-by-hand',
-    'test_m15b_fee_connect_only': 'full-day-by-hand',
     'test_m15b_fee_lifecycle': 'full-day-matrix',
     'test_m15b_fee_review': 'full-day-matrix',
     'test_m15b_fee_protection': 'full-day-matrix',
@@ -148,9 +146,56 @@ CORE_SHARD_OVERRIDES = {
     'test_m15b_fee_review_control': 'rehearsal-daily',
     'test_m15b_fee_schedule': 'rehearsal-daily',
     'test_m15b_fee_pause_codes': 'rehearsal-daily',
-    # core-modules-v14: the paper replay review module (about 120 s of tests) took 'UI paper-remaining' past the
-    # unchanged 900 s cap, so it goes to a slice with room. No test limit or timeout changes.
-    'test_review_pr7_paper': 'rehearsal',
+    # core-modules-v15: spread PR 2 across existing slices to keep the close matrices off paper-remaining.
+    'test_review_pr2_l5': 'rehearsal',
+    'test_review_pr2_s4': 'full-day-matrix',
+    'test_review_pr2_s4_r2': 'rehearsal',
+    'test_review_pr2_s4_r3': 'full-day-matrix',
+    'test_review_pr2_s4_r5': 'rehearsal-daily',
+    # core-modules-v16: spread PR 8 across existing slices to keep it off paper-remaining.
+    'test_review_pr8_l8': 'rehearsal',
+    'test_review_pr8_l9': 'full-day-matrix',
+    'test_review_pr8_l10': 'rehearsal-daily',
+    'test_review_pr8_l11': 'full-day-by-hand',
+    # PR 2's S4 round-two tests can leave a dummy alert controller active in rehearsal.
+    'test_review_pr8_m6': 'full-day-by-hand',
+    # core-modules-v17
+    'test_review_pr9_display': 'rehearsal',
+    # core-modules-v18: keep the slow exit history scale tests on a separate shard from the other PR 1 modules.
+    'test_review_pr1_acceptance': 'rehearsal',
+    'test_review_pr1_exit_history': 'full-day-by-hand',
+    'test_review_pr1_exit_origin': 'rehearsal-daily',
+    'test_review_pr1_findings': 'rehearsal',
+    'test_review_pr1_l1_combined': 'full-day-by-hand',
+    'test_review_pr1_round2': 'rehearsal',
+    'test_review_pr1_s1': 'full-day-by-hand',
+    'test_review_pr1_s3': 'rehearsal',
+    'test_review_pr1_second_read': 'full-day-by-hand',
+    'test_review_pr1_submission_recovery': 'rehearsal',
+    'test_review_pr1_third_read': 'full-day-by-hand',
+    'test_review_pr1_transient': 'rehearsal-daily',
+    # core-modules-v19: run 53318624485 lost remaining at 909 s. Spread about 274 s across four jobs,
+    # move PR 7 to paper (Linux overflow), and share full-day and matrix work with lighter shards.
+    'test_trading_full_day_notice_shadow_recovery': 'rehearsal',
+    # core-modules-v20: run 53324920962, including the Linux close deadline and both cancelled tails.
+    'test_review_pr2_s4_close_deadline': 'close-review',
+    'test_trading_full_day_notices': 'close-review',
+    'test_m12_late_morning_rounds': 'close-review',
+    'test_m15b_roll_review': 'close-review',
+    'test_m15b_roll_b2_refusals': 'close-review',
+    'test_review_pr7_paper': 'market-review',
+    'test_observer_symbol_pins': 'market-review',
+    'test_trading_lifecycle': 'market-review',
+    'test_research_model_strategies': 'market-review',
+    'test_broker_allowance': 'market-review',
+    'test_desktop_smoke_isolation': 'market-review',
+    'test_m12_notice_ui': 'market-review',
+    'test_review_pr1_exit_history_scale': 'market-review',
+    'test_market_quota': 'market-review',
+    'test_review_pr4_wake': 'market-review',
+    'test_review_pr2_s4_18': 'market-review',
+    'test_es_missing_days': 'rehearsal-daily',
+    'test_m2_daily_native': 'rehearsal-daily',
 }
 CORE_SHARDS = (
     'desktop',
@@ -162,8 +207,10 @@ CORE_SHARDS = (
     'full-day',
     'full-day-by-hand',
     'full-day-matrix',
+    'close-review',
+    'market-review',
 )
-CORE_SHARD_PLAN = 'core-modules-v14'
+CORE_SHARD_PLAN = 'core-modules-v20'
 # c054 Windows remaining log: these two additional UI modules account for
 # approximately 118 seconds. Keep them whole and retain the fifteen-minute cap.
 LEGACY_DESKTOP_MODULES = frozenset(
@@ -175,25 +222,36 @@ LEGACY_DESKTOP_MODULES = frozenset(
         # core-modules-v7
         'test_ds18_engine',
         'test_m11b_ds18_mxf',
-        'test_m2_daily_native',
+        # core-modules-v19
+        'test_b4_appearance',
+        'test_claude_r3_fresh',
+        'test_fail_closed_producer_profile',
+        'test_m14_stream_capacity',
+        'test_m15_roll_r3_rulings',
+        'test_m2_strategy_management',
+        'test_restart_availability_contract',
+        'test_review_l6_connection',
+        'test_review_pr3_m1',
     }
 )
 OTHER_TRADING_MODULES = frozenset(
     {
         'test_quality_gate_v2_boundaries',
-        'test_research_model_strategies',
         'test_research_strategy_board',
         # core-modules-v9
-        'test_desktop_smoke_isolation',
         'test_duplicate_launch_hotfix',
         'test_m1_market_runtime',
         'test_manual_runtime_integration',
         'test_market_terminal_service',
         'test_model_history_order',
         'test_page_services_r1',
+        # core-modules-v19
+        'test_m14_stream_market_controls',
+        'test_m14_stream_notice_activity',
+        'test_m14_stream_protection',
     }
 )
-LINUX_PASSTHROUGH_SHARDS = ('rehearsal', 'rehearsal-daily', 'full-day', 'full-day-by-hand', 'full-day-matrix')
+LINUX_PASSTHROUGH_SHARDS = ('rehearsal', 'rehearsal-daily', 'full-day', 'full-day-by-hand', 'full-day-matrix', 'close-review', 'market-review')
 LINUX_CORE_SLICES = (
     'desktop-trading',
     'paper-remaining',
@@ -204,8 +262,10 @@ LINUX_CORE_SLICES = (
     'full-day',
     'full-day-by-hand',
     'full-day-matrix',
+    'close-review',
+    'market-review',
 )
-LINUX_CORE_PLAN = 'linux-core-whole-modules-v8'
+LINUX_CORE_PLAN = 'linux-core-whole-modules-v10'
 # With two Linux slices each job needed 8-10 minutes on a fast runner and more than 15 on a slow one (the same job
 # ranged from 8.8 to over 15 minutes across runs of identical code, and per-module times scaled together, so it is
 # the runner, not a test): paper-remaining and UI paper-remaining were cancelled by the unchanged 900 s job cap in most
@@ -238,11 +298,13 @@ LINUX_OVERFLOW_MODULES = frozenset(
         'test_live_market_service',
         'test_m2_daily_runtime',
         'test_m2_manual_daily_baseline',
-        'test_market_quota',
         'test_smoke_timeout_diagnostics',
         'test_trading_application',
         'test_trading_e1_host_tool',
         'test_ui_snapshot',
+        # linux-core-whole-modules-v9
+        'test_linux_core_slices',
+        'test_stock_research_after_ex_date',
     }
 )
 LINUX_SECOND_OVERFLOW_MODULES = frozenset(
@@ -262,14 +324,25 @@ LINUX_SECOND_OVERFLOW_MODULES = frozenset(
         'test_market_terminal_ui',
         'test_market_watch_ui',
         'test_minute_research_host',
-        'test_observer_symbol_pins',
         'test_official_daily_large_pump',
         'test_page_services_r1',
         'test_research_analysis',
-        'test_research_model_strategies',
         'test_research_strategy_board',
-        'test_trading_lifecycle',
         'test_wf_wizard',
+        # linux-core-whole-modules-v9
+        'test_account_queries',
+        'test_affected_tests',
+        'test_b4_appearance',
+        'test_claude_r3_fresh',
+        'test_cli',
+        'test_fail_closed_producer_profile',
+        'test_m14_stream_market_controls',
+        'test_m14_stream_notice_activity',
+        'test_m14_stream_protection',
+        'test_m15_roll_r3_rulings',
+        'test_restart_availability_contract',
+        'test_review_l6_connection',
+        'test_review_pr3_m1',
     }
 )
 
@@ -295,12 +368,13 @@ def core_shard_for_module(module):
 
 def linux_core_slice_for_module(module):
     shard = core_shard_for_module(module)
-    if shard in LINUX_PASSTHROUGH_SHARDS:
-        return shard
+    # Keep es_missing_days and m2_daily_native on their Linux slices despite their Windows moves.
     if module in LINUX_OVERFLOW_MODULES:
         return 'overflow'
     if module in LINUX_SECOND_OVERFLOW_MODULES:
         return 'overflow-2'
+    if shard in LINUX_PASSTHROUGH_SHARDS:
+        return shard
     return 'desktop-trading' if shard in ('desktop', 'trading') else 'paper-remaining'
 
 

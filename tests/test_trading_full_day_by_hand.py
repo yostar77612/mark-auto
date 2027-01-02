@@ -5,6 +5,7 @@ cancels what still waits at the broker, and closes the position last. Each case 
 price stays below the stop, and starts the program again afterwards: the broker holds nothing at the end, and never the opposite.
 """
 
+from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 import re
@@ -102,7 +103,7 @@ class ByHand(InFlightTests, SentExitTests):
     CASES = (
         ('resting', 'EXIT_UNFILLED', 'CHECK_EXIT_ORDER'),
         ('partly', 'EXIT_PARTLY_FILLED', 'CHECK_EXIT_ORDER'),
-        ('refused_by_the_broker', 'EXIT_UNSENT', 'CLOSE_AT_BROKER'),
+        ('refused_by_the_broker', 'EXIT_REJECTED', 'CHECK_REJECTED_EXIT'),
         ('lost_on_the_way', 'EXIT_UNKNOWN', 'CHECK_BROKER_ORDER'),
         ('offline', 'BROKER_DISCONNECTED', 'RECONNECT_BROKER'),
         ('unreconciled', 'RECONCILE_INTERRUPTED', 'CHECK_BROKER_POSITION'),
@@ -228,7 +229,9 @@ class AdviceTests(ByHand):
 
         def stalled(app):
             app.lease.seconds += 31
-            app.beat()
+            journal = app.engine.journal
+            with closing(rehearsal.Ledger(journal.path, journal.scope, app.engine.ownership_clock())):
+                app.beat()
 
         for lock, code in ((ledger, 'ENGINE_FAULT'), (control, 'LEDGER_FAILED'), (stalled, 'ENGINE_STALLED')):
             for state in STATES[:1] if lock is not stalled else STATES:

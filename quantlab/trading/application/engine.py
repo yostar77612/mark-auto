@@ -17,6 +17,7 @@ from .broker_settings import ReferenceInspector
 from .automatic_state import restart as restart_automatic_state
 from .provenance import ProducerProfile
 from .execution import ExecutionService
+from .exit_history import ExitHistory
 from .fee_timeline import FeeTimeline
 from .live_market import LiveMarketService
 from .performance import seed_track
@@ -38,7 +39,7 @@ from quantlab.trading.domain.strategy import (
 )
 from quantlab.trading.ports.interfaces import Clock
 from quantlab.trading.ports.contracts import RemoteSnapshot
-from quantlab.trading.ports.storage import Journal
+from quantlab.trading.ports.storage import Journal, LeaseExpired
 from quantlab.trading.ports.daily_signals import OfficialDailySignalSource
 
 ZERO = Decimal('0')
@@ -110,6 +111,8 @@ class TradingEngine:
         self.recent_quote_sequences: dict[str, int] = {}
         self.latencies: deque[float] = deque(maxlen=10000)
         self.storage_failed = False
+        self.lease_expired = False
+        self.recovered_pause = None
         self.snapshot_bytes = 0
         self.fees = fees if fees is not None else FeeSchedule()
         decimal_value(mxf_fee_per_contract, 'MXF fee', nonnegative=True)
@@ -124,10 +127,15 @@ class TradingEngine:
             environment=self.configuration.environment,
             account_ref=self.configuration.stock_account_ref or self.configuration.futures_account_ref,
         )
+        self._restore()
+
+    def _restore(self) -> None:
         # The journal still verifies the sequence and hash chain of every event. Each event is a full state snapshot and
         # only the last one is restored, so keeping them all wastes seconds and memory on a long journal. The first and
         # the last event get the full state checks below.
-        for event in self.journal.replay_ends():
+        self.exit_history = ExitHistory()
+        events = self.exit_history.restore(self.journal) if self.configuration.environment is Environment.BROKER_SIMULATION else self.journal.replay_ends()
+        for event in events:
             restored = loads(event.payload)
             if not isinstance(restored, AppState) or restored.version != event.sequence:
                 raise DomainError('journal_failed', 'state event sequence mismatch')
@@ -167,6 +175,29 @@ class TradingEngine:
 
         synchronize_session(self)
 
+    def renew_writer(self) -> None:
+        """Only the heartbeat may restart the book. Never continue an interrupted command."""
+        if self.lease_expired:
+            self._recover_writer()
+            return
+        try:
+            self.fence()
+        except LeaseExpired:
+            self._recover_writer()
+
+    def _recover_writer(self) -> None:
+        pause = self.journal.reacquire(self.ownership_clock())
+        self.confirmed_observations = None
+        self.manual_observations = {}
+        self.manual_protective_observations = {}
+        self._restore()
+        from .manual_trading import restart_manual_books
+
+        restart_manual_books(self)
+        self.lease_expired = False
+        self.storage_failed = False
+        self.recovered_pause = pause
+
     def auto_service(self):
         """Fresh M3 lifecycle projection using this engine's single durable writer."""
         from .auto_strategy_service import promotion_service
@@ -179,11 +210,18 @@ class TradingEngine:
         return execute_auto_strategy(self, command)
 
     def _persist(self, kind: str, proposed: AppState) -> None:
+        history = getattr(self, 'exit_history', None)
+        if history is not None and proposed.environment is Environment.BROKER_SIMULATION and proposed.orders is not self.state.orders:
+            # Keep the first UNKNOWN since reconciliation in the same durable append as the state change.
+            unknown = [o.order_id for o in proposed.orders if o.status is OrderStatus.UNKNOWN and o.order_id not in history.unknown]
+            if unknown:
+                kind = ':'.join(('unknown_orders', kind, *unknown))
         value = replace(proposed, version=self.state.version + 1, events=(*self.state.events[-199:], kind))
         try:
             payload = dumps(value)
             event = self.journal.append(kind, payload, self.ownership_clock(), expected_sequence=self.state.version)
         except Exception as exc:
+            self.lease_expired = isinstance(exc, LeaseExpired) and (not self.storage_failed or self.lease_expired)
             self.storage_failed = True
             self.state = replace(self.state, stopped=True, reconciled=False, issues=tuple(sorted(set((*self.state.issues, 'journal_failed')))))
             if isinstance(exc, DomainError):
@@ -192,10 +230,20 @@ class TradingEngine:
         if event.sequence != value.version:
             raise DomainError('journal_failed', 'journal sequence mismatch')
         self.state = value
+        if history is not None:
+            history.record(kind)
         previous, self.snapshot_bytes = self.snapshot_bytes, len(payload)  # dumps() is pure ASCII: characters are bytes
         for limit in (SNAPSHOT_WARNING_BYTES, SNAPSHOT_ENTRY_LIMIT_BYTES):
             if previous < limit <= self.snapshot_bytes:
                 logger.warning('State snapshot is %d of at most %d bytes; new entries stop at %d', self.snapshot_bytes, MAX_BYTES, SNAPSHOT_ENTRY_LIMIT_BYTES)
+
+    @property
+    def _snapshot_items(self) -> int:
+        return max(len(self.state.event_ids), len(self.state.event_hashes), len(self.state.orders), len(self.state.manual_requests))
+
+    @property
+    def ledger_usage(self) -> Decimal:
+        return max(Decimal(self.snapshot_bytes) / MAX_BYTES, Decimal(self._snapshot_items) / MAX_ITEMS)
 
     @property
     def journal_nearly_full(self) -> bool:
@@ -203,8 +251,7 @@ class TradingEngine:
 
         Automatic entries are skipped, not refused: a refusal pauses the run, and with it every other strategy's exit.
         """
-        longest = max(len(self.state.event_ids), len(self.state.event_hashes), len(self.state.orders), len(self.state.manual_requests))
-        return self.snapshot_bytes >= SNAPSHOT_ENTRY_LIMIT_BYTES or longest >= MAX_ITEMS * 3 // 4
+        return self.snapshot_bytes >= SNAPSHOT_ENTRY_LIMIT_BYTES or self._snapshot_items >= MAX_ITEMS * 3 // 4
 
     def assert_journal_room(self, added: int = 0) -> None:
         if self.journal_nearly_full or self.snapshot_bytes + added >= SNAPSHOT_ENTRY_LIMIT_BYTES:
@@ -216,8 +263,9 @@ class TradingEngine:
         try:
             self.journal.heartbeat(self.ownership_clock())
         except Exception as exc:
+            self.lease_expired = isinstance(exc, LeaseExpired)
             self.storage_failed = True
-            code = exc.code if isinstance(exc, DomainError) else 'journal_failed'
+            code = exc.code if isinstance(exc, DomainError) and not self.lease_expired else 'journal_failed'
             self.state = replace(self.state, stopped=True, reconciled=False, issues=tuple(sorted(set((*self.state.issues, code)))))
             if isinstance(exc, DomainError):
                 raise
@@ -491,6 +539,8 @@ class TradingEngine:
                 evidence_spec, evidence_calendar = research_model_evidence_materials(self, strategy)
                 extra_material = research_model_fingerprint_extra(strategy, self.mxf_fee_per_contract)
             else:
+                if evidence.producer == 'markauto-trading-v2-training-1':
+                    raise DomainError('strategy_evidence_stale', 'daily research version changed')
                 evidence_spec = self._strategy_spec(self.catalog.resolve(strategy.form.instrument_id), strategy)
                 evidence_calendar = self._strategy_calendar(strategy, strategy.form.instrument_id)
             expected = research_fingerprint(

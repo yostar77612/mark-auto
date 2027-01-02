@@ -38,7 +38,7 @@ def restore_position(window, saved, screens, fallback):
 
 class ChartPopout(QDialog):
     def __init__(self, controller):
-        super().__init__(controller.dashboard.window(), Qt.WindowType.Window)
+        super().__init__(controller.dashboard, Qt.WindowType.Window)
         self.controller = controller
         self.closed = False
         self.setObjectName('market_chart_popout')

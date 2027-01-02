@@ -9,6 +9,7 @@ function Assert-EmptyLocalAcceptanceClose([string]$Stage, [string]$Environment, 
     default { throw 'Unknown close fixture stage' }
   }
   if ([regex]::Replace($Text,'\s+',' ').Trim() -cne [regex]::Replace($expected,'\s+',' ').Trim()) {
+    [Console]::Error.WriteLine("Actual $Stage close dialog: $Text")
     throw 'Close fixture scope is not proven empty or already stopped'
   }
 }

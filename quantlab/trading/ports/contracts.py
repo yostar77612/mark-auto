@@ -34,10 +34,12 @@ class SubmissionReceipt:
     accepted_at: datetime
     outcome_known: bool = True
     reason: str = ''
+    acceptance_sequence: int = 0
 
     def __post_init__(self) -> None:
         identity(self.local_order_id)
         aware(self.accepted_at)
+        integer(self.acceptance_sequence, 'acceptance sequence')
         if self.broker_order_ref is not None:
             identity(self.broker_order_ref)
         if not isinstance(self.status, OrderStatus) or type(self.outcome_known) is not bool:

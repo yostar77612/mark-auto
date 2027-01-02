@@ -18,6 +18,7 @@ from threading import Event, Thread, Timer
 import unittest
 from unittest.mock import patch
 
+from tests.native_capabilities import SYMLINK_REASON, symlinks_available
 from quantlab.core import canonical_json, content_hash, Dataset, to_dict
 from quantlab.data import SessionCalendar
 from quantlab.reporting import demo_config, synthetic_dataset
@@ -744,6 +745,7 @@ class E1QualificationTests(unittest.TestCase):
         self.unavailable(ResearchWorkspaceCandidateCatalog(self.workspace).passed)
         self.assertFalse(self.registry.exists())
 
+    @unittest.skipUnless(symlinks_available(), SYMLINK_REASON)
     def test_registry_cannot_be_restorable_workspace_state_or_symlink(self):
         self.unavailable(lambda: qualification.E1QualificationHost(self.workspace, registry_path=self.workspace / 'registry.sqlite3'))
         link = self.root / 'alias'

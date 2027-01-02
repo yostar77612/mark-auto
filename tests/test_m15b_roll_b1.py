@@ -262,7 +262,7 @@ def _research_bars(spec, price: Decimal = D('29000')) -> tuple[CompletedBar, ...
         opened = base + timedelta(minutes=5 * i)
         ended = opened + timedelta(minutes=4)
         px = price + D(i % 3)
-        rows.append(CompletedBar(opened, ended, ended, px, px, 50))
+        rows.append(CompletedBar(opened, ended, ended, px, px, 50, high=px, low=px))
     return tuple(rows)
 
 

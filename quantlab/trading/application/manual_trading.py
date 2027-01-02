@@ -13,7 +13,7 @@ from .contracts import UiAction, UiCommand, UiReceipt
 from .engine import TradingEngine
 from .errors import ERROR_TABLE
 from .events import apply_event
-from .execution import ExecutionService
+from .execution import ExecutionService, expire_pending_submissions, is_awaiting_submit, is_uncertain_observation
 from .manual_book import (
     CAPACITY_SOURCE,
     MANUAL_PREFIX,
@@ -107,6 +107,27 @@ def owner_exit_during_control_fault(state, command: UiCommand) -> bool:
     return any((row.strategy_id, row.version, row.form.account_ref) == (lot.strategy_id, lot.strategy_version, lot.account_ref) for row in state.strategies)
 
 
+def restart_manual_books(engine: TradingEngine) -> None:
+    if engine.state.manual_books:
+        books = tuple(replace(book, halted=True, reasons=('manual_restarted',)) for book in engine.state.manual_books)
+        requests = []
+        for request in engine.state.manual_requests:
+            if request.operation == 'SUBMIT' and not request.outcome_known:
+                order = next((row for row in engine.state.orders if row.key == request.request_id), None)
+                if order is not None:
+                    request = replace(request, order_id=order.order_id, status='UNKNOWN', reason='outcome_unknown')
+                elif not request.order_id:
+                    # The canonical SDK call requires a durable order.
+                    # A complete replay with only the earlier manual
+                    # intent proves this request never reached that call.
+                    request = replace(request, status='REJECTED', outcome_known=True, reason='manual_not_submitted')
+            requests.append(request)
+        engine._persist(
+            'manual_restart_requires_confirmation',
+            replace(engine.state, manual_books=books, manual_requests=tuple(requests), stopped=True, reconciled=False),
+        )
+
+
 class ManualTradingService:
     def __init__(
         self,
@@ -130,24 +151,7 @@ class ManualTradingService:
         self.protective_batch_failed = False
         engine.manual_markets = {account: manual_market(engine, account) for account in engine.gateways}
         with engine.lock:
-            if engine.state.manual_books:
-                books = tuple(replace(book, halted=True, reasons=('manual_restarted',)) for book in engine.state.manual_books)
-                requests = []
-                for request in engine.state.manual_requests:
-                    if request.operation == 'SUBMIT' and not request.outcome_known:
-                        order = next((row for row in engine.state.orders if row.key == request.request_id), None)
-                        if order is not None:
-                            request = replace(request, order_id=order.order_id, status='UNKNOWN', reason='outcome_unknown')
-                        elif not request.order_id:
-                            # The canonical SDK call requires a durable order.
-                            # A complete replay with only the earlier manual
-                            # intent proves this request never reached that call.
-                            request = replace(request, status='REJECTED', outcome_known=True, reason='manual_not_submitted')
-                    requests.append(request)
-                engine._persist(
-                    'manual_restart_requires_confirmation',
-                    replace(engine.state, manual_books=books, manual_requests=tuple(requests), stopped=True, reconciled=False),
-                )
+            restart_manual_books(engine)
 
     def _scope(self, command: UiCommand, form=None) -> ManualScope:
         if not isinstance(command, UiCommand):
@@ -596,6 +600,11 @@ class ManualTradingService:
                         self._halt('outcome_unknown')
                     raise DomainError('outcome_unknown') from None
                 return order_id
+            if order.status is OrderStatus.SUBMITTING:
+                books = tuple(replace(row, test_status='PENDING', test_reason='') if row.book_id == book.book_id else row for row in engine.state.manual_books)
+                engine._persist('manual_diagnostic_receipt', replace(engine.state, manual_books=books))
+                self._record_request(replace(request, status='SUBMITTING', outcome_known=False, reason=''))
+                return order_id
             if order.status is OrderStatus.FILLED:
                 self._halt('manual_unprotected_position')
             if order.status in TERMINAL:
@@ -909,6 +918,23 @@ class ManualTradingService:
                 and request.purpose is not ManualPurpose.DIAGNOSTIC_TMF
                 and observed.status not in (OrderStatus.UNKNOWN, OrderStatus.SUBMITTING)
             )
+            if (
+                request.operation == 'SUBMIT'
+                and request.purpose is ManualPurpose.DIAGNOSTIC_TMF
+                and request.status == 'SUBMITTING'
+                and observed.status in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED)
+            ):
+                self._record_request(replace(request, status='TEST_CANCEL_PENDING', outcome_known=False))
+                try:
+                    ExecutionService(self.engine.gateways[request.scope.account_ref], self.engine._persist, self.engine.fence, self.engine.clock.now).cancel(
+                        self.engine.state, request.order_id
+                    )
+                except Exception:
+                    if not self.engine.storage_failed:
+                        self._record_request(replace(request, status='UNKNOWN', outcome_known=False, reason='outcome_unknown'))
+                        self._halt('outcome_unknown')
+                    raise DomainError('outcome_unknown') from None
+                continue
             if unapplied:
                 self._record_request(replace(request, status='REJECTED', outcome_known=True, reason='manual_' + request.operation.lower() + '_not_applied'))
             elif terminal or amended or submitted:
@@ -938,6 +964,8 @@ class ManualTradingService:
             if local is None or local.plan.account_ref != account:
                 raise DomainError('reconciliation_required')
             apply_event(engine, event, reconciled=True)
+        expire_pending_submissions(engine, account_ref=account)
+        now = engine.clock.now()
         expected = {}
         for lot in engine.state.positions:
             if lot.account_ref == account and lot.quantity:
@@ -966,10 +994,12 @@ class ManualTradingService:
         if any(not awaiting.intersection(row.candidate_order_ids) for row in remote.unmapped):
             raise DomainError('reconciliation_required', 'unmapped external broker order')
         for order in remote.orders:
+            local = owned.get(order.local_order_id)
             if (
-                order.local_order_id not in owned
-                or owned[order.local_order_id].plan != order.plan
-                or order.status in (OrderStatus.UNKNOWN, OrderStatus.SUBMITTING)
+                local is None
+                or local.plan != order.plan
+                or order.status is OrderStatus.UNKNOWN
+                or (order.status is OrderStatus.SUBMITTING and not (is_awaiting_submit(local, now) and order.broker_order_ref == local.broker_ref))
             ):
                 raise DomainError('reconciliation_required')
         for order_id, price in remote.amended_prices:
@@ -984,6 +1014,7 @@ class ManualTradingService:
     def adopt(self, observations: tuple[ManualAccountObservation, ...]) -> None:
         with self.engine.lock:
             engine = self.engine
+            engine.awaiting_exit_cancels = set()
             engine.manual_protective_observations = {}
             self.protective_batch_failed = False
             rows = {row.account_ref: row for row in observations}
@@ -999,10 +1030,12 @@ class ManualTradingService:
                     try:
                         awaiting = self._adopt_account(account, remote)
                         unresolved |= awaiting
+                        owned = {order.order_id: order for order in engine.state.orders if order.plan.account_ref == account}
+                        now = engine.clock.now()
                         if (
                             not awaiting
                             and not remote.unmapped
-                            and not any(order.status in (OrderStatus.UNKNOWN, OrderStatus.SUBMITTING, OrderStatus.CANCEL_PENDING) for order in remote.orders)
+                            and not any(is_uncertain_observation(order, owned.get(order.local_order_id), now) for order in remote.orders)
                         ):
                             engine.manual_protective_observations[account] = remote
                     except DomainError as error:

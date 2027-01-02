@@ -60,9 +60,9 @@ def _since_latest_ex_date(record: 'StrategyRecord', history, days: tuple) -> tup
     """Official events are price ratios only, so what a position held across an ex-date earned is unknown.
 
     Research therefore covers the sessions from the latest ex-date on, where no position can cross one.
-    A same-day policy never holds across one and keeps every session.
+    Daily stock research follows T+2 sellability even for CUSTOM(0, 0).
     """
-    if not history.events or not record.policy.max_days:
+    if not history.events:
         return days
     latest = max(event.ex_date for event in history.events)
     kept = tuple(day for day in days if day >= latest)
@@ -188,6 +188,9 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
     ):
         raise DomainError('state_conflict', 'research inputs or lifecycle changed while computing')
     _store_research(engine, record, 'OFFICIAL_DAILY_TRAINING' if official else 'LOCAL_SYNTHETIC_TRAINING', result)
+    if not hasattr(engine, 'research_stop_counts'):
+        engine.research_stop_counts = {}
+    engine.research_stop_counts[record.strategy_id, record.version, result.fingerprint] = result.stop_count
 
 
 def cancel_entries(engine: 'TradingEngine') -> None:

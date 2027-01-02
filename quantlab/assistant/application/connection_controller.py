@@ -220,9 +220,8 @@ class ConnectionStateMachine:
                     self.registrations = event.registrations
                     self.account_labels = event.account_labels
                     self.active_registration = event.active_registration
-                    if action in ('refresh', 'restore'):
-                        self.models = ()
-                        self.model_labels = ()
+                    self.models = ()
+                    self.model_labels = ()
                 self.outcome = outcome_state(event.error_code)
                 self._present('apply_event_17', event=event)
             else:

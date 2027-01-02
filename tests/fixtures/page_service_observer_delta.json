@@ -970,6 +970,17 @@
             "symbol": "EvidenceTests.test_the_official_history_is_read_ahead_of_the_locks"
           },
           "count": 1
+        },
+        {
+          "row": {
+            "file": "tests/test_review_pr1_s1.py",
+            "kind": "assignment",
+            "name": "history",
+            "occurrence": 1,
+            "receiver": "self.engine",
+            "symbol": "ReviewSimHarness._wire_runtime"
+          },
+          "count": 1
         }
       ]
     },

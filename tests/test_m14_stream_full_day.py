@@ -105,9 +105,8 @@ class FullDayStreamTests(unittest.TestCase):
                 self.assertEqual((len(observed.splitlines()), sha256(observed).hexdigest()), expected)
         with self.subTest(label='13:45:03 pinned same-market post-close reason'):
             self.assertEqual(app.broker.last_trade, rh.taipei(DAY, 13, 44, 45))
-            # Original d2b18c45, replayed with these physical tape timestamps,
-            # refused market evidence before service hours with this exact tuple.
-            self.assertEqual(app.automatic().reasons, ('intraday_force_exit', 'preflight_market'))
+            # L1-1 requires only the intraday forced-exit reason at a normal close.
+            self.assertEqual(app.automatic().reasons, ('intraday_force_exit',))
 
 
 # Written only from a guarded run of the pinned pre-stream source, never fitted to candidate output.

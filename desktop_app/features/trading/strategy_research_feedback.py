@@ -9,6 +9,15 @@ from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.domain.models import Environment
 
 
+def research_summary_text(strategy):
+    if is_research_model_view(strategy):
+        return research_model_research_summary_lines(strategy)
+    if strategy.research_summary in ('RERUN', 'UNAVAILABLE'):
+        note = ui_text('m5.result').format('—')
+        return note + '\n' + ui_text('m5.rerun') if strategy.research_summary == 'RERUN' else note
+    return ui_text('m5.result').format(strategy.research_summary) if strategy.research_summary else ''
+
+
 class StrategyResearchFeedback:
     def __init__(self, window, layout):
         self.window = window
@@ -99,8 +108,8 @@ class StrategyResearchFeedback:
             next_text = ui_text('research.feedback.list') if state.environment is Environment.LIVE else ui_text('research.feedback.activate')
             next_action = self.return_to_list
         message = ui_text('research.feedback.summary').format(self.caption, heading, source)
-        if action is UiAction.RESEARCH and is_research_model_view(strategy):
-            extra = research_model_research_summary_lines(strategy)
+        if action is UiAction.RESEARCH:
+            extra = research_summary_text(strategy)
             if extra:
                 message += '\n' + extra
         self.show('empty', message, next_text=next_text, next_action=next_action)

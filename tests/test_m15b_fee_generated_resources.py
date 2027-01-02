@@ -433,6 +433,8 @@ class ProductionFeeHarness:
                 D('19980') + D((i % 12) * 10),
                 D('19985') + D((i % 12) * 10),
                 10,
+                high=D('19985') + D((i % 12) * 10),
+                low=D('19980') + D((i % 12) * 10),
             )
             for i in range(needed)
         )

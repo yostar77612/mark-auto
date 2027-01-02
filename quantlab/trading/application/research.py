@@ -12,13 +12,16 @@ from .provenance import ProducerProfile
 from quantlab.trading.domain.calendar import TradingCalendar
 from quantlab.trading.domain.costs import FeeSchedule
 from quantlab.trading.domain.arithmetic import decimal_operation
-from quantlab.trading.domain.models import Environment, InstrumentSpec, Market, Side
+from quantlab.trading.domain.models import Environment, HoldingKind, InstrumentSpec, Market, Side
 from quantlab.trading.domain.strategy import CompletedBar, Rule, ensure_execution_after_signal, features_at
-from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.domain.validation import DomainError, decimal_value
 
 
 if TYPE_CHECKING:
     from quantlab.trading.domain.daily_signal_data import DailyResearchBasis, OfficialDailyHistory
+
+
+DAILY_PRODUCER = 'markauto-trading-v2-training-2'
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,8 @@ class ResearchResult:
     source_digest: str = ''
     daily_basis: 'DailyResearchBasis | None' = field(default=None, kw_only=True)
     data_period: str = field(default='', kw_only=True)
+    # Session display only. The codec writes constructor fields, and evidence cannot supply this value.
+    stop_count: int | None = field(default=None, init=False, compare=False, repr=False)
 
 
 register(ResearchTrade, ResearchResult)
@@ -117,6 +122,13 @@ def research(
     source_profile: ProducerProfile | None = None,
     daily_history: 'OfficialDailyHistory | None' = None,
 ) -> ResearchResult:
+    for bar in bars:
+        if bar.high is None or bar.low is None:
+            raise DomainError('daily_range_missing', 'daily high and low required')
+        decimal_value(bar.high, 'high', positive=True)
+        decimal_value(bar.low, 'low', positive=True)
+        if not bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high:
+            raise DomainError('daily_range_missing', 'invalid daily high and low')
     daily_basis = _official_daily_inputs(strategy, spec, calendar, bars, daily_history)
     if len(bars) < strategy.policy.max_days + 6 or len(bars) > len(calendar.days):
         raise DomainError('validation_failed', 'research coverage insufficient')
@@ -125,51 +137,80 @@ def research(
     equity, peak, drawdown = Decimal('0'), Decimal('0'), Decimal('0')
     quantity = spec.lot_size
     slippage_ticks = fees.slippage_ticks if daily_history is not None else 1
+    side = strategy.form.direction
+    sign = 1 if side is Side.BUY else -1
+    params = strategy.parameters
+    intraday = strategy.policy.kind is HoldingKind.INTRADAY and params is not None and params.stock_intraday_enabled and params.stock_intraday_confirmed
+    wait = 2 if spec.market is Market.STOCK and not intraday else 0
+    stop_count = 0
+
+    def value(entry, price):
+        gross = (price - entry) * quantity * spec.multiplier * sign
+        return gross, fees.round_trip(spec, entry, price, quantity, side)
+
+    def close(index, position, price, stopped):
+        nonlocal equity, stop_count
+        start, entry, _ = position
+        fill = spec.shift_ticks(price, -sign * slippage_ticks)
+        gross, costs = value(entry, fill)
+        trades.append(ResearchTrade(start, index, quantity, entry, fill, gross, costs))
+        equity += gross - costs
+        stop_count += int(stopped)
+
+    def stop_fill(bar, stop):
+        if sign == 1 and bar.low <= stop:
+            return min(bar.open, stop)
+        if sign == -1 and bar.high >= stop:
+            return max(bar.open, stop)
+        return None
+
     for index in range(1, len(bars)):
         bar = bars[index]
         history = daily_history.signal_history(calendar, bars[index - 1].opened_at.date()) if daily_history is not None else bars[:index]
         now = bar.opened_at
+        can_enter = position is None
         if position is not None:
-            entry_index, entry_price = position
+            entry_index, _, stop = position
             if daily_history is not None and any(bars[entry_index].opened_at.date() < event.ex_date <= bar.opened_at.date() for event in daily_history.events):
                 raise DomainError('stock_entitlement_unknown', 'held stock crosses an action without economic entitlement facts')
             age = calendar.age(bars[entry_index].opened_at.date(), bar.opened_at.date())
-            rule_exit = age >= strategy.policy.min_days and exit_signal(strategy, history, now)
-            if rule_exit or age >= strategy.policy.max_days or index == len(bars) - 1 or spec.expiry is not None and bar.opened_at.date() >= spec.expiry:
-                sign = 1 if strategy.form.direction is Side.BUY else -1
-                exit_price = spec.shift_ticks(bar.open, -sign * slippage_ticks)
-                gross = (exit_price - entry_price) * quantity * spec.multiplier * sign
-                costs = fees.transaction(spec, strategy.form.direction, entry_price, quantity) + fees.transaction(
-                    spec, Side.SELL if sign == 1 else Side.BUY, exit_price, quantity
-                )
-                trades.append(ResearchTrade(entry_index, index, quantity, entry_price, exit_price, gross, costs))
-                equity += gross - costs
-                peak = max(peak, equity)
-                drawdown = max(drawdown, peak - equity)
-                position = None
-        if position is None and index + strategy.policy.max_days < len(bars) and entry_signal(strategy, history, now):
-            ensure_execution_after_signal(history[-1], now)
-            if spec.expiry is None or bar.opened_at.date() < spec.expiry:
-                sign = 1 if strategy.form.direction is Side.BUY else -1
-                position = (index, spec.shift_ticks(bar.open, sign * slippage_ticks))
-                if strategy.policy.max_days == 0:
-                    exit_price = spec.shift_ticks(bar.close, -sign * slippage_ticks)
-                    gross = (exit_price - position[1]) * quantity * spec.multiplier * sign
-                    costs = fees.transaction(spec, strategy.form.direction, position[1], quantity) + fees.transaction(
-                        spec, Side.SELL if sign == 1 else Side.BUY, exit_price, quantity
-                    )
-                    trades.append(ResearchTrade(index, index, quantity, position[1], exit_price, gross, costs))
-                    equity += gross - costs
-                    peak = max(peak, equity)
-                    drawdown = max(drawdown, peak - equity)
+            if age >= wait:
+                rule_exit = age >= strategy.policy.min_days and exit_signal(strategy, history, now)
+                normal = rule_exit or age >= strategy.policy.max_days or index == len(bars) - 1 or spec.expiry is not None and now.date() >= spec.expiry
+                triggered = stop_fill(bar, stop)
+                if normal or triggered is not None:
+                    # A gap or touch is always at least as adverse as the open.
+                    close(index, position, triggered if triggered is not None else bar.open, triggered is not None)
                     position = None
+                    # Only scheduled open exits permit another entry at this open.
+                    can_enter = normal and (triggered is None or triggered == bar.open)
+        if can_enter and index + max(wait, strategy.policy.max_days) < len(bars) and entry_signal(strategy, history, now):
+            ensure_execution_after_signal(history[-1], now)
+            if spec.expiry is None or now.date() < spec.expiry:
+                entry = spec.shift_ticks(bar.open, sign * slippage_ticks)
+                stop = spec.round_price(entry * (1 - params.stop_fraction * sign), up=sign < 0) if params else spec.shift_ticks(entry, -10 * sign)
+                position = (index, entry, stop)
+                if not wait:
+                    triggered = stop_fill(bar, stop)
+                    if triggered is not None or strategy.policy.max_days == 0:
+                        price = bar.close if triggered is None else triggered
+                        if strategy.policy.max_days == 0 and sign * bar.close < sign * price:
+                            price = bar.close
+                        close(index, position, price, triggered is not None)
+                        position = None
+        marked = equity
+        if position is not None:
+            gross, costs = value(position[1], bar.close)
+            marked += gross - costs
+        peak = max(peak, marked)
+        drawdown = max(drawdown, peak - marked)
     dataset = sha256(dumps((bars, daily_basis) if daily_basis is not None else bars).encode()).hexdigest()
     fingerprint = research_fingerprint(strategy, spec, calendar, fees, dataset, source_profile)
-    return ResearchResult(
+    result = ResearchResult(
         strategy.strategy_id,
         strategy.version,
         dataset,
-        'markauto-trading-v2-training-1',
+        DAILY_PRODUCER,
         'TRAINING',
         equity,
         sum((t.costs for t in trades), Decimal('0')),
@@ -181,6 +222,8 @@ def research(
         source_profile.source_digest if source_profile else '',
         daily_basis=daily_basis,
     )
+    object.__setattr__(result, 'stop_count', stop_count)
+    return result
 
 
 # Version stamped by the broker resource reader, where effective_at is an observation time.

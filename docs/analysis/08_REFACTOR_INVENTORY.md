@@ -1127,6 +1127,9 @@ historical baseline is relaxed or repinned by this independent path baseline.
 | `quantlab/trading/runtime/rollover_runtime.py` | 784 | composition | `quantlab/trading/runtime/rollover_runtime.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 | `quantlab/trading/runtime/same_day_roll.py` | 55 | composition | `quantlab/trading/runtime/same_day_roll.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 | `quantlab/trading/application/fee_timeline.py` | 229 | application | `quantlab/trading/application/fee_timeline.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/adapters/engine_log_stream.py` | 28 | infrastructure | `quantlab/trading/adapters/engine_log_stream.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/application/exit_history.py` | 67 | application | `quantlab/trading/application/exit_history.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
+| `quantlab/trading/runtime/engine_log.py` | 180 | composition | `quantlab/trading/runtime/engine_log.py` | Registered by tools/repin_baselines.py: new module; existing rows and layer rules retained. |
 
 ## 3 跨層匯入違規（GitNexus + AST）
 

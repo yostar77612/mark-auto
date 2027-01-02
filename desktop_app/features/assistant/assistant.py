@@ -124,10 +124,12 @@ class AssistantPanel(QWidget):
         del self._transcript_entries[:-MAX_ROWS]
         self.refresh_transcript()
 
-    def reply(self, text, *, chatgpt=False, thinking='', claude=False):
+    def reply(self, text, *, chatgpt=False, thinking='', claude=False, truncated=False, thinking_truncated=False):
         label = ui_text('assistant.claude_code') if claude else ui_text('assistant.chatgpt') if chatgpt else ui_text('assistant.fixture')
-        self.append_transcript(label + '\n' + text + '\n' + ui_text('assistant.disclaimer'))
-        self.thinking.source = thinking[:8192]
+        shown = text + '\n' + ui_text('assistant.reply_truncated') if truncated else text
+        self.append_transcript(label + '\n' + shown + '\n' + ui_text('assistant.disclaimer'))
+        shown_thinking = thinking + '\n' + ui_text('assistant.thinking_truncated') if thinking_truncated and thinking else thinking
+        self.thinking.source = shown_thinking[:16384]
         self.thinking.toggle.setChecked(False)
         self.thinking.refresh()
         for block in code_blocks(text):
@@ -212,14 +214,20 @@ class AssistantPanel(QWidget):
         claude = getattr(self, '_pending_claude', False)
         if claude:
             if result.get('ok') is True and type(result.get('text')) is str:
-                self.reply(result['text'], claude=True)
+                self.reply(result['text'], claude=True, truncated=result.get('truncated') is True)
             else:
                 self.error_reply(claude=True, code=result.get('code', ''))
         elif result.get('ok') is True and type(result.get('text')) is str:
             controller = getattr(self.host, 'chatgpt_controller', None)
             binding = (getattr(controller, 'active_registration', None), self.model.currentData())
             self.models.set_usage(result.get('context_usage') if binding == getattr(self, '_reply_binding', None) else None)
-            self.reply(result['text'], chatgpt=True, thinking=result.get('thinking', ''))
+            self.reply(
+                result['text'],
+                chatgpt=True,
+                thinking=result.get('thinking', ''),
+                truncated=result.get('truncated') is True,
+                thinking_truncated=result.get('thinking_truncated') is True,
+            )
         else:
             self.error_reply(chatgpt=True)
 

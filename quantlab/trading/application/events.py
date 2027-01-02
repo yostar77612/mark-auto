@@ -8,11 +8,11 @@ from hashlib import sha256
 
 from .codec import dumps
 
-from .execution import check_event
+from .execution import check_event, unknown_submissions
 from .state import ACTIVE, EventCursor, replace_order
 from .reconciliation_views import differences
 from .reconciliation_state import confirmed_availability
-from quantlab.trading.domain.models import Environment, Market, PositionLot, Side
+from quantlab.trading.domain.models import Environment, Market, OrderStatus, PositionLot, Side
 from quantlab.trading.domain.arithmetic import decimal_operation
 from quantlab.trading.domain.validation import DomainError, aware
 from quantlab.trading.ports.contracts import OrderEvent, RemoteSnapshot
@@ -42,6 +42,8 @@ def apply_event(engine: 'TradingEngine', event: OrderEvent, *, reconciled: bool 
     if not reconciled and event.sequence != previous + 1:
         raise DomainError('reconciliation_required', 'broker sequence gap')
     state = fill_state(engine, engine.state, order, event, reconciled=reconciled, previous=previous)
+    if order.status is OrderStatus.SUBMITTING and event.status is OrderStatus.UNKNOWN:
+        state = unknown_submissions(state, (order,))
     engine._persist('broker_event_' + event.status.value.lower(), state)
 
 

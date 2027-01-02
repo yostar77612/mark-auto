@@ -96,6 +96,28 @@ def event_text(event):
     return EVENT_LABELS[event.kind].format(*args)
 
 
+def format_alert_line(event, names):
+    """Single-line alert summary carrying Taipei time, instrument/sector and condition."""
+    sector = event.kind in SECTOR_KINDS
+    when = event.occurred_at.astimezone(ZoneInfo('Asia/Taipei')).strftime('%H:%M:%S')
+    if sector:
+        subject = f"{ui_text('alert.sector_label')} {event.message_args[1]}"
+    else:
+        code = event.instrument_id.split(':')[-1]
+        name = names.get(event.instrument_id, code)
+        subject = f'{code} {name}' if name and name != code else code
+    return ui_text('alert.notice_line').format(when, subject, event_text(event))
+
+
+def format_alert_batch(lines, limit=3):
+    items = tuple(line for line in lines if line)
+    if not items:
+        return ''
+    if len(items) > limit:
+        return ui_text('alert.notice_batch').format(len(items), items[-1])
+    return '\n'.join(items)
+
+
 EVENT_LABELS = {
     AlertKind.PRICE_CROSS: ui_text('alert.event.price_cross'),
     AlertKind.CHANGE_PERCENT: ui_text('alert.event.change_percent'),
@@ -238,12 +260,24 @@ class AlertRuleDialog(QDialog):
 class AlertPanel(QWidget):
     latest_changed = Signal(str)
 
-    def __init__(self, service: AlertActions, current_instrument, select_instrument, parent=None, *, instrument_name=None, notify=None, rise_fall_colors=None):
+    def __init__(
+        self,
+        service: AlertActions,
+        current_instrument,
+        select_instrument,
+        parent=None,
+        *,
+        instrument_name=None,
+        notify=None,
+        rise_fall_colors=None,
+        notify_batch=None,
+    ):
         super().__init__(parent)
         self.service, self.current_instrument, self.select_instrument = service, current_instrument, select_instrument
         self.select_sector = None
         self.instrument_name = instrument_name or (lambda key: key)
         self.notify = notify
+        self.notify_batch = notify_batch
         self.rise_fall_colors = rise_fall_colors or (lambda: ('#ff6575', '#35cf9b'))
         self.setObjectName('terminal_alert_panel')
         layout = QVBoxLayout(self)
@@ -280,6 +314,7 @@ class AlertPanel(QWidget):
         layout.addWidget(self.table)
         self._shown, self._name_width = None, 0
         self._latest = self.service.events[-1].event_id if self.service.events else None
+        self._seen = {event.event_id for event in self.service.events}
         self.refresh()
 
     def add_rule(self):
@@ -354,13 +389,25 @@ class AlertPanel(QWidget):
             self._read_on(kept, [event.event_id for event in events])
             self._name_width = max(self.table.sizeHintForColumn(1), self.table.horizontalHeader().sectionSizeHint(1))
             self._fit_name()
+        chronological = tuple(self.service.events)
+        new_events = [event for event in chronological if event.event_id not in self._seen]
+        if new_events:
+            self._seen.update(event.event_id for event in new_events)
+            if len(self._seen) > 10_000:
+                self._seen = {event.event_id for event in chronological}
         if events and events[0].event_id != self._latest:
-            event = events[0]
-            text = event_text(event)
-            self._latest = event.event_id
-            self.latest_changed.emit(text)
-            if self.notify is not None:
-                self.notify(text)
+            self._latest = events[0].event_id
+            self.latest_changed.emit(format_alert_line(events[0], names))
+        if new_events:
+            new_lines = tuple(format_alert_line(event, names) for event in new_events)
+            if self.notify_batch is not None:
+                self.notify_batch(new_lines)
+            elif self.notify is not None:
+                if len(new_lines) > 3:
+                    self.notify(format_alert_batch(new_lines))
+                else:
+                    for line in new_lines:
+                        self.notify(line)
 
     def _reading(self):
         """What the user has selected and looks at, by event: the newest one goes on top and moves every row below it."""

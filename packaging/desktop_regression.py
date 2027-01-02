@@ -2,7 +2,7 @@
 
 Only the regression job produces evidence and only the build job consumes it.
 The regression job runs as one matrix leg per shard of the existing CI partition
-(nine whole-module core shards plus the two-worker research group); the build job
+(eleven whole-module core shards plus the two-worker research group); the build job
 requires every shard and that their exact selections cover the full discovery once.
 Both independently identify current source/runtime/discovery; no arbitrary
 success file, missing cases, unknown skips or stale run can authorize freezing.
@@ -41,6 +41,8 @@ SHARDS = (
     'full-day',
     'full-day-by-hand',
     'full-day-matrix',
+    'close-review',
+    'market-review',
     'research',
 )
 ARTIFACT_PREFIX = 'desktop-full-regression-'

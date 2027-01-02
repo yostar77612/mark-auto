@@ -33,7 +33,11 @@ _LOCAL_SUFFIXES = ('.localhost', '.local', '.internal', '.lan', '.home', '.corp'
 _BLOCK_TAGS = frozenset(
     {'p', 'div', 'br', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'tr', 'section', 'article', 'pre', 'blockquote', 'table', 'ul', 'ol', 'dd', 'dt'}
 )
-_SKIP_TAGS = frozenset({'script', 'style', 'noscript', 'template', 'svg', 'iframe', 'object', 'embed', 'canvas', 'form', 'nav', 'footer'})
+_VOID_TAGS = frozenset({'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'})
+_HARD_SKIP_TAGS = frozenset({'script', 'style', 'noscript', 'template', 'svg', 'iframe', 'object', 'canvas'})
+_FORM_CONTROLS = frozenset({'button', 'select', 'option', 'optgroup', 'textarea', 'datalist'})
+_SECTION_SKIP_TAGS = frozenset({'nav', 'footer'})
+_CONTENT_TAGS = frozenset({'main', 'article'})
 _WALL_MARKERS = (
     'subscribe to continue',
     'subscribe to read',
@@ -152,31 +156,80 @@ def default_tls_context():
 class _Extractor(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.parts, self.title, self.skip, self.in_title, self.password = [], [], 0, False, False
+        self.parts, self.title, self.in_title, self.password = [], [], False, False
+        self._open, self._counts, self._hard_skip = [], {}, 0
+        self._sections = []
+
+    @property
+    def skip(self):
+        return self._hard_skip > 0 or (bool(self._sections) and self._sections[-1] is None)
+
+    def _hard(self, tag):
+        return tag in _HARD_SKIP_TAGS or (tag in _FORM_CONTROLS and self._counts.get('form', 0) > 0)
+
+    def _append(self, text):
+        self.parts.append((text, self._counts.get('form', 0)))
+
+    def _pop_to(self, index):
+        while len(self._open) > index:
+            closed = self._open.pop()
+            self._counts[closed] -= 1
+            if self._hard(closed):
+                self._hard_skip -= 1
+            elif closed in _SECTION_SKIP_TAGS:
+                start = self._sections.pop()
+                if start is not None and len(self._open) == index:
+                    del self.parts[start:]
 
     def handle_starttag(self, tag, attrs):
         if tag == 'input' and any(k == 'type' and (v or '').lower() == 'password' for k, v in attrs):
             self.password = True
         if tag == 'title':
             self.in_title = True
-        elif tag in _SKIP_TAGS:
-            self.skip += 1
-        elif tag in _BLOCK_TAGS:
-            self.parts.append('\n')
+        if tag in _VOID_TAGS:
+            if not self.skip and tag in _BLOCK_TAGS:
+                self._append('\n')
+            return
+        if tag in _CONTENT_TAGS and self._sections and not self._hard_skip:
+            # Keep tentative body text only if the section has no matching end tag.
+            for idx in range(len(self._sections) - 1, -1, -1):
+                if self._sections[idx] is not None:
+                    break
+                self._sections[idx] = len(self.parts)
+        if tag == 'option' and self._open and self._open[-1] == 'option':
+            self._pop_to(len(self._open) - 1)
+        self._open.append(tag)
+        self._counts[tag] = self._counts.get(tag, 0) + 1
+        if self._hard(tag):
+            self._hard_skip += 1
+        elif tag in _SECTION_SKIP_TAGS:
+            self._sections.append(None)
+        elif not self.skip and tag in _BLOCK_TAGS:
+            self._append('\n')
 
     def handle_endtag(self, tag):
         if tag == 'title':
             self.in_title = False
-        elif tag in _SKIP_TAGS and self.skip:
-            self.skip -= 1
-        elif tag in _BLOCK_TAGS:
-            self.parts.append('\n')
+        if tag in _VOID_TAGS:
+            return
+        if self._counts.get(tag):
+            for idx in range(len(self._open) - 1, -1, -1):
+                opened = self._open[idx]
+                if opened == tag:
+                    self._pop_to(idx)
+                    break
+                if opened in _HARD_SKIP_TAGS and tag not in _HARD_SKIP_TAGS:
+                    break
+                if tag != 'form' and self._hard(opened) and not self._hard(tag):
+                    break
+        if not self.skip and tag in _BLOCK_TAGS:
+            self._append('\n')
 
     def handle_data(self, data):
         if self.in_title:
             self.title.append(data)
         elif not self.skip:
-            self.parts.append(data)
+            self._append(data)
 
 
 def sanitize_text(text):
@@ -191,15 +244,24 @@ def sanitize_text(text):
 
 def extract_text(body, content_type):
     """Return (title, text, password_form)."""
+    return _extract_page(body, content_type)[:3]
+
+
+def _extract_page(body, content_type):
     if content_type == 'text/plain':
-        return '', sanitize_text(body), False
+        text = sanitize_text(body)
+        return '', text, False, text
     parser = _Extractor()
     try:
         parser.feed(body)
         parser.close()
     except (AssertionError, ValueError):
         pass
-    return sanitize_text(''.join(parser.title))[:300], sanitize_text(''.join(parser.parts)), parser.password
+    text = sanitize_text(''.join(part for part, _ in parser.parts))
+    wall_text = text
+    if 'form' in parser._counts:
+        wall_text = sanitize_text(''.join(part for part, depth in parser.parts if not depth)) or text
+    return sanitize_text(''.join(parser.title))[:300], text, parser.password, wall_text
 
 
 def _charset(content_type_header, body):
@@ -350,11 +412,11 @@ class Fetcher:
                 body = body[:MAX_PAGE_BYTES]
                 result['truncated'] = True
             result['bytes'] = len(body)
-            title, text, password = extract_text(body.decode(_charset(header, body), errors='replace'), kind)
-            lowered = text.lower()
+            title, text, password, wall_text = _extract_page(body.decode(_charset(header, body), errors='replace'), kind)
+            lowered = wall_text.lower()
             if password:
                 raise FetchBlocked('login_required')
-            if len(text) < 3000 and any(marker in lowered for marker in _WALL_MARKERS):
+            if len(wall_text) < 3000 and any(marker in lowered for marker in _WALL_MARKERS):
                 raise FetchBlocked('paywall')
             if not text:
                 raise FetchBlocked('empty_text', 'failed')

@@ -33,6 +33,24 @@ M1_UI = json.loads((ROOT / 'tests/fixtures/m1_u_ui_delta.json').read_text(encodi
 M2_POLICY = json.loads((ROOT / 'tests/fixtures/m2_policy_text_delta.json').read_text(encoding='utf-8'))
 M4A = json.loads((ROOT / 'tests/fixtures/m4a_maintenance_ui_delta.json').read_text(encoding='utf-8'))
 M3_CANDIDATE = json.loads((ROOT / 'tests/fixtures/m3_candidate_ui_delta.json').read_text(encoding='utf-8'))
+PR9_REFRESH = {
+    'removed': [
+        {'row': ['privacy_export_notice', '匯出檔案保留未遮罩的原始資料', True, False], 'count': 1},
+        {
+            'row': ['expiry_summary', '內建到期日僅涵蓋 202510–202609 月契約；其他月份或週契約請手動提供到期日，不推算。交易日曆仍須手動提供。', True, False],
+            'count': 1,
+        },
+        {'row': ['synthetic_quick_start', 'SYNTHETIC quick start', True, False], 'count': 1},
+    ],
+    'added': [
+        {'row': ['privacy_export_notice', '只遮蔽研究頁面。匯出檔案保留未遮罩的原始資料', True, False], 'count': 1},
+        {
+            'row': ['expiry_summary', '內建到期日僅涵蓋 202510–202612 月契約；其他月份或週契約請手動提供到期日，不推算。交易日曆仍須手動提供。', True, False],
+            'count': 1,
+        },
+        {'row': ['synthetic_quick_start', '快速開始（合成資料）', True, False], 'count': 1},
+    ],
+}
 
 
 def semantic_rows(rows):
@@ -144,6 +162,7 @@ class CharacterizationTests(unittest.TestCase):
                     M2_POLICY['refresh_states'],
                     M4A['refresh_states'][index],
                     M3_CANDIDATE['refresh_states'][index],
+                    PR9_REFRESH,
                 ),
                 index,
             )

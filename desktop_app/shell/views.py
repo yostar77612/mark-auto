@@ -114,6 +114,31 @@ class ViewCoordinator(PageContext):
         self.result_choice.blockSignals(False)
         self.show_result()
 
+    def _collect_saved_history_paths(self):
+        ranked = []
+        for path in (self.root / 'campaigns').glob('*/campaign.json'):
+            try:
+                mtime = path.stat().st_mtime_ns
+            except OSError:
+                mtime = -1
+            ranked.append((-mtime, str(path), path))
+        ranked.sort()
+        paths = [path for _, _, path in ranked]
+        selected = paths[:100]
+        active_folders = set()
+        if isinstance(self.active_candidate, dict) and self.active_candidate.get('campaign_folder'):
+            active_folders.add(str(self.active_candidate['campaign_folder']))
+        active_path = self.root / 'active_candidate.json'
+        if active_path.exists():
+            try:
+                saved = self.host.callbacks['read_json'](active_path)
+            except (ValueError, KeyError, TypeError, OSError):
+                saved = None
+            if isinstance(saved, dict) and saved.get('campaign_folder'):
+                active_folders.add(str(saved['campaign_folder']))
+        selected.extend(path for path in paths[100:] if path.parent.name in active_folders)
+        return selected, max(0, len(paths) - len(selected))
+
     def _refresh_saved_history(self):
         selection = self.root / 'selection.json'
         self.selection_status.setText(
@@ -126,17 +151,27 @@ class ViewCoordinator(PageContext):
             self.paper_policy.setPlainText(canonical_json(policy_value))
             self.policy_form.from_payload(policy_value)
             self._remember(self.paper_policy)
-        history = []
-        for p in sorted((self.root / 'campaigns').glob('*/*.json'))[:100]:
-            history.append({'file': str(p), 'content': self.host.callbacks['read_json'](p)})
+        selected_paths, omitted = self._collect_saved_history_paths()
+        history, unreadable = [], []
+        files = (p for campaign in selected_paths for p in sorted(campaign.parent.glob('*.json')))
+        for p in files:
+            try:
+                content = self.host.callbacks['read_json'](p)
+                if not isinstance(content, dict):
+                    raise ValueError('invalid_campaign_record')
+            except (ValueError, KeyError, TypeError, OSError):
+                unreadable.append(p)
+                continue
+            history.append({'file': str(p), 'content': content})
         self.history.setPlainText(canonical_json(history) if history else ui_text('ui.refresh_views.no_research'))
-        self.history_table.set_rows(
-            [
-                {'family': a.get('family'), 'sequence': a.get('sequence'), 'status': a.get('status'), 'strategy_hash': a.get('strategy_hash')}
-                for entry in history
-                for a in entry['content'].get('attempts', [])
-            ]
-        )
+        rows = [
+            {'family': a.get('family'), 'sequence': a.get('sequence'), 'status': a.get('status'), 'strategy_hash': a.get('strategy_hash')}
+            for entry in history
+            for a in entry['content'].get('attempts', [])
+        ]
+        for bad in unreadable:
+            rows.append({'family': bad.parent.name[:10], 'sequence': '-', 'status': ui_text('ui.refresh_views.unreadable_research_row'), 'strategy_hash': ''})
+        self.history_table.set_rows(rows)
         self.evaluation_table.set_rows(
             [
                 {
@@ -150,13 +185,23 @@ class ViewCoordinator(PageContext):
                 for row in rows
             ]
         )
+        notice = getattr(getattr(self, 'strategy_page', None), 'history_notice', None)
+        if notice is not None:
+            notes = []
+            if omitted:
+                notes.append(ui_text('ui.refresh_views.older_research_omitted').format(len(selected_paths), omitted))
+            if unreadable:
+                notes.append(ui_text('ui.refresh_views.unreadable_research_omitted').format(len(unreadable)))
+            text = '\n'.join(notes)
+            notice.setText(text)
+            notice.setVisible(bool(text))
         return history
 
     def _refresh_candidate_choices(self, history):
         selected_analysis = [item.data(Qt.ItemDataRole.UserRole) for item in self.analysis_candidates.selectedItems()]
         self.analysis_candidates.blockSignals(True)
         self.analysis_candidates.clear()
-        selected_ref = self.candidate_choice.currentData()
+        selected_ref = self.candidate_choice.currentData() or self.active_candidate
         self.candidate_choice.blockSignals(True)
         self.candidate_choice.clear()
         for entry in history:
@@ -198,8 +243,11 @@ class ViewCoordinator(PageContext):
     def _restore_active_candidate(self):
         active_candidate = self.root / 'active_candidate.json'
         if self.active_candidate is None and active_candidate.exists():
-            reference = self.host.callbacks['read_json'](active_candidate)
-            index = self.candidate_choice.findData(reference)
+            try:
+                reference = self.host.callbacks['read_json'](active_candidate)
+            except (ValueError, KeyError, TypeError, OSError):
+                reference = None
+            index = self.candidate_choice.findData(reference) if reference is not None else -1
             if index >= 0:
                 self.candidate_choice.setCurrentIndex(index)
                 self.use_candidate()

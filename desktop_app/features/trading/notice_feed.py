@@ -7,6 +7,7 @@ Nothing here can reach a broker: it only reads ``NoticeView`` values.
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import logging
+import re
 from zoneinfo import ZoneInfo
 
 from desktop_app.features.trading.shadow_panel import reason_text
@@ -36,12 +37,14 @@ _OWN_WORDS = {NOTICES_STOPPED: 'notice.state.stopped', READS_REFUSED: 'noticeui.
 # Exact canonical lowercase key tables matching desktop_app/strings/m12_notices.py; domain codes stay unchanged.
 _WHAT_KEYS = {
     'EXIT_UNSENT': 'notice.what.exit_unsent',
+    'EXIT_REJECTED': 'notice.what.exit_rejected',
     'EXIT_UNKNOWN': 'notice.what.exit_unknown',
     'EXIT_OVERDUE': 'notice.what.exit_overdue',
     'ORDER_UNKNOWN': 'notice.what.order_unknown',
     'LEDGER_FAILED': 'notice.what.ledger_failed',
     'ENGINE_FAULT': 'notice.what.engine_fault',
     'ENGINE_STALLED': 'notice.what.engine_stalled',
+    'ENGINE_RECOVERED': 'notice.what.engine_recovered',
     'BROKER_DISCONNECTED': 'notice.what.broker_disconnected',
     'RECONCILE_INTERRUPTED': 'notice.what.reconcile_interrupted',
     'MARKET_INTERRUPTED': 'notice.what.market_interrupted',
@@ -49,6 +52,7 @@ _WHAT_KEYS = {
     'STRATEGY_DISABLED': 'notice.what.strategy_disabled',
     'STRATEGY_EVIDENCE_EXPIRED': 'notice.what.strategy_evidence_expired',
     'SHADOW_STOPPED': 'notice.what.shadow_stopped',
+    'LEDGER_USAGE': 'notice.what.ledger_usage',
     'BACKUP_FAILED': 'notice.what.backup_failed',
     'BACKGROUND_FAULT': 'notice.what.background_fault',
     'SHADOW_ENTRY': 'notice.what.shadow_entry',
@@ -78,12 +82,14 @@ _ACTION_KEYS = {
     'PREPARE_AND_RESUME': 'notice.action.prepare_and_resume',
     'CHECK_STRATEGY': 'notice.action.check_strategy',
     'RERUN_RESEARCH': 'notice.action.rerun_research',
+    'CHECK_LEDGER': 'notice.action.check_ledger',
     'CHECK_DISK': 'notice.action.check_disk',
     'RESTART_WHEN_FLAT': 'notice.action.restart_when_flat',
     'READ_SUMMARY': 'notice.action.read_summary',
     'NOTHING': 'notice.action.nothing',
     'WATCH_PRICE': 'notice.action.watch_price',
     'CHECK_EXIT_ORDER': 'notice.action.check_exit_order',
+    'CHECK_REJECTED_EXIT': 'notice.action.check_rejected_exit',
     'WATCH_NEXT_SESSION': 'notice.action.watch_next_session',
 }
 _LEVEL_KEYS = {
@@ -133,12 +139,14 @@ ACTION_PAGES = {
     'CHECK_BROKER_ORDER': 3,
     'CHECK_BROKER_POSITION': 3,
     'CHECK_EXIT_ORDER': 3,
+    'CHECK_REJECTED_EXIT': 3,
     'WATCH_NEXT_SESSION': 3,
     'WATCH_PRICE': 3,
     'RESTART_AND_RECONCILE': 3,
     'RESTART_WHEN_FLAT': 3,
     'RECONNECT_BROKER': 5,
     'CHECK_CONNECTION': 5,
+    'CHECK_LEDGER': 5,
     'CHECK_DISK': 5,
     'PREPARE_AND_RESUME': 0,
     'CHECK_STRATEGY': 1,
@@ -162,7 +170,19 @@ def words(prefix: str, code: str, unknown: str = 'noticeui.unknown_code') -> str
         return ui_text(unknown)
 
 
+def _blocked_day(notice: NoticeView) -> str:
+    if notice.code == 'EXIT_UNSENT':
+        day = notice.subject.partition(' ')[2]
+        if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', day):
+            return day
+    return ''
+
+
 def what_text(notice: NoticeView) -> str:
+    if notice.code == 'LEDGER_USAGE' and notice.level == URGENT:
+        return ui_text('notice.what.ledger_limit')
+    if day := _blocked_day(notice):
+        return ui_text('m4.blocked').format(day)
     if notice.code == 'POSITION_MISMATCH' and read_reduction(notice.subject):
         return ui_text('m13b.notice_what')
     if notice.code in _OWN_WORDS:
@@ -179,6 +199,8 @@ def action_text(code: str) -> str:
 
 
 def _notice_action(notice: NoticeView) -> str:
+    if _blocked_day(notice):
+        return ui_text('m4.sale')
     if notice.code == 'POSITION_MISMATCH' and read_reduction(notice.subject):
         return ui_text('m13b.notice_action')
     return action_text(notice.action_code)
@@ -302,7 +324,10 @@ def _toast(notice: NoticeView, recovered: bool) -> Toast:
         if notice.notice_id.startswith(_OWN):
             lines.append(ui_text('noticeui.silent_over'))
         return Toast(ui_text('noticeui.toast_title').format(ui_text('noticeui.ended')), '\n'.join(lines), False, notice.notice_id, True)
-    lines = (what_text(notice), position_text(notice), _notice_action(notice))
+    what = what_text(notice)
+    if notice.level == URGENT and notice.code == 'BACKGROUND_FAULT' and notice.subject == 'TRADING':
+        what = ' '.join((ui_text('notice.task.trading'), what))
+    lines = (what, position_text(notice), _notice_action(notice))
     return Toast(ui_text('noticeui.toast_title').format(level_text(notice.level)), '\n'.join(lines), notice.level == URGENT, notice.notice_id)
 
 

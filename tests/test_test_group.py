@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests.fixture_python import fixture_python
 from tools import run_test_group as group
 
 
@@ -398,6 +399,7 @@ g.new_owned_tree=attach; g.tree_empty=empty; g.sys.platform='win32'
             self.assertTrue(report['cleanup_confirmed'])
 
     @unittest.skipUnless(sys.platform == 'win32', 'Native Windows descendant leak cleanup requires Windows')
+    @fixture_python()
     def test_native_windows_natural_parent_exit_with_descendant_cannot_pass(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

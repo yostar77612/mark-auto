@@ -325,6 +325,27 @@ def manual_capacity(engine: 'TradingEngine', book: ManualBook) -> ManualRiskCapa
     )
 
 
+def stock_sellable_day(calendar, day):
+    try:
+        return calendar.advance(day, 2).isoformat()
+    except DomainError:
+        return ''
+
+
+def lot_sellable_day(engine, state, lot):
+    if engine.catalog.resolve(lot.instrument_id).market is not Market.STOCK:
+        return ''
+    if lot.policy.kind is HoldingKind.INTRADAY:
+        record = next((row for row in state.strategies if (row.strategy_id, row.version) == (lot.strategy_id, lot.strategy_version)), None)
+        params = record.parameters if record else None
+        if params and params.stock_intraday_enabled and params.stock_intraday_confirmed and engine._strategy_capability(record).day_trade:
+            return ''
+    days = sorted(row.available_on for row in state.manual_acquisitions if row.lot_id == lot.lot_id)
+    if days:
+        return next((day for day in days if day > state.trading_day), days[-1]).isoformat()
+    return stock_sellable_day(engine.calendar, lot.entry_trade_date)
+
+
 def manual_stock_availability(engine: 'TradingEngine'):
     positions = []
     books = {book.book_id for book in engine.state.manual_books}

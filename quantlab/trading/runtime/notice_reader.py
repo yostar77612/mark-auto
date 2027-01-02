@@ -14,8 +14,9 @@ from decimal import Decimal
 import logging
 
 from quantlab.trading.application.ledger_correction_notice import observed_reductions
+from quantlab.trading.application.execution import is_program_exit
 from quantlab.trading.application.notice_contracts import read_reduction, scope_tag
-from quantlab.trading.application.manual_book import MANUAL_PREFIX
+from quantlab.trading.application.manual_book import MANUAL_PREFIX, lot_sellable_day
 from quantlab.trading.application.notice_center import Close, Fill, NoticeCenter, ShadowDay, shadow_day
 from quantlab.trading.application.notice_contracts import ClosingPoint
 from quantlab.trading.application.performance import liquidation_value
@@ -59,6 +60,7 @@ class NoticeReader:
     def __init__(self, bundle) -> None:
         self.bundle = bundle
         self._started: datetime | None = None  # the first look
+        self._last_pause = None
         self._now: datetime | None = None
         self._broker_ready = self._market_ready = False
         self._market_lost = False  # its connection, since the indices were last judged
@@ -90,11 +92,16 @@ class NoticeReader:
             self._settlements = self._part('settlement days', lambda: frozenset(bundle.research_strategies.settlement_days()), self._settlements)
         facts = self._snapshot(center, engine, state, now)
         fills = self._part('fills', lambda: self._simulated_fills(state, now), ()) + self._shadow(now)
+        pause = getattr(engine, 'recovered_pause', None)
+        if pause and pause != self._last_pause:
+            subject = ' – '.join(at.astimezone(TAIPEI).strftime('%Y-%m-%d %H:%M:%S') for at in pause)
+            fills += (Fill(f'recovered:{pause[1].isoformat()}', 'ENGINE_RECOVERED', subject),)
         closes, revoked = (), ()
         if state is not None and self._is_due('closes', _CLOSES_EVERY) or state is not None and state.environment is Environment.LOCAL:
             closes = self._part('closes', lambda: self._closes(engine, state), ())
             revoked = self._part('revoked closes', lambda: self._revoked(state), ())
         center.turn(facts, fills, closes, revoked)
+        self._last_pause = pause
         if self._is_due('days', _DAYS_EVERY):
             for day, late in center.due_days(now):
                 rows = self._part('shadow day', lambda day=day, late=late: self._day(day, late), None)
@@ -130,6 +137,7 @@ class NoticeReader:
             exits, sending, known = self._part('exits', lambda: self._exits(engine, state, reconciliation == UP), (None, (), True))
             entries, on_the_way = self._part('orders', lambda: self._entries(state), (None, ()))
             book = dict(
+                ledger_percent=self._part('ledger usage', lambda: int(engine.ledger_usage * 100), None),
                 exits=exits,
                 exits_known=known,
                 unknown_orders=entries,
@@ -170,12 +178,14 @@ class NoticeReader:
 
     def _faulted(self) -> tuple[str, ...]:
         faults = self.bundle.loop_faults
-        stages = []
+        stages = ['TRADING'] if faults.trading_interrupted() else []
         for stage, count in faults.counts.items():
             if stage == 'BACKUP':
                 continue  # a failed copy has its own notice
             if count != self._counts.get(stage, 0) or count and faults.failing.get(stage) and stage != 'REQUEST':
-                stages.append(stage)
+                # A short retry interrupts recovery but cannot start a notice.
+                if stage not in stages:
+                    stages.append('TRADING_RETRY' if stage == 'TRADING' else stage)
             self._counts[stage] = count
         stages += [stage for stage, thread in faults.threads if not thread.is_alive()]
         if self._unread:  # also since the last look: some parts are read after this
@@ -203,8 +213,8 @@ class NoticeReader:
 
     @staticmethod
     def _entries(state) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
-        """The instruments of entries whose result is unknown, and of those on their way to the broker."""
-        orders = [(order.plan.instrument_id, order.status) for order in state.orders if not order.plan.reduce_only]
+        """Entries and non-program orders use the general order warning."""
+        orders = [(order.plan.instrument_id, order.status) for order in state.orders if not is_program_exit(state, order)]
         intents = [(row.instrument_id, row.phase) for row in state.automatic.daily.intents if row.action == 'ENTRY']
         unknown = [key for key, status in orders if status is OrderStatus.UNKNOWN] + [key for key, phase in intents if phase == 'UNKNOWN']
         sending = [key for key, status in orders if status is OrderStatus.SUBMITTING] + [key for key, phase in intents if phase == 'CLAIMED']
@@ -214,20 +224,27 @@ class NoticeReader:
         """(instrument, code) of every exit that is due and in doubt, those on their way, and whether all positions could be judged.
 
         ``answering``: the broker tells its orders. What it does not tell may have been filled meanwhile."""
-        exits = [order for order in state.orders if order.plan.reduce_only]
+        exits = [order for order in state.orders if is_program_exit(state, order)]
+        observations = self._observed_rows(self.bundle.manual_runtime) or ()
         found = [(order.plan.instrument_id, notice_exits.IN_DOUBT) for order in exits if order.status is OrderStatus.UNKNOWN]
         sending = [(order.plan.instrument_id, notice_exits.IN_DOUBT) for order in exits if order.status is OrderStatus.SUBMITTING]
         known = True
         for lot in state.positions:
             if lot.quantity and lot.origin == 'MANAGED' and not lot.strategy_id.startswith(MANUAL_PREFIX):
-                code = self._part('exits', lambda lot=lot: self._watch.of(engine, state, lot), None)
+                code = self._part('exits', lambda lot=lot: self._watch.of(engine, state, lot, observations), None)
                 known = known and code is not None
                 if code == notice_exits.SENDING:
                     sending.append((lot.instrument_id, notice_exits.IN_DOUBT))
                 elif code in _UNFILLED and not answering:
                     known = False
+                elif code == notice_exits.REJECTED:
+                    found.append((f'{lot.instrument_id} {lot.quantity}', code))
                 elif code:
                     left = notice_exits.remaining(state, lot) if code in _UNFILLED or code == notice_exits.OVERDUE else ''
+                    if code == notice_exits.UNSENT and not lot.sellable_quantity:
+                        day = lot_sellable_day(engine, state, lot)
+                        if day > state.trading_day.isoformat():
+                            left = day
                     found.append((f'{lot.instrument_id} {left}'.rstrip(), code))
         return tuple(dict.fromkeys(found)), tuple(dict.fromkeys(sending)), known
 

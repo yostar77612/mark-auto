@@ -13,6 +13,7 @@ nothing yet, and that is not the same as nothing being wrong.
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+import re
 
 from .shadow_events import session_end, session_open
 
@@ -42,6 +43,7 @@ _NOW = timedelta(0)
 KINDS: Mapping[str, Kind] = {
     # An order on its way for a moment is no exit that was not sent.
     'EXIT_UNSENT': Kind(URGENT, 'CLOSE_AT_BROKER', timedelta(seconds=10), 'EXIT'),
+    'EXIT_REJECTED': Kind(URGENT, 'CHECK_REJECTED_EXIT', _NOW, 'EXIT'),
     'EXIT_UNKNOWN': Kind(URGENT, 'CHECK_BROKER_ORDER', _NOW, 'EXIT'),
     'EXIT_OVERDUE': Kind(URGENT, 'CLOSE_AT_BROKER', timedelta(seconds=10), 'EXIT'),
     # The order is at the broker: closing by hand as well would sell twice, and once it is cancelled the engine sends another
@@ -68,6 +70,7 @@ KINDS: Mapping[str, Kind] = {
     'STRATEGY_DISABLED': Kind(INFO, 'CHECK_STRATEGY'),  # his own doing
     'STRATEGY_EVIDENCE_EXPIRED': Kind(WARNING, 'RERUN_RESEARCH'),
     'SHADOW_STOPPED': Kind(WARNING, 'CHECK_DISK'),
+    'LEDGER_USAGE': Kind(WARNING, 'CHECK_LEDGER'),
     'BACKUP_FAILED': Kind(WARNING, 'CHECK_DISK'),
     'BACKGROUND_FAULT': Kind(WARNING, 'RESTART_WHEN_FLAT'),
     'SHADOW_ENTRY': Kind(INFO, 'NOTHING'),
@@ -77,6 +80,7 @@ KINDS: Mapping[str, Kind] = {
     'SUMMARY_READY': Kind(INFO, 'READ_SUMMARY'),
     'SUMMARY_PARTIAL': Kind(INFO, 'READ_SUMMARY'),
     'UNOBSERVED_SESSIONS': Kind(INFO, 'NOTHING'),
+    'ENGINE_RECOVERED': Kind(INFO, 'PREPARE_AND_RESUME'),
 }
 # They happen; they do not last.
 EVENTS = frozenset(code for code, kind in KINDS.items() if kind.level == INFO)
@@ -139,6 +143,7 @@ class Snapshot:
     shadow: str = ''
     shadow_code: str = ''
     backup: str = ''
+    ledger_percent: int | None = None
     faulted: tuple[str, ...] = ()  # the background loops that met an unexpected exception since the last look
     market_connected: bool = False
     settlements: frozenset[date] | None = None  # the days that close at 13:30
@@ -176,6 +181,10 @@ def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str
     def add(code: str, subject: str = '', *, position: str = facts.position, level: str = '', **more) -> None:
         raised.append(Condition(code, subject, level or KINDS[code].level, position, **more))
 
+    if facts.ledger_percent is None:
+        undecided.add('LEDGER_USAGE')
+    elif facts.ledger_percent >= 50:
+        add('LEDGER_USAGE', level=URGENT if facts.ledger_percent >= 75 else WARNING)
     if facts.lock is None:
         undecided.update(_LOCKS.values())
     elif facts.lock:
@@ -185,7 +194,8 @@ def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str
     if facts.exits is None or not facts.exits_known:
         undecided.update(_EXITS)
     for subject, code in dict.fromkeys(facts.exits or ()):
-        add(code, subject, position=YES if code != 'EXIT_UNKNOWN' else UNKNOWN)
+        blocked = code == 'EXIT_UNSENT' and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', subject.partition(' ')[2])
+        add(code, subject, position=YES if code != 'EXIT_UNKNOWN' else UNKNOWN, level=WARNING if blocked else KINDS[code].level)
     if facts.unknown_orders is None:
         undecided.add('ORDER_UNKNOWN')
     for subject in dict.fromkeys(facts.unknown_orders or ()):
@@ -249,8 +259,10 @@ def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str
         elif part == DOWN:
             add(code, position=NO, detail=detail)
     for stage in facts.faulted:
-        if not (facts.lock and stage in ('HEARTBEAT', 'TRADING')):  # the lock says more
-            add('BACKGROUND_FAULT', stage)
+        if stage == 'TRADING_RETRY':
+            undecided.add(('BACKGROUND_FAULT', 'TRADING'))
+        elif not (facts.lock and stage in ('HEARTBEAT', 'TRADING')):  # the lock says more
+            add('BACKGROUND_FAULT', stage, level=URGENT if stage == 'TRADING' and facts.position == YES else WARNING)
     return Judgement(tuple(raised), frozenset(undecided), None if facts.strategies is None else facts.position, facts.ended)
 
 
@@ -358,12 +370,17 @@ class Episodes:
                 self._seen[row.key] = now
                 return []
             notice = Notice(f'{row.code}:{row.subject}:{now.isoformat()}', row.code, row.subject, row.level, row.position, row.detail, now, now)
-            if KINDS[row.code].clear and row.key in self.ended and _within(self.ended[row.key], now, FLAPPING_FOR):
+            if (
+                row.key != ('BACKGROUND_FAULT', 'TRADING')
+                and KINDS[row.code].clear
+                and row.key in self.ended
+                and _within(self.ended[row.key], now, FLAPPING_FOR)
+            ):
                 self._flapping.add(row.key)
             self.active[row.key], self.told[row.key] = notice, now
             return [*changes, ('START', notice)]
         worse = row.level == URGENT != notice.level
-        due = row.level == URGENT and not _within(notice.notified_at, now, REPEAT_EVERY)
+        due = row.level == URGENT and row.code != 'LEDGER_USAGE' and not _within(notice.notified_at, now, REPEAT_EVERY)
         moved = row.position != notice.position
         notice = replace(notice, level=URGENT if worse else notice.level, position=row.position, notified_at=now if worse or due else notice.notified_at)
         self.active[row.key] = notice

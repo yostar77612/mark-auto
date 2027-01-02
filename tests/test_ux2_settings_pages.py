@@ -135,11 +135,13 @@ class SettingsTabTests(unittest.TestCase):
         section = sections[0]
         self.assertIs(section, self.window.notification_settings)
         self.assertFalse(any(lbl.text() == ui_text('ux2.settings.notifications_empty') for lbl in page.findChildren(QLabel)))
-        self.assertEqual(page.findChildren(QAbstractButton), [section.windows])
+        self.assertEqual(page.findChildren(QAbstractButton), [section.windows, section.alert_windows])
         self.assertEqual(page.findChildren(QLineEdit) + page.findChildren(QComboBox), [])
         self.show_tab('notifications')
         self.assertTrue(section.windows.isVisibleTo(self.window))
         self.assertTrue(section.windows.isChecked())
+        self.assertTrue(section.alert_windows.isVisibleTo(self.window))
+        self.assertTrue(section.alert_windows.isChecked())
         saved: list[list[str]] = []
         self.window.notice_desk._save = lambda values: saved.append(list(values))
         section.windows.setChecked(False)

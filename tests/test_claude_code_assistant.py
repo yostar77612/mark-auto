@@ -99,13 +99,19 @@ class ClaudeCodeReplyTests(unittest.TestCase):
             'is_error': completed(is_error=True),
             'not success': completed(subtype='error_max_turns'),
             'empty': completed('   '),
-            'too long': completed('字' * 3000),
             'result not text': completed(result=['x']),
             'failed exit, no output': SimpleNamespace(returncode=1, stdout='', stderr='secret path C:/x'),
         }
         for name, response in cases.items():
             with self.subTest(name):
                 self.assertEqual(reply(runner=Runner(response))[0], REFUSAL)
+
+    def test_too_long_reply_is_truncated_at_a_utf8_boundary(self):
+        result = reply(runner=Runner(completed('字' * 3000)))[0]
+        self.assertIs(result['ok'], True)
+        self.assertIs(result['truncated'], True)
+        self.assertEqual(result['text'], '字' * (8192 // 3))
+        self.assertLessEqual(len(result['text'].encode('utf-8')), 8192)
 
     def test_a_signed_out_claude_code_asks_the_user_to_log_in(self):
         signed_out = completed('Not logged in · Please run /login', is_error=True)

@@ -196,6 +196,8 @@ class SettingsAndStrategyPinTests(unittest.TestCase):
             strategy.risk_fraction * 100,
         )
         text += '\n' + ui_text('v2.expiry_summary').format(ui_text('v2.expiry_exit'), ui_text('v2.no_roll_target'))
+        text += '\n' + ui_text('m4.sale')
+        text += '\n' + ui_text('m4.example').format(self.window.state.trading_day, ui_text('watch.unknown'))
         self.assertEqual(self.press('deploy_button'), ((self.command(UiAction.DEPLOY, 'strategy-1:1'),), (text,)))
         self.assertEqual(self.press('deploy_button', answer=False), ((), (text,)))
 

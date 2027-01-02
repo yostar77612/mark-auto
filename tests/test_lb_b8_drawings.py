@@ -267,9 +267,9 @@ class DrawingPaintTests(unittest.TestCase):
                 position, price = cd.project_anchor(a, aggregated)
                 start, end = self.chart.visible_range
                 rect = self.chart.price_rect
-                # Independent expected scale: source low=1 high=3, padding=0.5.
+                # Independent expected scale: low=1, high=3, padding=6% of 2 = 0.12 per side.
                 xx = rect.left() + (position - start + 0.5) * rect.width() / (end - start)
-                yy = rect.bottom() - (float(price) - 0.5) / 3 * rect.height()
+                yy = rect.bottom() - (float(price) - 0.88) / 2.24 * rect.height()
                 self.assertTrue(
                     any(image.pixelColor(round(xx) + dx, round(yy) + dy).name() == '#64d9df' for dx in (-1, 0, 1) for dy in (-1, 0, 1)),
                     (timeframe, drawing, xx, yy),
