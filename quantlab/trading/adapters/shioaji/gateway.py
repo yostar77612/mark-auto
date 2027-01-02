@@ -352,6 +352,8 @@ class ShioajiAdapter:
             return SubmissionReceipt(local_order_id, None, OrderStatus.UNKNOWN, self.clock.now(), False, 'outcome_unknown')
         try:
             normalized = order_from_sdk(trade, local_order_id, plan, binding, self.clock.now())
+            if normalized.status is OrderStatus.SUBMITTING and not normalized.broker_order_ref.strip():
+                return SubmissionReceipt(local_order_id, None, OrderStatus.UNKNOWN, self.clock.now(), False, 'outcome_unknown')
             self.trades[local_order_id], self.orders[local_order_id] = trade, normalized
             self._record(normalized)
         except Exception:
@@ -507,6 +509,8 @@ class ShioajiAdapter:
                 ):
                     raise DomainError('reconciliation_required', 'owned broker order economics changed outside this intent')
             normalized = order_from_sdk(trade, previous.local_order_id, previous.plan, self.bindings[previous.plan.instrument_id], self.clock.now())
+            if normalized.status is OrderStatus.SUBMITTING and previous.status is not OrderStatus.SUBMITTING:
+                normalized = replace(normalized, status=OrderStatus.UNKNOWN)
             if normalized.cumulative_quantity < previous.cumulative_quantity:
                 raise DomainError('reconciliation_required', 'broker cumulative fill regressed')
             if (normalized.status, normalized.cumulative_quantity) != (previous.status, previous.cumulative_quantity):

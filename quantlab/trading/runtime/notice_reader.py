@@ -14,6 +14,7 @@ from decimal import Decimal
 import logging
 
 from quantlab.trading.application.ledger_correction_notice import observed_reductions
+from quantlab.trading.application.execution import is_program_exit
 from quantlab.trading.application.notice_contracts import read_reduction, scope_tag
 from quantlab.trading.application.manual_book import MANUAL_PREFIX
 from quantlab.trading.application.notice_center import Close, Fill, NoticeCenter, ShadowDay, shadow_day
@@ -203,8 +204,8 @@ class NoticeReader:
 
     @staticmethod
     def _entries(state) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
-        """The instruments of entries whose result is unknown, and of those on their way to the broker."""
-        orders = [(order.plan.instrument_id, order.status) for order in state.orders if not order.plan.reduce_only]
+        """Entries and non-program orders use the general order warning."""
+        orders = [(order.plan.instrument_id, order.status) for order in state.orders if not is_program_exit(state, order)]
         intents = [(row.instrument_id, row.phase) for row in state.automatic.daily.intents if row.action == 'ENTRY']
         unknown = [key for key, status in orders if status is OrderStatus.UNKNOWN] + [key for key, phase in intents if phase == 'UNKNOWN']
         sending = [key for key, status in orders if status is OrderStatus.SUBMITTING] + [key for key, phase in intents if phase == 'CLAIMED']
@@ -214,18 +215,21 @@ class NoticeReader:
         """(instrument, code) of every exit that is due and in doubt, those on their way, and whether all positions could be judged.
 
         ``answering``: the broker tells its orders. What it does not tell may have been filled meanwhile."""
-        exits = [order for order in state.orders if order.plan.reduce_only]
+        exits = [order for order in state.orders if is_program_exit(state, order)]
+        observations = self._observed_rows(self.bundle.manual_runtime) or ()
         found = [(order.plan.instrument_id, notice_exits.IN_DOUBT) for order in exits if order.status is OrderStatus.UNKNOWN]
         sending = [(order.plan.instrument_id, notice_exits.IN_DOUBT) for order in exits if order.status is OrderStatus.SUBMITTING]
         known = True
         for lot in state.positions:
             if lot.quantity and lot.origin == 'MANAGED' and not lot.strategy_id.startswith(MANUAL_PREFIX):
-                code = self._part('exits', lambda lot=lot: self._watch.of(engine, state, lot), None)
+                code = self._part('exits', lambda lot=lot: self._watch.of(engine, state, lot, observations), None)
                 known = known and code is not None
                 if code == notice_exits.SENDING:
                     sending.append((lot.instrument_id, notice_exits.IN_DOUBT))
                 elif code in _UNFILLED and not answering:
                     known = False
+                elif code == notice_exits.REJECTED:
+                    found.append((f'{lot.instrument_id} {lot.quantity}', code))
                 elif code:
                     left = notice_exits.remaining(state, lot) if code in _UNFILLED or code == notice_exits.OVERDUE else ''
                     found.append((f'{lot.instrument_id} {left}'.rstrip(), code))

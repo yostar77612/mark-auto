@@ -1,15 +1,25 @@
 """Completed-bar execution and durable protective exits using trusted cached facts."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
+from functools import partial
 import re
 from typing import TYPE_CHECKING
 
-from . import automatic_state as claims
+from . import automatic_state as claims, daily_state as daily_claims
 from .account_risk import assert_account_resume, observe_account_limits
-from .automatic_capacity import assert_automatic_observation, automatic_daily_pnl, shared_sim_allocations
+from .automatic_capacity import assert_automatic_observation, automatic_daily_pnl, latest_protective_observation, shared_sim_allocations
 from .coordinator import _entry_decision, _exit_decision
-from .execution import ExecutionService
+from .execution import (
+    ExecutionService,
+    _is_owner_submitted,
+    awaiting_report,
+    expire_pending_submissions,
+    has_awaiting_report,
+    is_awaiting_submit,
+    is_program_exit,
+)
+from .exit_history import ExitHistory, exit_cancel_kind
 from .preflight import assert_preflight
 from .research_model_execution import (
     evaluate_intraday_research_model,
@@ -20,20 +30,26 @@ from .research_model_execution import (
 from .sessions import resolve_session
 from .state import ACTIVE
 from quantlab.trading.domain.auto_cycle import (
+    EXIT_REJECT_THRESHOLD,
     RETRY_INTERVAL,
+    TAIPEI,
     EvaluationCursor,
     complete_buckets,
     evaluation_key,
     evaluation_key_matches,
+    exit_price_worsened,
+    exit_retry_interval,
     force_exit_due,
     force_exit_window,
     position_overdue,
+    quote_usable,
 )
 from quantlab.trading.domain.automatic_calendar import automatic_day_calendar, calendar_for_instrument
 from quantlab.trading.domain.live_bars import LiveBar
-from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderStatus
+from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderStatus, Side
 from quantlab.trading.domain.strategy import CompletedBar, is_index_future_contract, is_intraday_research_model, is_mxf, is_tmf, resolve_tmf_near
 from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.ports.manual import ManualAccountObservation
 
 if TYPE_CHECKING:
     from .engine import TradingEngine
@@ -222,7 +238,11 @@ def _decision_key(cursor: EvaluationCursor) -> str:
 
 
 def _cursor_orders(engine, cursor):
-    return tuple(order for order in engine.state.orders if evaluation_key_matches(order.key, cursor))
+    return tuple(
+        order
+        for order in engine.state.orders
+        if evaluation_key_matches(order.key, cursor) and (not order.plan.reduce_only or is_program_exit(engine.state, order))
+    )
 
 
 def _evaluation_result(engine, cursor, previous_order_id=''):
@@ -238,6 +258,125 @@ def _evaluation_result(engine, cursor, previous_order_id=''):
     return status, selected.order_id
 
 
+def _is_owner_exit_order(state, order) -> bool:
+    return _is_owner_submitted(state, order) or any(
+        req.operation == 'AMEND' and req.order_id == order.order_id and req.status != 'REJECTED' for req in state.manual_requests
+    )
+
+
+def _today_program_exits(state, lot_id: str) -> tuple:
+    today = state.trading_day
+    return tuple(
+        order
+        for order in state.orders
+        if order.plan.exit_lot_id == lot_id
+        and is_program_exit(state, order)
+        and order.plan.environment is Environment.BROKER_SIMULATION
+        and order.plan.decision_at.astimezone(TAIPEI).date() == today
+    )
+
+
+def _today_lot_exits(engine, lot_id: str) -> tuple:
+    """Also require a fresh observation after we cancel an owner's order in the forced window."""
+    today = engine.state.trading_day
+    cancels = _exit_cancel_history(engine)
+    return tuple(
+        order
+        for order in engine.state.orders
+        if order.plan.reduce_only
+        and order.plan.exit_lot_id == lot_id
+        and order.plan.environment is Environment.BROKER_SIMULATION
+        and (
+            (is_program_exit(engine.state, order) and order.plan.decision_at.astimezone(TAIPEI).date() == today)
+            or (order.order_id in cancels and cancels[order.order_id][1].astimezone(TAIPEI).date() == today)
+        )
+    )
+
+
+def _consecutive_rejected(orders: tuple) -> int:
+    count = 0
+    for order in reversed(orders):
+        if order.status is OrderStatus.REJECTED:
+            count += 1
+        else:
+            break
+    return count
+
+
+def _record_exit_rejection_pause(engine, lot_id: str) -> int:
+    streak = _consecutive_rejected(_today_program_exits(engine.state, lot_id))
+    if streak >= EXIT_REJECT_THRESHOLD:
+        pause_automatic(engine, 'exit_rejected')
+    return streak
+
+
+def _submitted_with_broker_ref(engine, order) -> bool:
+    history = getattr(engine, 'exit_history', None)
+    return bool(order.broker_ref and history is not None and history.numbered.get(order.order_id) == order.broker_ref)
+
+
+def _exit_cancel_history(engine) -> dict[str, tuple[int, datetime]]:
+    history = getattr(engine, 'exit_history', None)
+    if history is None:  # In-memory engines have no journal and supply their event list.
+        history = ExitHistory()
+        for kind, _ in engine.events:
+            history.record(kind)
+    return history.cancels
+
+
+def _healthy_broker_order_confirmed(engine, order) -> bool:
+    now = engine.clock.now()
+    obs = latest_protective_observation(engine, order.plan.account_ref)
+    if (
+        not isinstance(obs, ManualAccountObservation)
+        or obs.environment is not Environment.BROKER_SIMULATION
+        or obs.source != 'SHIOAJI_SCOPED_REFRESH_HEALTHY'
+        or obs.unmapped
+        or not 0 <= (now - obs.as_of).total_seconds() <= 30
+    ):
+        return False
+    validator = getattr(engine, 'automatic_observation_validator', None)
+    if callable(validator):
+        try:
+            validator(order.plan.account_ref, obs)
+        except DomainError:
+            return False
+    return any(
+        row.local_order_id == order.order_id
+        and row.broker_order_ref == order.broker_ref
+        and row.status is order.status
+        and row.cumulative_quantity == order.filled
+        for row in obs.orders
+    )
+
+
+def _in_forced_exit_window(engine, lot_id: str) -> bool:
+    lot = next((row for row in engine.state.positions if row.lot_id == lot_id and row.quantity), None)
+    if lot is None:
+        return False
+    try:
+        spec = engine.catalog.resolve(lot.instrument_id)
+        session = calendar_for_instrument(engine.calendar, spec).day_session(lot.holding_origin)
+        window = force_exit_window(lot.policy.kind, spec.market, session)
+    except DomainError:
+        return False
+    return window is not None and engine.clock.now() >= window.due_at
+
+
+def _exit_observation_confirmed(engine, lot, last_order, now) -> bool:
+    if not last_order.broker_ref:
+        return True
+    obs = latest_protective_observation(engine, lot.account_ref)
+    cancels = _exit_cancel_history(engine)
+    cancel_at = cancels[last_order.order_id][1] if last_order.order_id in cancels else None
+    anchor = max(last_order.plan.decision_at, cancel_at) if cancel_at is not None else last_order.plan.decision_at
+    if not isinstance(obs, ManualAccountObservation) or not 0 <= (now - obs.as_of).total_seconds() <= 30 or obs.as_of < anchor:
+        return False
+    return any(
+        row.local_order_id == last_order.order_id and row.status is last_order.status and row.cumulative_quantity == last_order.filled for row in obs.orders
+    )
+
+
 def _sync_results(engine, *, observed: bool = False) -> None:
     for row in tuple(engine.state.automatic.evaluations):
         status, order_id = _evaluation_result(engine, row.cursor, row.order_id)
@@ -245,7 +384,12 @@ def _sync_results(engine, *, observed: bool = False) -> None:
             # 'order_result_unknown' stops the forced exits from being repeated. An entry the broker had accepted, whose cancel
             # got no answer, is no doubt about an exit, and what it may still fill has to be closed.
             unknown = [order for order in _cursor_orders(engine, row.cursor) if order.status is OrderStatus.UNKNOWN]
-            accepted_entries = all(order.broker_ref and not order.plan.reduce_only for order in unknown)
+            accepted_entries = row.phase == 'COMPLETED' and all(
+                order.broker_ref
+                and not order.plan.reduce_only
+                and (row.order_result in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED) or order.order_id in engine.entry_cancels)
+                for order in unknown
+            )
             reason = 'entry_cancel_unknown' if accepted_entries else 'order_result_unknown'
             updated = replace(row, order_result=status, order_id=row.order_id or order_id)
             automatic = claims.pause(
@@ -269,13 +413,38 @@ def _sync_results(engine, *, observed: bool = False) -> None:
                     observed=observed,
                 ),
             )
+    for intent in tuple(engine.state.automatic.daily.intents):
+        if intent.phase != 'CLAIMED':
+            continue
+        order = next((row for row in engine.state.orders if row.key == intent.key and (not intent.order_id or row.order_id == intent.order_id)), None)
+        if order is not None and order.status not in UNCERTAIN:
+            daily = daily_claims.record_result(engine.state.automatic.daily, intent.key, known=True, order_id=order.order_id)
+            _store(engine, 'daily_dispatch_observed', replace(engine.state.automatic, daily=daily))
     for row in tuple(engine.state.automatic.forced_attempts):
         order = next((order for order in engine.state.orders if order.key == row.key), None)
         if order is None or order.status == row.status:
             continue
-        # UNKNOWN is resolved only by an explicit reconcile action. A canceled
-        # request must have reached the durable local report ledger first.
-        if row.status is OrderStatus.UNKNOWN and not observed:
+        # UNKNOWN resolves by explicit reconcile, or automatically in the forced-exit window
+        # when the broker gave an order ref at submit and a healthy account query confirms a definite status.
+        auto_recover = (
+            row.status is OrderStatus.UNKNOWN
+            and not observed
+            and order.status not in UNCERTAIN
+            and _submitted_with_broker_ref(engine, order)
+            and _healthy_broker_order_confirmed(engine, order)
+            and _in_forced_exit_window(engine, row.lot_id)
+        )
+        cancel_unconfirmed = (
+            row.status is OrderStatus.CANCEL_PENDING
+            and order.status in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED)
+            and _healthy_broker_order_confirmed(engine, order)
+        )
+        late_rejected = (
+            row.status in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED, OrderStatus.CANCEL_PENDING)
+            and order.status is OrderStatus.REJECTED
+            and _healthy_broker_order_confirmed(engine, order)
+        )
+        if row.status is OrderStatus.UNKNOWN and not observed and not auto_recover:
             continue
         _store(
             engine,
@@ -286,7 +455,7 @@ def _sync_results(engine, *, observed: bool = False) -> None:
                 row.attempt,
                 order.status,
                 order_id=order.order_id,
-                observed=observed or order.status is OrderStatus.CANCELED,
+                observed=observed or auto_recover or cancel_unconfirmed or late_rejected or order.status is OrderStatus.CANCELED,
             ),
         )
 
@@ -299,7 +468,11 @@ def _owned_automatic_order(engine, order, force_keys) -> bool:
     if record.form.environment is not plan.environment or plan.environment is not Environment.BROKER_SIMULATION:
         return False
     prefix = f'auto:{plan.strategy_id}:{plan.strategy_version}:{plan.instrument_id}:{record.parameters.bar_interval}:'
-    if not (order.key.startswith(prefix) or order.key in force_keys):
+    if plan.reduce_only and not is_program_exit(engine.state, order):
+        return False
+    if (not plan.reduce_only or order.key.startswith('auto:')) and not order.key.startswith(prefix):
+        return False
+    if order.key.startswith('forced-exit:') and order.key not in force_keys:
         return False
     if plan.instrument_id == record.form.instrument_id:
         return True
@@ -410,7 +583,11 @@ def on_completed_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> Non
     with engine.lock:
         _assert_simulation(engine)
         cache = remember_bars(engine, bars)
+        expire_pending_submissions(engine)
+        _sync_results(engine)
         if engine.state.automatic.auto_paused:
+            return
+        if has_awaiting_report(engine, engine.clock.now()):
             return
         from .daily_execution import scheduled_waiting
 
@@ -457,10 +634,18 @@ def on_completed_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> Non
                     key, code = _decision_key(cursor), ''
                     try:
                         for lot in owned:
-                            if lot.instrument_id == instrument_id:
-                                _exit_decision(
-                                    engine, lot, history, intraday_timer=False, evaluate_signal=True, as_of=bar.end, decision_key=key + ':exit:' + lot.lot_id
+                            if lot.instrument_id == instrument_id and not _today_program_exits(engine.state, lot.lot_id):
+                                send = partial(
+                                    _exit_decision,
+                                    engine,
+                                    lot,
+                                    history,
+                                    intraday_timer=False,
+                                    evaluate_signal=True,
+                                    as_of=bar.end,
+                                    decision_key=key + ':exit:' + lot.lot_id,
                                 )
+                                _submit_managed_exit(engine, lot, send)
                         enters = not exits_only and not claims.entry_expired(automatic, cursor)
                         if enters and not engine.journal_nearly_full and record.state == 'ACTIVE' and instrument_id == entry_id:
                             _entry_decision(engine, record, history, decision_key=key, as_of=bar.end)
@@ -470,6 +655,17 @@ def on_completed_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> Non
                         code = error.code
                     result, order_id = _evaluation_result(engine, cursor)
                     result = OrderStatus.UNKNOWN if result is None and code == 'outcome_unknown' else result
+                    if (
+                        result is OrderStatus.SUBMITTING
+                        and not code
+                        and any(is_awaiting_submit(order, engine.clock.now()) for order in _cursor_orders(engine, cursor))
+                    ):
+                        evals = tuple(
+                            replace(row, order_result=OrderStatus.SUBMITTING, order_id=order_id) if row.cursor == cursor else row
+                            for row in engine.state.automatic.evaluations
+                        )
+                        _store(engine, 'automatic_evaluation_submitting', replace(engine.state.automatic, evaluations=evals))
+                        return
                     _store(
                         engine,
                         'automatic_evaluation_completed',
@@ -528,34 +724,168 @@ def _cancel_exit(engine, order) -> None:
     guard = getattr(engine, 'automatic_submission_guard', None)
     if not callable(guard):
         raise DomainError('capability_missing', 'current owner execution guard is required')
+    now = engine.clock.now()
+
+    def persist(kind: str, proposed) -> None:
+        if kind == 'cancel_pending' and order.plan.reduce_only:
+            kind = exit_cancel_kind(order.order_id, now)
+        engine._persist(kind, proposed)
+
     with guard(order.plan.account_ref, reduce_only=True):
-        service = ExecutionService(engine.gateways[order.plan.account_ref], engine._persist, engine.fence, engine.clock.now)
+        service = ExecutionService(engine.gateways[order.plan.account_ref], persist, engine.fence, engine.clock.now)
         service.cancel(engine.state, order.order_id)
+        # Only a successful automatic cancel receipt bridges the gap to the next account read.
+        if is_program_exit(engine.state, order) and not _is_owner_exit_order(engine.state, order):
+            engine.awaiting_exit_cancels = {*getattr(engine, 'awaiting_exit_cancels', ()), order.order_id}
+
+
+def _submit_managed_exit(engine, lot, send_fn) -> None:
+    before_ids = {order.order_id for order in engine.state.orders}
+    try:
+        send_fn()
+    except DomainError:
+        if engine.storage_failed:
+            raise
+        created = next((order for order in reversed(_today_program_exits(engine.state, lot.lot_id)) if order.order_id not in before_ids), None)
+        if created is None or created.status is not OrderStatus.REJECTED:
+            raise
+    _record_exit_rejection_pause(engine, lot.lot_id)
+
+
+def _awaiting_instrument_report(engine, lot, now) -> bool:
+    return any(
+        order.plan.account_ref == lot.account_ref and order.plan.instrument_id == lot.instrument_id and awaiting_report(engine, order, now)
+        for order in engine.state.orders
+    )
+
+
+def _manage_non_forced_exit(engine, lot, record, spec) -> None:
+    now = engine.clock.now()
+    today_exits = _today_program_exits(engine.state, lot.lot_id)
+    if _consecutive_rejected(today_exits) >= EXIT_REJECT_THRESHOLD:
+        pause_automatic(engine, 'exit_rejected')
+    pending = tuple(order for order in engine.state.orders if order.plan.reduce_only and order.plan.exit_lot_id == lot.lot_id and order.status in ACTIVE)
+    if pending:
+        if any(order.status is OrderStatus.UNKNOWN for order in pending):
+            pause_automatic(engine, 'order_result_unknown')
+            return
+        if any(order.status in UNCERTAIN for order in pending):
+            return
+        if any(not is_program_exit(engine.state, order) or _is_owner_exit_order(engine.state, order) for order in pending):
+            return
+        session = calendar_for_instrument(engine.calendar, spec).day_session(engine.state.trading_day)
+        if not session.opens_at <= now < session.closes_at:
+            return
+        order = pending[-1]
+        cancels = _exit_cancel_history(engine)
+        extra_cancels = sum(
+            max(0, cancels[row.order_id][0] - (1 if row.status is OrderStatus.CANCELED else 0)) for row in today_exits if row.order_id in cancels
+        )
+        attempts_so_far = max(0, len(today_exits) - 1) + extra_cancels
+        interval = exit_retry_interval(attempts_so_far, 0, forced=False)
+        last_cancel_at = cancels[order.order_id][1] if order.order_id in cancels else None
+        anchor = max(order.plan.decision_at, last_cancel_at) if last_cancel_at is not None else order.plan.decision_at
+        if now - anchor < interval:
+            return
+        if not exit_price_worsened(order.plan.side, order.plan.limit_price, engine.quotes.get(lot.instrument_id), now):
+            return
+        _cancel_exit(engine, order)
+        _sync_results(engine)
+        return
+    if _awaiting_instrument_report(engine, lot, now):
+        return
+    if today_exits:
+        last = today_exits[-1]
+        if last.status not in (OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.FILLED):
+            return
+        session = calendar_for_instrument(engine.calendar, spec).day_session(engine.state.trading_day)
+        if not session.opens_at <= now < session.closes_at:
+            return
+        if not _exit_observation_confirmed(engine, lot, last, now):
+            return
+        cancels = _exit_cancel_history(engine)
+        extra_cancels = sum(
+            max(0, cancels[row.order_id][0] - (1 if row.status is OrderStatus.CANCELED else 0)) for row in today_exits if row.order_id in cancels
+        )
+        resends_today = max(0, len(today_exits) - 1) + extra_cancels
+        streak = _consecutive_rejected(today_exits)
+        interval = exit_retry_interval(resends_today, streak, forced=False)
+        if now - last.plan.decision_at < interval:
+            return
+        quote = engine.quotes.get(lot.instrument_id)
+        if not quote_usable(quote, now) or (quote.bid <= 0 if lot.direction is Side.BUY else quote.ask <= 0):
+            return
+        key = f'exit-retry:{lot.lot_id}:{engine.state.trading_day.isoformat()}:{len(today_exits) + 1}'
+        _submit_managed_exit(engine, lot, lambda: engine.exit_lot(lot.lot_id, protective=True, key=key))
+        return
+    current_session = calendar_for_instrument(engine.calendar, spec).day_session(engine.state.trading_day)
+    buckets = complete_buckets(
+        getattr(engine, 'automatic_minute_bars', {}).get(lot.instrument_id, ()),
+        record.parameters.bar_interval,
+        current_session,
+        now,
+    )
+    _submit_managed_exit(
+        engine,
+        lot,
+        lambda: _exit_decision(
+            engine, lot, _history(engine, lot.instrument_id, record.parameters.bar_interval, buckets), intraday_timer=False, evaluate_signal=False
+        ),
+    )
 
 
 def _force_lot(engine, lot, window) -> None:
     now = engine.clock.now()
     pause_automatic(engine, 'intraday_force_exit')
+    _record_exit_rejection_pause(engine, lot.lot_id)
     if position_overdue(window, now, lot.quantity):
         pause_automatic(engine, 'automatic_overdue_position')
         return
     if not force_exit_due(window, now):
         return
     previous = next((row for row in engine.state.automatic.forced_attempts if row.lot_id == lot.lot_id), None)
-    pending = tuple(order for order in engine.state.orders if order.plan.exit_lot_id == lot.lot_id and order.status in ACTIVE)
+    prev_order = next((order for order in engine.state.orders if order.key == previous.key), None) if previous is not None else None
+    if previous is not None and 'order_result_unknown' in engine.state.automatic.reasons:
+        pre_order_failure = previous.status is OrderStatus.REJECTED and not previous.order_id and prev_order is None
+        confirmed_safe = pre_order_failure or (
+            previous.status not in UNCERTAIN
+            and prev_order is not None
+            and prev_order.status not in UNCERTAIN
+            and (
+                (prev_order.status is OrderStatus.REJECTED and not prev_order.broker_ref)
+                or (_submitted_with_broker_ref(engine, prev_order) and _healthy_broker_order_confirmed(engine, prev_order))
+            )
+        )
+        if not confirmed_safe:
+            return
+    pending = tuple(order for order in engine.state.orders if order.plan.reduce_only and order.plan.exit_lot_id == lot.lot_id and order.status in ACTIVE)
     if pending:
         if any(order.status in UNCERTAIN for order in pending):
             if any(order.status is OrderStatus.UNKNOWN for order in pending):
                 pause_automatic(engine, 'order_result_unknown')
             return
-        if previous is not None and not force_exit_due(window, now, previous.attempted_at):
+        cancels = _exit_cancel_history(engine)
+        cancel_times = [cancels[order.order_id][1] for order in pending if order.order_id in cancels]
+        anchors = [*([] if previous is None else [previous.attempted_at]), *cancel_times]
+        if anchors and not force_exit_due(window, now, max(anchors)):
             return
         for order in pending:
             _cancel_exit(engine, order)
         _sync_results(engine)
         return  # A cancel receipt is not terminal cancellation evidence.
-    if previous is not None and 'order_result_unknown' in engine.state.automatic.reasons:
+    if _awaiting_instrument_report(engine, lot, now):
         return
+    if previous is not None and previous.status is OrderStatus.UNKNOWN:
+        return
+    if prev_order is not None and not _exit_observation_confirmed(engine, lot, prev_order, now):
+        return
+    prior_exits = _today_lot_exits(engine, lot.lot_id)
+    if prior_exits and prior_exits[-1].status in (OrderStatus.CANCELED, OrderStatus.REJECTED):
+        last = prior_exits[-1]
+        if not _exit_observation_confirmed(engine, lot, last, now):
+            return
+        if previous is None and last.status is OrderStatus.REJECTED and is_program_exit(engine.state, last) and now - last.plan.decision_at < RETRY_INTERVAL:
+            return
     entry_filled = next((order.filled for order in engine.state.orders if order.order_id == lot.lot_id), 0)
     closed = sum(order.filled for order in engine.state.orders if order.plan.exit_lot_id == lot.lot_id)
     # The recorded fills themselves explain the position, so it is not a report that is still missing.
@@ -584,6 +914,7 @@ def _force_lot(engine, lot, window) -> None:
             order_id=order.order_id if order is not None else '',
         ),
     )
+    _record_exit_rejection_pause(engine, lot.lot_id)
     if code:
         pause_automatic(engine, code)
 
@@ -594,6 +925,7 @@ def pump_automatic(engine: 'TradingEngine') -> None:
         _assert_simulation(engine)
         if engine.storage_failed or engine.state.engine_closed:
             raise DomainError('capability_missing')
+        expire_pending_submissions(engine)
         _sync_results(engine)
         from .daily_execution import scheduled_waiting
 
@@ -615,16 +947,7 @@ def pump_automatic(engine: 'TradingEngine') -> None:
                 if window is not None and engine.clock.now() >= window.due_at:
                     _force_lot(engine, lot, window)
                 else:
-                    current_session = calendar_for_instrument(engine.calendar, spec).day_session(engine.state.trading_day)
-                    buckets = complete_buckets(
-                        getattr(engine, 'automatic_minute_bars', {}).get(lot.instrument_id, ()),
-                        record.parameters.bar_interval,
-                        current_session,
-                        engine.clock.now(),
-                    )
-                    _exit_decision(
-                        engine, lot, _history(engine, lot.instrument_id, record.parameters.bar_interval, buckets), intraday_timer=False, evaluate_signal=False
-                    )
+                    _manage_non_forced_exit(engine, lot, record, spec)
             except DomainError as error:
                 if engine.storage_failed:
                     raise
