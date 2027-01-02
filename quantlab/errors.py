@@ -154,6 +154,7 @@ ERROR_TABLE = {
     'validation_failed': ErrorText('輸入驗證失敗，作業未完成。', '請選擇資料並核對輸入、同意與確認欄位。'),
     'market_data_invalid': ErrorText('市場資料驗證失敗。', '請核對資料格式與週期，保留原檔。'),
     'restore_refresh_failed': ErrorText('還原登入時更新連線失敗。', '請重新登入 ChatGPT；不會自動重試。'),
+    'refresh_endpoint_unreachable': ErrorText('目前離線，登入仍保留', '請在恢復連線後更新登入。'),
     'authorization_cleanup_failed': ErrorText('授權收尾階段未完成。', '請等待背景程序停止，再核對連線並重新登入。'),
     'startup_sqlite_old': ErrorText('無法啟動：資料庫引擎版本過舊。', '請安裝含 SQLite 3.51.3 或更新版本的 MarkAuto 安裝包。'),
     'startup_workspace_incompatible': ErrorText('無法啟動：工作區格式與此版本不相容。', '請使用相容版本開啟，或還原相容備份；原資料已保留。'),
