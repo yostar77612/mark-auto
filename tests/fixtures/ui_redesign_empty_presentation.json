@@ -237,7 +237,7 @@
     "設定與備份": {
       "visible_input_count": 5,
       "button_count": 8,
-      "label_char_count": 122,
+      "label_char_count": 130,
       "unlabeled_inputs": [],
       "primary_button_count": 1,
       "visible_text": [
@@ -257,7 +257,7 @@
         "儲存非敏感偏好",
         "進階：工作區與日誌路徑",
         "隱私模式",
-        "匯出檔案保留未遮罩的原始資料",
+        "只遮蔽研究頁面。匯出檔案保留未遮罩的原始資料",
         "備份與還原",
         "建立本機備份",
         "進階：備份路徑與還原操作",
