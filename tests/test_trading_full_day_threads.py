@@ -3,6 +3,7 @@
 The notification the design also asks for belongs to M12-B and is not checked here.
 """
 
+from contextlib import ExitStack
 from unittest.mock import patch
 import unittest
 
@@ -99,22 +100,52 @@ class UnexpectedExceptionTests(unittest.TestCase):
         self.assert_every_loop_still_runs()
         self.assert_shown_as_stopped_and_nothing_more_is_sent()
 
-    def test_a_computer_that_stood_still_past_the_ledger_lease_sends_nothing_and_shows_no_state_until_a_restart(self):
+    def test_expired_writer_recovers_and_only_the_protective_exit_runs(self):
+        app = self.app
+        journal = app.engine.journal
+        before = journal.fence
+        app.lease.seconds += 31
+        app.beat()
+        self.assertEqual(journal.fence.owner, before.owner)
+        self.assertEqual(journal.fence.generation, before.generation + 1)
+        self.assertFalse(app.engine.storage_failed)
+        self.assertEqual(app.state().engine_state, 'WAITING_RECONCILIATION')
+        self.assertTrue(app.engine.state.automatic.auto_paused)
+        app.tick(19900)
+        app.trade()
+        self.assertEqual(app.broker.requests, 2)
+        for index in range(51, 54):
+            app.minute(DAY, index, (19900, 19910, 19890, 19900))
+        self.assert_every_loop_still_runs()
+        self.assertTrue(app.engine.state.reconciled)
+        self.assertTrue(app.engine.state.automatic.auto_paused)
+        self.assertEqual(app.orders()[-1], (51, 'Sell', 4, 19899))
+        self.assertEqual(app.broker.requests, 3)
+        self.assertEqual(app.broker.net(), 0)
+
+    def test_a_fenced_writer_sends_nothing_and_shows_no_state_until_a_restart(self):
         app = self.app
         app.lease.seconds += 31  # no heartbeat and no write for longer than the 30 seconds the writers are leased for
-        with self.assertLogs(LOGGER, 'ERROR') as logged:
-            app.beat()
-        self.assertIn('journal heartbeat failed', logged.output[0])
-        for index in range(51, 54):
-            app.minute(DAY, index, (19900, 19910, 19890, 19900))  # below the long's stop
+        with ExitStack() as takeover:
+            # The replacement runtime owns the control journals as well as the trading book.
+            for journal in app.bundle.journals:
+                other = rehearsal.Ledger(journal.path, journal.scope, app.engine.ownership_clock())
+                takeover.callback(other.close)
+            prior = app.engine.journal.replay_ends()
+            with self.assertLogs(LOGGER, 'ERROR') as logged:
+                app.beat()
+            self.assertIn('journal heartbeat failed', logged.output[0])
+            for index in range(51, 54):
+                app.minute(DAY, index, (19900, 19910, 19890, 19900))  # below the long's stop
 
-        self.assert_every_loop_still_runs()
-        self.assertTrue(app.engine.storage_failed)
-        with self.assertRaisesRegex(DomainError, 'journal_failed'):  # the screen is refused too
-            app.state()
-        self.assertEqual(app.broker.requests, 2)
-        self.assertEqual(app.broker.net(), 4)
+            self.assert_every_loop_still_runs()
+            self.assertTrue(app.engine.storage_failed)
+            with self.assertRaisesRegex(DomainError, 'journal_failed'):  # the screen is refused too
+                app.state()
+            self.assertEqual(app.broker.requests, 2)
+            self.assertEqual(app.broker.net(), 4)
 
+            self.assertEqual(app.engine.journal.replay_ends(), prior)
         app.restart(rehearsal.minute_start(DAY, 54))
         app.minute(DAY, 54, (19900, 19910, 19890, 19900))
         self.assertEqual(app.orders()[-1], (54, 'Sell', 4, 19899))

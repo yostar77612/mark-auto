@@ -5,6 +5,7 @@ cancels what still waits at the broker, and closes the position last. Each case 
 price stays below the stop, and starts the program again afterwards: the broker holds nothing at the end, and never the opposite.
 """
 
+from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 import re
@@ -228,7 +229,9 @@ class AdviceTests(ByHand):
 
         def stalled(app):
             app.lease.seconds += 31
-            app.beat()
+            journal = app.engine.journal
+            with closing(rehearsal.Ledger(journal.path, journal.scope, app.engine.ownership_clock())):
+                app.beat()
 
         for lock, code in ((ledger, 'ENGINE_FAULT'), (control, 'LEDGER_FAILED'), (stalled, 'ENGINE_STALLED')):
             for state in STATES[:1] if lock is not stalled else STATES:

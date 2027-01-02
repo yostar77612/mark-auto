@@ -29,7 +29,7 @@ from quantlab.trading.application.facade import LocalFacade
 from quantlab.trading.application.readiness_session import ReadinessSession
 from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.validation import DomainError
-from quantlab.trading.ports.storage import Journal
+from quantlab.trading.ports.storage import Journal, LeaseExpired
 from .broker import FilesystemReferenceInspector, connect_profile_engine
 from .config import RuntimeLaunch, RuntimeResources, load_profile, load_resources
 from .gateway_cache import ReadOnlyGatewayCache
@@ -324,6 +324,8 @@ class RuntimeBundle:
             )
             if event.sequence != self.version_sequence + 1:
                 raise DomainError('journal_failed', 'public version journal sequence mismatch')
+        except LeaseExpired:
+            raise
         except Exception as exc:
             self._control_failure()
             raise DomainError('journal_failed', 'public version cannot be durably published') from exc
@@ -793,23 +795,38 @@ class RuntimeBundle:
 
     def heartbeat(self, report: Callable[[Exception], None] = lambda error: None) -> None:
         with self.lock:
-            journals = self.journals
+            journals, engine = self.journals, self.engine
         now = datetime.now(timezone.utc)
-        for journal in journals:
-            try:
-                if self.engine is not None and journal is self.engine.journal:
-                    with self.engine.lock:
-                        self.engine.fence()
-                else:
-                    journal.heartbeat(now)
-            except Exception as error:
-                report(error)
-                if self.engine is not None and journal is self.engine.journal:
-                    self.engine.storage_failed = True
-                elif self.launch.environment is Environment.LOCAL and self.engine is not None:
-                    self.engine.storage_failed = True
-                else:
-                    self._control_failure()
+        # Check every owner before reclaiming any expired lease.
+        expired = []
+        for recovering, batch in ((False, journals), (True, expired)):
+            for journal in batch:
+                trade = engine is not None and journal is engine.journal
+                try:
+                    if recovering:
+                        if self.control_failed or (engine.storage_failed and not engine.lease_expired if engine else self.facade.storage_failed):
+                            return
+                        if trade:
+                            with engine.lock:
+                                engine.renew_writer()
+                        else:
+                            journal.reacquire(now)
+                    elif trade and not engine.lease_expired:
+                        with engine.lock:
+                            engine.fence()
+                    else:
+                        journal.heartbeat(now)
+                except LeaseExpired:
+                    if recovering:
+                        raise
+                    expired.append(journal)
+                except Exception as error:
+                    report(error)
+                    if trade or self.launch.environment is Environment.LOCAL:
+                        engine.storage_failed = True
+                        engine.lease_expired = False
+                    else:
+                        self._control_failure()
 
     def poll_market(self) -> None:
         if self.market_terminal is not None and not self.closing:

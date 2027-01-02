@@ -3115,7 +3115,7 @@
       "update.ready": "下載已驗證，正在等候程式乾淨關閉。",
       "update.manual": "「檢查更新」只核對版本；有新版本時可按「下載並安裝」，經使用者確認後下載並核對 SHA256，安裝前會關閉本程式。安裝檔尚未簽章，SHA256 只能確認檔案完整，不能證明發行者身分；也可前往發布頁下載安裝。",
       "autostart.enable": "開機時自動啟動 MarkAuto",
-      "autostart.hint": "只開啟程式，重啟後仍停止新倉，需手動恢復自動交易。電腦睡眠或關機時不會自動交易。",
+      "autostart.hint": "只開啟程式，重啟後仍停止新倉，需手動恢復自動交易。交易引擎可要求 Windows 避免自動睡眠，但無法阻止手動睡眠、闔上筆電或電池耗盡。電腦睡眠或關機時不會自動交易。",
       "autostart.unavailable": "安裝 Windows 版後可設定開機自動啟動。",
       "autostart.enabled": "已啟用開機自動啟動。",
       "autostart.disabled": "已關閉開機自動啟動。",
@@ -4299,6 +4299,9 @@
       "m4.blocked": "已觸發出場，但未到可賣日 {0}（T+2），因此未送單。",
       "m5.result": "停損次數：{0} 次（以 1 張／1 口計算）",
       "m5.rerun": "請重新執行研究以查看停損次數。",
+      "notice.what.exit_rejected": "出場單連續多次被券商拒絕，部位還沒平掉。",
+      "notice.action.check_rejected_exit": "請到券商端確認並處理；程式仍會定期重試，先不要直接平倉以免重複下單。要自己平倉：1. 設定頁的「執行環境」選「券商模擬」，再按「檢查並關閉引擎」。2. 總覽出現「引擎：已關閉」才繼續，沒看到就停手。3. 到券商端取消還沒成交的委託，再把部位平到 0。4. 關掉程式再重新開啟；紀錄和券商不同時，自動交易會保持停止。做完之前不要切換環境或重新連線。",
+      "notice.what.engine_recovered": "交易引擎停頓後已重新取得寫入權，新倉仍暫停。下方為停頓起訖時間（台灣時間）。",
       "outcome.refresh_offline": "目前離線，登入仍保留"
     }
   },
@@ -8742,7 +8745,7 @@
       "update.ready": "下載已驗證，正在等候程式乾淨關閉。",
       "update.manual": "「檢查更新」只核對版本；有新版本時可按「下載並安裝」，經使用者確認後下載並核對 SHA256，安裝前會關閉本程式。安裝檔尚未簽章，SHA256 只能確認檔案完整，不能證明發行者身分；也可前往發布頁下載安裝。",
       "autostart.enable": "開機時自動啟動 MarkAuto",
-      "autostart.hint": "只開啟程式，重啟後仍停止新倉，需手動恢復自動交易。電腦睡眠或關機時不會自動交易。",
+      "autostart.hint": "只開啟程式，重啟後仍停止新倉，需手動恢復自動交易。交易引擎可要求 Windows 避免自動睡眠，但無法阻止手動睡眠、闔上筆電或電池耗盡。電腦睡眠或關機時不會自動交易。",
       "autostart.unavailable": "安裝 Windows 版後可設定開機自動啟動。",
       "autostart.enabled": "已啟用開機自動啟動。",
       "autostart.disabled": "已關閉開機自動啟動。",
@@ -9926,6 +9929,9 @@
       "m4.blocked": "已觸發出場，但未到可賣日 {0}（T+2），因此未送單。",
       "m5.result": "停損次數：{0} 次（以 1 張／1 口計算）",
       "m5.rerun": "請重新執行研究以查看停損次數。",
+      "notice.what.exit_rejected": "出場單連續多次被券商拒絕，部位還沒平掉。",
+      "notice.action.check_rejected_exit": "請到券商端確認並處理；程式仍會定期重試，先不要直接平倉以免重複下單。要自己平倉：1. 設定頁的「執行環境」選「券商模擬」，再按「檢查並關閉引擎」。2. 總覽出現「引擎：已關閉」才繼續，沒看到就停手。3. 到券商端取消還沒成交的委託，再把部位平到 0。4. 關掉程式再重新開啟；紀錄和券商不同時，自動交易會保持停止。做完之前不要切換環境或重新連線。",
+      "notice.what.engine_recovered": "交易引擎停頓後已重新取得寫入權，新倉仍暫停。下方為停頓起訖時間（台灣時間）。",
       "outcome.refresh_offline": "目前離線，登入仍保留",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
@@ -15550,6 +15556,9 @@
     "m4.blocked",
     "m5.result",
     "m5.rerun",
+    "notice.what.exit_rejected",
+    "notice.action.check_rejected_exit",
+    "notice.what.engine_recovered",
     "outcome.refresh_offline"
   ],
   "alias_order": [

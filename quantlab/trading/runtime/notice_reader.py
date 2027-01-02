@@ -59,6 +59,7 @@ class NoticeReader:
     def __init__(self, bundle) -> None:
         self.bundle = bundle
         self._started: datetime | None = None  # the first look
+        self._last_pause = None
         self._now: datetime | None = None
         self._broker_ready = self._market_ready = False
         self._market_lost = False  # its connection, since the indices were last judged
@@ -90,11 +91,16 @@ class NoticeReader:
             self._settlements = self._part('settlement days', lambda: frozenset(bundle.research_strategies.settlement_days()), self._settlements)
         facts = self._snapshot(center, engine, state, now)
         fills = self._part('fills', lambda: self._simulated_fills(state, now), ()) + self._shadow(now)
+        pause = getattr(engine, 'recovered_pause', None)
+        if pause and pause != self._last_pause:
+            subject = ' – '.join(at.astimezone(TAIPEI).strftime('%Y-%m-%d %H:%M:%S') for at in pause)
+            fills += (Fill(f'recovered:{pause[1].isoformat()}', 'ENGINE_RECOVERED', subject),)
         closes, revoked = (), ()
         if state is not None and self._is_due('closes', _CLOSES_EVERY) or state is not None and state.environment is Environment.LOCAL:
             closes = self._part('closes', lambda: self._closes(engine, state), ())
             revoked = self._part('revoked closes', lambda: self._revoked(state), ())
         center.turn(facts, fills, closes, revoked)
+        self._last_pause = pause
         if self._is_due('days', _DAYS_EVERY):
             for day, late in center.due_days(now):
                 rows = self._part('shadow day', lambda day=day, late=late: self._day(day, late), None)

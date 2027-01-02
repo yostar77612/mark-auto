@@ -107,6 +107,27 @@ def owner_exit_during_control_fault(state, command: UiCommand) -> bool:
     return any((row.strategy_id, row.version, row.form.account_ref) == (lot.strategy_id, lot.strategy_version, lot.account_ref) for row in state.strategies)
 
 
+def restart_manual_books(engine: TradingEngine) -> None:
+    if engine.state.manual_books:
+        books = tuple(replace(book, halted=True, reasons=('manual_restarted',)) for book in engine.state.manual_books)
+        requests = []
+        for request in engine.state.manual_requests:
+            if request.operation == 'SUBMIT' and not request.outcome_known:
+                order = next((row for row in engine.state.orders if row.key == request.request_id), None)
+                if order is not None:
+                    request = replace(request, order_id=order.order_id, status='UNKNOWN', reason='outcome_unknown')
+                elif not request.order_id:
+                    # The canonical SDK call requires a durable order.
+                    # A complete replay with only the earlier manual
+                    # intent proves this request never reached that call.
+                    request = replace(request, status='REJECTED', outcome_known=True, reason='manual_not_submitted')
+            requests.append(request)
+        engine._persist(
+            'manual_restart_requires_confirmation',
+            replace(engine.state, manual_books=books, manual_requests=tuple(requests), stopped=True, reconciled=False),
+        )
+
+
 class ManualTradingService:
     def __init__(
         self,
@@ -130,24 +151,7 @@ class ManualTradingService:
         self.protective_batch_failed = False
         engine.manual_markets = {account: manual_market(engine, account) for account in engine.gateways}
         with engine.lock:
-            if engine.state.manual_books:
-                books = tuple(replace(book, halted=True, reasons=('manual_restarted',)) for book in engine.state.manual_books)
-                requests = []
-                for request in engine.state.manual_requests:
-                    if request.operation == 'SUBMIT' and not request.outcome_known:
-                        order = next((row for row in engine.state.orders if row.key == request.request_id), None)
-                        if order is not None:
-                            request = replace(request, order_id=order.order_id, status='UNKNOWN', reason='outcome_unknown')
-                        elif not request.order_id:
-                            # The canonical SDK call requires a durable order.
-                            # A complete replay with only the earlier manual
-                            # intent proves this request never reached that call.
-                            request = replace(request, status='REJECTED', outcome_known=True, reason='manual_not_submitted')
-                    requests.append(request)
-                engine._persist(
-                    'manual_restart_requires_confirmation',
-                    replace(engine.state, manual_books=books, manual_requests=tuple(requests), stopped=True, reconciled=False),
-                )
+            restart_manual_books(engine)
 
     def _scope(self, command: UiCommand, form=None) -> ManualScope:
         if not isinstance(command, UiCommand):

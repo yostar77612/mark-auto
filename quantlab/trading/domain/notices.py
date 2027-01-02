@@ -78,6 +78,7 @@ KINDS: Mapping[str, Kind] = {
     'SUMMARY_READY': Kind(INFO, 'READ_SUMMARY'),
     'SUMMARY_PARTIAL': Kind(INFO, 'READ_SUMMARY'),
     'UNOBSERVED_SESSIONS': Kind(INFO, 'NOTHING'),
+    'ENGINE_RECOVERED': Kind(INFO, 'PREPARE_AND_RESUME'),
 }
 # They happen; they do not last.
 EVENTS = frozenset(code for code, kind in KINDS.items() if kind.level == INFO)

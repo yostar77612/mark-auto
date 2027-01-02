@@ -26,6 +26,7 @@ from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
 from quantlab.trading.domain.automatic_calendar import TAIPEI
 from quantlab.trading.domain.validation import DomainError
+from quantlab.trading.ports.storage import LeaseExpired
 from .bootstrap import Beside, EngineFactory, RuntimeBundle, build_runtime
 from .config import RuntimeLaunch
 from .control_secret import protect
@@ -373,7 +374,7 @@ class _Handlers:
         except Exception as exc:
             # A dropped connection would read as a dead engine, so every fault is answered.
             typed = isinstance(exc, DomainError)
-            if executed or not typed and request_id:  # before that, the peer merely went away or sent no request
+            if (executed and not isinstance(exc, LeaseExpired)) or not typed and request_id:
                 self.faults.record(exc)
             if executed:
                 response = Response(request_id, receipt=executed[0])  # it took effect; only the state is missing
@@ -398,6 +399,45 @@ class _Handlers:
                 return
             active[0].join(min(0.1, max(0, deadline - monotonic())))
         raise DomainError('operation_failed', 'owned request handlers did not finish')
+
+
+def _needs_power(engine) -> bool:
+    from quantlab.trading.application.manual_book import MANUAL_PREFIX
+    from quantlab.trading.application.state import ACTIVE
+    from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
+    from quantlab.trading.domain.models import Market
+    from quantlab.trading.domain.strategy import is_index_future_contract
+
+    if engine is None or engine.state.engine_closed:
+        return False
+    state = engine.state
+    if any(lot.quantity and lot.origin == 'MANAGED' and not lot.strategy_id.startswith(MANUAL_PREFIX) for lot in state.positions):
+        return True
+    if any(order.status in ACTIVE for order in state.orders):
+        return True
+    if state.stopped or state.automatic.auto_paused:
+        return False
+    now = engine.clock.now()
+    return any(
+        session.opens_at <= now <= session.closes_at
+        for spec in engine.catalog.instruments
+        if spec.market is Market.STOCK or is_index_future_contract(spec)
+        for session in calendar_for_instrument(engine.calendar, spec).sessions
+    )
+
+
+def _power_requests(bundle, stopped, request):
+    # Windows ties ES_CONTINUOUS to the calling thread and clears it on thread/process exit.
+    required = False
+    while not stopped.wait(5):
+        active = _needs_power(bundle.engine)
+        if required != active:
+            if request(0x80000001 if active else 0x80000000):
+                required = active
+            else:
+                logger.warning('SetThreadExecutionState failed')
+    if required:
+        request(0x80000000)
 
 
 def _heartbeat(bundle: RuntimeBundle, stopped: Event) -> None:
@@ -581,6 +621,10 @@ def _serve(
 
     watcher = Thread(target=_heartbeat, args=(bundle, stopped), name='markauto-ownership-heartbeat', daemon=True)
     watcher.start()
+    if os.name == 'nt':
+        from ctypes import windll
+
+        Thread(target=_power_requests, args=(bundle, stopped, windll.kernel32.SetThreadExecutionState), name='markauto-power', daemon=True).start()
 
     coordinator = Thread(target=_coordinate, args=(bundle, stopped), name='markauto-broker-coordinator', daemon=True)
     coordinator.start()

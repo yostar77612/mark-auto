@@ -43,6 +43,7 @@ _WHAT_KEYS = {
     'LEDGER_FAILED': 'notice.what.ledger_failed',
     'ENGINE_FAULT': 'notice.what.engine_fault',
     'ENGINE_STALLED': 'notice.what.engine_stalled',
+    'ENGINE_RECOVERED': 'notice.what.engine_recovered',
     'BROKER_DISCONNECTED': 'notice.what.broker_disconnected',
     'RECONCILE_INTERRUPTED': 'notice.what.reconcile_interrupted',
     'MARKET_INTERRUPTED': 'notice.what.market_interrupted',
