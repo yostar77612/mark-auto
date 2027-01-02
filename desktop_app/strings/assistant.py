@@ -54,4 +54,6 @@ ENTRIES = (
     (24, 1660, 'assistant.models_empty', '\u672a\u63d0\u4f9b\u6a21\u578b; use the existing consented model refresh (unverified).'),
     (24, 1661, 'assistant.context_unknown', 'Context: \u672a\u63d0\u4f9b (not provided); provider-reported, unverified'),
     (24, 1662, 'assistant.context_usage', 'Context: {0}/{1} ({2}%); provider-reported, unverified'),
+    (78, 4270, 'assistant.reply_truncated', '（回答過長，已截斷）'),
+    (78, 4271, 'assistant.thinking_truncated', '（思考摘要過長，已截斷）'),
 )

@@ -51,14 +51,22 @@ class AlertPanelController(QObject):
         notify,
         rise_fall_colors,
         parent=None,
+        *,
+        notify_batch=None,
     ):
         super().__init__(parent)
-        self._proxy, self._submit, self._notify = AlertProxy(call), submit, notify
+        self._proxy, self._submit, self._notify, self._notify_batch = AlertProxy(call), submit, notify, notify_batch
         self._queue: deque[Callable[[AlertProxy], None]] = deque()
         self._busy = self._started = self._closed = self._initialized = self._poll_pending = False
         self.actions = _QueuedActions(self._enqueue)
         self.panel = AlertPanel(
-            self.actions, current_instrument, select_instrument, instrument_name=instrument_name, notify=self._notification, rise_fall_colors=rise_fall_colors
+            self.actions,
+            current_instrument,
+            select_instrument,
+            instrument_name=instrument_name,
+            notify=self._notification,
+            rise_fall_colors=rise_fall_colors,
+            notify_batch=self._notification_batch if notify_batch is not None else None,
         )
         self.panel.destroyed.connect(self.stop)
         self.timer = QTimer(self)
@@ -128,3 +136,7 @@ class AlertPanelController(QObject):
     def _notification(self, text):
         if self._initialized and self._notify is not None:
             self._notify(text)
+
+    def _notification_batch(self, messages):
+        if self._initialized and self._notify_batch is not None:
+            self._notify_batch(messages)

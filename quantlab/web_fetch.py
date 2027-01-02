@@ -33,7 +33,13 @@ _LOCAL_SUFFIXES = ('.localhost', '.local', '.internal', '.lan', '.home', '.corp'
 _BLOCK_TAGS = frozenset(
     {'p', 'div', 'br', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'tr', 'section', 'article', 'pre', 'blockquote', 'table', 'ul', 'ol', 'dd', 'dt'}
 )
-_SKIP_TAGS = frozenset({'script', 'style', 'noscript', 'template', 'svg', 'iframe', 'object', 'embed', 'canvas', 'form', 'nav', 'footer'})
+_VOID_TAGS = frozenset({'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'})
+_HARD_SKIP_TAGS = frozenset(
+    {'script', 'style', 'noscript', 'template', 'svg', 'iframe', 'object', 'canvas', 'button', 'select', 'option', 'optgroup', 'textarea', 'datalist'}
+)
+_SECTION_SKIP_TAGS = frozenset({'nav', 'footer'})
+_CONTENT_TAGS = frozenset({'main', 'article'})
+_SKIP_TAGS = _HARD_SKIP_TAGS | _SECTION_SKIP_TAGS
 _WALL_MARKERS = (
     'subscribe to continue',
     'subscribe to read',
@@ -152,24 +158,61 @@ def default_tls_context():
 class _Extractor(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.parts, self.title, self.skip, self.in_title, self.password = [], [], 0, False, False
+        self.parts, self.title, self.in_title, self.password = [], [], False, False
+        self._open, self._counts, self._hard_skip, self._section_skip = [], {}, 0, 0
+
+    @property
+    def skip(self):
+        return self._hard_skip + self._section_skip
+
+    def _pop_to(self, index):
+        while len(self._open) > index:
+            closed = self._open.pop()
+            self._counts[closed] -= 1
+            if closed in _HARD_SKIP_TAGS:
+                self._hard_skip -= 1
+            elif closed in _SECTION_SKIP_TAGS:
+                self._section_skip -= 1
 
     def handle_starttag(self, tag, attrs):
         if tag == 'input' and any(k == 'type' and (v or '').lower() == 'password' for k, v in attrs):
             self.password = True
         if tag == 'title':
             self.in_title = True
-        elif tag in _SKIP_TAGS:
-            self.skip += 1
-        elif tag in _BLOCK_TAGS:
+        if tag in _VOID_TAGS:
+            if tag in _BLOCK_TAGS:
+                self.parts.append('\n')
+            return
+        if tag in _CONTENT_TAGS and self._section_skip and not self._hard_skip:
+            for idx, opened in enumerate(self._open):
+                if opened in _SECTION_SKIP_TAGS:
+                    self._pop_to(idx)
+                    break
+        if tag == 'option' and self._open and self._open[-1] == 'option':
+            self._pop_to(len(self._open) - 1)
+        self._open.append(tag)
+        self._counts[tag] = self._counts.get(tag, 0) + 1
+        if tag in _HARD_SKIP_TAGS:
+            self._hard_skip += 1
+        elif tag in _SECTION_SKIP_TAGS:
+            self._section_skip += 1
+        elif not self.skip and tag in _BLOCK_TAGS:
             self.parts.append('\n')
 
     def handle_endtag(self, tag):
         if tag == 'title':
             self.in_title = False
-        elif tag in _SKIP_TAGS and self.skip:
-            self.skip -= 1
-        elif tag in _BLOCK_TAGS:
+        if tag in _VOID_TAGS:
+            return
+        if self._counts.get(tag):
+            for idx in range(len(self._open) - 1, -1, -1):
+                opened = self._open[idx]
+                if opened == tag:
+                    self._pop_to(idx)
+                    break
+                if opened in _HARD_SKIP_TAGS and tag not in _HARD_SKIP_TAGS:
+                    break
+        if not self.skip and tag in _BLOCK_TAGS:
             self.parts.append('\n')
 
     def handle_data(self, data):

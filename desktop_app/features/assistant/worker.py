@@ -18,6 +18,17 @@ from quantlab.research_core.adapters.job_process import _WindowsProcessTree
 from quantlab.assistant.application.context_usage import context_usage
 from quantlab.assistant.ports.reply import reply_provider
 
+MAX_TEXT_BYTES = 8192
+MAX_STREAM_BYTES = 262144
+MAX_IPC_BYTES = 65536
+
+
+def _truncate_utf8(text, limit):
+    encoded = text.encode('utf-8')
+    if len(encoded) <= limit:
+        return text, False
+    return encoded[:limit].decode('utf-8', 'ignore'), True
+
 
 def host_context(root):
     # Historical saved results have no trusted training provenance in the GUI.
@@ -74,15 +85,19 @@ def _chatgpt_reply(request, bootstrap, *, transport=None, reference_factory=None
         transport = PlanHTTPTransport()
     payload = {
         'model': request['model'],
-        'instructions': 'You are an unverified read-only research assistant. Interpret only the supplied text. Never operate, execute code, or request protected data.',
+        'instructions': (
+            'You are an unverified read-only research assistant. Interpret only the supplied text. '
+            'Never operate, execute code, or request protected data. '
+            'Keep your answer concise and under 2,500 Chinese characters (8,192 UTF-8 bytes).'
+        ),
         'input': [{'role': 'user', 'content': request['prompt']}],
         'store': False,
         'stream': True,
     }
-    limits = {'deadline': time.monotonic() + 30, 'stall_seconds': 10, 'max_request_bytes': 8192, 'max_response_bytes': 32768}
+    limits = {'deadline': time.monotonic() + 30, 'stall_seconds': 10, 'max_request_bytes': 8192, 'max_response_bytes': MAX_STREAM_BYTES}
     if 'effort' in request:
         payload['reasoning'] = {'effort': request['effort']}
-    parser = SSEParser(max_bytes=32768)
+    parser = SSEParser(max_bytes=MAX_STREAM_BYTES, max_event_bytes=MAX_STREAM_BYTES)
     completed = None
     stream = transport.stream(reference, payload, limits)
     try:
@@ -117,18 +132,23 @@ def _chatgpt_reply(request, bootstrap, *, transport=None, reference_factory=None
                 if part.get('type') != 'output_text' or type(part.get('text')) is not str:
                     return _refusal()
                 texts.append(part['text'])
-        if len(texts) != 1 or not texts[0] or len(texts[0].encode('utf-8')) > 8192:
+        if len(texts) != 1 or not texts[0]:
             return _refusal()
-        result = {'ok': True, 'text': texts[0]}
+        answer, truncated = _truncate_utf8(texts[0], MAX_TEXT_BYTES)
+        if not answer:
+            return _refusal()
+        result = {'ok': True, 'text': answer}
+        if truncated:
+            result['truncated'] = True
         # Never infer context occupancy from response token totals or model names.
         observed = completed.get('context_usage')
         if context_usage(observed) is not None:
             result['context_usage'] = {'used': observed['used'], 'limit': observed['limit']}
         if thinking:
-            summary = '\n'.join(thinking)
-            if len(summary.encode('utf-8')) > 8192:
-                return _refusal()
+            summary, thinking_truncated = _truncate_utf8('\n'.join(thinking), MAX_TEXT_BYTES)
             result['thinking'] = summary
+            if thinking_truncated:
+                result['thinking_truncated'] = True
         return result
     finally:
         stream.close()
@@ -142,7 +162,7 @@ def _worker(sender, gate, request, bootstrap):
             result = chatgpt_reply(request, bootstrap)
         except Exception:
             result = _refusal()
-        sender.send_bytes(json.dumps(result).encode('utf-8'))
+        sender.send_bytes(json.dumps(result, ensure_ascii=False).encode('utf-8'))
     finally:
         sender.close()
 
@@ -190,7 +210,7 @@ class ReplyProcess:
         result = None
         try:
             if self.receiver.poll():
-                result = json.loads(self.receiver.recv_bytes(32768))
+                result = json.loads(self.receiver.recv_bytes(MAX_IPC_BYTES))
             elif self.clock() < self.deadline and self.process.is_alive():
                 return None
         except Exception:

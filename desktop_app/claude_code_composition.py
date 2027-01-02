@@ -19,7 +19,7 @@ def claude_reply_worker(sender, gate, request, bootstrap):
             result = claude_code_reply(request)
         except Exception:
             result = _refusal()
-        sender.send_bytes(json.dumps(result).encode('utf-8'))
+        sender.send_bytes(json.dumps(result, ensure_ascii=False).encode('utf-8'))
     finally:
         sender.close()
 

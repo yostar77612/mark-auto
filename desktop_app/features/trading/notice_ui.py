@@ -274,11 +274,23 @@ class _Left:
 class NoticeDesk:
     """One per window. A timer asks the engine; the window may be minimized, the notices still go out."""
 
-    def __init__(self, window, *, windows_notices=None, save_windows_notices=None, clock=monotonic, now=lambda: datetime.now(timezone.utc)):
+    def __init__(
+        self,
+        window,
+        *,
+        windows_notices=None,
+        save_windows_notices=None,
+        alert_windows_notices=None,
+        save_alert_windows_notices=None,
+        clock=monotonic,
+        now=lambda: datetime.now(timezone.utc),
+    ):
         self.window, self.clock, self.now = window, clock, now
         self.supported = all(callable(getattr(window.facade, name, None)) for name in ('notices', 'notice_source', 'book_source'))
         self.windows_enabled = _OFF not in (windows_notices or ())
         self._save = save_windows_notices
+        self.alert_windows_enabled = _OFF not in (alert_windows_notices or ())
+        self._save_alert = save_alert_windows_notices
         self.send_failed = False
         self.watch = EngineWatch()
         self.halt = HaltWatch()
@@ -794,6 +806,34 @@ class NoticeDesk:
             logger.error('notification setting not saved (%s)', type(error).__name__)
             return 'failed'
         return ''
+
+    def set_alert_windows_enabled(self, enabled: bool) -> str:
+        """'' when saved, 'session' when there is nowhere to save it, 'failed' when saving failed."""
+        self.alert_windows_enabled = enabled
+        if self._save_alert is None:
+            return 'session'
+        try:
+            self._save_alert([] if enabled else [_OFF])
+        except (OSError, ValueError) as error:
+            logger.error('alert notification setting not saved (%s)', type(error).__name__)
+            return 'failed'
+        return ''
+
+    def send_alert_toasts(self, messages: tuple[str, ...]) -> None:
+        """Send price-alert Windows notifications through the existing tray toaster without touching feedback_bar."""
+        if not self.alert_windows_enabled or self._stopped:
+            return
+        title = ui_text('alert.toast_title')
+        for message in messages:
+            if not message:
+                continue
+            try:
+                sent = self.toaster.send(Toast(title, message, urgent=False))
+            except Exception as error:
+                logger.error('Windows alert notification failed (%s)', type(error).__name__)
+                sent = False
+            if not sent:
+                logger.warning('Windows alert notification not delivered')
 
     # ---- The screen.
 

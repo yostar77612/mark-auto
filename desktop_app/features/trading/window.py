@@ -23,6 +23,7 @@ from quantlab.trading.application.contracts import (
 )
 from quantlab.trading.domain.models import Environment
 
+from desktop_app.features.trading.alert_panel import format_alert_batch
 from desktop_app.features.trading.conclusion import engine_status
 from desktop_app.features.trading.labels import policy_label, state_label
 from desktop_app.features.trading.widgets import fit_available_screen, label, selected_id
@@ -141,6 +142,8 @@ class TradingWindow(QMainWindow):
         auto_preflight=False,
         windows_notices=None,
         save_windows_notices=None,
+        alert_windows_notices=None,
+        save_alert_windows_notices=None,
     ):
         super().__init__(parent)
         self.facade = facade
@@ -183,7 +186,13 @@ class TradingWindow(QMainWindow):
         build(self)
         install_context_header(self)
         self.feedback_bar.close_button.clicked.connect(self._show_notice)
-        self.notice_desk = NoticeDesk(self, windows_notices=windows_notices, save_windows_notices=save_windows_notices)
+        self.notice_desk = NoticeDesk(
+            self,
+            windows_notices=windows_notices,
+            save_windows_notices=save_windows_notices,
+            alert_windows_notices=alert_windows_notices,
+            save_alert_windows_notices=save_alert_windows_notices,
+        )
         self.notification_settings = add_notification_settings(self, self.notification_settings_layout)
         self.apply_state(initial_state)
         self.auto_connect = AutoConnect(startup_preferences)
@@ -277,6 +286,20 @@ class TradingWindow(QMainWindow):
         # The narrowest bar has no room for the line, but always for the button beside it.
         self.cancel_research_button.setToolTip(self.research_job.text() + '\n' + ui_text('unified.cancel_research_hint'))
         self.cancel_research_button.setVisible(active)
+
+    def show_price_alerts(self, alerts: str | tuple[str, ...]) -> None:
+        """Display triggered price alerts in the window banner and forward to Windows notices."""
+        items = (alerts,) if isinstance(alerts, str) else tuple(alerts)
+        items = tuple(line for line in items if line)
+        if not items:
+            return
+        if len(items) > 3:
+            merged = format_alert_batch(items)
+            self.alert_banner.show_alert(merged)
+            self.notice_desk.send_alert_toasts((merged,))
+            return
+        self.alert_banner.show_alert('\n'.join(items))
+        self.notice_desk.send_alert_toasts(items)
 
     def refresh(self) -> None:
         if not (self.auto_connect.step(self) or (self.auto_preflight is not None and self.auto_preflight.step(self))):
