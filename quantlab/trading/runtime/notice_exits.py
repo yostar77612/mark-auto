@@ -11,7 +11,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta
 
 from quantlab.trading.adapters.storage.kline_store import KlineStore
-from quantlab.trading.application.automatic import _consecutive_rejected, _history
+from quantlab.trading.application.automatic import _consecutive_rejected, _history, _may_manage
 from quantlab.trading.application.execution import is_program_exit
 from quantlab.trading.application.codec import loads
 from quantlab.trading.application.daily_signal_data import uses_official_daily
@@ -72,6 +72,8 @@ class ExitWatch:
         states = {order.status for order in orders} | ({attempt.status} if attempt is not None else set())
         if OrderStatus.UNKNOWN in states or intent is not None and intent.phase == 'UNKNOWN':
             return IN_DOUBT
+        if any(order.plan.exit_lot_id == lot.lot_id and not _may_manage(engine, order) for order in state.orders):
+            return IN_DOUBT
         if OrderStatus.SUBMITTING in states or intent is not None and intent.phase == 'CLAIMED':
             return SENDING
         record = next((row for row in state.strategies if (row.strategy_id, row.version) == (lot.strategy_id, lot.strategy_version)), None)
@@ -103,7 +105,7 @@ class ExitWatch:
             streak = _consecutive_rejected(today_program)
             if streak >= EXIT_REJECT_THRESHOLD:
                 return REJECTED
-            if streak:
+            if today_program and today_program[-1].status in (OrderStatus.CANCELED, OrderStatus.REJECTED):
                 cancels = getattr(getattr(engine, 'exit_history', None), 'cancels', {})
                 extra_cancels = sum(
                     max(0, cancel[0] - (1 if row.status is OrderStatus.CANCELED else 0)) for row in today_program if (cancel := cancels.get(row.order_id))

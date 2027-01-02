@@ -1,4 +1,3 @@
-from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal as D
 from pathlib import Path
@@ -69,17 +68,6 @@ class SubmissionRecoveryTests(ReviewSimHarness):
                     self.restart_engine(reconcile=False)
                     self.step(200)
                     self.assert_applied(2)
-
-    def test_old_pending_event_does_not_block_next_fill(self):
-        trade = self.begin_exit(Side.BUY, 'PendingSubmit')
-        self.step(11)
-        adapter = self.case.adapter
-        self.case.native.fill(trade, 1, D(24965))
-        adapter.observe_manual('future-alias', cursor(self.engine, 'future-alias'))
-        adapter.event_log[-1] = replace(adapter.event_log[-1], status=OrderStatus.SUBMITTING)
-        self.case.native.fill(trade, 2, D(24965))
-        self.step(15)
-        self.assert_applied(2)
 
     def test_timeout_bound_by_tag_waits_for_owner(self):
         for side in (Side.BUY, Side.SELL):

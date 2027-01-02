@@ -46,7 +46,7 @@ from quantlab.trading.domain.auto_cycle import (
 )
 from quantlab.trading.domain.automatic_calendar import automatic_day_calendar, calendar_for_instrument
 from quantlab.trading.domain.live_bars import LiveBar
-from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderStatus, Side
+from quantlab.trading.domain.models import Environment, HoldingKind, Market, OrderStatus
 from quantlab.trading.domain.strategy import CompletedBar, is_index_future_contract, is_intraday_research_model, is_mxf, is_tmf, resolve_tmf_near
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation
@@ -813,7 +813,7 @@ def _manage_non_forced_exit(engine, lot, record, spec) -> None:
         if now - last.plan.decision_at < interval:
             return
         quote = engine.quotes.get(lot.instrument_id)
-        if not quote_usable(quote, now) or (quote.bid <= 0 if lot.direction is Side.BUY else quote.ask <= 0):
+        if not quote_usable(quote, now):
             return
         key = f'exit-retry:{lot.lot_id}:{engine.state.trading_day.isoformat()}:{len(today_exits) + 1}'
         _submit_managed_exit(engine, lot, lambda: engine.exit_lot(lot.lot_id, protective=True, key=key))
@@ -876,10 +876,12 @@ def _force_lot(engine, lot, window) -> None:
     if prev_order is not None and not _exit_observation_confirmed(engine, lot, prev_order, now):
         return
     prior_exits = _today_lot_exits(engine, lot.lot_id)
-    if prior_exits and prior_exits[-1].status in (OrderStatus.CANCELED, OrderStatus.REJECTED):
-        last = prior_exits[-1]
-        if not _exit_observation_confirmed(engine, lot, last, now):
+    cancels = _exit_history(engine).cancels
+    for order in prior_exits:
+        if (order is prior_exits[-1] or order.order_id in cancels) and not _exit_observation_confirmed(engine, lot, order, now):
             return
+    if prior_exits:
+        last = prior_exits[-1]
         if previous is None and last.status is OrderStatus.REJECTED and is_program_exit(engine.state, last) and now - last.plan.decision_at < RETRY_INTERVAL:
             return
     entry_filled = next((order.filled for order in engine.state.orders if order.order_id == lot.lot_id), 0)

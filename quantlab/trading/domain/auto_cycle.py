@@ -192,8 +192,8 @@ def exit_price_worsened(side: Side, limit_price: Decimal, quote: Quote | None, n
     if not quote_usable(quote, now) or quote.quality != 'VERIFIED' or not timedelta(0) <= now - quote.received_at <= QUOTE_VALID_FOR:
         return False
     if side is Side.SELL:
-        return quote.bid > 0 and quote.bid < limit_price
-    return quote.ask > 0 and quote.ask > limit_price
+        return quote.bid < limit_price
+    return quote.ask > limit_price
 
 
 def exit_retry_interval(resends_today: int, consecutive_rejections: int, *, forced: bool) -> timedelta:

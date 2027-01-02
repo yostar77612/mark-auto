@@ -581,10 +581,6 @@ class ShioajiAdapter:
             order = self.orders.get(event.local_order_id)
             if order is None or order.plan.account_ref != account_ref:
                 continue
-            # Preserve sequence numbers already allocated by the old writer.
-            event = _pending_fills(event, order.plan.quantity)
-            if event.status is OrderStatus.SUBMITTING:
-                event = replace(event, status=OrderStatus.UNKNOWN)
             events.append(event)
         return tuple(events)
 

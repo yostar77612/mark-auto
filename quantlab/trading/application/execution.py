@@ -121,8 +121,6 @@ class ExecutionService:
             and is_program_exit(state, order)
             and status is not OrderStatus.UNKNOWN
             and broker_ref
-            and '\n' not in broker_ref
-            and '\r' not in broker_ref
         ):
             receipt_kind = forced_exit_receipt_kind(order_id, broker_ref)
         self.persist(receipt_kind, acknowledged)
