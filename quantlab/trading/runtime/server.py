@@ -25,6 +25,7 @@ from quantlab.trading.application.manual_contracts import ManualOrderForm
 from quantlab.trading.application.manual_routing import refusal_command
 from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
 from quantlab.trading.domain.automatic_calendar import TAIPEI
+from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.storage import LeaseExpired
 from .bootstrap import Beside, EngineFactory, RuntimeBundle, build_runtime
@@ -284,6 +285,8 @@ def _dispatch(bundle: RuntimeBundle, request: Request, executed: list[UiReceipt]
         state = bundle.snapshot(request.account_ref)
         return Response(request.request_id, state=replace(state, account_ref=request.account_ref) if bundle.launch.sinopac else state, receipt=receipt)
     if request.operation is Operation.QUOTES:
+        if request.environment is not Environment.LOCAL:
+            raise DomainError('capability_missing', 'quote injection requires local simulation')
         if len(request.quotes.items) > 1000:
             raise DomainError('validation_failed', 'quote batch limit')
         engine = bundle.engine

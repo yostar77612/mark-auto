@@ -227,13 +227,20 @@ class TradingEngine:
                 logger.warning('State snapshot is %d of at most %d bytes; new entries stop at %d', self.snapshot_bytes, MAX_BYTES, SNAPSHOT_ENTRY_LIMIT_BYTES)
 
     @property
+    def _snapshot_items(self) -> int:
+        return max(len(self.state.event_ids), len(self.state.event_hashes), len(self.state.orders), len(self.state.manual_requests))
+
+    @property
+    def ledger_usage(self) -> Decimal:
+        return max(Decimal(self.snapshot_bytes) / MAX_BYTES, Decimal(self._snapshot_items) / MAX_ITEMS)
+
+    @property
     def journal_nearly_full(self) -> bool:
         """The remaining snapshot space is kept for exits, cancels, receipts and reconciliation.
 
         Automatic entries are skipped, not refused: a refusal pauses the run, and with it every other strategy's exit.
         """
-        longest = max(len(self.state.event_ids), len(self.state.event_hashes), len(self.state.orders), len(self.state.manual_requests))
-        return self.snapshot_bytes >= SNAPSHOT_ENTRY_LIMIT_BYTES or longest >= MAX_ITEMS * 3 // 4
+        return self.snapshot_bytes >= SNAPSHOT_ENTRY_LIMIT_BYTES or self._snapshot_items >= MAX_ITEMS * 3 // 4
 
     def assert_journal_room(self, added: int = 0) -> None:
         if self.journal_nearly_full or self.snapshot_bytes + added >= SNAPSHOT_ENTRY_LIMIT_BYTES:

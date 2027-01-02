@@ -525,6 +525,8 @@ class UiState:
     automatic: AutomaticView = AutomaticView()
     auto_strategies: tuple[AutoStrategyView, ...] = ()
     stock_sellable_day: str = ''
+    ledger_percent: int | None = None
+    ledger_days: int | None = None
 
 
 class TradingFacade(Protocol):
