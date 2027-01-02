@@ -750,6 +750,24 @@ class S4WindowCloseAcceptanceTests(unittest.TestCase):
         self.assertNotIn('關閉後保護繼續', manual)
         self.assertNotIn('背景引擎及已授權保護繼續運作', manual)
 
+    @staticmethod
+    def _message_bounds(label: QLabel) -> QRect:
+        flags = Qt.TextFlag.TextWordWrap if label.wordWrap() else 0
+        return label.fontMetrics().boundingRect(0, 0, max(1, label.width()), 10000, flags, label.text())
+
+    def test_s4_8_detects_clipped_unwrapped_message(self) -> None:
+        label = QLabel('short\nlong line long line long line')
+        label.setWordWrap(False)
+        metrics = label.fontMetrics()
+        label.resize(metrics.horizontalAdvance('long line long'), 5 * metrics.lineSpacing())
+        bounds = self._message_bounds(label)
+        self.assertGreater(bounds.width(), label.width())
+        self.assertLessEqual(bounds.height(), label.height())
+        label.resize(label.sizeHint().width(), metrics.height())
+        bounds = self._message_bounds(label)
+        self.assertLessEqual(bounds.width(), label.width())
+        self.assertGreater(bounds.height(), label.height())
+
     def test_s4_8_close_dialog_at_100_and_150_percent_scaling_no_clipping_and_keyboard_operable(self) -> None:
         """Offscreen layout check, NOT a real DPI change.
 
@@ -791,10 +809,9 @@ class S4WindowCloseAcceptanceTests(unittest.TestCase):
                             label = box.findChild(QLabel, 'qt_msgbox_label')
                             self.assertIsNotNone(label)
                             self.assertEqual(label.text(), box.text())
-                            self.assertTrue(label.wordWrap(), 'dialog message label must enable word wrap')
-                            wrapped = label.fontMetrics().boundingRect(0, 0, max(1, label.width()), 10000, Qt.TextFlag.TextWordWrap, label.text())
-                            obs['label_fits_height'] = label.height() >= wrapped.height()
-                            obs['label_fits_width'] = label.width() >= wrapped.width()
+                            bounds = self._message_bounds(label)
+                            obs['label_fits_height'] = label.height() >= bounds.height()
+                            obs['label_fits_width'] = label.width() >= bounds.width()
                             obs['label_in_box'] = box.rect().contains(label.geometry())
                             obs['box_fits_screen'] = box.width() <= w and box.height() <= h
                             yes_btn = box.button(QMessageBox.StandardButton.Yes)
