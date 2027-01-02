@@ -13,6 +13,8 @@ if __name__ == '__main__':
         from quantlab.trading.runtime.engine_log import run
 
         raise SystemExit(run(Path(sys.argv[2])))
+    if sys.argv[1:2] == ['--trading-engine']:
+        import quantlab.trading.adapters.engine_log_stream  # Install before any engine diagnostics.
 
 from desktop_app.strings.catalog import ui_text
 from quantlab.desktop_errors import error_message, startup_error_code

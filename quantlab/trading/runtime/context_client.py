@@ -346,19 +346,13 @@ def start_logged(root, args):
     if not getattr(sys, 'frozen', False):
         command.extend(('-B', str(Path(__file__).resolve().parents[3] / 'desktop.py')))
     command.extend(('--engine-log', str(root)))
-    # Start draining before the engine can fill the pipe during logger startup.
-    reader, output = os.pipe()
+    writer = Popen(command, stdin=PIPE, stdout=PIPE, stderr=subprocess.DEVNULL, creationflags=flags)
 
     def wait_for_logger():
-        # Keep a second read handle so a dead logger cannot break engine writes.
-        with os.fdopen(reader, 'rb') as backup:
-            if status := writer.wait():
-                warn_engine_log(root, f'Engine log process exited ({status})')
-                while backup.read(65536):
-                    pass
+        if status := writer.wait():
+            warn_engine_log(root, f'Engine log process exited ({status})')
 
-    with os.fdopen(output, 'wb') as pipe:
-        writer = Popen(command, stdin=reader, stdout=PIPE, stderr=subprocess.DEVNULL, creationflags=flags)
+    with writer.stdin as pipe:
         watcher = Thread(target=wait_for_logger, daemon=True)
         watcher.start()
         with writer.stdout:
