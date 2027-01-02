@@ -115,6 +115,9 @@ class DesktopTextAliasTests(unittest.TestCase):
                 # Owner D1 (2026-11-01): one reviewed banner wording delta.
                 self.assertEqual(expected, '研究模式・實盤停用')
                 expected = '研究模式・正式下單停用'
+            elif old == 'ui._settings_page.text_16':
+                self.assertEqual(expected, '更新不會自動下載或執行；請核對官方專案、驗證碼 與發行說明。')
+                expected = '「檢查更新」只核對版本。「下載並安裝」須經確認，下載後核對 SHA256，安裝前會關閉程式。SHA256 只能確認檔案完整，不能證明發行者身分。'
             with self.subTest(old=old, new=new):
                 for locale in (None, strings.DEFAULT_LOCALE, 'unknown-locale'):
                     actual = strings.ui_text(old, locale)
@@ -139,10 +142,19 @@ class DesktopTextAliasTests(unittest.TestCase):
 
     def test_existing_catalog_patches_and_registries_are_preserved(self):
         previous = self.fixture['preserved']
-        # Preserve the historical snapshot and admit only D1's equivalent badge.
+        # Pin both sides of the D1 badge and PR 2 update wording changes.
         expected = previous['catalog'].copy()
         self.assertEqual(expected['header.live_disabled'], '研究模式・實盤停用')
         expected['header.live_disabled'] = '研究模式・正式下單停用'
+        self.assertEqual(
+            expected['maintenance.available'],
+            '有新版本 {0}。請自行按「開啟專案 Releases 頁面」下載並核對安裝檔 SHA256；本工具不會下載或安裝。',
+        )
+        expected['maintenance.available'] = (
+            '有新版本 {0}。有完整發布資訊時可按「下載並安裝」經確認後核對 SHA256 並關閉程式更新，或按「開啟專案 Releases 頁面」自行下載核對。'
+        )
+        self.assertEqual(expected['maintenance.update_error'], '無法核對更新資訊。請稍後重試，或自行查看專案發布頁；不會下載或安裝。')
+        expected['maintenance.update_error'] = '無法核對更新資訊。請稍後重試，或自行查看專案發布頁。'
         self.assertEqual({key: strings.ZH_TW[key] for key in previous['catalog']}, expected)
         for name, value in previous['registries'].items():
             self.assertEqual(json.loads(json.dumps(getattr(strings, name))), value, name)
