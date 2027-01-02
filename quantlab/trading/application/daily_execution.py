@@ -1,6 +1,7 @@
 """Save close-time decisions and dispatch them using current admitted facts."""
 
 from dataclasses import replace
+from functools import partial
 
 from . import automatic_state as claims, daily_state as pending
 from .automatic_baseline import automatic_baseline_rows
@@ -365,7 +366,7 @@ def dispatch_daily(engine):
                     lot = next((row for row in engine.state.positions if row.lot_id == intent.lot_id and row.quantity), None)
                     # Once a program exit exists, the protective loop owns retries and their account checks.
                     if lot is not None and not automatic._today_program_exits(engine.state, lot.lot_id):
-                        engine.exit_lot(lot.lot_id, protective=False, key=intent.key)
+                        automatic._submit_managed_exit(engine, lot, partial(engine.exit_lot, lot.lot_id, protective=False, key=intent.key))
             except DomainError as error:
                 code = error.code
             order = next((row for row in engine.state.orders if row.key == intent.key), None)

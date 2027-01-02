@@ -186,14 +186,14 @@ class TradingEngine:
         try:
             payload = dumps(value)
             event = self.journal.append(kind, payload, self.ownership_clock(), expected_sequence=self.state.version)
-            if event.sequence != value.version:
-                raise DomainError('journal_failed', 'journal sequence mismatch')
         except Exception as exc:
             self.storage_failed = True
             self.state = replace(self.state, stopped=True, reconciled=False, issues=tuple(sorted(set((*self.state.issues, 'journal_failed')))))
             if isinstance(exc, DomainError):
                 raise
             raise DomainError('journal_failed', 'durable append failed') from None
+        if event.sequence != value.version:
+            raise DomainError('journal_failed', 'journal sequence mismatch')
         self.state = value
         if (history := getattr(self, 'exit_history', None)) is not None:
             history.record(kind)

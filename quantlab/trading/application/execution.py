@@ -174,6 +174,8 @@ def check_event(state: AppState, event: OrderEvent) -> LocalOrder | None:
         raise DomainError('reconciliation_required', 'nonmonotone fill cumulative quantity')
     if event.sequence <= order.event_sequence:
         raise DomainError('reconciliation_required', 'out of order event')
+    if event.status is OrderStatus.SUBMITTING and order.status is not OrderStatus.SUBMITTING:
+        raise DomainError('reconciliation_required', 'order cannot return to submitting')
     if order.status in (OrderStatus.REJECTED, OrderStatus.CANCELED, OrderStatus.FILLED):
         late_cancel_fill = (
             order.status is OrderStatus.CANCELED

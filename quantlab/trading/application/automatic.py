@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import datetime, timedelta
+from functools import partial
 import re
 from typing import TYPE_CHECKING
 
@@ -375,7 +376,12 @@ def _sync_results(engine, *, observed: bool = False) -> None:
             # 'order_result_unknown' stops the forced exits from being repeated. An entry the broker had accepted, whose cancel
             # got no answer, is no doubt about an exit, and what it may still fill has to be closed.
             unknown = [order for order in _cursor_orders(engine, row.cursor) if order.status is OrderStatus.UNKNOWN]
-            accepted_entries = row.phase == 'COMPLETED' and all(order.broker_ref and not order.plan.reduce_only for order in unknown)
+            accepted_entries = row.phase == 'COMPLETED' and all(
+                order.broker_ref
+                and not order.plan.reduce_only
+                and (row.order_result in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED) or order.order_id in engine.entry_cancels)
+                for order in unknown
+            )
             reason = 'entry_cancel_unknown' if accepted_entries else 'order_result_unknown'
             updated = replace(row, order_result=status, order_id=row.order_id or order_id)
             automatic = claims.pause(
@@ -621,9 +627,17 @@ def on_completed_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> Non
                     try:
                         for lot in owned:
                             if lot.instrument_id == instrument_id and not _today_program_exits(engine.state, lot.lot_id):
-                                _exit_decision(
-                                    engine, lot, history, intraday_timer=False, evaluate_signal=True, as_of=bar.end, decision_key=key + ':exit:' + lot.lot_id
+                                send = partial(
+                                    _exit_decision,
+                                    engine,
+                                    lot,
+                                    history,
+                                    intraday_timer=False,
+                                    evaluate_signal=True,
+                                    as_of=bar.end,
+                                    decision_key=key + ':exit:' + lot.lot_id,
                                 )
+                                _submit_managed_exit(engine, lot, send)
                         enters = not exits_only and not claims.entry_expired(automatic, cursor)
                         if enters and not engine.journal_nearly_full and record.state == 'ACTIVE' and instrument_id == entry_id:
                             _entry_decision(engine, record, history, decision_key=key, as_of=bar.end)
@@ -705,7 +719,7 @@ def _cancel_exit(engine, order) -> None:
     now = engine.clock.now()
 
     def persist(kind: str, proposed) -> None:
-        if kind == 'cancel_pending':
+        if kind == 'cancel_pending' and order.plan.reduce_only:
             kind = exit_cancel_kind(order.order_id, now)
         engine._persist(kind, proposed)
 
@@ -776,14 +790,6 @@ def _manage_non_forced_exit(engine, lot, record, spec) -> None:
         if not session.opens_at <= now < session.closes_at:
             return
         if not _exit_observation_confirmed(engine, lot, last, now):
-            return
-        prior_exits = _today_lot_exits(engine, lot.lot_id)
-        if (
-            prior_exits
-            and prior_exits[-1] is not last
-            and prior_exits[-1].status in (OrderStatus.CANCELED, OrderStatus.REJECTED)
-            and not _exit_observation_confirmed(engine, lot, prior_exits[-1], now)
-        ):
             return
         cancels = _exit_cancel_history(engine)
         extra_cancels = sum(
@@ -862,12 +868,12 @@ def _force_lot(engine, lot, window) -> None:
     if prev_order is not None and not _exit_observation_confirmed(engine, lot, prev_order, now):
         return
     prior_exits = _today_lot_exits(engine, lot.lot_id)
-    if (
-        prior_exits
-        and prior_exits[-1].status in (OrderStatus.CANCELED, OrderStatus.REJECTED)
-        and not _exit_observation_confirmed(engine, lot, prior_exits[-1], now)
-    ):
-        return
+    if prior_exits and prior_exits[-1].status in (OrderStatus.CANCELED, OrderStatus.REJECTED):
+        last = prior_exits[-1]
+        if not _exit_observation_confirmed(engine, lot, last, now):
+            return
+        if previous is None and last.status is OrderStatus.REJECTED and is_program_exit(engine.state, last) and now - last.plan.decision_at < RETRY_INTERVAL:
+            return
     entry_filled = next((order.filled for order in engine.state.orders if order.order_id == lot.lot_id), 0)
     closed = sum(order.filled for order in engine.state.orders if order.plan.exit_lot_id == lot.lot_id)
     # The recorded fills themselves explain the position, so it is not a report that is still missing.

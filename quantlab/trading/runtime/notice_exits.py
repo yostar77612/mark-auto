@@ -24,6 +24,7 @@ from quantlab.trading.domain.auto_cycle import (
     EXIT_REJECT_THRESHOLD,
     RETRY_INTERVAL,
     complete_buckets,
+    exit_retry_interval,
     force_exit_window,
     held_bars_over,
     position_overdue,
@@ -102,8 +103,10 @@ class ExitWatch:
             streak = _consecutive_rejected(today_program)
             if streak >= EXIT_REJECT_THRESHOLD:
                 return REJECTED
-            if streak > 0 and timedelta(0) <= now - today_program[-1].plan.decision_at < RETRY_INTERVAL:
-                return ''
+            if streak:
+                interval = exit_retry_interval(len(today_program) - 1, streak, forced=window is not None and now >= window.due_at)
+                if timedelta(0) <= now - today_program[-1].plan.decision_at < interval:
+                    return ''
         due = (
             window is not None
             and now >= window.due_at

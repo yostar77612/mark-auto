@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
@@ -874,7 +875,7 @@ def research_model_intraday_entry_plan(
 @decimal_operation
 def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRecord, owned, cache, incoming_bars, exits_only: bool) -> bool:
     """Evaluate completed 1m bars for DS18/DS18_MXF intraday research models; returns True if caller must stop."""
-    from .automatic import UNCERTAIN, _cursor_orders, _evaluation_result, _today_program_exits, pause_automatic
+    from .automatic import UNCERTAIN, _cursor_orders, _evaluation_result, _submit_managed_exit, _today_program_exits, pause_automatic
     from .coordinator import _entry_decision, _exit_decision
     from .execution import is_awaiting_submit
 
@@ -928,7 +929,10 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
                 for lot in current_owned:
                     if lot.instrument_id != instrument_id or _today_program_exits(engine.state, lot.lot_id):
                         continue
-                    _exit_decision(engine, lot, {}, intraday_timer=False, evaluate_signal=False, as_of=bar.end, decision_key=key + ':exit:' + lot.lot_id)
+                    send = partial(
+                        _exit_decision, engine, lot, {}, intraday_timer=False, evaluate_signal=False, as_of=bar.end, decision_key=key + ':exit:' + lot.lot_id
+                    )
+                    _submit_managed_exit(engine, lot, send)
                 current_owned = _owned_lots(engine, record)
                 for lot in current_owned:
                     if lot.instrument_id != instrument_id or _today_program_exits(engine.state, lot.lot_id):
@@ -943,7 +947,7 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
                     if decision is not None and decision.max_hold_bars is not None:
                         ends = (b.end for b, _ in pairs)
                         if held_bars_over(decision.max_hold_bars, decision.bar_end, ends, bar.end, from_open=pairs[0][1].minute_idx == 0):
-                            engine.exit_lot(lot.lot_id, protective=False, key=key + ':exit:' + lot.lot_id)
+                            _submit_managed_exit(engine, lot, partial(engine.exit_lot, lot.lot_id, protective=False, key=key + ':exit:' + lot.lot_id))
                             _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'DS18:EXITED')
 
                 current_owned = _owned_lots(engine, record)

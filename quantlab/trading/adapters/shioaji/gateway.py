@@ -509,6 +509,8 @@ class ShioajiAdapter:
                 ):
                     raise DomainError('reconciliation_required', 'owned broker order economics changed outside this intent')
             normalized = order_from_sdk(trade, previous.local_order_id, previous.plan, self.bindings[previous.plan.instrument_id], self.clock.now())
+            if normalized.status is OrderStatus.SUBMITTING and previous.status is not OrderStatus.SUBMITTING:
+                normalized = replace(normalized, status=OrderStatus.UNKNOWN)
             if normalized.cumulative_quantity < previous.cumulative_quantity:
                 raise DomainError('reconciliation_required', 'broker cumulative fill regressed')
             if (normalized.status, normalized.cumulative_quantity) != (previous.status, previous.cumulative_quantity):
