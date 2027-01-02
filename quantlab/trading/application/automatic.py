@@ -384,10 +384,12 @@ def _sync_results(engine, *, observed: bool = False) -> None:
             # 'order_result_unknown' stops the forced exits from being repeated. An entry the broker had accepted, whose cancel
             # got no answer, is no doubt about an exit, and what it may still fill has to be closed.
             unknown = [order for order in _cursor_orders(engine, row.cursor) if order.status is OrderStatus.UNKNOWN]
+            reasons = engine.state.automatic.reasons
+            known_cancel = row.order_result is OrderStatus.UNKNOWN and 'entry_cancel_unknown' in reasons and 'order_result_unknown' not in reasons
             accepted_entries = row.phase == 'COMPLETED' and all(
                 order.broker_ref
                 and not order.plan.reduce_only
-                and (row.order_result in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED) or order.order_id in engine.entry_cancels)
+                and (row.order_result in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED) or order.order_id in engine.entry_cancels or known_cancel)
                 for order in unknown
             )
             reason = 'entry_cancel_unknown' if accepted_entries else 'order_result_unknown'
@@ -735,8 +737,7 @@ def _cancel_exit(engine, order) -> None:
         service = ExecutionService(engine.gateways[order.plan.account_ref], persist, engine.fence, engine.clock.now)
         service.cancel(engine.state, order.order_id)
         # Only a successful automatic cancel receipt bridges the gap to the next account read.
-        if is_program_exit(engine.state, order) and not _is_owner_exit_order(engine.state, order):
-            engine.awaiting_exit_cancels = {*getattr(engine, 'awaiting_exit_cancels', ()), order.order_id}
+        engine.awaiting_exit_cancels = {*getattr(engine, 'awaiting_exit_cancels', ()), order.order_id}
 
 
 def _submit_managed_exit(engine, lot, send_fn) -> None:
