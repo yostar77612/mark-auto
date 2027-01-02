@@ -348,6 +348,9 @@ class S4WindowCloseAcceptanceTests(unittest.TestCase):
             original_show(widget)
             widget.poll.stop()
             seen_windows.append(widget)
+            # Closed windows still appear in QApplication.topLevelWidgets().
+            stack.callback(widget.deleteLater)
+            stack.callback(self.app.aboutToQuit.disconnect, widget.alert_controller.stop)
             QTimer.singleShot(20, lambda: on_shown(widget))
 
         with ExitStack() as stack:
