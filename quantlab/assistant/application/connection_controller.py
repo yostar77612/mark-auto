@@ -213,6 +213,16 @@ class ConnectionStateMachine:
             self._terminal_ok = event.kind == 'result'
             self._authorization_url = None
             if event.kind == 'error':
+                if event.error_code == 'refresh_endpoint_unreachable':
+                    if self.active_registration != event.active_registration:
+                        self.usage_known = False
+                        self.account_status_known = False
+                    self.registrations = event.registrations
+                    self.account_labels = event.account_labels
+                    self.active_registration = event.active_registration
+                    if action in ('refresh', 'restore'):
+                        self.models = ()
+                        self.model_labels = ()
                 self.outcome = outcome_state(event.error_code)
                 self._present('apply_event_17', event=event)
             else:

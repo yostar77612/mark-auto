@@ -4258,7 +4258,8 @@
       "ux2.settings.fee_schedule_unverified": "目前無法確認所有既有收盤封存與現行費率一致，暫無法建立費率生效紀錄。",
       "ux2.settings.fee_calendar_coverage_missing": "交易日曆缺少下一個交易日資料，無法排定手續費生效日。",
       "ux2.settings.fee_no_pending_change": "目前沒有尚未生效的費率變更可取消。",
-      "ux2.settings.fees_pending_kept": "待生效費率仍保留；若要撤銷待生效變更，請按「取消待生效變更」。"
+      "ux2.settings.fees_pending_kept": "待生效費率仍保留；若要撤銷待生效變更，請按「取消待生效變更」。",
+      "outcome.refresh_offline": "目前離線，登入仍保留"
     }
   },
   "aliases": {
@@ -11167,7 +11168,8 @@
       "automatic_backup.handle_job_event.text_1": "每日自動備份成功。",
       "automatic_backup.handle_job_event.text_2": "每日自動備份失敗；今天不會自動重試。",
       "automatic_backup.handle_job_event.text_3": "每日自動備份已取消；今天不會自動重試。",
-      "automatic_backup.handle_job_event.text_4": "備份結果未能確認；已暫停：{0}"
+      "automatic_backup.handle_job_event.text_4": "備份結果未能確認；已暫停：{0}",
+      "outcome.refresh_offline": "目前離線，登入仍保留"
     }
   },
   "key_order": [
@@ -15427,7 +15429,8 @@
     "ux2.settings.fee_schedule_unverified",
     "ux2.settings.fee_calendar_coverage_missing",
     "ux2.settings.fee_no_pending_change",
-    "ux2.settings.fees_pending_kept"
+    "ux2.settings.fees_pending_kept",
+    "outcome.refresh_offline"
   ],
   "alias_order": [
     "ui.research_controls.text_1",

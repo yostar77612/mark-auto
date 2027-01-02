@@ -1,8 +1,68 @@
+from concurrent.futures import Future
+import socket
 import sqlite3
+import threading
 import time
 from quantlab.errors import ERROR_LABELS
 from quantlab.assistant.domain.connection_errors import exception_code
 from quantlab.assistant.application.connection_contracts import ConnectionEvent, ConnectionRequest, RECONCILIATION_ACTIONS, ReconciliationEvent
+
+
+def _probe_refresh_endpoint(timeout):
+    """Check direct DNS, TCP and verified TLS within one deadline."""
+    from quantlab.assistant.adapters.chatgpt.identity import official_tls_context
+
+    deadline = time.monotonic() + timeout
+    result = Future()
+
+    def remaining(limit=deadline):
+        seconds = limit - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError
+        return seconds
+
+    def try_address(context, host, family, kind, protocol, address, limit):
+        try:
+            with socket.socket(family, kind, protocol) as tcp:
+                tcp.settimeout(remaining(limit))
+                tcp.connect(address)
+                with context.wrap_socket(tcp, server_hostname=host, do_handshake_on_connect=False) as tls:
+                    tls.settimeout(remaining(limit))
+                    tls.do_handshake()
+            return True
+        except OSError:
+            return False
+
+    def connect():
+        try:
+            host = 'auth.openai.com'
+            addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+            if not addresses:
+                result.set_result(False)
+                return
+            remaining()
+            context = official_tls_context()
+            for index, (family, kind, protocol, _, address) in enumerate(addresses):
+                now = time.monotonic()
+                left = deadline - now
+                if left <= 0:
+                    raise TimeoutError
+                attempt_deadline = now + left / (len(addresses) - index)
+                if try_address(context, host, family, kind, protocol, address, attempt_deadline):
+                    result.set_result(True)
+                    return
+            result.set_result(False)
+        except Exception as exc:
+            result.set_exception(exc)
+
+    try:
+        # The OS resolver has no timeout API. A stalled call cannot hold up this
+        # worker's response or keep its process alive after the deadline.
+        remaining()
+        threading.Thread(target=connect, daemon=True).start()
+        return result.result(timeout=remaining()) and time.monotonic() < deadline
+    except OSError:
+        return False
 
 
 def _safe_error_code(exc):
@@ -32,12 +92,13 @@ def _safe_error_code(exc):
     return 'operation_failed'
 
 
-def run_connection_request(request, *, bootstrap, emit, cancelled, session_factory=None, clock=time.monotonic):
+def run_connection_request(request, *, bootstrap, emit, cancelled, session_factory=None, clock=time.monotonic, refresh_probe=None):
     """Worker-only adapter. Parent MUST enforce process deadline/terminate/join.
 
     No unbounded work on the GUI thread. The parent fixes bootstrap, never accepts
     it from user/model JSON, and forwards only ConnectionEvent through private IPC.
     The official URL is transient IPC, never a log/result/history field.
+    An injected session supplies its own transport and may also supply its own probe.
     """
     if not isinstance(request, ConnectionRequest):
         raise ValueError('typed connection request required')
@@ -112,6 +173,8 @@ def run_connection_request(request, *, bootstrap, emit, cancelled, session_facto
             from quantlab.assistant.adapters.chatgpt.vault import DPAPIVault
 
             session_factory = lambda: AuthSession(DPAPIVault(str(bootstrap)))
+            if refresh_probe is None:
+                refresh_probe = _probe_refresh_endpoint
         session = session_factory()
         if cancelled():
             session.cancel()
@@ -121,13 +184,27 @@ def run_connection_request(request, *, bootstrap, emit, cancelled, session_facto
             return snapshot()
         if request.action == 'list':
             return snapshot()
-        if request.action == 'restore':
-            summary = session.status_summary()
-            if summary['active_registration'] is not None and summary['state'] == 'refresh_required':
-                try:
-                    session.refresh(summary['active_registration'])
-                except Exception:
+        if request.action in ('restore', 'refresh'):
+            registration = request.registration
+            should_probe = False
+            if request.action == 'restore':
+                summary = session.status_summary()
+                registration = summary['active_registration']
+                if registration is None or summary['state'] != 'refresh_required':
+                    return snapshot()
+                should_probe = True
+            elif refresh_probe is not None:
+                summary = session.status_summary()
+                row_state = next((row['state'] for row in summary['registrations'] if row['registration'] == registration), None)
+                should_probe = row_state not in (None, 'reauthorization_required', 'registration_retry_required')
+            if should_probe and refresh_probe is not None and not refresh_probe(min(10, deadline - clock())):
+                return snapshot(kind='error', error_code='refresh_endpoint_unreachable')
+            try:
+                session.refresh(registration)
+            except Exception:
+                if request.action == 'restore':
                     return snapshot(state='reauthorization_required', kind='error', error_code='restore_refresh_failed')
+                raise
             return snapshot()
         if request.action in ('begin', 'first_sign_in', 'enable_plan'):
             if request.action == 'first_sign_in':
@@ -155,9 +232,6 @@ def run_connection_request(request, *, bootstrap, emit, cancelled, session_facto
             return snapshot(state=session.state)
         if request.action == 'select':
             session.select(request.registration)
-            return snapshot()
-        if request.action == 'refresh':
-            session.refresh(request.registration)
             return snapshot()
         if request.action == 'sign_out':
             return snapshot(revocation_confirmed=session.sign_out(request.registration))

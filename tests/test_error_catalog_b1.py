@@ -166,6 +166,7 @@ class ErrorCatalogTests(unittest.TestCase):
                 '請先在 App 核對額度，再到「進階連線管理」按「核對額度後申請解除已知暫停」。',
             ),
         }
+        additions['refresh_endpoint_unreachable'] = ('目前離線，登入仍保留', '請在恢復連線後更新登入。')
         for code, expected in additions.items():
             self.assertEqual(payload.pop(code)[:2], list(expected))
         code = 'unknown_outcome_requires_manual_resolution'

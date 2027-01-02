@@ -32,11 +32,13 @@ from __future__ import annotations
 from .shared.sqlite_open import open_sqlite
 from .windows_paths import native_path
 
+from bisect import bisect_left
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone, date, timedelta
 from decimal import Decimal, InvalidOperation, localcontext, ROUND_HALF_EVEN, Context
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -149,10 +151,13 @@ def _initial():
     )
 
 
+_CONTROL_FIELDS = {'kill': 'kill_switch', 'manual_order_lock': 'manual_order_lock'}
+
+
 # fmt: off
-def _reduce(state, op, payload):
-    """Pure journal replay, independently recomputing balances from fills."""
-    s = deepcopy(state)
+def _reduce(state, op, payload, *, replay=False):
+    """Apply one event, mutating only the private state of a full replay."""
+    s = state if replay else deepcopy(state)
     if op == 'initialize':
         s['account_id'], s['cash'] = payload['account_id'], payload['cash']
         s['reconciliation_required'] = False
@@ -199,11 +204,9 @@ def _reduce(state, op, payload):
         for order in s['orders'].values():
             if order['status'] == 'submitting':
                 order['status'] = 'unknown'
-    elif op == 'kill':
-        s['kill_switch'] = payload['active']
-    elif op == 'manual_order_lock':
+    elif op in _CONTROL_FIELDS:
         # Lazy additive field preserves checksums of all pre-lock journals.
-        s['manual_order_lock'] = payload['active']
+        s[_CONTROL_FIELDS[op]] = payload['active']
     elif op == 'reconcile':
         for oid, status in payload.get('order_statuses', {}).items():
             s['orders'][oid]['status'] = status
@@ -215,6 +218,107 @@ def _reduce(state, op, payload):
         s['last_timestamp'] = stamp
     return s
 # fmt: on
+
+
+class _ReplayMap:
+    """Keep canonical JSON bytes of sorted map entries during one cold replay."""
+
+    def __init__(self, prefix):
+        self._prefix = prefix
+        self._keys = []
+        self._entries = []
+        self.field = prefix + b'}'
+
+    def update(self, values, keys):
+        for key in keys:
+            # Keep the same nesting depth and string-key validation as an
+            # entry in the complete canonical object.
+            entry = canonical_json([{key: values[key]}])[2:-2].encode('utf-8')
+            index = bisect_left(self._keys, key)
+            if index < len(self._keys) and self._keys[index] == key:
+                self._entries[index] = entry
+            else:
+                self._keys.insert(index, key)
+                self._entries.insert(index, entry)
+        self.field = self._prefix + b','.join(self._entries) + b'}'
+
+
+class _ReplayChecksum:
+    """Cache canonical encodings of growing collections during one cold replay."""
+
+    def __init__(self):
+        self.daily_equity_baselines = _ReplayMap(b'"daily_equity_baselines":{')
+        self.daily_pnl = _ReplayMap(b'"daily_pnl":{')
+        self.fills = _ReplayMap(b'"fills":{')
+        self.orders = _ReplayMap(b'"orders":{')
+        self.quarantined = _ReplayMap(b'"quarantined":{')
+        self.trips = []
+        self.trip_field = b'"round_trips":[]'
+        self._submitting = set()
+
+    def digest(self, state, operation, payload):
+        if operation in ('intent', 'risk_reject'):
+            orders = (payload['intent']['client_order_id'],)
+        elif operation in ('ack', 'amend', 'cancel_request', 'event'):
+            orders = (payload['order_id'],)
+        elif operation == 'restart':
+            orders = tuple(self._submitting)
+            self._submitting.clear()
+        elif operation == 'reconcile':
+            orders = payload.get('order_statuses', ())
+        else:
+            orders = ()
+        if orders:
+            self.orders.update(state['orders'], orders)
+            for oid in orders:
+                if state['orders'][oid]['status'] == 'submitting':
+                    self._submitting.add(oid)
+                else:
+                    self._submitting.discard(oid)
+        if operation == 'daily_baseline':
+            self.daily_equity_baselines.update(state['daily_equity_baselines'], (payload['trade_date'],))
+        elif operation == 'quarantine':
+            self.quarantined.update(state['quarantined'], (payload['event_id'],))
+        elif operation == 'event' and payload['type'] == 'fill':
+            self.fills.update(state['fills'], (payload['fill_id'],))
+            self.daily_pnl.update(state['daily_pnl'], (state['orders'][payload['order_id']]['trade_date'],))
+            new_trips = state['round_trips'][len(self.trips) :]
+            if new_trips:
+                self.trips.extend(canonical_json([[trip]])[2:-2].encode('utf-8') for trip in new_trips)
+                self.trip_field = b'"round_trips":[' + b','.join(self.trips) + b']'
+
+        cached = {
+            'daily_equity_baselines': self.daily_equity_baselines.field,
+            'daily_pnl': self.daily_pnl.field,
+            'fills': self.fills.field,
+            'orders': self.orders.field,
+            'quarantined': self.quarantined.field,
+            'round_trips': self.trip_field,
+        }
+        digest = sha256(b'{')
+        chunk = {}
+        first = True
+        for key in sorted(state):
+            part = cached.get(key)
+            if part is None:
+                chunk[key] = state[key]
+                continue
+            if chunk:
+                if not first:
+                    digest.update(b',')
+                digest.update(canonical_json(chunk)[1:-1].encode('utf-8'))
+                chunk.clear()
+                first = False
+            if not first:
+                digest.update(b',')
+            digest.update(part)
+            first = False
+        if chunk:
+            if not first:
+                digest.update(b',')
+            digest.update(canonical_json(chunk)[1:-1].encode('utf-8'))
+        digest.update(b'}')
+        return digest.hexdigest()
 
 
 def _reduce_event(s, e):
@@ -459,11 +563,23 @@ class PaperBroker:
             state = json.loads(saved[0])  # Never expose mutable cached state.
         else:
             self._verified_restore = None
-            state = _initial()
+            # This state stays local until every event and the snapshot verify.
+            state = deepcopy(_initial())
+            checksum = _ReplayChecksum()
             rows = (record[2:] for record in records) if records is not None else db.execute('SELECT operation,payload,state_hash FROM journal ORDER BY seq')
             for operation, payload, expected in rows:
-                state = _reduce(state, operation, json.loads(payload))
-                if content_hash(state) != expected:
+                event = json.loads(payload)
+                _reduce(state, operation, event, replay=True)
+                if checksum is not None:
+                    try:
+                        actual = checksum.digest(state, operation, event)
+                    except (ValueError, RecursionError):
+                        checksum = None
+                if checksum is None:
+                    # Report canonical validation and UTF-8 errors in the
+                    # original whole-object order, with the original message.
+                    actual = content_hash(state)
+                if actual != expected:
                     raise JournalConflict('journal replay checksum mismatch')
             if not saved or canonical_json(state) != saved[0]:
                 raise JournalConflict('materialized snapshot disagrees with journal replay')
