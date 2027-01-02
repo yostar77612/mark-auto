@@ -103,7 +103,7 @@ class ByHand(InFlightTests, SentExitTests):
     CASES = (
         ('resting', 'EXIT_UNFILLED', 'CHECK_EXIT_ORDER'),
         ('partly', 'EXIT_PARTLY_FILLED', 'CHECK_EXIT_ORDER'),
-        ('refused_by_the_broker', 'EXIT_UNSENT', 'CLOSE_AT_BROKER'),
+        ('refused_by_the_broker', 'EXIT_REJECTED', 'CHECK_REJECTED_EXIT'),
         ('lost_on_the_way', 'EXIT_UNKNOWN', 'CHECK_BROKER_ORDER'),
         ('offline', 'BROKER_DISCONNECTED', 'RECONNECT_BROKER'),
         ('unreconciled', 'RECONCILE_INTERRUPTED', 'CHECK_BROKER_POSITION'),

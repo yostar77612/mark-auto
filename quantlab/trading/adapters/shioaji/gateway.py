@@ -50,6 +50,13 @@ from .sdk import (
 PENDING_PREFIX = 'pending-'
 
 
+def _pending_fills(report, quantity: int):
+    if report.status is OrderStatus.SUBMITTING and report.cumulative_quantity:
+        status = OrderStatus.FILLED if report.cumulative_quantity == quantity else OrderStatus.PARTIALLY_FILLED
+        return replace(report, status=status)
+    return report
+
+
 def order_tag(local_order_id: str) -> str:
     """Short SDK custom_field that lets an unknown submission be found again."""
     return local_order_id[:6]
@@ -352,11 +359,15 @@ class ShioajiAdapter:
             return SubmissionReceipt(local_order_id, None, OrderStatus.UNKNOWN, self.clock.now(), False, 'outcome_unknown')
         try:
             normalized = order_from_sdk(trade, local_order_id, plan, binding, self.clock.now())
-            self.trades[local_order_id], self.orders[local_order_id] = trade, normalized
-            self._record(normalized)
+            if normalized.status is OrderStatus.SUBMITTING and not normalized.broker_order_ref.strip():
+                return SubmissionReceipt(local_order_id, None, OrderStatus.UNKNOWN, self.clock.now(), False, 'outcome_unknown')
+            # Keep the receipt pending until the engine applies the execution economics.
+            observed = _pending_fills(normalized, plan.quantity)
+            self.trades[local_order_id], self.orders[local_order_id] = trade, observed
+            sequence = self._record(observed)
         except Exception:
             return SubmissionReceipt(local_order_id, None, OrderStatus.UNKNOWN, self.clock.now(), False, 'outcome_unknown')
-        return SubmissionReceipt(local_order_id, normalized.broker_order_ref, normalized.status, self.clock.now())
+        return SubmissionReceipt(local_order_id, normalized.broker_order_ref, normalized.status, self.clock.now(), acceptance_sequence=sequence)
 
     def adopt_order(self, local_order_id: str, broker_order_ref: str) -> None:
         """Bind an observed broker order to an unknown local intent. Never sends anything."""
@@ -386,7 +397,9 @@ class ShioajiAdapter:
         )
 
     @decimal_operation
-    def _record(self, order: BrokerOrder, previous: BrokerOrder | None = None) -> None:
+    def _record(self, order: BrokerOrder, previous: BrokerOrder | None = None) -> int:
+        if order.status is OrderStatus.SUBMITTING:
+            return 0
         old_quantity = previous.cumulative_quantity if previous else 0
         old_average = previous.average_price if previous else Decimal('0')
         delta = order.cumulative_quantity - old_quantity
@@ -408,6 +421,7 @@ class ShioajiAdapter:
             'SHIOAJI_QUERY',
         )
         self.event_log.append(event)
+        return sequence if order.status is OrderStatus.ACCEPTED and not order.cumulative_quantity else 0
 
     @decimal_operation
     def _change(self, local_order_id: str, price: Decimal | None, quantity: int | None) -> CommandReceipt:
@@ -507,6 +521,9 @@ class ShioajiAdapter:
                 ):
                     raise DomainError('reconciliation_required', 'owned broker order economics changed outside this intent')
             normalized = order_from_sdk(trade, previous.local_order_id, previous.plan, self.bindings[previous.plan.instrument_id], self.clock.now())
+            normalized = _pending_fills(normalized, previous.plan.quantity)
+            if normalized.status is OrderStatus.SUBMITTING and previous.status is not OrderStatus.SUBMITTING:
+                normalized = replace(normalized, status=OrderStatus.UNKNOWN)
             if normalized.cumulative_quantity < previous.cumulative_quantity:
                 raise DomainError('reconciliation_required', 'broker cumulative fill regressed')
             if (normalized.status, normalized.cumulative_quantity) != (previous.status, previous.cumulative_quantity):
@@ -538,8 +555,7 @@ class ShioajiAdapter:
             self.positions_read.pop(account_ref, None)  # a failed query leaves nothing to go by
             kept = self.positions_read[account_ref] = self.list(account_ref, manual=True), self.clock.now()
         positions, as_of = kept
-        own = {order.local_order_id for order in self.orders.values() if order.plan.account_ref == account_ref}
-        events = tuple(event for event in self.event_log if event.sequence > after_sequence and event.local_order_id in own)
+        events = self._events_after(account_ref, after_sequence)
         amended = []
         for order in orders:
             trade = self.trades[order.local_order_id]
@@ -555,8 +571,18 @@ class ShioajiAdapter:
     def events(self, account_ref: str, after_sequence: int = 0) -> tuple[OrderEvent, ...]:
         integer(after_sequence, 'event cursor')
         self.refresh(account_ref)
-        own = {order.local_order_id for order in self.orders.values() if order.plan.account_ref == account_ref}
-        return tuple(event for event in self.event_log if event.sequence > after_sequence and event.local_order_id in own)
+        return self._events_after(account_ref, after_sequence)
+
+    def _events_after(self, account_ref: str, after_sequence: int) -> tuple[OrderEvent, ...]:
+        events = []
+        for event in self.event_log:
+            if event.sequence <= after_sequence:
+                continue
+            order = self.orders.get(event.local_order_id)
+            if order is None or order.plan.account_ref != account_ref:
+                continue
+            events.append(event)
+        return tuple(events)
 
     def history(self, instrument_id: str, start: datetime, end: datetime) -> DataBatch:
         return market_data.history(self, instrument_id, start, end)

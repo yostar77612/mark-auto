@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import TYPE_CHECKING
 
-from quantlab.trading.domain.models import Environment
+from quantlab.trading.domain.models import Environment, OrderStatus
 from quantlab.trading.domain.validation import DomainError
 
 if TYPE_CHECKING:
@@ -162,8 +162,16 @@ def engine_preflight_facts(engine: 'TradingEngine', account_ref: str, *, quote_s
         if error.code not in ('session_closed', 'calendar_missing'):
             raise
         service = False
-    uncertain = any(order.status in ACTIVE and order.status.value in ('SUBMITTING', 'UNKNOWN', 'CANCEL_PENDING') for order in engine.state.orders)
-    reconciled = engine.state.reconciled and not engine.state.reconciliation and not uncertain
+    from .execution import is_uncertain_order
+
+    uncertain = any(order.status in ACTIVE and is_uncertain_order(engine, order, now) for order in engine.state.orders)
+    # A completed submission cannot still be waiting for its first report.
+    conflicting_submit = any(
+        order.status is OrderStatus.SUBMITTING
+        and any(request.order_id == order.order_id and request.operation == 'SUBMIT' and request.outcome_known for request in engine.state.manual_requests)
+        for order in engine.state.orders
+    )
+    reconciled = engine.state.reconciled and not engine.state.reconciliation and not uncertain and not conflicting_submit
     return PreflightFacts(
         current and capability.can_query,
         current and selected,

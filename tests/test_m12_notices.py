@@ -61,6 +61,7 @@ def well(now, **values):
 # One snapshot of each condition: what is wrong, the code, and the subject.
 WRONG = {
     'EXIT_UNSENT': (dict(exits=(('TMF', 'EXIT_UNSENT'),)), 'TMF'),
+    'EXIT_REJECTED': (dict(exits=(('TMF', 'EXIT_REJECTED'),)), 'TMF'),
     'EXIT_UNKNOWN': (dict(exits=(('TMF', 'EXIT_UNKNOWN'),)), 'TMF'),
     'EXIT_OVERDUE': (dict(exits=(('TMF', 'EXIT_OVERDUE'),)), 'TMF'),
     'EXIT_UNFILLED': (dict(exits=(('TMF', 'EXIT_UNFILLED'),)), 'TMF'),

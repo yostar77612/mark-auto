@@ -260,7 +260,8 @@ class FaultTests(Day):
         for clock, alone, with_order in (((10, 0), (), ()), ((13, 36), ('EXIT_UNSENT',), ()), ((13, 46), ('EXIT_UNSENT',), ('EXIT_OVERDUE',))):
             self.app.clock.value = now = rehearsal.taipei(DAY, *clock)
             plan = replace(entry.plan, reduce_only=True, exit_lot_id=lot.lot_id, decision_at=now - timedelta(seconds=30), deadline=now)
-            sent = replace(state, orders=(*state.orders, replace(entry, order_id='exit', status=OrderStatus.ACCEPTED, filled=0, plan=plan)))
+            order = replace(entry, order_id='exit', key=f'exit:{lot.lot_id}:1', status=OrderStatus.ACCEPTED, filled=0, plan=plan)
+            sent = replace(state, orders=(*state.orders, order))
             self.assertEqual(tuple(code for _subject, code in reader._exits(engine, state)[0]), alone, clock)
             self.assertEqual(tuple(code for _subject, code in reader._exits(engine, sent)[0]), with_order, clock)
 
@@ -277,7 +278,7 @@ class FaultTests(Day):
             orders = []
             for index, (sent, status, filled) in enumerate(exits):
                 plan = replace(entry.plan, reduce_only=True, exit_lot_id=lot.lot_id, decision_at=sent, deadline=sent + timedelta(seconds=30))
-                orders.append(replace(entry, order_id=f'exit{index}', key=f'exit{index}', status=status, filled=filled, plan=plan))
+                orders.append(replace(entry, order_id=f'exit{index}', key=f'exit:{lot.lot_id}:{index + 1}', status=status, filled=filled, plan=plan))
             left = replace(lot, quantity=4 - sum(row[2] for row in exits), sellable_quantity=0)
             self.app.clock.value = now
             state = replace(engine.state, orders=(*engine.state.orders, *orders), positions=(left,))

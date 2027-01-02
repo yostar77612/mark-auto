@@ -184,8 +184,11 @@ def render_manual(controller, state):
     if stock_sell:
         form.contract_details.setText(form.contract_details.text() + '\n' + ui_text('m2m.stock_exit_hint'))
     unresolved = controller.unresolved(state)
+    submitting = manual.pending is not None and manual.pending.status == 'SUBMITTING'
     status = (
-        ui_text('m2m.pending')
+        ui_text('m2m.submitting')
+        if submitting
+        else ui_text('m2m.pending')
         if unresolved
         else ui_text('m2m.book').format(
             state.account_ref, money(manual.capital), money(manual.available_cash), ui_text('m2m.halted') if manual.halted else ui_text('m2m.enabled')

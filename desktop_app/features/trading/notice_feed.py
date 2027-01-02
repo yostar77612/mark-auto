@@ -37,6 +37,7 @@ _OWN_WORDS = {NOTICES_STOPPED: 'notice.state.stopped', READS_REFUSED: 'noticeui.
 # Exact canonical lowercase key tables matching desktop_app/strings/m12_notices.py; domain codes stay unchanged.
 _WHAT_KEYS = {
     'EXIT_UNSENT': 'notice.what.exit_unsent',
+    'EXIT_REJECTED': 'notice.what.exit_rejected',
     'EXIT_UNKNOWN': 'notice.what.exit_unknown',
     'EXIT_OVERDUE': 'notice.what.exit_overdue',
     'ORDER_UNKNOWN': 'notice.what.order_unknown',
@@ -88,6 +89,7 @@ _ACTION_KEYS = {
     'NOTHING': 'notice.action.nothing',
     'WATCH_PRICE': 'notice.action.watch_price',
     'CHECK_EXIT_ORDER': 'notice.action.check_exit_order',
+    'CHECK_REJECTED_EXIT': 'notice.action.check_rejected_exit',
     'WATCH_NEXT_SESSION': 'notice.action.watch_next_session',
 }
 _LEVEL_KEYS = {
@@ -137,6 +139,7 @@ ACTION_PAGES = {
     'CHECK_BROKER_ORDER': 3,
     'CHECK_BROKER_POSITION': 3,
     'CHECK_EXIT_ORDER': 3,
+    'CHECK_REJECTED_EXIT': 3,
     'WATCH_NEXT_SESSION': 3,
     'WATCH_PRICE': 3,
     'RESTART_AND_RECONCILE': 3,
@@ -323,7 +326,7 @@ def _toast(notice: NoticeView, recovered: bool) -> Toast:
         return Toast(ui_text('noticeui.toast_title').format(ui_text('noticeui.ended')), '\n'.join(lines), False, notice.notice_id, True)
     what = what_text(notice)
     if notice.level == URGENT and notice.code == 'BACKGROUND_FAULT' and notice.subject == 'TRADING':
-        what = ui_text('notice.task.trading') + '。' + what
+        what = ' '.join((ui_text('notice.task.trading'), what))
     lines = (what, position_text(notice), _notice_action(notice))
     return Toast(ui_text('noticeui.toast_title').format(level_text(notice.level)), '\n'.join(lines), notice.level == URGENT, notice.notice_id)
 
