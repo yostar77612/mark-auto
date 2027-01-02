@@ -188,6 +188,9 @@ def run_research(engine: 'TradingEngine', reference: str, bars: tuple['Completed
     ):
         raise DomainError('state_conflict', 'research inputs or lifecycle changed while computing')
     _store_research(engine, record, 'OFFICIAL_DAILY_TRAINING' if official else 'LOCAL_SYNTHETIC_TRAINING', result)
+    if not hasattr(engine, 'research_stop_counts'):
+        engine.research_stop_counts = {}
+    engine.research_stop_counts[record.strategy_id, record.version, result.fingerprint] = result.stop_count
 
 
 def cancel_entries(engine: 'TradingEngine') -> None:

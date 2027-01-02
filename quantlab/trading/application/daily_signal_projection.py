@@ -7,7 +7,7 @@ Native locked callers never compute on a miss, including after LRU eviction.
 """
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from hashlib import sha256
 from threading import Lock
@@ -36,6 +36,8 @@ def signal_window_fingerprint(history, calendar, through: date, signals):
     day_opens = {row.trade_date: row.opens_at for row in calendar.sessions if row.kind == 'DAY'}
     start = next(row.trade_date for row in history.bars if day_opens[row.trade_date] == signals[0].opened_at)
     basis = history.research_basis(start, through)
+    # Keep the original signal wire identity. The raw digest already binds both extremes.
+    signals = tuple(replace(bar, high=None, low=None) for bar in signals)
     return sha256(
         dumps((basis.policy_fingerprint, basis.raw_digest, basis.events_digest, calendar.calendar_id, calendar.version, signals)).encode()
     ).hexdigest()

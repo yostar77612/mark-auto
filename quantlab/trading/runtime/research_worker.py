@@ -47,6 +47,7 @@ ERROR_CODES = frozenset(
         'source_invalid_evidence',
         'research_worker_failed',
         'research_timeout',
+        'daily_range_missing',
         'daily_signal_source_unverified',
         'daily_signal_basis_mismatch',
         'daily_signal_not_available',
@@ -131,6 +132,7 @@ class ResearchReply:
     worker_pid: int
     result: ResearchResult | None = None
     error_code: str = ''
+    stop_count: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.worker_pid) is not int or self.worker_pid < 1 or type(self.request_id) is not str:
@@ -213,7 +215,7 @@ def _research_child(channel: Connection, diagnostic_fault: str, absolute_deadlin
             result = research(job.strategy, job.spec, job.calendar, job.bars, job.fees, source_profile=job.source_profile, daily_history=job.daily_history)
         else:
             result = research_minutes(job.strategy, job.spec, job.calendar, job.bars, job.fees, settings=job.minute_settings, source_profile=job.source_profile)
-        reply = ResearchReply(request_id, os.getpid(), result)
+        reply = ResearchReply(request_id, os.getpid(), result, stop_count=result.stop_count)
     except DomainError as exc:
         reply = ResearchReply(request_id, os.getpid(), error_code=exc.code if exc.code in ERROR_CODES else 'research_worker_failed')
     except BaseException:
@@ -369,7 +371,9 @@ class SpawnResearchRunner:
                         raise DomainError('research_timeout', 'training completion exceeded deadline')
                     if self._closed.is_set() or cancel_event is not None and cancel_event.is_set():
                         raise DomainError('research_worker_failed', 'training completion canceled by engine shutdown')
-                    return self._validate_result(job, reply.result)
+                    result = self._validate_result(job, reply.result)
+                    object.__setattr__(result, 'stop_count', reply.stop_count)
+                    return result
                 if not child.is_alive() and not channel.poll(0):
                     raise DomainError('research_worker_failed', 'isolated training process exited without a result')
         except (OSError, RuntimeError) as exc:

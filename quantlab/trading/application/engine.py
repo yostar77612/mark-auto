@@ -491,6 +491,8 @@ class TradingEngine:
                 evidence_spec, evidence_calendar = research_model_evidence_materials(self, strategy)
                 extra_material = research_model_fingerprint_extra(strategy, self.mxf_fee_per_contract)
             else:
+                if evidence.producer == 'markauto-trading-v2-training-1':
+                    raise DomainError('strategy_evidence_stale', 'daily research version changed')
                 evidence_spec = self._strategy_spec(self.catalog.resolve(strategy.form.instrument_id), strategy)
                 evidence_calendar = self._strategy_calendar(strategy, strategy.form.instrument_id)
             expected = research_fingerprint(

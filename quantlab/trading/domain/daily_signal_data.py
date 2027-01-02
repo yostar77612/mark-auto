@@ -106,7 +106,16 @@ def _completed_daily(
     if tuple(row.trade_date for row in sessions) != tuple(bar.trade_date for bar in bars):
         raise DomainError('daily_signal_not_available', 'each expected verified DAY needs its actual official OHLC')
     return tuple(
-        CompletedBar(session.opens_at, session.closes_at, session.closes_at, Decimal(_decimal_text(bar.open)), Decimal(_decimal_text(bar.close)), bar.volume)
+        CompletedBar(
+            session.opens_at,
+            session.closes_at,
+            session.closes_at,
+            Decimal(_decimal_text(bar.open)),
+            Decimal(_decimal_text(bar.close)),
+            bar.volume,
+            Decimal(_decimal_text(bar.high)),
+            Decimal(_decimal_text(bar.low)),
+        )
         for session, bar in zip(sessions, bars)
     )
 
