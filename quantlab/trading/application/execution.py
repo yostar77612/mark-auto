@@ -7,7 +7,6 @@ from hashlib import sha256
 from typing import Callable
 from uuid import uuid4
 
-from .automatic_capacity import latest_protective_observation
 from .codec import dumps
 from .exit_history import forced_exit_receipt_kind
 from .state import ACTIVE, AppState, LocalOrder, replace_order
@@ -206,7 +205,7 @@ def awaiting_report(engine, order: LocalOrder, now: datetime) -> bool:
         return is_awaiting_submit(order, now)
     if order.order_id not in getattr(engine, 'awaiting_exit_cancels', ()):
         return False
-    observation = latest_protective_observation(engine, order.plan.account_ref)
+    observation = engine.manual_observations.get(order.plan.account_ref)
     return observation is not None and 0 <= (now - observation.as_of).total_seconds() <= 30
 
 
