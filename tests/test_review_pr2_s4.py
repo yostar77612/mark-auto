@@ -1,7 +1,7 @@
 """PR 2 review acceptance tests for S4 (truthful window close dialog and engine stop)."""
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -93,6 +93,15 @@ def _standin_state(
 def _run_standin_engine(args) -> int:
     """Stand-in retained child process speaking real authenticated local IPC; never a real engine."""
     sys.path.insert(0, str(ROOT))
+    from quantlab.trading.runtime.unix_socket import unix_endpoint
+
+    root = Path(args.standin_engine).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    with nullcontext() if os.name == 'nt' else unix_endpoint(root) as endpoint:
+        return _serve_standin(args, root, endpoint)
+
+
+def _serve_standin(args, root, endpoint) -> int:
     from quantlab.trading.application.codec import MAX_BYTES, dumps, loads
     from quantlab.trading.application.contracts import UiAction, UiReceipt
     from quantlab.trading.application.registry import initialize
@@ -100,18 +109,13 @@ def _run_standin_engine(args) -> int:
     from quantlab.trading.runtime.protocol import Operation, Request, Response
 
     initialize()
-    root = Path(args.standin_engine).resolve()
-    root.mkdir(parents=True, exist_ok=True)
     key = os.urandom(32)
-    if os.name == 'nt':
+    if endpoint is None:
         family = 'AF_PIPE'
         address = f'\\\\.\\pipe\\markauto-v2-standin-{uuid4().hex}'
-        unix_dir = None
     else:
         family = 'AF_UNIX'
-        unix_dir = Path(tempfile.mkdtemp(prefix='ma-standin-', dir=str(root)))
-        os.chmod(unix_dir, 0o700)
-        address = str(unix_dir / 's.sock')
+        address = endpoint.address
 
     state = _standin_state(
         args.trading_environment,
@@ -128,8 +132,8 @@ def _run_standin_engine(args) -> int:
     hang_flag = root / 'hang.flag'
     stop_event = threading.Event()
     listener = Listener(address, family=family, authkey=key)
-    if os.name != 'nt':
-        os.chmod(address, 0o600)
+    if endpoint is not None:
+        endpoint.secure()
     session_body = {
         'schema_version': 2,
         'address': address,
@@ -189,10 +193,6 @@ def _run_standin_engine(args) -> int:
             listener.close()
         except OSError:
             pass
-        if unix_dir is not None:
-            for item in unix_dir.iterdir():
-                item.unlink(missing_ok=True)
-            unix_dir.rmdir()
     return 0
 
 
