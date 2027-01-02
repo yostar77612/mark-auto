@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from desktop_app.features.settings.maintenance import MaintenancePanel
 from desktop_app.strings.catalog import ui_text
 from quantlab import __version__
-from quantlab.payload_cleanup import execute_payload_cleanup, plan_payload_cleanup
+from quantlab.payload_cleanup import execute_payload_cleanup, plan_payload_cleanup, read_shortcut_target
 from tests.test_t9_onboarding import sandbox_ui
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -151,6 +151,22 @@ class ReviewPr8L8Tests(unittest.TestCase):
         self.assertEqual(result.reason, '')
         self.assertEqual(len(result.deleted), 14)
         self.assertEqual(sorted(p.name for p in version_dir.iterdir()), ['is-15', 'is-16'])
+
+    def test_readable_cloud_shortcut_with_reparse_attribute(self):
+        shortcut = self._temp() / 'Mark Auto.lnk'
+        target = Path(r'C:\payloads\0.4.0\is-01\MarkAuto.exe')
+        shortcut.write_bytes(_build_lnk(str(target)))
+        info = shortcut.lstat()
+        cloud_file = SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size, st_file_attributes=0x400)
+        with patch.object(Path, 'lstat', return_value=cloud_file):
+            self.assertEqual(read_shortcut_target(shortcut), target)
+
+    def test_invalid_shortcut_encoding_is_unreadable(self):
+        shortcut = self._temp() / 'Mark Auto.lnk'
+        shortcut.write_bytes(_build_lnk('X.exe').replace(b'X.exe', b'\xff.exe'))
+        # Use the strict UTF-8 path because some Windows code pages accept every byte.
+        with patch('quantlab.payload_cleanup.sys.platform', 'linux'), self.assertRaisesRegex(ValueError, 'shortcut_unreadable'):
+            read_shortcut_target(shortcut)
 
     def test_l8_2_shortcut_target_install_is_also_kept(self):
         from quantlab.payload_cleanup import read_installed_shortcut_targets
@@ -327,6 +343,35 @@ class ReviewPr8L8Tests(unittest.TestCase):
             question.assert_not_called()
             self.assertEqual(panel.status.text(), ui_text('maintenance.nothing'))
 
+    def test_older_version_keeps_individual_candidates_until_last_deletion(self):
+        root = self._temp() / 'payloads'
+        old = root / '0.2.0'
+        attempts = tuple(self._make_install(old, name) for name in ('is-01', 'is-02'))
+        rollback = self._make_install(root / '0.3.0', 'is-03')
+        running = self._make_install(root / '0.4.0', 'is-04')
+        plan = plan_payload_cleanup(root, '0.4.0', current_install=running, shortcut_targets=(running / 'MarkAuto.exe',))
+        self.assertEqual(plan.candidates, attempts)
+        result = execute_payload_cleanup(plan)
+        self.assertEqual(result.reason, '')
+        self.assertEqual(result.deleted, attempts)
+        self.assertFalse(old.exists())
+        self.assertTrue(rollback.exists())
+        self.assertTrue(running.exists())
+
+    def test_legacy_version_cleanup_removes_all_old_attempts(self):
+        root = self._temp() / 'payloads'
+        old = root / '0.2.0'
+        self._make_install(old, 'is-01')
+        self._make_install(old, 'is-02', complete=False)
+        rollback = self._make_install(root / '0.3.0', 'is-03')
+        running = self._make_install(root / '0.4.0', 'is-04')
+        plan = plan_payload_cleanup(root, '0.4.0')
+        result = execute_payload_cleanup(plan)
+        self.assertEqual(result.reason, '')
+        self.assertFalse(old.exists())
+        self.assertTrue(rollback.exists())
+        self.assertTrue(running.exists())
+
     def test_l8_7_cross_version_cleanup_and_installer_no_auto_delete(self):
         root = self._temp() / 'payloads'
         old_a = self._make_install(root / '0.2.0', 'is-01', complete=True, mtime=1_700_000_100)
@@ -336,7 +381,7 @@ class ReviewPr8L8Tests(unittest.TestCase):
 
         plan = plan_payload_cleanup(root, '0.4.0', current_install=curr, shortcut_targets=shortcuts)
         self.assertEqual(plan.reason, '')
-        self.assertEqual(plan.candidates, (root / '0.2.0',))
+        self.assertEqual(plan.candidates, (old_a,))
         result = execute_payload_cleanup(plan, shortcut_targets=shortcuts)
         self.assertEqual(result.reason, '')
         self.assertFalse(old_a.exists())

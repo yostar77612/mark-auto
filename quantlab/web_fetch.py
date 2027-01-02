@@ -180,7 +180,7 @@ class _Extractor(HTMLParser):
         if tag == 'title':
             self.in_title = True
         if tag in _VOID_TAGS:
-            if tag in _BLOCK_TAGS:
+            if not self.skip and tag in _BLOCK_TAGS:
                 self.parts.append('\n')
             return
         if tag in _CONTENT_TAGS and self._section_skip and not self._hard_skip:

@@ -243,6 +243,13 @@ class ReviewPr8M6Tests(unittest.TestCase):
         self.assertIn('615', observed.get('banner_text', ''))
         self.assertEqual(len(observed.get('toasts', [])), 1)
 
+    def test_two_or_three_alerts_share_one_multiline_toast(self):
+        window, toaster = self._window()
+        for items in (('first', 'second'), ('first', 'second', 'third')):
+            toaster.sent.clear()
+            window.show_price_alerts(items)
+            self.assertEqual([toast.body for toast in toaster.sent], ['\n'.join(items)])
+
     def test_m6_3_same_second_three_all_shown_and_ten_merged_with_total(self):
         window, toaster = self._window()
         window.show()
@@ -268,7 +275,8 @@ class ReviewPr8M6Tests(unittest.TestCase):
         for i in range(3):
             self.assertIn(f'商品{i}', banner.message.text())
             self.assertIn(str(500 + i), banner.message.text())
-        self.assertEqual(len(toaster.sent), 3)
+        self.assertEqual([toast.body for toast in toaster.sent], [banner.message.text()])
+        self.assertEqual(len(toaster.sent[0].body.splitlines()), 3)
         # 10 alerts in the exact same second: merged into one notice stating total 10.
         toaster.sent.clear()
         next_ten = tuple(_make_event(f'ten-{i}', f'TWSE:230{i}', str(700 + i), offset_seconds=1) for i in range(10))

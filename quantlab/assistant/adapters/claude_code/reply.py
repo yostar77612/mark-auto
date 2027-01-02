@@ -91,8 +91,6 @@ def _answer(done):
     if not text:
         return _refusal()
     text, truncated = _truncate_utf8(text, MAX_TEXT_BYTES)
-    if not text:
-        return _refusal()
     return {'ok': True, 'text': text, 'truncated': True} if truncated else {'ok': True, 'text': text}
 
 

@@ -135,8 +135,6 @@ def _chatgpt_reply(request, bootstrap, *, transport=None, reference_factory=None
         if len(texts) != 1 or not texts[0]:
             return _refusal()
         answer, truncated = _truncate_utf8(texts[0], MAX_TEXT_BYTES)
-        if not answer:
-            return _refusal()
         result = {'ok': True, 'text': answer}
         if truncated:
             result['truncated'] = True

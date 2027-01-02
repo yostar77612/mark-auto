@@ -293,13 +293,9 @@ class TradingWindow(QMainWindow):
         items = tuple(line for line in items if line)
         if not items:
             return
-        if len(items) > 3:
-            merged = format_alert_batch(items)
-            self.alert_banner.show_alert(merged)
-            self.notice_desk.send_alert_toasts((merged,))
-            return
-        self.alert_banner.show_alert('\n'.join(items))
-        self.notice_desk.send_alert_toasts(items)
+        message = format_alert_batch(items) if len(items) > 3 else '\n'.join(items)
+        self.alert_banner.show_alert(message)
+        self.notice_desk.send_alert_toasts((message,))
 
     def refresh(self) -> None:
         if not (self.auto_connect.step(self) or (self.auto_preflight is not None and self.auto_preflight.step(self))):

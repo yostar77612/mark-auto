@@ -55,8 +55,8 @@ def _read_c_bytes(data, offset, end):
     encoding = 'mbcs' if sys.platform == 'win32' else 'utf-8'
     try:
         return chunk.decode(encoding)
-    except UnicodeDecodeError:
-        return chunk.decode('latin-1')
+    except UnicodeDecodeError as exc:
+        raise ValueError('shortcut_unreadable') from exc
 
 
 def _read_c_utf16(data, offset, end):
@@ -76,7 +76,6 @@ def read_shortcut_target(path):
     if '..' in shortcut.parts:
         raise ValueError('shortcut_unreadable')
     try:
-        _check_no_link_ancestors(shortcut)
         info = shortcut.lstat()
         if not stat.S_ISREG(info.st_mode) or not 76 <= info.st_size <= _MAX_LNK_BYTES:
             raise ValueError('shortcut_unreadable')
@@ -347,9 +346,9 @@ def plan_payload_cleanup(payload_root, current_version, *, current_install=None,
             unkept = [attempt for attempt in attempts if attempt not in kept]
             if not unkept:
                 continue
-            if v_dir != current_vdir and len(unkept) == len(attempts) and len(attempts) == 1:
+            if current_install is None and shortcut_targets is None and len(unkept) == len(attempts):
                 candidates.append(v_dir)
-                if not (attempts[0] / _INVENTORY_NAME).is_file():
+                if any(not (attempt / _INVENTORY_NAME).is_file() for attempt in attempts):
                     incomplete.append(v_dir)
             else:
                 for attempt in unkept:
