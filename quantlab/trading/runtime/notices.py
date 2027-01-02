@@ -14,6 +14,14 @@ from quantlab.trading.domain.validation import DomainError
 from .sinopac_calendar import built_in_calendar
 
 SILENT_SECONDS = 30.0  # without a finished look for so long nobody is watching
+_WAITING = {
+    'not_connected',
+    'market_data_not_connected',  # no session yet
+    'session_closed',  # after hours and holidays
+    'daily_data_preparing',
+    'daily_baseline_required',
+    'account_daily_baseline_required',
+}
 STAGES = {
     'market poll': 'MARKET',
     'alert scan': 'ALERTS',
@@ -35,20 +43,34 @@ class LoopFaults:
     def __init__(self) -> None:
         self.counts: dict[str, int] = dict.fromkeys(STAGES.values(), 0)
         self.failing: dict[str, bool] = {}  # no entry: nothing is known yet
+        self.trading_since: float | None = None
         self.stalled = False  # a ledger found its lease expired: the computer slept or the engine stood still
         self.threads: tuple = ()  # (stage, thread) of the loops, once they run
+
+    def begin_cycle(self) -> None:
+        if self.trading_since is None:
+            self.trading_since = monotonic()
 
     def failed(self, stage: str, error: Exception) -> None:
         name = STAGES.get(stage)
         if name is None:
             return
+        if isinstance(error, DomainError) and (name == 'BROKER_QUERY' or name == 'TRADING' and error.code in _WAITING):
+            self.passed(stage)
+            return
         self.stalled = self.stalled or isinstance(error, DomainError) and error.code == 'ownership_conflict'
         self.failing[name] = True
-        if not isinstance(error, DomainError):  # a typed refusal is an answer, and has its own notice where it matters
+        if name == 'TRADING' or not isinstance(error, DomainError):
             self.counts[name] += 1
 
     def passed(self, stage: str) -> None:
+        if stage == 'trading cycle':
+            self.trading_since = None
         self.failing[STAGES[stage]] = False
+
+    def trading_interrupted(self) -> bool:
+        since = self.trading_since
+        return since is not None and monotonic() - since >= 10
 
 
 class Reader(Protocol):

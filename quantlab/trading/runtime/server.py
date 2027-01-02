@@ -443,16 +443,16 @@ def _coordinate(bundle: RuntimeBundle, stopped: Event) -> None:
             alerts.passed()
 
     while not stopped.wait(0.5):
+        if seen is not None:
+            seen.begin_cycle()
         try:
             if (looked := beside.run(look, _MARKET_POLL_SECONDS)) is not None:
                 looked.result()
             while failures:
                 bundle.market_failed(failures.popleft())
             bundle.pump()
-        except DomainError:
-            # The coordinator journals typed issues. Unknown broker state
-            # never causes automatic resubmission or an invented fill.
-            continue
+        except DomainError as error:
+            trading.record(error)
         except Exception as error:
             trading.record(error)
             target = bundle.engine if bundle.engine is not None else bundle.facade
@@ -470,8 +470,8 @@ def _poll_broker(bundle: RuntimeBundle, stopped: Event) -> None:
                 bundle.broker_query_failed()
                 failed = False
             bundle.poll_ports()
-        except DomainError:
-            continue
+        except DomainError as error:
+            faults.record(error)
         except Exception as error:
             faults.record(error)
             failed = True

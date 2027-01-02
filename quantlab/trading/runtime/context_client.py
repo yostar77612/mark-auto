@@ -23,6 +23,7 @@ from quantlab.trading.application.contracts import ContextOption, UiAction, UiCo
 from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError, identity
 from .config import RuntimeLaunch, RuntimeProfile, load_profile, read_runtime_document
+from .engine_log import start_logged, upgrade
 from .ipc import IpcFacade, _SessionIdentity, _capture_authenticated_session, _session_identity, read_session
 
 if TYPE_CHECKING:
@@ -378,14 +379,11 @@ def ensure_engine(root: Path, *, launch: RuntimeLaunch | None = None, configurat
     if launch.sinopac:
         args.append('--trading-sinopac')
     _mark_launch(root)
-    with (root / 'engine-startup.log').open('ab') as log:
-        process = subprocess.Popen(
-            args, stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0, close_fds=True
-        )
-        with _STATE_LOCK:
-            _CLOSED.pop(root, None)
-            _CLOSED_IDENTITY.pop(root, None)
-            _STARTED[root] = process
+    process = start_logged(root, args, subprocess.Popen)
+    with _STATE_LOCK:
+        _CLOSED.pop(root, None)
+        _CLOSED_IDENTITY.pop(root, None)
+        _STARTED[root] = process
     deadline = time.monotonic() + _STARTUP_SECONDS
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -462,6 +460,9 @@ class RuntimeContextManager:
             if any(entry.launch.root.resolve() == local_root for entry in self._entries.values()):
                 local_root = self.base_root / 'context-engines' / 'local'
             self._entries['local'] = _Entry('local', '', RuntimeLaunch(local_root))
+
+        for root in {self.base_root, *(entry.launch.root for entry in self._entries.values()), *(self.base_root / 'context-engines').glob('*')}:
+            upgrade(root)
 
     def _entry(self, context_id: str, label: str, launch: RuntimeLaunch, *, strict: bool = False) -> _Entry:
         if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,79}', context_id):

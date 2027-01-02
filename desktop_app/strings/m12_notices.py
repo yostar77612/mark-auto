@@ -90,7 +90,7 @@ ENTRIES = (
     (78, 4048, 'notice.reason.notice_thread_stopped', '背景的通知工作沒有回應'),
     (78, 4049, 'notice.task.market', '行情更新'),
     (78, 4050, 'notice.task.alerts', '警示掃描'),
-    (78, 4051, 'notice.task.trading', '交易判斷'),
+    (78, 4051, 'notice.task.trading', '交易判斷中斷，停損檢查目前沒有執行'),
     (78, 4052, 'notice.task.broker_query', '券商查詢'),
     (78, 4053, 'notice.task.heartbeat', '帳本寫入權'),
     (78, 4054, 'notice.task.request', '畫面查詢'),
