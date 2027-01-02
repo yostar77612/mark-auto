@@ -1,6 +1,6 @@
 """The five tabs of the settings page: which of them hold unsaved changes, and what asks before they are left."""
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtWidgets import QLayout, QTabWidget, QVBoxLayout, QWidget
 
 from desktop_app.strings.catalog import ui_text
@@ -66,7 +66,6 @@ class SettingsTabs(QObject):
         self._fit()
         self.widget.currentChanged.connect(self._tab_changed)
         window.pages.currentChanged.connect(self._page_changed)
-        window.installEventFilter(self)
         # A save is accepted long after its button was pressed, so the marks are also re-read on a timer.
         self.timer = QTimer(self)
         self.timer.setInterval(500)
@@ -184,12 +183,6 @@ class SettingsTabs(QObject):
         if not leave:
             self._show_page()
 
-    def eventFilter(self, watched, event) -> bool:
-        window = self.window
-        if event.type() == QEvent.Type.Close and not window.property('allow_close_for_tests'):
-            # A running command already refuses the close by itself.
-            if window._operation is None and window._priority_operation is None and (unsaved := self.unsaved()):
-                if not window._confirm(ui_text('ux2.settings.leave_close').format(self._names(unsaved))):
-                    event.ignore()
-                    return True
-        return False
+    def confirm_close(self) -> bool:
+        unsaved = self.unsaved()
+        return not unsaved or self.window._confirm(ui_text('ux2.settings.leave_close').format(self._names(unsaved)))

@@ -109,6 +109,9 @@ class ResearchSession(QObject):
             window.freeze_paper(
                 'Previous session ended unexpectedly; reconcile paper account' if state.previous_unclean else 'Startup requires paper reconciliation'
             )
+            if hasattr(self, 'clock_timer'):
+                self.clock_timer.stop()
+                self.clock_timer.deleteLater()
             self.clock_timer = QTimer(self)
             self.clock_timer.setInterval(1000)
             self.clock_timer.timeout.connect(self._clock_tick)
@@ -129,6 +132,19 @@ class ResearchSession(QObject):
     def _clock_tick(self):
         if self.state.guard.check_clock():
             self.window._safe(lambda: self.window.freeze_paper('Sleep or clock change detected; reconcile paper account before resuming'))
+
+    def reopen(self):
+        """Re-open a released session cleanly when the outer close did not complete."""
+        if not self._released:
+            return self.window
+        old_window = self.window
+        self.window = None
+        self.state = None
+        if old_window is not None:
+            old_window.hide()
+            old_window.setParent(None)
+            old_window.deleteLater()
+        return self.open()
 
     def request_close(self):
         if self.window is None or self._released:
@@ -205,6 +221,7 @@ class UnifiedResearch(QObject):
         self.panel.page_requested.connect(self.show)
         self.panel.back_requested.connect(self.back)
         trading.research_close_guard = self.request_close
+        trading._research_restore = self._reopen_after_cancelled_close
         self._host = None
         self._routing = False
         self._pending_close = False
@@ -244,6 +261,9 @@ class UnifiedResearch(QObject):
                 self._assistant_prerequisite = hint.prerequisite
         host.navigation.currentRowChanged.connect(self._research_navigated)
         host.chatgpt_controller.changed.connect(self.refresh_connection)
+        if hasattr(self, 'status_timer'):
+            self.status_timer.stop()
+            self.status_timer.deleteLater()
         self.status_timer = QTimer(self)
         self.status_timer.setInterval(1000)
         self.status_timer.timeout.connect(self.refresh_connection)
@@ -373,7 +393,35 @@ class UnifiedResearch(QObject):
             self._host.setEnabled(False)
         if self._pending_close or self._host is not None and not self._closing:
             self._pending_close = False
-            QTimer.singleShot(0, self.trading.close)
+            released_host = self._host
+            QTimer.singleShot(0, lambda: self._close_after_release(released_host))
+
+    def _close_after_release(self, released_host):
+        from shiboken6 import isValid
+
+        if not isValid(self.trading) or self._host is not released_host or self.trading._closing_window:
+            return
+        if not self.trading.close() and isValid(self.trading) and self.trading.isVisible():
+            self._reopen_after_cancelled_close()
+
+    def _reopen_after_cancelled_close(self):
+        if not self.session._released or not self.trading.isVisible():
+            return
+        old_host = self._host
+        self._host = None
+        if old_host is not None:
+            self.panel.content.removeWidget(old_host)
+        try:
+            self.session.reopen()
+        except Exception:
+            self.panel.set_error(ui_text('unified.research_unavailable'))
+            self.trading.chatgpt_button.setText(ui_text('unified.connection_unavailable'))
+            self.trading.chatgpt_button.setAccessibleName(self.trading.chatgpt_button.text())
+            return
+        if self.ensure_open() and self.trading.pages.currentWidget() is self.panel:
+            page = self.panel.choice.currentData()
+            if page in self.panel.ROUTES:
+                self.show(page)
 
     def request_close(self):
         self._closing = True

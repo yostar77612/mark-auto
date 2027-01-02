@@ -10,9 +10,10 @@ from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 from desktop_app.features.trading.flow_layout import FlowLayout
+from desktop_app.features.trading.labels import state_label
 from desktop_app.features.trading.widgets import button
 from desktop_app.strings.catalog import ui_text
-from quantlab.trading.application.contracts import UiAction
+from quantlab.trading.application.contracts import UiAction, UiState
 from quantlab.trading.domain.models import Environment
 
 STOP_TITLES = {
@@ -21,6 +22,127 @@ STOP_TITLES = {
     UiAction.FLATTEN: 'ux2.unconfirmed.flatten',
 }
 _ENVIRONMENTS = {Environment.LOCAL: 'v2.local', Environment.BROKER_SIMULATION: 'v2.broker_sim', Environment.LIVE: 'v2.live'}
+_TERMINAL_ORDER_STATES = frozenset(('FILLED', 'CANCELED', 'REJECTED'))
+
+
+@dataclass(frozen=True)
+class CloseEngineState:
+    """Observed ownership and exposure of one engine evaluated on window close."""
+
+    environment: Environment
+    will_stop: bool
+    engine_state: str
+    positions: int | None
+    open_orders: int | None
+    reachable: bool = True
+    verified: bool = True
+    exited: bool = False
+    displayed: bool = False
+    identity: tuple[str, object | None] | None = None
+
+    @property
+    def counts(self) -> tuple[int | None, int | None]:
+        return (self.positions, self.open_orders) if self.reachable and self.verified and not self.exited else (None, None)
+
+
+def close_state_counts(state: UiState, *, reachable: bool = True) -> tuple[bool, int | None, int | None]:
+    """Return (verified, positions, open_orders); unknown facts are always None, never 0."""
+    if not reachable:
+        return False, None, None
+    verified = (
+        bool(state.financial_facts_verified) and not state.reconciliation and (state.environment is Environment.LOCAL or bool(state.reconciliation_verified))
+    )
+    if not verified:
+        return False, None, None
+    positions = sum(1 for item in state.positions if item.quantity)
+    open_orders = sum(1 for item in state.orders if item.state not in _TERMINAL_ORDER_STATES)
+    return True, positions, open_orders
+
+
+def _close_count_text(value: int | None) -> str:
+    return ui_text('v2.close_count_unknown') if value is None else ui_text('v2.close_count_unit').format(value)
+
+
+def _sum_optional(values) -> int | None:
+    total = 0
+    for value in values:
+        if value is None:
+            return None
+        total += value
+    return total
+
+
+def _close_engine_row(environment: Environment, positions: int | None, orders: int | None) -> str:
+    return ui_text('v2.close_engine_row').format(ui_text(_ENVIRONMENTS[environment]), _close_count_text(positions), _close_count_text(orders))
+
+
+def _close_engine_totals(entries: list[CloseEngineState] | tuple[CloseEngineState, ...]) -> tuple[int | None, int | None]:
+    return _sum_optional(item.counts[0] for item in entries), _sum_optional(item.counts[1] for item in entries)
+
+
+def _owned_close_lines(owned: tuple[CloseEngineState, ...]) -> list[str]:
+    grouped: dict[tuple[Environment, bool], list[CloseEngineState]] = {}
+    for entry in owned:
+        grouped.setdefault((entry.environment, entry.exited), []).append(entry)
+    lines = []
+    for (environment, exited), items in grouped.items():
+        row = _close_engine_row(environment, *_close_engine_totals(items))
+        lines.append(ui_text('v2.close_exited_row').format(row) if exited else row)
+    if len(owned) > 1:
+        positions, orders = _close_engine_totals(owned)
+        lines.append(ui_text('v2.close_engine_total').format(_close_count_text(positions), _close_count_text(orders)))
+    if any(not item.reachable and not item.exited for item in owned):
+        lines.append(ui_text('v2.close_unreachable_note'))
+    if any(item.reachable and not item.verified for item in owned):
+        lines.append(ui_text('v2.close_unverified_note'))
+    return lines
+
+
+def _external_close_prompt(entry: CloseEngineState) -> tuple[str, bool]:
+    env_label = ui_text(_ENVIRONMENTS[entry.environment])
+    positions, orders = entry.counts
+    if not entry.reachable:
+        return ui_text('v2.close_unknown').format(env_label, state_label(entry.engine_state)), True
+    if entry.engine_state == 'CLOSED':
+        if positions is None or orders is None:
+            return ui_text('v2.close_closed_unverified').format(env_label), True
+        return ui_text('v2.close_already_stopped').format(state_label(entry.engine_state), positions), False
+    if positions is None or orders is None:
+        return ui_text('v2.close_unverified').format(env_label), True
+    return (
+        ui_text('v2.close_summary').format(env_label, state_label(entry.engine_state), _close_count_text(positions), _close_count_text(orders)),
+        False,
+    )
+
+
+def _external_close_line(entry: CloseEngineState) -> str:
+    if not entry.reachable:
+        key = 'v2.close_external_unreachable'
+    elif entry.engine_state == 'CLOSED':
+        key = 'v2.close_external_closed'
+    else:
+        key = 'v2.close_external_running'
+    return ui_text(key).format(_close_engine_row(entry.environment, *entry.counts))
+
+
+def build_close_prompt(entries: tuple[CloseEngineState, ...], current_state: UiState, *, reachable: bool) -> tuple[str, bool]:
+    """Build (dialog_text, is_warning) from actual close ownership across all engines."""
+    owned = tuple(entry for entry in entries if entry.will_stop or entry.exited)
+    external = next((entry for entry in entries if not entry.will_stop and not entry.exited), None)
+    if external is None and not any(entry.displayed for entry in owned):
+        verified, positions, orders = close_state_counts(current_state, reachable=reachable)
+        external = CloseEngineState(current_state.environment, False, current_state.engine_state, positions, orders, reachable, verified)
+    if not owned and external is not None:
+        return _external_close_prompt(external)
+
+    details = _owned_close_lines(owned)
+    if external is not None:
+        details.extend(('', _external_close_line(external)))
+    if not any(item.will_stop for item in owned):
+        return ui_text('v2.close_exited_warning').format('\n'.join(details)), True
+    warning = any(value != 0 for item in owned for value in item.counts) or (external is not None and None in external.counts)
+    key = 'v2.close_stop_warning' if warning else 'v2.close_stop_empty'
+    return ui_text(key).format('\n'.join(details)), warning
 
 
 def _restyle(widget: QWidget, name: str, value) -> None:

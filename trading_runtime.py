@@ -1,5 +1,6 @@
 """Desktop composition root for v2 process launch and legacy navigation."""
 
+from concurrent.futures import Future
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
@@ -8,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 from time import monotonic, sleep
 
 from desktop_app.strings.catalog import ui_text
@@ -24,6 +26,7 @@ from quantlab.trading.runtime.ipc import IpcFacade, read_session
 
 _CLOSE_GRACE_SECONDS = 5.0
 _FALLBACK_CLOSE_GRACE_SECONDS = 2.0
+_CLOSE_INSPECT_TIMEOUT_SECONDS = 2.0
 _ASFW_ANY = 0xFFFFFFFF  # Windows AllowSetForegroundWindow(ASFW_ANY)
 _ACTIVE_INSTANCE: '_V2SingleInstance | None' = None
 
@@ -227,8 +230,23 @@ def _notify_or_activate_existing(instance: _V2SingleInstance) -> bool:
     return False
 
 
-def _send_graceful_shutdown(root: Path, process: subprocess.Popen) -> None:
+def _send_graceful_shutdown(root: Path, process: subprocess.Popen, deadline: float) -> None:
     """Ask one owned engine to stop, retrying a stale version at most three times; the caller confirms the exit."""
+    while process.poll() is None:
+        if monotonic() >= deadline:
+            raise DomainError('outcome_unknown', 'owned engine endpoint unavailable')
+        try:
+            session = read_session(root)
+        except FileNotFoundError:
+            # Startup can fail before publishing its endpoint.
+            sleep(0.02)
+            continue
+        if session.process_id != process.pid:
+            raise DomainError('startup_workspace_busy', 'owned engine endpoint identity changed')
+        break
+    else:
+        return
+
     args = process.args  # ensure_engine always launches with both scope options
     facade = IpcFacade(
         root,
@@ -238,6 +256,8 @@ def _send_graceful_shutdown(root: Path, process: subprocess.Popen) -> None:
     try:
         for _ in range(3):
             state = facade.snapshot()
+            if monotonic() >= deadline:
+                raise DomainError('outcome_unknown', 'owned engine shutdown deadline expired')
             if state.engine_state == 'CLOSED':
                 break
             receipt = facade.execute(UiCommand(UiAction.SHUTDOWN_ENGINE, state.version))
@@ -260,57 +280,32 @@ def _reclaim_owned_engines(previous: dict, *, grace_seconds: float = _CLOSE_GRAC
     """
     logger = logging.getLogger(__name__)
     deadline = monotonic() + max(0.0, grace_seconds)
+    if grace_seconds > 0:
+        try:
+            _close_window_engines(previous, deadline=deadline)
+        except DomainError as exc:
+            logger.warning('Graceful shutdown did not confirm (%s)', type(exc).__name__)
     for root, process in tuple(_STARTED.items()):
         if previous.get(root) is process:
             continue
-        try:
-            while process.poll() is None:
-                try:
-                    session = read_session(root)
-                except FileNotFoundError:
-                    if monotonic() >= deadline:
-                        break
-                    sleep(0.02)
-                    continue
-                if session.process_id != process.pid:
-                    # Endpoint belongs to a different process: treat it as not ours and never signal it.
-                    logger.warning(
-                        'Session endpoint at %s belongs to foreign PID %s (not owned child %s); leaving foreign endpoint untouched',
-                        root,
-                        session.process_id,
-                        process.pid,
-                    )
-                    remaining = max(0.0, deadline - monotonic())
-                    if remaining > 0:
-                        try:
-                            process.wait(timeout=remaining)
-                        except subprocess.TimeoutExpired:
-                            pass
-                    break
-                try:
-                    _send_graceful_shutdown(root, process)
-                except (DomainError, OSError, EOFError, ValueError) as exc:
-                    logger.warning('Graceful shutdown for owned engine %s did not confirm (%s)', process.pid, type(exc).__name__)
-                remaining = max(0.0, deadline - monotonic())
-                if process.poll() is None and remaining > 0:
-                    try:
-                        process.wait(timeout=remaining)
-                    except subprocess.TimeoutExpired:
-                        pass
-                break
-            if process.poll() is None:
-                logger.warning(
-                    'Terminating owned engine PID %s as last resort after graceful shutdown allowance expired',
-                    process.pid,
-                )
-                try:
-                    process.terminate()
-                    process.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    logger.error('Last-resort termination of owned engine PID %s failed (%s)', process.pid, type(exc).__name__)
-        finally:
-            if process.poll() is not None and _STARTED.get(root) is process:
-                _STARTED.pop(root, None)
+        remaining = deadline - monotonic()
+        if process.poll() is None and remaining > 0:
+            try:
+                process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                logger.info('Owned engine PID %s still running after grace period', process.pid)
+        if process.poll() is None:
+            logger.warning(
+                'Terminating owned engine PID %s as last resort after graceful shutdown allowance expired',
+                process.pid,
+            )
+            try:
+                process.terminate()
+                process.wait(timeout=max(0, deadline + _FALLBACK_CLOSE_GRACE_SECONDS - monotonic()))
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                logger.error('Last-resort termination of owned engine PID %s failed (%s)', process.pid, type(exc).__name__)
+        if process.poll() is not None and _STARTED.get(root) is process:
+            _STARTED.pop(root, None)
 
 
 def _startup_failure_text(exc: BaseException) -> str:
@@ -320,7 +315,130 @@ def _startup_failure_text(exc: BaseException) -> str:
     return ui_text('desktop.v2.engine_startup_failed')
 
 
-def _close_window_engines(previous: dict) -> None:
+def _process_scope(process: subprocess.Popen, fallback_environment: Environment, fallback_account: str) -> tuple[Environment, str]:
+    """Read the explicit environment/account scope from a retained engine child's command line."""
+    args = getattr(process, 'args', ())
+    if isinstance(args, (list, tuple)):
+        try:
+            environment = Environment(args[args.index('--trading-environment') + 1])
+        except (ValueError, IndexError):
+            environment = fallback_environment
+        try:
+            account_ref = str(args[args.index('--trading-account') + 1])
+        except (ValueError, IndexError):
+            account_ref = fallback_account
+        return environment, account_ref
+    return fallback_environment, fallback_account
+
+
+def _snapshots_with_deadline(facades: list[IpcFacade], timeout: float) -> list[object | None]:
+    """Query owned engines' snapshots in parallel under one shared deadline so hung children cannot compound."""
+    results: list[object | None] = [None] * len(facades)
+    workers: list[Thread] = []
+    for index, facade in enumerate(facades):
+
+        def read(slot: int = index, client: IpcFacade = facade) -> None:
+            try:
+                results[slot] = client.snapshot()
+            except Exception:
+                results[slot] = None
+
+        worker = Thread(target=read, name='markauto-close-inspect', daemon=True)
+        worker.start()
+        workers.append(worker)
+    deadline = monotonic() + max(0.0, timeout)
+    for worker in workers:
+        worker.join(max(0.0, deadline - monotonic()))
+    return results.copy()
+
+
+def _inspect_close_engines(previous: dict, current_state, current_reachable: bool, *, current_source: str | None = None):
+    """Inspect all engines owned by this window using the exact ownership rule of _close_window_engines."""
+    from desktop_app.features.trading.shell_parts import CloseEngineState, close_state_counts
+
+    owned = []
+    query_indexes: list[int] = []
+    query_facades: list[IpcFacade] = []
+    current_owned = False
+    for root, process in tuple(_STARTED.items()):
+        if previous.get(root) is process:
+            continue
+        environment, account_ref = _process_scope(process, current_state.environment, current_state.account_ref)
+        facade = IpcFacade(root, environment=environment, account_ref=account_ref)
+        source = facade.notice_source()
+        matches_current = (
+            source == current_source if current_source is not None else (environment, account_ref) == (current_state.environment, current_state.account_ref)
+        )
+        current_owned |= matches_current
+        if process.poll() is None:
+            try:
+                session = read_session(root)
+            except (DomainError, OSError, ValueError):
+                session = None
+            if session is not None and session.process_id == process.pid:
+                query_indexes.append(len(owned))
+                query_facades.append(facade)
+        owned.append((process, environment, source, matches_current))
+
+    states: list[object | None] = [None] * len(owned)
+    if query_facades:
+        for slot, state in zip(query_indexes, _snapshots_with_deadline(query_facades, _CLOSE_INSPECT_TIMEOUT_SECONDS)):
+            states[slot] = state
+
+    entries = []
+    for (process, environment, source, matches_current), state in zip(owned, states):
+        exited = process.poll() is not None
+        if exited or state is None:
+            entries.append(
+                CloseEngineState(
+                    environment,
+                    will_stop=not exited,
+                    engine_state='UNKNOWN',
+                    positions=None,
+                    open_orders=None,
+                    reachable=False,
+                    verified=False,
+                    exited=exited,
+                    displayed=matches_current,
+                    identity=(source, process),
+                )
+            )
+        else:
+            verified, positions, open_orders = close_state_counts(state, reachable=True)
+            entries.append(
+                CloseEngineState(
+                    state.environment,
+                    True,
+                    state.engine_state,
+                    positions,
+                    open_orders,
+                    verified=verified,
+                    displayed=matches_current,
+                    identity=(source, process),
+                )
+            )
+    if not current_owned:
+        reachable = current_reachable and current_source != ''
+        verified, positions, open_orders = close_state_counts(current_state, reachable=reachable)
+        entries.append(
+            CloseEngineState(
+                current_state.environment, False, current_state.engine_state, positions, open_orders, reachable, verified, identity=(current_source or '', None)
+            )
+        )
+    return tuple(entries)
+
+
+def _request_owned_shutdown(root: Path, process: subprocess.Popen, deadline: float, result: Future) -> None:
+    """Keep blocking IPC off the close thread, including connection and receipt waits."""
+    try:
+        _send_graceful_shutdown(root, process, deadline)
+    except Exception as exc:
+        result.set_exception(exc)
+    else:
+        result.set_result(None)
+
+
+def _close_window_engines(previous: dict, *, deadline: float | None = None) -> None:
     """Close only retained children launched during this desktop lifetime.
 
     Discovered/reused hosts have no new Popen handle and remain independent.
@@ -331,32 +449,26 @@ def _close_window_engines(previous: dict) -> None:
     resort terminates only this process's own Popen, never a process by name.
     """
     started = monotonic()
-    deadline = started + 5
-    errors = []
+    if deadline is None:
+        deadline = started + _CLOSE_GRACE_SECONDS
+    requests = []
     for root, process in tuple(_STARTED.items()):
         if previous.get(root) is process:
             continue
+        result = Future()
+        requests.append((root, process, result))
+        Thread(target=_request_owned_shutdown, args=(root, process, deadline, result), daemon=True).start()
+
+    errors = []
+    for root, process, result in requests:
         try:
-            while process.poll() is None:
-                try:
-                    session = read_session(root)
-                except FileNotFoundError:
-                    # Startup can fail before publishing its endpoint. Give
-                    # only this retained child the remaining close allowance.
-                    if monotonic() >= deadline:
-                        raise DomainError('outcome_unknown', 'owned engine endpoint unavailable') from None
-                    sleep(0.02)
-                    continue
-                if session.process_id != process.pid:
-                    raise DomainError('startup_workspace_busy', 'owned engine endpoint identity changed')
-                _send_graceful_shutdown(root, process)
-                break
+            result.result(timeout=max(0, deadline - monotonic()))
             if process.wait(timeout=max(0, deadline - monotonic())) != 0:
                 raise DomainError('operation_failed', 'owned engine exited abnormally')
             if _STARTED.get(root) is process:
                 _STARTED.pop(root)
             logging.getLogger(__name__).info('Owned engine %s exited normally after %.3fs', process.pid, monotonic() - started)
-        except (DomainError, OSError, EOFError, subprocess.TimeoutExpired) as exc:
+        except (OSError, EOFError, ValueError, subprocess.TimeoutExpired) as exc:
             errors.append(exc)
             logging.getLogger(__name__).error('Owned engine %s shutdown unconfirmed (%s)', process.pid, type(exc).__name__)
     if errors:
@@ -401,15 +513,17 @@ def run_window(
                         profile_path=profile_path,
                         contexts_path=contexts_path,
                         research_bootstrap=research_bootstrap,
+                        startup_previous=previous,
                     )
                 finally:
                     instance.mark_closing()
+                    deadline = monotonic() + _CLOSE_GRACE_SECONDS
                     try:
                         _close_window_engines(previous)
                     except (DomainError, OSError) as exc:
                         if pending_install():
                             raise
-                        _reclaim_owned_engines(previous, grace_seconds=_FALLBACK_CLOSE_GRACE_SECONDS)
+                        _reclaim_owned_engines(previous, grace_seconds=min(_FALLBACK_CLOSE_GRACE_SECONDS, deadline - monotonic()))
                         logging.getLogger(__name__).warning('Recovered unconfirmed owned engines on window close (%s)', type(exc).__name__)
             finally:
                 _ACTIVE_INSTANCE = previous_instance
@@ -492,6 +606,7 @@ def _run_window(
     profile_path: Path | None = None,
     contexts_path: Path | None = None,
     research_bootstrap: Path | None = None,
+    startup_previous: dict | None = None,
 ) -> int:
     # Qt remains optional until the desktop entry is explicitly selected.
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -538,7 +653,8 @@ def _run_window(
     autostart_error = repair_autostart()
     if autostart_error:
         QMessageBox.warning(None, 'MarkAuto', error_message(autostart_error))
-    startup_previous = dict(_STARTED)
+    if startup_previous is None:
+        startup_previous = dict(_STARTED)
     try:
         contexts = RuntimeContextManager(root or default_root(), contexts_path)
         selected, account = contexts.selected_context, account_ref or contexts.selected_account
@@ -618,9 +734,24 @@ def _run_window(
         startup_preferences=StartupPreferences(root or default_root()),
         auto_preflight=True,
         trading_days=built_in_calendar().days,
+        close_inspector=lambda state, reachable: _inspect_close_engines(
+            startup_previous, state, reachable, current_source=facade.book_source(state.context_id, state.context_epoch),
+        ),
         **_presentation_options(root or default_root()),
     )
-    app.setProperty('maintenanceRequestClose', window.close)
+    updater_close_accepted = False
+
+    def request_update_close() -> bool:
+        nonlocal updater_close_accepted
+        updater_close_accepted = False
+        accepted = window.close()
+        if accepted:
+            updater_close_accepted = True
+        else:
+            cancel_pending_install()
+        return accepted
+
+    app.setProperty('maintenanceRequestClose', request_update_close)
     _apply_trading_page_theme(window)
     from desktop_app.research_session import ResearchSession, UnifiedResearch
 
@@ -636,7 +767,12 @@ def _run_window(
     window.show()
     if _ACTIVE_INSTANCE is not None:
         _ACTIVE_INSTANCE.attach_window(window)
-    result = app.exec()
+    try:
+        result = app.exec()
+    finally:
+        app.setProperty('maintenanceRequestClose', None)
+    if not updater_close_accepted:
+        cancel_pending_install()
     # The normal close path already joins original workers and reconciles. An
     # externally requested event-loop exit must not unlock a still-busy session.
     if research.session.window is not None and not research.session._released:

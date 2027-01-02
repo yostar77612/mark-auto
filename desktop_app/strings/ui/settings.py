@@ -16,7 +16,12 @@ ENTRIES = (
     (0, 396, 'ui.settings_page.restore_consent', '我確認還原會替換目前本機狀態，並會要求重新對帳'),
     (0, 397, 'ui.settings_page.restore_backup', '驗證並還原備份'),
     (0, 398, 'ui.settings_page.current_version', '目前版本 {0} · 未簽章預覽版；請手動檢查最新版本資訊。'),
-    (0, 399, 'ui.settings_page.manual_update_hint', '更新不會自動下載或執行；請核對官方專案、驗證碼 與發行說明。'),
+    (
+        0,
+        399,
+        'ui.settings_page.manual_update_hint',
+        '「檢查更新」只核對版本。「下載並安裝」須經確認，下載後核對 SHA256，安裝前會關閉程式。SHA256 只能確認檔案完整，不能證明發行者身分。',
+    ),
     (0, 400, 'ui.settings_page.releases', '開啟專案 Releases 頁面'),
     (0, 401, 'ui.settings_page.read_logs', '讀取精簡本機日誌'),
     (0, 402, 'ui.settings_page.session_log_hint', '本次工作階段的作業狀態。僅記錄作業名稱與結果類型，不記錄金鑰或供應商回應內容。'),
