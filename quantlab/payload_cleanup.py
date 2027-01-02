@@ -263,8 +263,22 @@ def _resolve_shortcut_installs(shortcut_targets, resolved_root, install_set):
     return tuple(sorted(set(resolved_targets))), protected
 
 
+def _inventory_time(install):
+    try:
+        marker = (install / _INVENTORY_NAME).lstat()
+    except FileNotFoundError:
+        return None
+    if _is_link(marker):
+        raise ValueError('unsafe_link')
+    return marker.st_mtime_ns if stat.S_ISREG(marker.st_mode) else None
+
+
 def plan_payload_cleanup(payload_root, current_version, *, current_install=None, shortcut_targets=None):
     """Keep running install, shortcut targets and newest complete rollback install; refuse unsafe trees."""
+    return _plan_payload_cleanup(payload_root, current_version, current_install, shortcut_targets, None)
+
+
+def _plan_payload_cleanup(payload_root, current_version, current_install, shortcut_targets, candidate_to_check):
     if '..' in Path(payload_root).parts:
         return CleanupPlan(Path(payload_root), current_version, reason='invalid_root')
     root = Path(os.path.abspath(payload_root))
@@ -287,21 +301,28 @@ def plan_payload_cleanup(payload_root, current_version, *, current_install=None,
         if current not in versions or versions[current].name != current_version:
             raise ValueError('missing_current')
         identities = []
-        _inspect(root, resolved, identities)
-        if any(not stat.S_ISDIR(child.lstat().st_mode) for child in children):
-            raise ValueError('invalid_version_directory')
+        if candidate_to_check is None:
+            _inspect(root, resolved, identities)
         version_installs = {}
-        all_installs = []
+        complete = {}
         install_set = set()
         for version, v_dir in sorted(versions.items()):
+            directory = v_dir.lstat()
+            if _is_link(directory):
+                raise ValueError('unsafe_link')
+            if not stat.S_ISDIR(directory.st_mode):
+                raise ValueError('invalid_version_directory')
             attempts = sorted(v_dir.iterdir())
             for attempt in attempts:
                 info = attempt.lstat()
+                if _is_link(info):
+                    raise ValueError('unsafe_link')
                 if not stat.S_ISDIR(info.st_mode):
                     raise ValueError('invalid_install_directory')
                 _valid_install_name(attempt.name)
-                complete = (attempt / _INVENTORY_NAME).is_file()
-                all_installs.append((version, attempt, complete, info.st_mtime_ns))
+                stamp = _inventory_time(attempt)
+                if stamp is not None:
+                    complete[attempt] = (version, stamp)
                 install_set.add(attempt)
             version_installs[version] = attempts
         current_vdir = versions[current]
@@ -325,15 +346,15 @@ def plan_payload_cleanup(payload_root, current_version, *, current_install=None,
         kept = {running} | shortcut_installs
         rollback_pool = [
             (version, mtime_ns, attempt.name, attempt)
-            for version, attempt, complete, mtime_ns in all_installs
-            if attempt != running and complete and version <= current
+            for attempt, (version, mtime_ns) in complete.items()
+            if attempt != running and version <= current
         ]
         if rollback_pool:
             kept.add(max(rollback_pool)[3])
         elif (
             current_install is None
             and shortcut_targets is None
-            and not any(complete for _, _, complete, _ in all_installs)
+            and not complete
             and all(len(attempts) == 1 for attempts in version_installs.values())
         ):
             older = [version for version in versions if version < current]
@@ -348,13 +369,15 @@ def plan_payload_cleanup(payload_root, current_version, *, current_install=None,
                 continue
             if current_install is None and shortcut_targets is None and len(unkept) == len(attempts):
                 candidates.append(v_dir)
-                if any(not (attempt / _INVENTORY_NAME).is_file() for attempt in attempts):
+                if any(attempt not in complete for attempt in attempts):
                     incomplete.append(v_dir)
             else:
                 for attempt in unkept:
                     candidates.append(attempt)
-                    if not (attempt / _INVENTORY_NAME).is_file():
+                    if attempt not in complete:
                         incomplete.append(attempt)
+        if candidate_to_check is not None and candidate_to_check in candidates:
+            _inspect(candidate_to_check, resolved, identities)
         reclaimable = _subtree_bytes(candidates, resolved, identities)
         return CleanupPlan(
             root,
@@ -385,20 +408,27 @@ def execute_payload_cleanup(plan, *, shortcut_targets=None):
     def stop_on_error(function, path, error):
         raise error[1]
 
-    for candidate in plan.candidates:
-        # Full revalidation catches newly introduced links, names, shortcut changes and identity changes.
-        check = plan_payload_cleanup(plan.root, plan.current_version, current_install=plan.current_install, shortcut_targets=targets_arg)
+    for index, candidate in enumerate(plan.candidates):
+        # Recompute protection for all installs, but walk only the tree about to be removed.
+        check = _plan_payload_cleanup(plan.root, plan.current_version, plan.current_install, targets_arg, candidate)
+        rel = str(candidate.relative_to(plan.root))
+        expected = tuple(row for row in plan.identities if row[0] == rel or row[0].startswith(rel + os.sep))
         valid_parent = candidate.parent == plan.root or candidate.parent.parent == plan.root
         if (
             check.reason
-            or check != fresh
+            or check.candidates != plan.candidates[index:]
+            or check.shortcut_targets != plan.shortcut_targets
+            or check.identities != expected
             or not valid_parent
             or candidate == current_vdir
             or candidate == plan.current_install
-            or candidate not in check.candidates
         ):
             return CleanupResult(tuple(deleted), check.reason or 'plan_changed')
         try:
+            # Legacy candidates can be whole versions. Invalidate every install first.
+            installs = candidate.iterdir() if candidate.parent == plan.root else (candidate,)
+            for install in installs:
+                (install / _INVENTORY_NAME).unlink(missing_ok=True)
             shutil.rmtree(candidate, onerror=stop_on_error)
         except (OSError, ValueError):
             return CleanupResult(tuple(deleted), 'delete_failed')
@@ -409,8 +439,4 @@ def execute_payload_cleanup(plan, *, shortcut_targets=None):
                     candidate.parent.rmdir()
             except OSError:
                 pass
-        # Deleting a child changes directory mtimes; take a new baseline.
-        fresh = plan_payload_cleanup(plan.root, plan.current_version, current_install=plan.current_install, shortcut_targets=targets_arg)
-        if fresh.reason:
-            return CleanupResult(tuple(deleted), fresh.reason)
     return CleanupResult(tuple(deleted))

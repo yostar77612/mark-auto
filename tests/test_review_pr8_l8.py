@@ -152,6 +152,38 @@ class ReviewPr8L8Tests(unittest.TestCase):
         self.assertEqual(len(result.deleted), 14)
         self.assertEqual(sorted(p.name for p in version_dir.iterdir()), ['is-15', 'is-16'])
 
+    def test_partial_delete_cannot_replace_rollback(self):
+        root = self._temp() / 'payloads'
+        old, rollback, running = [self._make_install(root / __version__, f'is-{i}', mtime=1700000000 + i) for i in range(3)]
+        shortcuts = (running / 'MarkAuto.exe',)
+
+        def plan():
+            return plan_payload_cleanup(root, __version__, current_install=running, shortcut_targets=shortcuts)
+
+        (old / 'extra.dll').write_bytes(b'x')
+        self.assertEqual(plan().candidates, (old,))
+        with patch('quantlab.payload_cleanup.shutil.rmtree', side_effect=PermissionError('locked')):
+            self.assertEqual(execute_payload_cleanup(plan()).reason, 'delete_failed')
+        self.assertFalse((old / 'payload-inventory.txt').exists())
+        retry = plan()
+        self.assertEqual(retry.incomplete, (old,))
+        self.assertEqual(execute_payload_cleanup(retry).deleted, (old,))
+        self.assertTrue((rollback / 'MarkAuto.exe').exists())
+
+    def test_each_payload_file_inspected_at_most_twice_during_execution(self):
+        from quantlab import payload_cleanup
+
+        root = self._temp() / 'payloads'
+        installs = [self._make_install(root / __version__, f'is-{i:02}', mtime=1700000000 + i) for i in range(16)]
+        running = installs[-1]
+        plan = plan_payload_cleanup(root, __version__, current_install=running, shortcut_targets=(running / 'MarkAuto.exe',))
+        with patch.object(payload_cleanup, '_inspect', wraps=payload_cleanup._inspect) as inspect:
+            result = execute_payload_cleanup(plan)
+        self.assertEqual(len(result.deleted), 14)
+        visits = [call.args[0] for call in inspect.call_args_list if call.args[0].name == 'MarkAuto.exe']
+        for candidate in plan.candidates:
+            self.assertEqual(visits.count(candidate / 'MarkAuto.exe'), 2)
+
     def test_readable_cloud_shortcut_with_reparse_attribute(self):
         shortcut = self._temp() / 'Mark Auto.lnk'
         target = Path(r'C:\payloads\0.4.0\is-01\MarkAuto.exe')

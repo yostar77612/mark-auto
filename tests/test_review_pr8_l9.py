@@ -151,6 +151,19 @@ class ReviewPr8L9Tests(unittest.TestCase):
         self.assertIn('主文區塊一', fetched['text'])
         self.assertNotIn('導覽選單一', fetched['text'])
 
+    def test_controls_outside_forms_preserve_text_and_paywall(self):
+        html = '<button>Question</button> <select><option>Period</option></select><button>Open<p>Body</p>'
+        self.assertEqual(extract_text(html, 'text/html')[1], 'Question PeriodOpen\nBody')
+        self.site.page('/button', '<p>Teaser</p><button>Subscribe to continue reading</button>')
+        self.assertEqual(self.site.fetch('/button')['error'], 'paywall')
+        self.assertEqual(extract_text('<form><button>Submit</form><p>Body</p>', 'text/html')[1], 'Body')
+
+    def test_closed_sections_hide_nested_content_and_tail(self):
+        for section in ('nav', 'footer'):
+            for content in ('article', 'main'):
+                html = f'<{section}><{content}>Card</{content}>Tail</{section}><p>Body</p>'
+                self.assertEqual(extract_text(html, 'text/html')[1], 'Body')
+
     def test_l9_4_normal_webpage_unchanged(self):
         html = (
             '<html><head><title>Normal Strategy</title>'

@@ -128,6 +128,19 @@ class ReviewPr8L11Tests(unittest.TestCase):
         self.assertFalse(notice.isHidden())
         self.assertIn('20', notice.text())
 
+    def test_analysis_files_do_not_count_as_campaigns(self):
+        window, paths = self._window()
+        for i in range(120):
+            stamp = 1700000000 + i
+            path, _ = _write_campaign(paths.state, _hex_folder('00', i), mtime=stamp)
+            analysis = path.with_name('analysis.json')
+            write_json(analysis, {'kind': 'analysis'})
+            os.utime(analysis, (stamp, stamp))
+        window.refresh_views()
+        self.assertEqual(len(self._listed_folders(window)), 100)
+        self.assertEqual(self._listed_folders(window)[-1], _hex_folder('00', 20))
+        self.assertIn('20', window.strategy_page.history_notice.text())
+
     def test_l11_2_active_candidate_at_rank_110_stays_listed_and_selected(self):
         window, paths = self._window()
         base = 1_700_000_000

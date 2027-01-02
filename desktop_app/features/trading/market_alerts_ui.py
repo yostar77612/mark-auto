@@ -53,9 +53,11 @@ class AlertPanelController(QObject):
         parent=None,
         *,
         notify_batch=None,
+        source=None,
     ):
         super().__init__(parent)
         self._proxy, self._submit, self._notify, self._notify_batch = AlertProxy(call), submit, notify, notify_batch
+        self._source, self._last_source = source, None
         self._queue: deque[Callable[[AlertProxy], None]] = deque()
         self._busy = self._started = self._closed = self._initialized = self._poll_pending = False
         self.actions = _QueuedActions(self._enqueue)
@@ -112,17 +114,28 @@ class AlertPanelController(QObject):
 
         def run():
             operation(self._proxy)
-            return self._proxy.rules, self._proxy.events, self._proxy.warning
+            source = self._source() if self._source else None
+            return self._proxy.rules, self._proxy.events, self._proxy.warning, source
 
         def completed(value, error):
             self._busy = False
             if self._closed:
                 return
             if error is not None:
+                self._initialized = False
                 self.panel.warning.setText(ui_text('alert.unavailable'))
                 self.panel.warning.show()
             else:
-                self.actions.rules, self.actions.events, self.actions.warning = value
+                previous = self.actions.events
+                self.actions.rules, self.actions.events, self.actions.warning, source = value
+                if source != self._last_source:
+                    self._initialized = False
+                elif not source and previous and self.actions.events:
+                    # Without engine identity, a disjoint log is a fresh baseline.
+                    ids = {event.event_id for event in previous}
+                    if ids.isdisjoint(event.event_id for event in self.actions.events):
+                        self._initialized = False
+                self._last_source = source
                 self.panel.warning.clear()
                 self.panel.warning.setVisible(bool(self.actions.warning))
                 # refresh emits latest_changed for restored status, but the first

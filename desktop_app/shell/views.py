@@ -116,7 +116,7 @@ class ViewCoordinator(PageContext):
 
     def _collect_saved_history_paths(self):
         ranked = []
-        for path in (self.root / 'campaigns').glob('*/*.json'):
+        for path in (self.root / 'campaigns').glob('*/campaign.json'):
             try:
                 mtime = path.stat().st_mtime_ns
             except OSError:
@@ -136,12 +136,7 @@ class ViewCoordinator(PageContext):
                 saved = None
             if isinstance(saved, dict) and saved.get('campaign_folder'):
                 active_folders.add(str(saved['campaign_folder']))
-        if active_folders:
-            seen = set(selected)
-            for path in paths[100:]:
-                if path.parent.name in active_folders and path not in seen:
-                    selected.append(path)
-                    seen.add(path)
+        selected.extend(path for path in paths[100:] if path.parent.name in active_folders)
         return selected, max(0, len(paths) - len(selected))
 
     def _refresh_saved_history(self):

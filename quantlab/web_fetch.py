@@ -34,12 +34,10 @@ _BLOCK_TAGS = frozenset(
     {'p', 'div', 'br', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'tr', 'section', 'article', 'pre', 'blockquote', 'table', 'ul', 'ol', 'dd', 'dt'}
 )
 _VOID_TAGS = frozenset({'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'})
-_HARD_SKIP_TAGS = frozenset(
-    {'script', 'style', 'noscript', 'template', 'svg', 'iframe', 'object', 'canvas', 'button', 'select', 'option', 'optgroup', 'textarea', 'datalist'}
-)
+_HARD_SKIP_TAGS = frozenset({'script', 'style', 'noscript', 'template', 'svg', 'iframe', 'object', 'canvas'})
+_FORM_CONTROLS = frozenset({'button', 'select', 'option', 'optgroup', 'textarea', 'datalist'})
 _SECTION_SKIP_TAGS = frozenset({'nav', 'footer'})
 _CONTENT_TAGS = frozenset({'main', 'article'})
-_SKIP_TAGS = _HARD_SKIP_TAGS | _SECTION_SKIP_TAGS
 _WALL_MARKERS = (
     'subscribe to continue',
     'subscribe to read',
@@ -159,20 +157,26 @@ class _Extractor(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts, self.title, self.in_title, self.password = [], [], False, False
-        self._open, self._counts, self._hard_skip, self._section_skip = [], {}, 0, 0
+        self._open, self._counts, self._hard_skip = [], {}, 0
+        self._sections = []
 
     @property
     def skip(self):
-        return self._hard_skip + self._section_skip
+        return self._hard_skip > 0 or (bool(self._sections) and self._sections[-1] is None)
+
+    def _hard(self, tag):
+        return tag in _HARD_SKIP_TAGS or (tag in _FORM_CONTROLS and self._counts.get('form', 0) > 0)
 
     def _pop_to(self, index):
         while len(self._open) > index:
             closed = self._open.pop()
             self._counts[closed] -= 1
-            if closed in _HARD_SKIP_TAGS:
+            if self._hard(closed):
                 self._hard_skip -= 1
             elif closed in _SECTION_SKIP_TAGS:
-                self._section_skip -= 1
+                start = self._sections.pop()
+                if start is not None and len(self._open) == index:
+                    del self.parts[start:]
 
     def handle_starttag(self, tag, attrs):
         if tag == 'input' and any(k == 'type' and (v or '').lower() == 'password' for k, v in attrs):
@@ -183,19 +187,20 @@ class _Extractor(HTMLParser):
             if not self.skip and tag in _BLOCK_TAGS:
                 self.parts.append('\n')
             return
-        if tag in _CONTENT_TAGS and self._section_skip and not self._hard_skip:
-            for idx, opened in enumerate(self._open):
-                if opened in _SECTION_SKIP_TAGS:
-                    self._pop_to(idx)
+        if tag in _CONTENT_TAGS and self._sections and not self._hard_skip:
+            # Keep tentative body text only if the section has no matching end tag.
+            for idx in range(len(self._sections) - 1, -1, -1):
+                if self._sections[idx] is not None:
                     break
+                self._sections[idx] = len(self.parts)
         if tag == 'option' and self._open and self._open[-1] == 'option':
             self._pop_to(len(self._open) - 1)
         self._open.append(tag)
         self._counts[tag] = self._counts.get(tag, 0) + 1
-        if tag in _HARD_SKIP_TAGS:
+        if self._hard(tag):
             self._hard_skip += 1
         elif tag in _SECTION_SKIP_TAGS:
-            self._section_skip += 1
+            self._sections.append(None)
         elif not self.skip and tag in _BLOCK_TAGS:
             self.parts.append('\n')
 
@@ -211,6 +216,8 @@ class _Extractor(HTMLParser):
                     self._pop_to(idx)
                     break
                 if opened in _HARD_SKIP_TAGS and tag not in _HARD_SKIP_TAGS:
+                    break
+                if tag != 'form' and self._hard(opened) and not self._hard(tag):
                     break
         if not self.skip and tag in _BLOCK_TAGS:
             self.parts.append('\n')

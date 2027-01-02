@@ -584,6 +584,7 @@ def _run_window(
         None,
         lambda: rise_fall_colors(terminal),
         notify_batch=notify_alert,
+        source=getattr(facade, 'notice_source', None),
     )
     terminal = MarketTerminalWidget(
         facade,

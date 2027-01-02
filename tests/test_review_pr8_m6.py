@@ -354,6 +354,57 @@ class ReviewPr8M6Tests(unittest.TestCase):
         banner_rect = QRect(banner.mapTo(window, QPoint(0, 0)), banner.size())
         self.assertFalse(fb_rect.intersects(banner_rect), f'overlap: {fb_rect} vs {banner_rect}')
 
+    def test_context_change_and_reconnect_restore_without_replaying(self):
+        backend, submit, batches = Backend(), DeferredSubmit(), []
+        controller = AlertPanelController(
+            backend, submit, lambda: 'TWSE:2330', lambda *args: None, lambda key: key, None,
+            lambda: ('#ff0000', '#00ff00'), notify_batch=batches.append,
+        )
+        self.addCleanup(controller.panel.deleteLater)
+        self.addCleanup(controller.stop)
+        controller.start()
+        controller.timer.stop()
+        first = (_make_event('first'),)
+        second = tuple(_make_event(f'other-{i}', offset_seconds=i - 100) for i in range(50))
+        backend.snapshot = AlertSnapshot(events=first)
+        submit.finish()
+        for history in (second, first):
+            backend.snapshot = AlertSnapshot(events=history)
+            controller.refresh()
+            submit.finish()
+            self.assertEqual(controller.panel.table.rowCount(), len(history))
+            self.assertEqual(batches, [])
+        backend.snapshot = AlertSnapshot(events=(*first, _make_event('live')))
+        controller.refresh()
+        submit.finish()
+        self.assertEqual([len(batch) for batch in batches], [1])
+
+    def test_switch_from_empty_log_and_reconnect_baseline(self):
+        from quantlab.trading.domain.validation import DomainError
+
+        backend, submit, batches = Backend(), DeferredSubmit(), []
+        source = 'empty'
+        controller = AlertPanelController(
+            backend, submit, lambda: 'TWSE:2330', lambda *args: None, lambda key: key, None,
+            lambda: ('#ff0000', '#00ff00'), notify_batch=batches.append, source=lambda: source,
+        )
+        self.addCleanup(controller.panel.deleteLater)
+        self.addCleanup(controller.stop)
+        controller.start()
+        controller.timer.stop()
+        submit.finish()
+        source = 'other'
+        for key in ('stored', 'live', 'restored', 'new'):
+            if key == 'restored':
+                backend.error = DomainError('operation_failed')
+                controller.refresh()
+                submit.finish()
+                backend.error = None
+            backend.snapshot = AlertSnapshot(events=(*backend.snapshot.events, _make_event(key)))
+            controller.refresh()
+            submit.finish()
+            self.assertEqual(len(batches), {'stored': 0, 'live': 1, 'restored': 1, 'new': 2}[key])
+
     def test_m6_6_restart_with_fifty_historical_events_notifies_zero(self):
         window, toaster = self._window()
         window.show()
