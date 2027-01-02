@@ -134,10 +134,7 @@ class ExitOriginTests(ReviewSimHarness):
         # with decisions on the preceding evening of their trading day.
         state = self.engine.state
         shift = timedelta(hours=12)
-        night = tuple(
-            replace(o, plan=replace(o.plan, decision_at=o.plan.decision_at - shift, deadline=o.plan.deadline - shift))
-            for o in rejected
-        )
+        night = tuple(replace(o, plan=replace(o.plan, decision_at=o.plan.decision_at - shift, deadline=o.plan.deadline - shift)) for o in rejected)
         self.clock.value = night[-1].plan.decision_at
         self.assertNotEqual(self.clock.now().date(), state.trading_day)
         history = replace(state, orders=tuple(o for o in state.orders if not o.plan.reduce_only) + night)

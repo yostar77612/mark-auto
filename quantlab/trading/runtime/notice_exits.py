@@ -79,16 +79,15 @@ class ExitWatch:
         calendar = calendar_for_instrument(engine.calendar, spec)
         window = force_exit_window(lot.policy.kind, spec.market, calendar.day_session(lot.holding_origin)) if typed else None
         working = any(order.plan.reduce_only and order.plan.exit_lot_id == lot.lot_id and order.status in ACTIVE for order in state.orders)
-        if working:
-            # A contradictory fill can prevent adoption of the very refresh that reports it.
-            rejected = {order.order_id: order.filled for order in orders if order.status is OrderStatus.REJECTED}
-            if any(
-                row.local_order_id in rejected and row.cumulative_quantity > rejected[row.local_order_id]
-                for observation in observations
-                if observation.account_ref == lot.account_ref
-                for row in observation.orders
-            ):
-                return IN_DOUBT
+        # A contradictory fill can prevent adoption of the very refresh that reports it.
+        rejected = {order.order_id: order.filled for order in orders if order.status is OrderStatus.REJECTED}
+        if any(
+            row.local_order_id in rejected and row.cumulative_quantity > rejected[row.local_order_id]
+            for observation in observations
+            if observation.account_ref == lot.account_ref
+            for row in observation.orders
+        ):
+            return IN_DOUBT
         if working and window is not None and position_overdue(window, now, lot.quantity):
             return OVERDUE
         if state.environment is Environment.BROKER_SIMULATION:  # the local simulation fills when its owner advances it

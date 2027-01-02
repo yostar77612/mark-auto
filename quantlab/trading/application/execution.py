@@ -31,9 +31,7 @@ def is_program_exit(state: AppState, order: LocalOrder) -> bool:
     if not plan.reduce_only or not lot or _is_owner_submitted(state, order):
         return False
     key = order.key
-    return (key.startswith('auto:') and key.endswith(f':exit:{lot}')) or key.startswith(
-        (f'exit:{lot}:', f'forced-exit:{lot}:', f'exit-retry:{lot}:')
-    )
+    return (key.startswith('auto:') and key.endswith(f':exit:{lot}')) or key.startswith((f'exit:{lot}:', f'forced-exit:{lot}:', f'exit-retry:{lot}:'))
 
 
 class ExecutionService:

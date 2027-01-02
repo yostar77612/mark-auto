@@ -60,6 +60,7 @@ def well(now, **values):
 # One snapshot of each condition: what is wrong, the code, and the subject.
 WRONG = {
     'EXIT_UNSENT': (dict(exits=(('TMF', 'EXIT_UNSENT'),)), 'TMF'),
+    'EXIT_REJECTED': (dict(exits=(('TMF', 'EXIT_REJECTED'),)), 'TMF'),
     'EXIT_UNKNOWN': (dict(exits=(('TMF', 'EXIT_UNKNOWN'),)), 'TMF'),
     'EXIT_OVERDUE': (dict(exits=(('TMF', 'EXIT_OVERDUE'),)), 'TMF'),
     'EXIT_UNFILLED': (dict(exits=(('TMF', 'EXIT_UNFILLED'),)), 'TMF'),
@@ -779,7 +780,7 @@ class ContractTests(Folder):
         for position in (YES, NO, UNKNOWN):
             self.assertIn('notice.position.' + position.lower(), texts)
         numbers = [order for _phase, order, _key, _value in ENTRIES]
-        self.assertEqual(numbers, list(range(3996, 4067)))
+        self.assertEqual(numbers, [*range(3996, 4067), 4259, 4260])
         self.assertNotIn('行情查詢正常', ''.join(texts.values()))  # nobody checked that
         self.assertNotIn('網路', texts['notice.what.quote_limit_locked'] + texts['notice.action.watch_price'])
 

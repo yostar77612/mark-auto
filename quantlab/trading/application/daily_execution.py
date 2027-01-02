@@ -363,7 +363,8 @@ def dispatch_daily(engine):
                     _entry_decision(engine, record, {}, decision_key=intent.key, daily_signal=intent)
                 else:
                     lot = next((row for row in engine.state.positions if row.lot_id == intent.lot_id and row.quantity), None)
-                    if lot is not None:
+                    # Once a program exit exists, the protective loop owns retries and their account checks.
+                    if lot is not None and not automatic._today_program_exits(engine.state, lot.lot_id):
                         engine.exit_lot(lot.lot_id, protective=False, key=intent.key)
             except DomainError as error:
                 code = error.code

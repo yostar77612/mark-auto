@@ -729,8 +729,7 @@ def _submit_managed_exit(engine, lot, send_fn) -> None:
 
 def _awaiting_instrument_submit(state, lot, now) -> bool:
     return any(
-        order.plan.account_ref == lot.account_ref and order.plan.instrument_id == lot.instrument_id and is_awaiting_submit(order, now)
-        for order in state.orders
+        order.plan.account_ref == lot.account_ref and order.plan.instrument_id == lot.instrument_id and is_awaiting_submit(order, now) for order in state.orders
     )
 
 
