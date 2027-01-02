@@ -1,8 +1,8 @@
 """Scheduled daily waiting/continuation using current authenticated server facts."""
 
 from quantlab.trading.application import automatic, daily_execution, research_model_execution
+from quantlab.trading.application.execution import expire_pending_submissions, has_awaiting_report, is_awaiting_manual_request, is_uncertain_order
 from quantlab.trading.domain.automatic_calendar import calendar_for_instrument
-from quantlab.trading.domain.models import OrderStatus
 from quantlab.trading.domain.validation import DomainError
 from .preflight import sinopac_preflight_facts
 
@@ -36,13 +36,21 @@ def route_daily(runtime, engine, batches, *, ready=True, models=None):
         fee_error = getattr(connection, 'fee_schedule_error', '')
         engine.fee_schedule_unreadable = bool(fee_error)
         engine.transient_automatic_reason = connection.settings_error or fee_error
+        expire_pending_submissions(engine)
+        if hasattr(automatic, '_sync_results'):
+            automatic._sync_results(engine)
+        now = engine.clock.now()
         daily = engine.state.automatic.daily
         if daily.authorized_run and daily.owner_stamp != stamp:
             raise DomainError('state_conflict', 'saved run belongs to another authenticated owner')
-        if any(order.status in (OrderStatus.UNKNOWN, OrderStatus.SUBMITTING, OrderStatus.CANCEL_PENDING) for order in engine.state.orders):
+        if any(is_uncertain_order(engine, order, now) for order in engine.state.orders):
             raise DomainError('order_result_unknown')
-        if any(not request.outcome_known for request in engine.state.manual_requests):
+        if any(not request.outcome_known and not is_awaiting_manual_request(engine.state, request, now) for request in engine.state.manual_requests):
             raise DomainError('order_result_unknown')
+        if has_awaiting_report(engine, now):
+            if not _open(engine):
+                daily_execution.wait_session(engine)
+            return False
         if not ready:
             if not _open(engine):
                 daily_execution.wait_session(engine)  # a close is no reason to pause, whether it was decided on or not
@@ -88,7 +96,7 @@ def route_daily(runtime, engine, batches, *, ready=True, models=None):
         if engine.state.automatic.daily.waiting_session:
             daily_execution.continue_daily_session(engine, facts)
         daily_execution.dispatch_daily(engine)
-        return not engine.state.automatic.auto_paused
+        return not engine.state.automatic.auto_paused and not has_awaiting_report(engine, engine.clock.now())
     except DomainError as error:
         if error.code == 'kline_store_checking':
             engine.transient_automatic_reason = error.code

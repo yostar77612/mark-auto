@@ -168,6 +168,23 @@ CORE_SHARD_OVERRIDES = {
     'test_review_pr8_m6': 'full-day-by-hand',
     # core-modules-v17
     'test_review_pr9_display': 'rehearsal',
+    # core-modules-v18: keep the slow exit history scale tests on a separate shard from the other PR 1 modules.
+    'test_review_pr1_acceptance': 'rehearsal',
+    'test_review_pr1_exit_history': 'full-day-by-hand',
+    'test_review_pr1_exit_history_scale': 'full-day-matrix',
+    'test_review_pr1_exit_origin': 'rehearsal-daily',
+    'test_review_pr1_findings': 'rehearsal',
+    'test_review_pr1_l1_combined': 'full-day-by-hand',
+    'test_review_pr1_owner_and_forced_reject': 'rehearsal-daily',
+    'test_review_pr1_round2': 'rehearsal',
+    'test_review_pr1_s1': 'full-day-by-hand',
+    'test_review_pr1_s2': 'rehearsal-daily',
+    'test_review_pr1_s3': 'rehearsal',
+    'test_review_pr1_second_read': 'full-day-by-hand',
+    'test_review_pr1_submission_recovery': 'rehearsal',
+    'test_review_pr1_third_read': 'full-day-by-hand',
+    'test_review_pr1_transient': 'rehearsal-daily',
+    'test_review_pr1_unknown_rule': 'rehearsal-daily',
 }
 CORE_SHARDS = (
     'desktop',
@@ -180,7 +197,7 @@ CORE_SHARDS = (
     'full-day-by-hand',
     'full-day-matrix',
 )
-CORE_SHARD_PLAN = 'core-modules-v17'
+CORE_SHARD_PLAN = 'core-modules-v18'
 # c054 Windows remaining log: these two additional UI modules account for
 # approximately 118 seconds. Keep them whole and retain the fifteen-minute cap.
 LEGACY_DESKTOP_MODULES = frozenset(

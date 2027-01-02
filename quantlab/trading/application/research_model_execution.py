@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
@@ -874,8 +875,9 @@ def research_model_intraday_entry_plan(
 @decimal_operation
 def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRecord, owned, cache, incoming_bars, exits_only: bool) -> bool:
     """Evaluate completed 1m bars for DS18/DS18_MXF intraday research models; returns True if caller must stop."""
-    from .automatic import UNCERTAIN, _evaluation_result, pause_automatic
+    from .automatic import UNCERTAIN, _cursor_orders, _evaluation_result, _submit_managed_exit, _today_program_exits, pause_automatic
     from .coordinator import _entry_decision, _exit_decision
+    from .execution import is_awaiting_submit
 
     assert_research_model_environment(engine.configuration.environment)
     assert_research_model_environment(record.form.environment)
@@ -925,12 +927,15 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
             try:
                 current_owned = _owned_lots(engine, record)
                 for lot in current_owned:
-                    if lot.instrument_id != instrument_id:
+                    if lot.instrument_id != instrument_id or _today_program_exits(engine.state, lot.lot_id):
                         continue
-                    _exit_decision(engine, lot, {}, intraday_timer=False, evaluate_signal=False, as_of=bar.end, decision_key=key + ':exit:' + lot.lot_id)
+                    send = partial(
+                        _exit_decision, engine, lot, {}, intraday_timer=False, evaluate_signal=False, as_of=bar.end, decision_key=key + ':exit:' + lot.lot_id
+                    )
+                    _submit_managed_exit(engine, lot, send)
                 current_owned = _owned_lots(engine, record)
                 for lot in current_owned:
-                    if lot.instrument_id != instrument_id:
+                    if lot.instrument_id != instrument_id or _today_program_exits(engine.state, lot.lot_id):
                         continue
                     if any(o.plan.exit_lot_id == lot.lot_id and o.status in ACTIVE for o in engine.state.orders):
                         continue
@@ -942,7 +947,7 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
                     if decision is not None and decision.max_hold_bars is not None:
                         ends = (b.end for b, _ in pairs)
                         if held_bars_over(decision.max_hold_bars, decision.bar_end, ends, bar.end, from_open=pairs[0][1].minute_idx == 0):
-                            engine.exit_lot(lot.lot_id, protective=False, key=key + ':exit:' + lot.lot_id)
+                            _submit_managed_exit(engine, lot, partial(engine.exit_lot, lot.lot_id, protective=False, key=key + ':exit:' + lot.lot_id))
                             _set_signal(engine, engine.strategy(f'{record.strategy_id}:{record.version}'), 'DS18:EXITED')
 
                 current_owned = _owned_lots(engine, record)
@@ -1042,6 +1047,13 @@ def evaluate_intraday_research_model(engine: 'TradingEngine', record: StrategyRe
                 code = error.code
             result, order_id = _evaluation_result(engine, cursor)
             result = OrderStatus.UNKNOWN if result is None and code == 'outcome_unknown' else result
+            if result is OrderStatus.SUBMITTING and not code and any(is_awaiting_submit(order, engine.clock.now()) for order in _cursor_orders(engine, cursor)):
+                evals = tuple(
+                    replace(row, order_result=OrderStatus.SUBMITTING, order_id=order_id) if row.cursor == cursor else row
+                    for row in engine.state.automatic.evaluations
+                )
+                engine._persist('automatic_evaluation_submitting', replace(engine.state, automatic=replace(engine.state.automatic, evaluations=evals)))
+                return True
             completed = claims.complete_evaluation(engine.state.automatic, cursor, result, order_id=order_id, code=code)
             if completed is not None and completed != engine.state.automatic:
                 engine._persist('automatic_evaluation_completed', replace(engine.state, automatic=completed))
