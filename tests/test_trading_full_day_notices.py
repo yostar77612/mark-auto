@@ -3,6 +3,7 @@
 The notice loop of runtime/server.py runs on its own thread beside the three others, on the same bundle.
 """
 
+from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -170,13 +171,30 @@ class FaultTests(Day):
         app.run(DAY, self.path, 28, 31)
         self.assertIsNotNone(self.told()['MARKET_INTERRUPTED'].ended_at)
 
-    def test_a_computer_that_stood_still(self):
+    def test_recovered_writer_reports_both_ends_of_the_pause_once(self):
+        self.begin()
+        app = self.app
+        app.beat()
+        start = rehearsal.datetime.fromtimestamp(app.lease.seconds, rehearsal.TAIPEI)
+        app.lease.seconds += 31
+        app.beat()
+        app.run(DAY, self.path, 50, 52)
+        (row,) = (item for item in self.board().notices if item.code == 'ENGINE_RECOVERED')
+        self.assertEqual(row.level, 'INFO')
+        self.assertEqual(row.action_code, 'PREPARE_AND_RESUME')
+        self.assertEqual(row.subject, f'{start:%Y-%m-%d %H:%M:%S} – {start + timedelta(seconds=31):%Y-%m-%d %H:%M:%S}')
+        self.assertFalse({'ENGINE_STALLED', 'LEDGER_FAILED', 'ENGINE_FAULT'} & set(self.told()))
+
+    def test_another_writer_took_over_during_the_pause(self):
         self.begin()
         app = self.app
         app.lease.seconds += 31
-        with self.assertLogs(LOGGER, 'ERROR'):
-            app.beat()
+        journal = app.engine.journal
+        with closing(rehearsal.Ledger(journal.path, journal.scope, app.engine.ownership_clock())):
+            with self.assertLogs(LOGGER, 'ERROR'):
+                app.beat()
         app.run(DAY, self.path, 50, 52)
+        self.assertNotIn('ENGINE_RECOVERED', self.infos())
         row = self.assert_urgent('ENGINE_STALLED')
         self.assertEqual(row.action_code, 'RESTART_AND_RECONCILE')
         self.assertFalse({'LEDGER_FAILED', 'ENGINE_FAULT'} & set(self.told()))
