@@ -57,27 +57,51 @@ def _write(path: Path, blocks):
         stream.close()
 
 
+def warn(root, message, *, preserve_original=False):
+    # A failed migration must leave the original intact. Never rotate on an error.
+    path = root / _NAME
+    data = f'\nWARNING: {message}\n'.encode()
+    try:
+        for index in range(int(preserve_original), 4):
+            target = Path(f'{path}.{index}') if index else path
+            with target.open('ab') as stream:
+                if stream.tell() + len(data) <= _LIMIT:
+                    stream.write(data)
+                    break
+    except OSError as error:
+        message += f' (warning write failed: {type(error).__name__})'
+    _logger.warning('%s', message)
+
+
 def upgrade(root: Path):
     path = root / _NAME
     marker = root / '.engine-log-v1'
     try:
         if marker.exists() or not root.is_dir():
             return
-        if not path.exists():
+        history = [Path(f'{path}.{i}') for i in (3, 2, 1)] + [path]
+        sources = [part for part in history if part.exists()]
+        if not sources:
             marker.touch()
             return
         with TemporaryDirectory(dir=root) as folder:
             temp = Path(folder) / _NAME
-            with path.open('rb') as source:
-                _write(temp, (_mask(line) for line in source))
+            for part in sources:
+                with part.open('rb') as source:
+                    _write(temp, (_mask(line) for line in source))
+            obsolete = []
             for index in (3, 2, 1):
                 part = Path(f'{temp}.{index}')
                 if part.exists():
                     part.replace(f'{path}.{index}')
+                else:
+                    obsolete.append(Path(f'{path}.{index}'))
             temp.replace(path)
+            for part in obsolete:
+                part.unlink(missing_ok=True)
         marker.touch()
     except OSError as error:
-        _logger.warning('Engine log upgrade failed (%s)', type(error).__name__)
+        warn(root, f'Engine log upgrade failed ({type(error).__name__})', preserve_original=True)
 
 
 def _drain(stream, pending, ready):
@@ -106,7 +130,7 @@ def _drain(stream, pending, ready):
             chunk = control + chunk
             start = chunk.rfind(b'\0', chunk.rfind(b'\n') + 1)
             control = b''
-            if start >= 0:
+            if start >= 0 and len(chunk) - start <= _LIMIT and re.fullmatch(rb'\0(?:m|ma|mas|mask|mask:[0-9a-f]*\r?)?', chunk[start:]):
                 chunk, control = chunk[:start], chunk[start:]
             chunk = re.sub(rb'\0mask:((?:[0-9a-f]{2})+)\r?\n', register, chunk)
             values = tuple(sorted(known, key=len, reverse=True))
@@ -115,8 +139,9 @@ def _drain(stream, pending, ready):
             if not newline:
                 continue
             discarding = False
+        start = len(partial)
         partial.extend(chunk)
-        end = partial.rfind(b'\n') + 1
+        end = partial.rfind(b'\n', start) + 1
         if end:
             enqueue(partial[:end])
             del partial[:end]
@@ -125,6 +150,8 @@ def _drain(stream, pending, ready):
             partial.clear()
             discarding = True
             enqueue(b'[oversized engine log line omitted]\n')
+    if not discarding and not control.startswith(b'\0mask:'):
+        partial.extend(control)
     if partial:
         enqueue(partial)
     enqueue(b'')
@@ -140,7 +167,7 @@ def _save(path, pending, ready):
         try:
             _write(path, [_mask(data, known)])
         except OSError as error:
-            _logger.warning('Engine log unavailable (%s)', type(error).__name__)
+            warn(path.parent, f'Engine log unavailable ({type(error).__name__})')
 
 
 def run(root: Path):

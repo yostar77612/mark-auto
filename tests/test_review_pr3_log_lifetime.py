@@ -1,4 +1,5 @@
 from collections import deque
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -46,6 +47,55 @@ start_logged(Path(sys.argv[1]), [sys.executable, '-B', '-c', sys.argv[2], sys.ar
         self.assertIn(b'after exit', data)
         self.assertNotIn(b'A123456789', data)
         self.assertTrue(data.endswith(b'native crash tail'))
+
+    def test_engine_diagnostics_survive_window_exit_then_logger_kill(self):
+        child = """
+import logging, sys, time
+from pathlib import Path
+from quantlab.trading.adapters.shioaji.sdk_facade import _register_log_values
+root = Path(sys.argv[1])
+for _ in range(500):
+    if (root / 'killed').exists():
+        break
+    time.sleep(.02)
+else:
+    sys.exit(1)
+results = []
+handler = logging.StreamHandler()
+handler.handleError = lambda record: results.append('logging failed')
+logging.basicConfig(handlers=[handler])
+for name, action in [
+    ('print', lambda: print('diagnostic', flush=True)),
+    ('logging', lambda: logging.warning('warning')),
+    ('register', lambda: _register_log_values('fake-key', 'fake-password')),
+]:
+    try:
+        action()
+        results.append(name)
+    except OSError as error:
+        results.append(f'{name} errno={error.errno}')
+(root / 'result').write_text(', '.join(results))
+"""
+        parent = """
+import subprocess, sys
+from pathlib import Path
+from quantlab.trading.runtime import context_client
+def start_logger(*args, **kwargs):
+    logger = subprocess.Popen(*args, **kwargs)
+    print(logger.pid, flush=True)
+    return logger
+context_client.Popen = start_logger
+context_client.start_logged(Path(sys.argv[1]), [sys.executable, '-B', '-c', sys.argv[2], sys.argv[1]])
+"""
+        pid = subprocess.check_output([sys.executable, '-B', '-c', parent, str(self.root), child], timeout=30)
+        os.kill(int(pid), 9)
+        result = self.root / 'result'
+        (self.root / 'killed').touch()
+        for _ in range(500):
+            if result.exists() and result.stat().st_size:
+                break
+            time.sleep(0.02)
+        self.assertEqual(result.read_text(), 'print, logging, register')
 
     def test_rotation_failure_does_not_end_logging(self):
         self.log.write_bytes(b'.' * engine_log._LIMIT)
