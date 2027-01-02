@@ -163,11 +163,17 @@ def words(prefix: str, code: str, unknown: str = 'noticeui.unknown_code') -> str
         return ui_text(unknown)
 
 
-def what_text(notice: NoticeView) -> str:
+def _blocked_day(notice: NoticeView) -> str:
     if notice.code == 'EXIT_UNSENT':
         day = notice.subject.partition(' ')[2]
         if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', day):
-            return ui_text('m4.blocked').format(day)
+            return day
+    return ''
+
+
+def what_text(notice: NoticeView) -> str:
+    if day := _blocked_day(notice):
+        return ui_text('m4.blocked').format(day)
     if notice.code == 'POSITION_MISMATCH' and read_reduction(notice.subject):
         return ui_text('m13b.notice_what')
     if notice.code in _OWN_WORDS:
@@ -184,6 +190,8 @@ def action_text(code: str) -> str:
 
 
 def _notice_action(notice: NoticeView) -> str:
+    if _blocked_day(notice):
+        return ui_text('m4.sale')
     if notice.code == 'POSITION_MISMATCH' and read_reduction(notice.subject):
         return ui_text('m13b.notice_action')
     return action_text(notice.action_code)

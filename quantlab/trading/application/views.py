@@ -144,7 +144,9 @@ def _research_summary(record, is_model, stop_count=None) -> str:
     if not is_model:
         if result.producer != DAILY_PRODUCER:
             return ''
-        return str(stop_count) if stop_count is not None else 'RERUN'
+        if stop_count is not None:
+            return str(stop_count)
+        return 'RERUN' if record.state in ('RULE_VALID', 'RESEARCHED') else 'UNAVAILABLE'
     return f'{len(result.trades)}|{result.net_pnl:.0f}|{result.drawdown:.0f}|{result.data_period}'
 
 

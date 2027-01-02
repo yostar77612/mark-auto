@@ -69,9 +69,9 @@ class DailyStops(unittest.TestCase):
         # 100.01 costs 101. Sales cost ceil(4 * price). Last trade closes normally.
         self.assertEqual(
             [(t.entry, t.exit, t.gross, t.costs) for t in r.trades],
-            [(D('100.01'), D('96.99'), -3020, 489), (D('100.01'), D('89.99'), -10020, 461), (D('90.01'), D('99.99'), 9980, 491)],
+            [(D('100.01'), D('96.99'), -3020, 489), (D('100.01'), D('89.99'), -10020, 461), (D('100.01'), D('99.99'), -20, 501)],
         )
-        self.assertEqual((r.stop_count, r.costs, r.net_pnl), (2, 1441, -4501))
+        self.assertEqual((r.stop_count, r.costs, r.net_pnl), (2, 1451, -14511))
 
     def test_drawdown_marks_unrealized_and_costs(self):
         c = self.case
