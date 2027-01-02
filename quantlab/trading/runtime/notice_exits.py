@@ -78,7 +78,7 @@ class ExitWatch:
         spec = engine.catalog.resolve(lot.instrument_id)
         calendar = calendar_for_instrument(engine.calendar, spec)
         window = force_exit_window(lot.policy.kind, spec.market, calendar.day_session(lot.holding_origin)) if typed else None
-        working = any(order.status in ACTIVE for order in orders)
+        working = any(order.plan.reduce_only and order.plan.exit_lot_id == lot.lot_id and order.status in ACTIVE for order in state.orders)
         if working:
             # A contradictory fill can prevent adoption of the very refresh that reports it.
             rejected = {order.order_id: order.filled for order in orders if order.status is OrderStatus.REJECTED}

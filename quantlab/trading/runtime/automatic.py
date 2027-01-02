@@ -939,12 +939,13 @@ class AutomaticRuntime:
             if has_daily:
                 from .daily_automatic import route_daily
 
-                if route_daily(self, engine, batches, models=prepared.models if prepared is not None else None):
+                ready = route_daily(self, engine, batches, models=prepared.models if prepared is not None else None)
+                if ready:
                     if undecided:
                         automatic.on_completed_bars(engine, tuple(undecided.values()))
                     for _, _, _, bars in batches:
                         automatic.on_completed_bars(engine, bars)
-                elif not engine.state.automatic.auto_paused:
+                if not engine.state.automatic.auto_paused and (not ready or has_awaiting_submit(engine.state, engine.clock.now())):
                     # The engine remembers every minute. One bar of a contract is enough to ask it again in the first round that
                     # is ready; its producer may deliver it only once, and the signal is over when the next bar has ended.
                     undecided.update((bar.instrument_id, bar) for _, _, _, bars in batches for bar in bars)
@@ -974,5 +975,8 @@ class AutomaticRuntime:
                     automatic.on_completed_bars(engine, tuple(undecided.values()))
                 for _, _, _, bars in batches:
                     automatic.on_completed_bars(engine, bars)
+                if not engine.state.automatic.auto_paused and has_awaiting_submit(engine.state, engine.clock.now()):
+                    undecided.update((bar.instrument_id, bar) for _, _, _, bars in batches for bar in bars)
+                    self.undecided = ((engine, owner, stamp), undecided) if undecided else None
             automatic.pump_automatic(engine)
             self._observe_closes(engine)

@@ -96,7 +96,7 @@ def route_daily(runtime, engine, batches, *, ready=True, models=None):
         if engine.state.automatic.daily.waiting_session:
             daily_execution.continue_daily_session(engine, facts)
         daily_execution.dispatch_daily(engine)
-        return not engine.state.automatic.auto_paused
+        return not engine.state.automatic.auto_paused and not has_awaiting_submit(engine.state, engine.clock.now())
     except DomainError as error:
         if error.code == 'kline_store_checking':
             engine.transient_automatic_reason = error.code
