@@ -92,13 +92,13 @@ def _safe_error_code(exc):
     return 'operation_failed'
 
 
-def run_connection_request(request, *, bootstrap, emit, cancelled, session_factory=None, clock=time.monotonic, refresh_probe=None):
+def run_connection_request(request, *, bootstrap, emit, cancelled, session_factory=None, clock=time.monotonic):
     """Worker-only adapter. Parent MUST enforce process deadline/terminate/join.
 
     No unbounded work on the GUI thread. The parent fixes bootstrap, never accepts
     it from user/model JSON, and forwards only ConnectionEvent through private IPC.
     The official URL is transient IPC, never a log/result/history field.
-    An injected session supplies its own transport and may also supply its own probe.
+    An injected session supplies its own transport and bypasses the refresh probe.
     """
     if not isinstance(request, ConnectionRequest):
         raise ValueError('typed connection request required')
@@ -172,10 +172,9 @@ def run_connection_request(request, *, bootstrap, emit, cancelled, session_facto
             from quantlab.assistant.adapters.chatgpt.auth import AuthSession
             from quantlab.assistant.adapters.chatgpt.vault import DPAPIVault
 
-            session_factory = lambda: AuthSession(DPAPIVault(str(bootstrap)))
-            if refresh_probe is None:
-                refresh_probe = _probe_refresh_endpoint
-        session = session_factory()
+            session = AuthSession(DPAPIVault(str(bootstrap)))
+        else:
+            session = session_factory()
         if cancelled():
             session.cancel()
             return ConnectionEvent(request.request_id, 'result', 'cancelled')
@@ -192,12 +191,12 @@ def run_connection_request(request, *, bootstrap, emit, cancelled, session_facto
                 registration = summary['active_registration']
                 if registration is None or summary['state'] != 'refresh_required':
                     return snapshot()
-                should_probe = True
-            elif refresh_probe is not None:
+                should_probe = session_factory is None
+            elif session_factory is None:
                 summary = session.status_summary()
                 row_state = next((row['state'] for row in summary['registrations'] if row['registration'] == registration), None)
                 should_probe = row_state not in (None, 'reauthorization_required', 'registration_retry_required')
-            if should_probe and refresh_probe is not None and not refresh_probe(min(10, deadline - clock())):
+            if should_probe and not _probe_refresh_endpoint(min(10, deadline - clock())):
                 return snapshot(kind='error', error_code='refresh_endpoint_unreachable')
             try:
                 session.refresh(registration)
