@@ -15,7 +15,7 @@ from quantlab.trading.application.screener_contracts import ScreenerQuery
 
 REFRESH_MS = 5000
 _TAIPEI = ZoneInfo('Asia/Taipei')
-_STOCK = SimpleNamespace(exchange='TSE')  # tick-size digits of an ordinary share, as the quote tables show it
+_STOCK = SimpleNamespace(exchange='TSE', code='2330')  # tick-size digits of an ordinary share, as the quote tables show it
 LISTS = ('SURGE', 'BREAKOUT', 'DOWNLOADED')
 PATTERNS = ('ALL', 'RED', 'BLACK')
 _COLUMNS = {
