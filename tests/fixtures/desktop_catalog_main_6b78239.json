@@ -2968,7 +2968,6 @@
       "m2m.allocation_exceeds_settings": "已確認的虛擬分配超過目前設定上限。請先調整設定；仍可退出合法部位。",
       "m2m.order_columns": "委託欄位",
       "m2m.order_columns_hint": "選擇委託表顯示的欄位，選擇會儲存在本機。",
-      "m2m.submitting": "委託傳送中，等待券商回報。",
       "u1.readiness.help": "展開就緒狀態與下一步",
       "u1.readiness.unsigned_next": "下一步：簽署 API 約定書並完成官方模擬下單測試。",
       "u1.readiness.signed_next": "已簽署；請繼續核對行情與對帳，模擬下單不需要 CA。",
@@ -4292,8 +4291,6 @@
       "ui.refresh_views.older_research_omitted": "僅顯示最新 {0} 筆研究紀錄，另有 {1} 筆較舊紀錄未列出。",
       "ui.refresh_views.unreadable_research_omitted": "另有 {0} 個研究檔案損毀無法讀取，已略過並於清單標示。",
       "ui.refresh_views.unreadable_research_row": "檔案損毀，無法讀取",
-      "notice.what.exit_rejected": "出場單連續多次被券商拒絕，部位還沒平掉。",
-      "notice.action.check_rejected_exit": "請到券商端確認並處理；程式仍會定期重試，先不要直接平倉以免重複下單。要自己平倉：1. 設定頁的「執行環境」選「券商模擬」，再按「檢查並關閉引擎」。2. 總覽出現「引擎：已關閉」才繼續，沒看到就停手。3. 到券商端取消還沒成交的委託，再把部位平到 0。4. 關掉程式再重新開啟；紀錄和券商不同時，自動交易會保持停止。做完之前不要切換環境或重新連線。",
       "outcome.refresh_offline": "目前離線，登入仍保留"
     }
   },
@@ -8590,7 +8587,6 @@
       "m2m.allocation_exceeds_settings": "已確認的虛擬分配超過目前設定上限。請先調整設定；仍可退出合法部位。",
       "m2m.order_columns": "委託欄位",
       "m2m.order_columns_hint": "選擇委託表顯示的欄位，選擇會儲存在本機。",
-      "m2m.submitting": "委託傳送中，等待券商回報。",
       "u1.readiness.help": "展開就緒狀態與下一步",
       "u1.readiness.unsigned_next": "下一步：簽署 API 約定書並完成官方模擬下單測試。",
       "u1.readiness.signed_next": "已簽署；請繼續核對行情與對帳，模擬下單不需要 CA。",
@@ -9914,8 +9910,6 @@
       "ui.refresh_views.older_research_omitted": "僅顯示最新 {0} 筆研究紀錄，另有 {1} 筆較舊紀錄未列出。",
       "ui.refresh_views.unreadable_research_omitted": "另有 {0} 個研究檔案損毀無法讀取，已略過並於清單標示。",
       "ui.refresh_views.unreadable_research_row": "檔案損毀，無法讀取",
-      "notice.what.exit_rejected": "出場單連續多次被券商拒絕，部位還沒平掉。",
-      "notice.action.check_rejected_exit": "請到券商端確認並處理；程式仍會定期重試，先不要直接平倉以免重複下單。要自己平倉：1. 設定頁的「執行環境」選「券商模擬」，再按「檢查並關閉引擎」。2. 總覽出現「引擎：已關閉」才繼續，沒看到就停手。3. 到券商端取消還沒成交的委託，再把部位平到 0。4. 關掉程式再重新開啟；紀錄和券商不同時，自動交易會保持停止。做完之前不要切換環境或重新連線。",
       "outcome.refresh_offline": "目前離線，登入仍保留",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
@@ -14209,7 +14203,6 @@
     "m2m.allocation_exceeds_settings",
     "m2m.order_columns",
     "m2m.order_columns_hint",
-    "m2m.submitting",
     "u1.readiness.help",
     "u1.readiness.unsigned_next",
     "u1.readiness.signed_next",
@@ -15533,8 +15526,6 @@
     "ui.refresh_views.older_research_omitted",
     "ui.refresh_views.unreadable_research_omitted",
     "ui.refresh_views.unreadable_research_row",
-    "notice.what.exit_rejected",
-    "notice.action.check_rejected_exit",
     "outcome.refresh_offline"
   ],
   "alias_order": [
