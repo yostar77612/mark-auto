@@ -1233,6 +1233,10 @@ class TradingWindow(QMainWindow):
         self.dashboard.render(state, state_changed=state_changed)
         if not state_changed:
             return
+        self.ledger_usage.setVisible(state.ledger_percent is not None)
+        if state.ledger_percent is not None:
+            days = ui_text('ux2.settings.ledger_unknown') if state.ledger_days is None else ui_text('ux2.settings.ledger_days').format(state.ledger_days)
+            self.ledger_usage.setText(ui_text('ux2.settings.ledger_usage').format(state.ledger_percent, len(state.orders), days))
         self.diagnostics.setText(ui_text('v2.diagnostics').format(state.version, state.engine_state) + '\n' + '\n'.join(state.events[-20:]))
         self._context_rendering = True
         self.environment.setCurrentIndex(self.environment.findData(state.environment))

@@ -504,6 +504,23 @@ def _after_fault(state):
     return replace(state, stopped=True, reconciled=False, automatic=automatic, issues=tuple(sorted({*state.issues, 'engine_fault'})))
 
 
+def _ledger_days(engine: 'TradingEngine', order_days: dict) -> int | None:
+    """Project average space per order at the last 20 completed sessions' order rate."""
+    if engine.journal_nearly_full:
+        return 0
+    if not order_days:
+        return None
+    days = [day for day in engine.calendar.days if day < engine.state.trading_day]
+    dated = [day for day in order_days.values() if day is not None]
+    if len(days) < 20 or not dated or min(dated) > days[-20]:
+        return None
+    recent = sum(days[-20] <= day <= days[-1] for day in dated)
+    if not recent:
+        return None
+    usage = engine.ledger_usage
+    return int((Decimal('0.75') - usage) * len(order_days) * 20 / (usage * recent))
+
+
 @decimal_operation
 def snapshot(engine: 'TradingEngine') -> UiState:
     from quantlab.trading.domain.strategy import is_tmf
@@ -578,6 +595,8 @@ def snapshot(engine: 'TradingEngine') -> UiState:
         version=state.version,
         trading_day=state.trading_day.isoformat(),
         stock_sellable_day=stock_sellable_day(engine.calendar, state.trading_day),
+        ledger_percent=int(engine.ledger_usage * 100),
+        ledger_days=_ledger_days(engine, order_days),
         synthetic_data=state.environment is Environment.LOCAL,
         issues=issues,
         strategies=strategies,

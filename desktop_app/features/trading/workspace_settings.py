@@ -91,6 +91,9 @@ def _notification_tab(self, layout) -> None:
 
 
 def _backup_tab(self, layout) -> None:
+    self.ledger_usage = QLabel()
+    self.ledger_usage.setWordWrap(True)
+    layout.addWidget(self.ledger_usage)
     layout.addWidget(label('ux2.settings.backup_hint'))
     button_grid(self, layout, (('v2.legacy_recovery', 'legacy_recovery_button', lambda: self.legacy_requested.emit('settings')),))
     program = QGroupBox(ui_text('ux2.settings.program'))

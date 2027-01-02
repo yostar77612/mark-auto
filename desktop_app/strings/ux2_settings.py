@@ -56,4 +56,7 @@ ENTRIES = (
     (78, 4255, 'ux2.settings.fee_calendar_coverage_missing', '交易日曆缺少下一個交易日資料，無法排定手續費生效日。'),
     (78, 4256, 'ux2.settings.fee_no_pending_change', '目前沒有尚未生效的費率變更可取消。'),
     (78, 4257, 'ux2.settings.fees_pending_kept', '待生效費率仍保留；若要撤銷待生效變更，請按「取消待生效變更」。'),
+    (78, 4305, 'ux2.settings.ledger_usage', '帳本用量 {0}%　委託 {1} 筆　距停止新倉（依最近 20 個交易日估算）：{2}'),
+    (78, 4306, 'ux2.settings.ledger_days', '約 {0} 個交易日'),
+    (78, 4307, 'ux2.settings.ledger_unknown', '無法估計'),
 )

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import subprocess
 import time
 
+from tests.fixture_python import fixture_python
 from tools.diagnose_paper_replay import Timings, _instrument_connect, _write_json, _rollback_connection, _journal_mode_comparison
 
 
@@ -376,6 +377,7 @@ class PaperDiagnosticTests(unittest.TestCase):
 
 
 class ConnectionDiagnosticTests(unittest.TestCase):
+    @fixture_python()
     def test_fixed_matrix_uses_full_commits_real_external_control_and_owned_cleanup(self):
         import io
         import os
@@ -451,6 +453,7 @@ class ConnectionDiagnosticTests(unittest.TestCase):
             self.assertIsNotNone(result['returncode'])
             self.assertEqual(sentinel.read_text(), 'keep')
 
+    @fixture_python()
     def test_external_observer_failure_stops_waiting_probe_and_cleans_owned_fixture(self):
         from tools.diagnose_paper_replay import _connection_case
         import sys
@@ -506,6 +509,7 @@ class ConnectionDiagnosticTests(unittest.TestCase):
             self.assertEqual(observation.get('commits_completed'), 120, diagnostics)
             self.assertEqual(diagnostics['cursor_commit_calls'], 120, diagnostics)
 
+    @fixture_python()
     def test_wrong_commit_count_cannot_be_certified(self):
         from tools.diagnose_paper_replay import _connection_case
 
@@ -710,6 +714,7 @@ class ConnectionDiagnosticTests(unittest.TestCase):
                     _connection_observer(root / 'result.json', 'delete-reopen', root, 'stop')
             connect.assert_not_called()
 
+    @fixture_python()
     def test_keyboard_interrupt_joins_probe_and_observer_before_removing_fixture(self):
         import sys
         from tools.diagnose_paper_replay import _connection_case

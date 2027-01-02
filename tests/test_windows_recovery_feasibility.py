@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tests.fixture_python import fixture_python
 from tests.windows_recovery_diagnostics import FixtureDiagnostics, report_failure
 
 WAIT_OBJECT_0 = 0
@@ -1052,6 +1053,7 @@ class WindowsRecoveryFeasibilityTests(unittest.TestCase):
     def tearDownClass(cls):
         cls._watchdog.cancel()
 
+    @fixture_python()
     def _case(self, scenario):
         from ctypes import wintypes as w
 

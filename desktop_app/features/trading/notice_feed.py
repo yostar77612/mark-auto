@@ -52,6 +52,7 @@ _WHAT_KEYS = {
     'STRATEGY_DISABLED': 'notice.what.strategy_disabled',
     'STRATEGY_EVIDENCE_EXPIRED': 'notice.what.strategy_evidence_expired',
     'SHADOW_STOPPED': 'notice.what.shadow_stopped',
+    'LEDGER_USAGE': 'notice.what.ledger_usage',
     'BACKUP_FAILED': 'notice.what.backup_failed',
     'BACKGROUND_FAULT': 'notice.what.background_fault',
     'SHADOW_ENTRY': 'notice.what.shadow_entry',
@@ -81,6 +82,7 @@ _ACTION_KEYS = {
     'PREPARE_AND_RESUME': 'notice.action.prepare_and_resume',
     'CHECK_STRATEGY': 'notice.action.check_strategy',
     'RERUN_RESEARCH': 'notice.action.rerun_research',
+    'CHECK_LEDGER': 'notice.action.check_ledger',
     'CHECK_DISK': 'notice.action.check_disk',
     'RESTART_WHEN_FLAT': 'notice.action.restart_when_flat',
     'READ_SUMMARY': 'notice.action.read_summary',
@@ -144,6 +146,7 @@ ACTION_PAGES = {
     'RESTART_WHEN_FLAT': 3,
     'RECONNECT_BROKER': 5,
     'CHECK_CONNECTION': 5,
+    'CHECK_LEDGER': 5,
     'CHECK_DISK': 5,
     'PREPARE_AND_RESUME': 0,
     'CHECK_STRATEGY': 1,
@@ -176,6 +179,8 @@ def _blocked_day(notice: NoticeView) -> str:
 
 
 def what_text(notice: NoticeView) -> str:
+    if notice.code == 'LEDGER_USAGE' and notice.level == URGENT:
+        return ui_text('notice.what.ledger_limit')
     if day := _blocked_day(notice):
         return ui_text('m4.blocked').format(day)
     if notice.code == 'POSITION_MISMATCH' and read_reduction(notice.subject):

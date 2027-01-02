@@ -19,11 +19,16 @@ SCHEMA_VERSION = 1
 DAMAGED = 'notice_store_damaged'
 UNWRITTEN = 'journal_failed'
 _CLOSE = 'trade_date,source,strategy_id,version'
-_SCHEMA = (
-    'CREATE TABLE IF NOT EXISTS notices(notice_id TEXT PRIMARY KEY, code TEXT NOT NULL, subject TEXT NOT NULL, level TEXT NOT NULL,'
+# Version 1 readers require a known code for every notice and prune orphan marks.
+_EXTRA_CODES = {'LEDGER_USAGE', 'ENGINE_RECOVERED'}
+_NOTICE_SCHEMA = (
+    'CREATE TABLE IF NOT EXISTS {prefix}notices(notice_id TEXT PRIMARY KEY, code TEXT NOT NULL, subject TEXT NOT NULL, level TEXT NOT NULL,'
     ' position TEXT NOT NULL, detail TEXT NOT NULL, started_at TEXT NOT NULL)',
-    'CREATE TABLE IF NOT EXISTS marks(notice_id TEXT NOT NULL, kind TEXT NOT NULL, at TEXT NOT NULL, level TEXT NOT NULL, position TEXT NOT NULL,'
+    'CREATE TABLE IF NOT EXISTS {prefix}marks(notice_id TEXT NOT NULL, kind TEXT NOT NULL, at TEXT NOT NULL, level TEXT NOT NULL, position TEXT NOT NULL,'
     ' PRIMARY KEY(notice_id, kind, at))',
+)
+_SCHEMA = (
+    *(statement.format(prefix='') for statement in _NOTICE_SCHEMA),
     # The minutes of the day session in which somebody looked at the program, and those with the market connected.
     'CREATE TABLE IF NOT EXISTS looked(trade_date TEXT NOT NULL, minute INTEGER NOT NULL, PRIMARY KEY(trade_date, minute))',
     'CREATE TABLE IF NOT EXISTS seen(trade_date TEXT NOT NULL, minute INTEGER NOT NULL, PRIMARY KEY(trade_date, minute))',
@@ -38,6 +43,8 @@ _SCHEMA = (
 _ADD = {
     'notice': 'INSERT OR IGNORE INTO notices VALUES(?,?,?,?,?,?,?)',
     'mark': 'INSERT OR IGNORE INTO marks VALUES(?,?,?,?,?)',
+    'extra_notice': 'INSERT OR IGNORE INTO extra_notices VALUES(?,?,?,?,?,?,?)',
+    'extra_mark': 'INSERT OR IGNORE INTO extra_marks VALUES(?,?,?,?,?)',
     'looked': 'INSERT OR IGNORE INTO looked VALUES(?,?)',
     'seen': 'INSERT OR IGNORE INTO seen VALUES(?,?)',
     'summary': 'INSERT OR IGNORE INTO summaries VALUES(?,?,?)',
@@ -75,6 +82,8 @@ class NoticeStore:
                 raise sqlite3.DatabaseError('unreadable notice store')
             db.execute('PRAGMA journal_mode=WAL')
             db.execute('PRAGMA synchronous=FULL')
+            for statement in _NOTICE_SCHEMA:
+                db.execute(statement.format(prefix='extra_'))
             if version != SCHEMA_VERSION:
                 for statement in _SCHEMA:
                     db.execute(statement)
@@ -118,18 +127,23 @@ class NoticeStore:
         """All of them or none."""
         with self._transaction() as db:
             for name, values in rows:
+                if name == 'notice' and values[1] in _EXTRA_CODES:
+                    name = 'extra_notice'
+                elif name == 'mark' and db.execute('SELECT 1 FROM extra_notices WHERE notice_id=?', (values[0],)).fetchone():
+                    name = 'extra_mark'
                 db.execute(_ADD[name], values)
 
     def prune(self, before: date) -> None:
         """Remove what is older. A notice that still lasts stays, and so does every closing point."""
         day = before.isoformat()
         with self._transaction() as db:
-            db.execute(
-                "DELETE FROM notices WHERE substr(started_at,1,10)<? AND (notice_id IN (SELECT notice_id FROM marks WHERE kind IN ('END','REPLACED','CLOSED')"
-                ' AND substr(at,1,10)<?))',
-                (day, day),
-            )
-            db.execute('DELETE FROM marks WHERE notice_id NOT IN (SELECT notice_id FROM notices)')
+            for prefix in ('', 'extra_'):
+                db.execute(
+                    f"DELETE FROM {prefix}notices WHERE substr(started_at,1,10)<? AND notice_id IN "
+                    f"(SELECT notice_id FROM {prefix}marks WHERE kind IN ('END','REPLACED','CLOSED') AND substr(at,1,10)<?)",
+                    (day, day),
+                )
+                db.execute(f'DELETE FROM {prefix}marks WHERE notice_id NOT IN (SELECT notice_id FROM {prefix}notices)')
             for table in ('looked', 'seen', 'summaries'):
                 db.execute(f'DELETE FROM {table} WHERE trade_date<?', (day,))
             db.execute('DELETE FROM remembered WHERE id NOT IN (SELECT max(id) FROM remembered GROUP BY name)')
@@ -138,12 +152,13 @@ class NoticeStore:
         """The newest of those that began or ended since then or still last, newest first."""
         query = (
             "SELECT n.notice_id,n.code,n.subject,n.level,n.position,n.detail,n.started_at,max(CASE WHEN m.kind='REPEAT' THEN m.at END),"
-            " max(CASE WHEN m.kind IN ('END','REPLACED','CLOSED') THEN m.at END),max(m.kind IN ('REPLACED','CLOSED')),max(m.level='URGENT'),max(m.kind='CLOSED') FROM notices n"
-            ' LEFT JOIN marks m ON m.notice_id=n.notice_id GROUP BY n.notice_id'
+            " max(CASE WHEN m.kind IN ('END','REPLACED','CLOSED') THEN m.at END),max(m.kind IN ('REPLACED','CLOSED')),max(m.level='URGENT'),max(m.kind='CLOSED')"
+            ' FROM {prefix}notices n LEFT JOIN {prefix}marks m ON m.notice_id=n.notice_id GROUP BY n.notice_id'
         )
         rows = []
-        latest = {row[0]: row[1] for row in self._rows('SELECT notice_id,position,max(at) FROM marks GROUP BY notice_id')}
-        for row in self._rows(query + ' ORDER BY n.started_at DESC'):
+        positions = 'SELECT notice_id,position,max(at) FROM {prefix}marks GROUP BY notice_id'
+        latest = {row[0]: row[1] for row in self._rows(positions.format(prefix='') + ' UNION ALL ' + positions.format(prefix='extra_'))}
+        for row in self._rows(query.format(prefix='') + ' UNION ALL ' + query.format(prefix='extra_')):
             started = datetime.fromisoformat(row[6])
             ended = datetime.fromisoformat(row[8]) if row[8] else None
             if since is not None and ended is not None and ended < since:

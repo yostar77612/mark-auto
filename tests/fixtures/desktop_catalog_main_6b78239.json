@@ -4303,6 +4303,12 @@
       "notice.what.exit_rejected": "出場單連續多次被券商拒絕，部位還沒平掉。",
       "notice.action.check_rejected_exit": "請到券商端確認並處理；程式仍會定期重試，先不要直接平倉以免重複下單。要自己平倉：1. 設定頁的「執行環境」選「券商模擬」，再按「檢查並關閉引擎」。2. 總覽出現「引擎：已關閉」才繼續，沒看到就停手。3. 到券商端取消還沒成交的委託，再把部位平到 0。4. 關掉程式再重新開啟；紀錄和券商不同時，自動交易會保持停止。做完之前不要切換環境或重新連線。",
       "notice.what.engine_recovered": "交易引擎停頓後已重新取得寫入權，新倉仍暫停。下方為停頓起訖時間（台灣時間）。",
+      "notice.what.ledger_usage": "帳本用量已達 50%，達 75% 時只停新倉，出場不受影響。",
+      "notice.what.ledger_limit": "帳本用量已達 75%，只停新倉，出場不受影響。",
+      "notice.action.check_ledger": "請到設定頁的備份分頁查看帳本用量。",
+      "ux2.settings.ledger_usage": "帳本用量 {0}%　委託 {1} 筆　距停止新倉（依最近 20 個交易日估算）：{2}",
+      "ux2.settings.ledger_days": "約 {0} 個交易日",
+      "ux2.settings.ledger_unknown": "無法估計",
       "outcome.refresh_offline": "目前離線，登入仍保留"
     }
   },
@@ -9934,6 +9940,12 @@
       "notice.what.exit_rejected": "出場單連續多次被券商拒絕，部位還沒平掉。",
       "notice.action.check_rejected_exit": "請到券商端確認並處理；程式仍會定期重試，先不要直接平倉以免重複下單。要自己平倉：1. 設定頁的「執行環境」選「券商模擬」，再按「檢查並關閉引擎」。2. 總覽出現「引擎：已關閉」才繼續，沒看到就停手。3. 到券商端取消還沒成交的委託，再把部位平到 0。4. 關掉程式再重新開啟；紀錄和券商不同時，自動交易會保持停止。做完之前不要切換環境或重新連線。",
       "notice.what.engine_recovered": "交易引擎停頓後已重新取得寫入權，新倉仍暫停。下方為停頓起訖時間（台灣時間）。",
+      "notice.what.ledger_usage": "帳本用量已達 50%，達 75% 時只停新倉，出場不受影響。",
+      "notice.what.ledger_limit": "帳本用量已達 75%，只停新倉，出場不受影響。",
+      "notice.action.check_ledger": "請到設定頁的備份分頁查看帳本用量。",
+      "ux2.settings.ledger_usage": "帳本用量 {0}%　委託 {1} 筆　距停止新倉（依最近 20 個交易日估算）：{2}",
+      "ux2.settings.ledger_days": "約 {0} 個交易日",
+      "ux2.settings.ledger_unknown": "無法估計",
       "outcome.refresh_offline": "目前離線，登入仍保留",
       "ui.research_controls.text_1": "發現舊版工作區內的預算／保留集紀錄；為避免重設已用額度，研究已封鎖。請保留原始紀錄，需另外核對遷移，不會自動重設或刪除。",
       "ui.research_controls.text_2": "不可逆研究紀錄不得放在可還原狀態資料夾內",
@@ -15562,6 +15574,12 @@
     "notice.what.exit_rejected",
     "notice.action.check_rejected_exit",
     "notice.what.engine_recovered",
+    "notice.what.ledger_usage",
+    "notice.what.ledger_limit",
+    "notice.action.check_ledger",
+    "ux2.settings.ledger_usage",
+    "ux2.settings.ledger_days",
+    "ux2.settings.ledger_unknown",
     "outcome.refresh_offline"
   ],
   "alias_order": [
