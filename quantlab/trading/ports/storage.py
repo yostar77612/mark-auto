@@ -5,6 +5,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
+from quantlab.trading.domain.validation import DomainError
+
+
+class LeaseExpired(DomainError):
+    """The same writer still owns the expired generation."""
+
 
 @dataclass(frozen=True)
 class Fence:
@@ -30,5 +36,6 @@ class Journal(Protocol):
         ...
 
     def heartbeat(self, now: datetime) -> None: ...
+    def reacquire(self, now: datetime) -> tuple[datetime, datetime]: ...
     def backup(self, destination: Path) -> None: ...
     def close(self) -> None: ...

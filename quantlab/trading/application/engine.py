@@ -39,7 +39,7 @@ from quantlab.trading.domain.strategy import (
 )
 from quantlab.trading.ports.interfaces import Clock
 from quantlab.trading.ports.contracts import RemoteSnapshot
-from quantlab.trading.ports.storage import Journal
+from quantlab.trading.ports.storage import Journal, LeaseExpired
 from quantlab.trading.ports.daily_signals import OfficialDailySignalSource
 
 ZERO = Decimal('0')
@@ -112,6 +112,8 @@ class TradingEngine:
         self.recent_quote_sequences: dict[str, int] = {}
         self.latencies: deque[float] = deque(maxlen=10000)
         self.storage_failed = False
+        self.lease_expired = False
+        self.recovered_pause = None
         self.snapshot_bytes = 0
         self.fees = fees if fees is not None else FeeSchedule()
         decimal_value(mxf_fee_per_contract, 'MXF fee', nonnegative=True)
@@ -126,6 +128,10 @@ class TradingEngine:
             environment=self.configuration.environment,
             account_ref=self.configuration.stock_account_ref or self.configuration.futures_account_ref,
         )
+        self._restore()
+
+    def _restore(self) -> None:
+        journal = self.journal
         # The journal still verifies the sequence and hash chain of every event. Each event is a full state snapshot and
         # only the last one is restored, so keeping them all wastes seconds and memory on a long journal. The first and
         # the last event get the full state checks below.
@@ -170,6 +176,27 @@ class TradingEngine:
 
         synchronize_session(self)
 
+    def renew_writer(self) -> None:
+        """Only the heartbeat may restart the book. Never continue an interrupted command."""
+        if self.lease_expired:
+            self._recover_writer()
+            return
+        try:
+            self.fence()
+        except LeaseExpired:
+            self._recover_writer()
+
+    def _recover_writer(self) -> None:
+        self.lease_expired = False
+        pause = self.journal.reacquire(self.ownership_clock())
+        self.confirmed_observations = None
+        self.manual_observations = {}
+        self.manual_protective_observations = {}
+        self.exit_history = ExitHistory()
+        self._restore()
+        self.storage_failed = False
+        self.recovered_pause = pause
+
     def auto_service(self):
         """Fresh M3 lifecycle projection using this engine's single durable writer."""
         from .auto_strategy_service import promotion_service
@@ -187,6 +214,7 @@ class TradingEngine:
             payload = dumps(value)
             event = self.journal.append(kind, payload, self.ownership_clock(), expected_sequence=self.state.version)
         except Exception as exc:
+            self.lease_expired = isinstance(exc, LeaseExpired) and (not self.storage_failed or self.lease_expired)
             self.storage_failed = True
             self.state = replace(self.state, stopped=True, reconciled=False, issues=tuple(sorted(set((*self.state.issues, 'journal_failed')))))
             if isinstance(exc, DomainError):
@@ -221,6 +249,7 @@ class TradingEngine:
         try:
             self.journal.heartbeat(self.ownership_clock())
         except Exception as exc:
+            self.lease_expired = isinstance(exc, LeaseExpired)
             self.storage_failed = True
             code = exc.code if isinstance(exc, DomainError) else 'journal_failed'
             self.state = replace(self.state, stopped=True, reconciled=False, issues=tuple(sorted(set((*self.state.issues, code)))))

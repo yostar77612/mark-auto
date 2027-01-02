@@ -29,7 +29,7 @@ from quantlab.trading.application.facade import LocalFacade
 from quantlab.trading.application.readiness_session import ReadinessSession
 from quantlab.trading.domain.models import Environment, Market
 from quantlab.trading.domain.validation import DomainError
-from quantlab.trading.ports.storage import Journal
+from quantlab.trading.ports.storage import Journal, LeaseExpired
 from .broker import FilesystemReferenceInspector, connect_profile_engine
 from .config import RuntimeLaunch, RuntimeResources, load_profile, load_resources
 from .gateway_cache import ReadOnlyGatewayCache
@@ -324,6 +324,8 @@ class RuntimeBundle:
             )
             if event.sequence != self.version_sequence + 1:
                 raise DomainError('journal_failed', 'public version journal sequence mismatch')
+        except LeaseExpired:
+            raise
         except Exception as exc:
             self._control_failure()
             raise DomainError('journal_failed', 'public version cannot be durably published') from exc
@@ -791,6 +793,13 @@ class RuntimeBundle:
                 with self.lock:
                     self.connection_threads.discard(current_thread())
 
+    @staticmethod
+    def _renew_journal(journal: Journal, now: datetime) -> None:
+        try:
+            journal.heartbeat(now)
+        except LeaseExpired:
+            journal.reacquire(now)
+
     def heartbeat(self, report: Callable[[Exception], None] = lambda error: None) -> None:
         with self.lock:
             journals = self.journals
@@ -799,9 +808,9 @@ class RuntimeBundle:
             try:
                 if self.engine is not None and journal is self.engine.journal:
                     with self.engine.lock:
-                        self.engine.fence()
+                        self.engine.renew_writer()
                 else:
-                    journal.heartbeat(now)
+                    self._renew_journal(journal, now)
             except Exception as error:
                 report(error)
                 if self.engine is not None and journal is self.engine.journal:
