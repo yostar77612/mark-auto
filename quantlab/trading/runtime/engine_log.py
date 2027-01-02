@@ -3,7 +3,7 @@
 from collections import deque
 import hashlib
 import logging
-import os
+import sys
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -80,21 +80,7 @@ def upgrade(root: Path):
         _logger.warning('Engine log upgrade failed (%s)', type(error).__name__)
 
 
-def _read_registrations(registrations):
-    if os.name != 'nt':
-        return registrations.read()
-    import _winapi
-    import msvcrt
-
-    # A zero-size peek returns (available, bytes_left_in_message).
-    try:
-        available, _ = _winapi.PeekNamedPipe(msvcrt.get_osfhandle(registrations.fileno()), 0)
-    except BrokenPipeError:
-        return b''
-    return registrations.read(available) if available else b''
-
-
-def _drain(stream, registrations, pending, ready):
+def _drain(stream, pending, ready):
     known = set()
     values = ()
     partial = bytearray()
@@ -108,49 +94,60 @@ def _drain(stream, registrations, pending, ready):
                 pending.append((bytearray(data), values))
             ready.notify()
 
-    with stream, registrations:
-        while chunk := stream.read1(65536):
-            if registered := _read_registrations(registrations):
-                known.update(registered.splitlines())
-                values = tuple(sorted(known, key=len, reverse=True))
-            if discarding:
-                _, newline, chunk = chunk.partition(b'\n')
-                if not newline:
-                    continue
-                discarding = False
-            partial.extend(chunk)
-            end = partial.rfind(b'\n') + 1
-            if end:
-                enqueue(partial[:end])
-                del partial[:end]
-            if len(partial) > _LIMIT:
-                # Do not write a fragment that may begin or end inside a credential.
-                partial.clear()
-                discarding = True
-                enqueue(b'[oversized engine log line omitted]\n')
-        if partial:
-            enqueue(partial)
+    def register(match):
+        known.add(bytes.fromhex(match[1].decode()))
+        return b''
+
+    control = b''
+    while chunk := stream.read1(65536):
+        # Strip registrations before any queue or oversized-line drops. A frame
+        # may straddle reads or arrive in the middle of a diagnostic line.
+        if control or b'\0' in chunk:
+            chunk = control + chunk
+            start = chunk.rfind(b'\0', chunk.rfind(b'\n') + 1)
+            control = b''
+            if start >= 0:
+                chunk, control = chunk[:start], chunk[start:]
+            chunk = re.sub(rb'\0mask:((?:[0-9a-f]{2})+)\r?\n', register, chunk)
+            values = tuple(sorted(known, key=len, reverse=True))
+        if discarding:
+            _, newline, chunk = chunk.partition(b'\n')
+            if not newline:
+                continue
+            discarding = False
+        partial.extend(chunk)
+        end = partial.rfind(b'\n') + 1
+        if end:
+            enqueue(partial[:end])
+            del partial[:end]
+        if len(partial) > _LIMIT:
+            # Do not write a fragment that may begin or end inside a credential.
+            partial.clear()
+            discarding = True
+            enqueue(b'[oversized engine log line omitted]\n')
+    if partial:
+        enqueue(partial)
     enqueue(b'')
 
 
 def _save(path, pending, ready):
-    def blocks():
-        while True:
-            with ready:
-                ready.wait_for(lambda: pending)
-                data, known = pending.popleft()
-            if not data:
-                return
-            yield _mask(data, known)
-
-    try:
-        _write(path, blocks())
-    except OSError as error:
-        _logger.warning('Engine log unavailable (%s)', type(error).__name__)
+    while True:
+        with ready:
+            ready.wait_for(lambda: pending)
+            data, known = pending.popleft()
+        if not data:
+            return
+        try:
+            _write(path, [_mask(data, known)])
+        except OSError as error:
+            _logger.warning('Engine log unavailable (%s)', type(error).__name__)
 
 
-def attach_log(root, process, registrations):
+def run(root: Path):
     pending, ready = deque(maxlen=256), Condition()
-    Thread(target=_drain, args=(process.stdout, registrations, pending, ready), daemon=True).start()
-    process.log_writer = Thread(target=_save, args=(root / _NAME, pending, ready), daemon=True)
-    process.log_writer.start()
+    writer = Thread(target=_save, args=(root / _NAME, pending, ready))
+    writer.start()
+    sys.stdout.buffer.write(b'1')
+    sys.stdout.buffer.flush()
+    _drain(sys.stdin.buffer, pending, ready)
+    writer.join()

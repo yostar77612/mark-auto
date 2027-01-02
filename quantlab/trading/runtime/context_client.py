@@ -13,10 +13,10 @@ from pathlib import Path
 import re
 import stat
 import subprocess
-from subprocess import PIPE, STDOUT
+from subprocess import PIPE, STDOUT, Popen
 import sys
 from typing import TYPE_CHECKING
-from threading import RLock, local
+from threading import RLock, Thread, local
 import time
 from uuid import uuid4
 
@@ -24,7 +24,7 @@ from quantlab.trading.application.contracts import ContextOption, UiAction, UiCo
 from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError, identity
 from .config import RuntimeLaunch, RuntimeProfile, load_profile, read_runtime_document
-from .engine_log import attach_log, upgrade
+from .engine_log import upgrade
 from .ipc import IpcFacade, _SessionIdentity, _capture_authenticated_session, _session_identity, read_session
 
 if TYPE_CHECKING:
@@ -340,34 +340,26 @@ class ContextIpcFacade(IpcFacade):
 
 def start_logged(root, args):
     upgrade(root)
-    # An inherited write-only pipe carries exact SDK values separately from diagnostic output.
-    read, write = os.pipe()
-    if os.name == 'nt':
-        import _winapi
-        import msvcrt
-        from subprocess import STARTUPINFO
-
-        handle = msvcrt.get_osfhandle(write)
-        # PIPE_NOWAIT. os.set_blocking only supports Windows pipes from Python 3.12.
-        _winapi.SetNamedPipeHandleState(handle, 1, None, None)
-        os.set_handle_inheritable(handle, True)
-        options = dict(startupinfo=STARTUPINFO(lpAttributeList={'handle_list': [handle]}), creationflags=subprocess.CREATE_NO_WINDOW)
-    else:
-        os.set_blocking(read, False)
-        os.set_blocking(write, False)
-        handle = write
-        options = dict(pass_fds=(write,))
-    with os.fdopen(write, 'wb'):
+    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    command = [sys.executable]
+    if not getattr(sys, 'frozen', False):
+        command.extend(('-B', str(Path(__file__).resolve().parents[3] / 'desktop.py')))
+    command.extend(('--engine-log', str(root)))
+    # Start draining before the engine can fill the pipe during logger startup.
+    writer = Popen(command, stdin=PIPE, stdout=PIPE, stderr=subprocess.DEVNULL, creationflags=flags)
+    with writer.stdin, writer.stdout:
+        ready = writer.stdout.read(1)
         process = subprocess.Popen(
             args,
             stdin=subprocess.DEVNULL,
-            stdout=PIPE,
+            stdout=writer.stdin if ready else subprocess.DEVNULL,
             stderr=STDOUT,
             close_fds=True,
-            env=dict(os.environ, MARKAUTO_LOG_PIPE=str(handle), PYTHONUNBUFFERED='1'),
-            **options,
+            env=dict(os.environ, MARKAUTO_LOG_STREAM='1', PYTHONUNBUFFERED='1'),
+            creationflags=flags,
         )
-    attach_log(root, process, os.fdopen(read, 'rb', buffering=0))
+    process.log_writer = Thread(target=writer.wait, daemon=True)
+    process.log_writer.start()
     return process
 
 

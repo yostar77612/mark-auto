@@ -30,7 +30,7 @@ class LogTests(TestCase):
                     if closed:
                         sender.close()
                     pending = []
-                    engine_log._drain(BytesIO(b'error\n'), registrations, pending, Condition())
+                    engine_log._drain(BytesIO(b'error\n'), pending, Condition())
                     self.assertEqual(pending, [(b'error\n', ()), (b'', ())])
 
     def test_diagnostics_survive_masking(self):

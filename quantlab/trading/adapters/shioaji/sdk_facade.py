@@ -15,8 +15,6 @@ lazy and have no documented timeout argument; neither do login/logout, account
 listing, subscriptions, CA activation and callback registration.
 """
 
-from functools import cache
-import logging
 import os
 from typing import Callable, cast
 
@@ -26,25 +24,12 @@ from quantlab.trading.domain.execution_policy import orders_enabled
 from quantlab.trading.domain.validation import DomainError, identity
 
 
-@cache
-def _log_pipe():
-    pipe = os.environ.pop('MARKAUTO_LOG_PIPE', None)
-    if pipe is None:
-        return None
-    if os.name == 'nt':
-        import msvcrt
-
-        return msvcrt.open_osfhandle(int(pipe), os.O_WRONLY | os.O_BINARY)
-    return int(pipe)
-
-
 def _register_log_values(*values):
-    try:
-        fd = _log_pipe()
-        if fd is not None:
-            os.write(fd, b''.join(v.encode() + b'\n' for v in values if isinstance(v, str) and v))
-    except (ValueError, OSError):
-        logging.getLogger(__name__).warning('Engine log registration unavailable')
+    if os.environ.get('MARKAUTO_LOG_STREAM'):
+        # One write orders each registration before SDK output, even across reconnects.
+        for value in values:
+            if isinstance(value, str) and value:
+                os.write(1, b'\0mask:' + value.encode().hex().encode() + b'\n')
 
 
 def _budget(value: int) -> int:
