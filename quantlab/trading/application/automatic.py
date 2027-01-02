@@ -10,7 +10,15 @@ from . import automatic_state as claims, daily_state as daily_claims
 from .account_risk import assert_account_resume, observe_account_limits
 from .automatic_capacity import assert_automatic_observation, automatic_daily_pnl, latest_protective_observation, shared_sim_allocations
 from .coordinator import _entry_decision, _exit_decision
-from .execution import ExecutionService, _is_owner_submitted, expire_pending_submissions, has_awaiting_submit, is_awaiting_submit, is_program_exit
+from .execution import (
+    ExecutionService,
+    _is_owner_submitted,
+    awaiting_report,
+    expire_pending_submissions,
+    has_awaiting_report,
+    is_awaiting_submit,
+    is_program_exit,
+)
 from .exit_history import ExitHistory, exit_cancel_kind
 from .preflight import assert_preflight
 from .research_model_execution import (
@@ -579,7 +587,7 @@ def on_completed_bars(engine: 'TradingEngine', bars: tuple[LiveBar, ...]) -> Non
         _sync_results(engine)
         if engine.state.automatic.auto_paused:
             return
-        if has_awaiting_submit(engine.state, engine.clock.now()):
+        if has_awaiting_report(engine, engine.clock.now()):
             return
         from .daily_execution import scheduled_waiting
 
@@ -726,6 +734,9 @@ def _cancel_exit(engine, order) -> None:
     with guard(order.plan.account_ref, reduce_only=True):
         service = ExecutionService(engine.gateways[order.plan.account_ref], persist, engine.fence, engine.clock.now)
         service.cancel(engine.state, order.order_id)
+        # Only a successful automatic cancel receipt bridges the gap to the next account read.
+        if is_program_exit(engine.state, order) and not _is_owner_exit_order(engine.state, order):
+            engine.awaiting_exit_cancels = {*getattr(engine, 'awaiting_exit_cancels', ()), order.order_id}
 
 
 def _submit_managed_exit(engine, lot, send_fn) -> None:
@@ -741,9 +752,10 @@ def _submit_managed_exit(engine, lot, send_fn) -> None:
     _record_exit_rejection_pause(engine, lot.lot_id)
 
 
-def _awaiting_instrument_submit(state, lot, now) -> bool:
+def _awaiting_instrument_report(engine, lot, now) -> bool:
     return any(
-        order.plan.account_ref == lot.account_ref and order.plan.instrument_id == lot.instrument_id and is_awaiting_submit(order, now) for order in state.orders
+        order.plan.account_ref == lot.account_ref and order.plan.instrument_id == lot.instrument_id and awaiting_report(engine, order, now)
+        for order in engine.state.orders
     )
 
 
@@ -780,7 +792,7 @@ def _manage_non_forced_exit(engine, lot, record, spec) -> None:
         _cancel_exit(engine, order)
         _sync_results(engine)
         return
-    if _awaiting_instrument_submit(engine.state, lot, now):
+    if _awaiting_instrument_report(engine, lot, now):
         return
     if today_exits:
         last = today_exits[-1]
@@ -861,7 +873,7 @@ def _force_lot(engine, lot, window) -> None:
             _cancel_exit(engine, order)
         _sync_results(engine)
         return  # A cancel receipt is not terminal cancellation evidence.
-    if _awaiting_instrument_submit(engine.state, lot, now):
+    if _awaiting_instrument_report(engine, lot, now):
         return
     if previous is not None and previous.status is OrderStatus.UNKNOWN:
         return

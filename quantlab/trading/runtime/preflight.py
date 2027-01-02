@@ -2,10 +2,10 @@
 
 from typing import TYPE_CHECKING
 
-from quantlab.trading.application.execution import is_awaiting_submit
+from quantlab.trading.application.execution import is_uncertain_observation
 from quantlab.trading.application.manual_book import CAPACITY_SOURCE, diagnostic_passed
 from quantlab.trading.application.preflight import PreflightFacts, engine_preflight_facts as engine_preflight_facts
-from quantlab.trading.domain.models import Environment, OrderStatus
+from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError
 from quantlab.trading.ports.manual import ManualAccountObservation
 
@@ -63,18 +63,7 @@ def sinopac_preflight_facts(bundle: 'RuntimeBundle', account_ref: str) -> Prefli
                 and row.environment is environment
                 and 0 <= (now - row.as_of).total_seconds() <= 30
                 and not row.unmapped
-                and not any(
-                    order.status in (OrderStatus.UNKNOWN, OrderStatus.CANCEL_PENDING)
-                    or (
-                        order.status is OrderStatus.SUBMITTING
-                        and not (
-                            (local := local_by_id.get(order.local_order_id)) is not None
-                            and is_awaiting_submit(local, now)
-                            and order.broker_order_ref == local.broker_ref
-                        )
-                    )
-                    for order in row.orders
-                )
+                and not any(is_uncertain_observation(order, local_by_id.get(order.local_order_id), now) for order in row.orders)
                 for reference, row in observations.items()
             )
         )

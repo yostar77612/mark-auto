@@ -13,7 +13,7 @@ from .contracts import UiAction, UiCommand, UiReceipt
 from .engine import TradingEngine
 from .errors import ERROR_TABLE
 from .events import apply_event
-from .execution import ExecutionService, expire_pending_submissions, is_awaiting_submit
+from .execution import ExecutionService, expire_pending_submissions, is_awaiting_submit, is_uncertain_observation
 from .manual_book import (
     CAPACITY_SOURCE,
     MANUAL_PREFIX,
@@ -1010,6 +1010,7 @@ class ManualTradingService:
     def adopt(self, observations: tuple[ManualAccountObservation, ...]) -> None:
         with self.engine.lock:
             engine = self.engine
+            engine.awaiting_exit_cancels = set()
             engine.manual_protective_observations = {}
             self.protective_batch_failed = False
             rows = {row.account_ref: row for row in observations}
@@ -1030,18 +1031,7 @@ class ManualTradingService:
                         if (
                             not awaiting
                             and not remote.unmapped
-                            and not any(
-                                order.status in (OrderStatus.UNKNOWN, OrderStatus.CANCEL_PENDING)
-                                or (
-                                    order.status is OrderStatus.SUBMITTING
-                                    and not (
-                                        (local := owned.get(order.local_order_id)) is not None
-                                        and is_awaiting_submit(local, now)
-                                        and order.broker_order_ref == local.broker_ref
-                                    )
-                                )
-                                for order in remote.orders
-                            )
+                            and not any(is_uncertain_observation(order, owned.get(order.local_order_id), now) for order in remote.orders)
                         ):
                             engine.manual_protective_observations[account] = remote
                     except DomainError as error:

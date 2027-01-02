@@ -164,7 +164,7 @@ def engine_preflight_facts(engine: 'TradingEngine', account_ref: str, *, quote_s
         service = False
     from .execution import is_uncertain_order
 
-    uncertain = any(order.status in ACTIVE and is_uncertain_order(order, now) for order in engine.state.orders)
+    uncertain = any(order.status in ACTIVE and is_uncertain_order(engine, order, now) for order in engine.state.orders)
     reconciled = engine.state.reconciled and not engine.state.reconciliation and not uncertain
     return PreflightFacts(
         current and capability.can_query,

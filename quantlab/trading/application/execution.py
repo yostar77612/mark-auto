@@ -193,10 +193,28 @@ def is_awaiting_submit(order: LocalOrder, now: datetime) -> bool:
     return awaiting_submit_report(order.status, order.broker_ref, order.plan.decision_at, now)
 
 
-def is_uncertain_order(order: LocalOrder, now: datetime) -> bool:
-    if order.status in (OrderStatus.UNKNOWN, OrderStatus.CANCEL_PENDING):
-        return True
-    return order.status is OrderStatus.SUBMITTING and not is_awaiting_submit(order, now)
+def is_uncertain_observation(order, local: LocalOrder | None, now: datetime) -> bool:
+    # A new account report ends the gap after a cancel receipt. Only a matching submit can still be pending.
+    if order.status is OrderStatus.SUBMITTING:
+        return local is None or not is_awaiting_submit(local, now) or order.broker_order_ref != local.broker_ref
+    return order.status in (OrderStatus.UNKNOWN, OrderStatus.CANCEL_PENDING)
+
+
+def awaiting_report(engine, order: LocalOrder, now: datetime) -> bool:
+    if order.status is not OrderStatus.CANCEL_PENDING:
+        return is_awaiting_submit(order, now)
+    if order.order_id not in getattr(engine, 'awaiting_exit_cancels', ()):
+        return False
+    observation = engine.manual_observations.get(order.plan.account_ref)
+    return observation is not None and 0 <= (now - observation.as_of).total_seconds() <= 30
+
+
+def is_uncertain_order(engine, order: LocalOrder, now: datetime) -> bool:
+    return order.status in (OrderStatus.UNKNOWN, OrderStatus.SUBMITTING, OrderStatus.CANCEL_PENDING) and not awaiting_report(engine, order, now)
+
+
+def has_awaiting_report(engine, now: datetime) -> bool:
+    return any(awaiting_report(engine, order, now) for order in engine.state.orders)
 
 
 def has_awaiting_submit(state: AppState, now: datetime) -> bool:
