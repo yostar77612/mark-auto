@@ -148,6 +148,9 @@ CORE_SHARD_OVERRIDES = {
     'test_m15b_fee_review_control': 'rehearsal-daily',
     'test_m15b_fee_schedule': 'rehearsal-daily',
     'test_m15b_fee_pause_codes': 'rehearsal-daily',
+    # core-modules-v14: the paper replay review module (about 120 s of tests) took 'UI paper-remaining' past the
+    # unchanged 900 s cap, so it goes to a slice with room. No test limit or timeout changes.
+    'test_review_pr7_paper': 'rehearsal',
 }
 CORE_SHARDS = (
     'desktop',
@@ -160,7 +163,7 @@ CORE_SHARDS = (
     'full-day-by-hand',
     'full-day-matrix',
 )
-CORE_SHARD_PLAN = 'core-modules-v13'
+CORE_SHARD_PLAN = 'core-modules-v14'
 # c054 Windows remaining log: these two additional UI modules account for
 # approximately 118 seconds. Keep them whole and retain the fifteen-minute cap.
 LEGACY_DESKTOP_MODULES = frozenset(
