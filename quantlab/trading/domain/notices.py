@@ -42,7 +42,6 @@ _NOW = timedelta(0)
 KINDS: Mapping[str, Kind] = {
     # An order on its way for a moment is no exit that was not sent.
     'EXIT_UNSENT': Kind(URGENT, 'CLOSE_AT_BROKER', timedelta(seconds=10), 'EXIT'),
-    'EXIT_REJECTED': Kind(URGENT, 'CHECK_REJECTED_EXIT', _NOW, 'EXIT'),
     'EXIT_UNKNOWN': Kind(URGENT, 'CHECK_BROKER_ORDER', _NOW, 'EXIT'),
     'EXIT_OVERDUE': Kind(URGENT, 'CLOSE_AT_BROKER', timedelta(seconds=10), 'EXIT'),
     # The order is at the broker: closing by hand as well would sell twice, and once it is cancelled the engine sends another

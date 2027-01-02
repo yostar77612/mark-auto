@@ -14,7 +14,7 @@ STATUS_MAP = {
     'Filled': OrderStatus.FILLED,
     'PartFilled': OrderStatus.PARTIALLY_FILLED,
     'Failed': OrderStatus.REJECTED,
-    'PendingSubmit': OrderStatus.SUBMITTING,
+    'PendingSubmit': OrderStatus.UNKNOWN,
     'PreSubmitted': OrderStatus.ACCEPTED,
     'Submitted': OrderStatus.ACCEPTED,
     'Inactive': OrderStatus.UNKNOWN,

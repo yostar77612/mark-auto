@@ -8,16 +8,12 @@ from zoneinfo import ZoneInfo
 
 from quantlab.trading.domain.calendar import TradingSession
 from quantlab.trading.domain.live_bars import LiveBar
-from quantlab.trading.domain.models import HoldingKind, InstrumentSpec, Market, OrderStatus, PositionLot, Quote, Side
+from quantlab.trading.domain.models import HoldingKind, InstrumentSpec, Market, PositionLot, Quote, Side
 from quantlab.trading.domain.strategy import strategy_defaults
 from quantlab.trading.domain.validation import DomainError
 
 MINUTE = timedelta(minutes=1)
 RETRY_INTERVAL = timedelta(seconds=30)
-SUBMIT_WAIT = timedelta(seconds=10)
-EXIT_FAST_RESENDS = 10
-EXIT_SLOW_INTERVAL = timedelta(minutes=5)
-EXIT_REJECT_THRESHOLD = 3
 RETRY_CLOSE_BUFFER = timedelta(minutes=2)
 EARLY_CLOSE_EXIT_BUFFER = timedelta(minutes=10)
 QUOTE_VALID_FOR = timedelta(seconds=30)
@@ -180,26 +176,3 @@ def held_bars_over(max_hold_bars: int, decided_at: datetime, bar_ends: Iterable[
 
 def position_overdue(window: ForceExitWindow, now: datetime, remaining_quantity: int) -> bool:
     return remaining_quantity > 0 and now > window.closes_at
-
-
-def awaiting_submit_report(status: OrderStatus, broker_ref: str, decision_at: datetime, now: datetime) -> bool:
-    """Whether an order with a broker reference is within the normal PendingSubmit wait window."""
-    return status is OrderStatus.SUBMITTING and bool(broker_ref) and timedelta(0) <= now - decision_at < SUBMIT_WAIT
-
-
-def exit_price_worsened(side: Side, limit_price: Decimal, quote: Quote | None, now: datetime) -> bool:
-    """Whether a fresh executable quote's marketable price worsened relative to a working exit limit."""
-    if not quote_usable(quote, now) or quote.quality != 'VERIFIED' or not timedelta(0) <= now - quote.received_at <= QUOTE_VALID_FOR:
-        return False
-    if side is Side.SELL:
-        return quote.bid > 0 and quote.bid < limit_price
-    return quote.ask > 0 and quote.ask > limit_price
-
-
-def exit_retry_interval(resends_today: int, consecutive_rejections: int, *, forced: bool) -> timedelta:
-    """Minimum spacing before canceling or resending a strategy exit on the same trading day."""
-    if forced:
-        return RETRY_INTERVAL
-    if consecutive_rejections >= EXIT_REJECT_THRESHOLD or resends_today >= EXIT_FAST_RESENDS:
-        return EXIT_SLOW_INTERVAL
-    return RETRY_INTERVAL

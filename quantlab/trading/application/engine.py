@@ -17,7 +17,6 @@ from .broker_settings import ReferenceInspector
 from .automatic_state import restart as restart_automatic_state
 from .provenance import ProducerProfile
 from .execution import ExecutionService
-from .exit_history import ExitHistory
 from .fee_timeline import FeeTimeline
 from .live_market import LiveMarketService
 from .performance import seed_track
@@ -89,7 +88,6 @@ class TradingEngine:
         self.research_model_source = None
         self.auto_runtime = None
         self.entry_cancels: dict[str, datetime] = {}  # when a late intraday entry was last asked to be cancelled
-        self.exit_history = ExitHistory()
         if historical_bars is not None and (type(historical_bars) is not dict or len(historical_bars) > len(catalog.instruments)):
             raise DomainError('validation_failed', 'bounded typed market history mapping required')
         self.history: dict[str, tuple[CompletedBar, ...]] = {}
@@ -129,8 +127,7 @@ class TradingEngine:
         # The journal still verifies the sequence and hash chain of every event. Each event is a full state snapshot and
         # only the last one is restored, so keeping them all wastes seconds and memory on a long journal. The first and
         # the last event get the full state checks below.
-        events = self.exit_history.restore(journal) if self.configuration.environment is Environment.BROKER_SIMULATION else journal.replay_ends()
-        for event in events:
+        for event in self.journal.replay_ends():
             restored = loads(event.payload)
             if not isinstance(restored, AppState) or restored.version != event.sequence:
                 raise DomainError('journal_failed', 'state event sequence mismatch')
@@ -195,8 +192,6 @@ class TradingEngine:
         if event.sequence != value.version:
             raise DomainError('journal_failed', 'journal sequence mismatch')
         self.state = value
-        if (history := getattr(self, 'exit_history', None)) is not None:
-            history.record(kind)
         previous, self.snapshot_bytes = self.snapshot_bytes, len(payload)  # dumps() is pure ASCII: characters are bytes
         for limit in (SNAPSHOT_WARNING_BYTES, SNAPSHOT_ENTRY_LIMIT_BYTES):
             if previous < limit <= self.snapshot_bytes:

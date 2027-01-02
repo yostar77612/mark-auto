@@ -246,15 +246,9 @@ def transition_force_attempt(
         OrderStatus.CANCEL_PENDING: (OrderStatus.CANCELED, OrderStatus.FILLED, OrderStatus.UNKNOWN),
     }
     permitted = status in allowed.get(previous.status, ())
-    if previous.status is OrderStatus.SUBMITTING and status is OrderStatus.SUBMITTING and not previous.order_id and bool(order_id):
-        permitted = True
     if observed and previous.status is OrderStatus.UNKNOWN:
         permitted = status in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED)
-    if observed and status is OrderStatus.CANCELED and previous.status in (OrderStatus.SUBMITTING, OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
-        permitted = True
-    if observed and status is OrderStatus.REJECTED and previous.status in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED, OrderStatus.CANCEL_PENDING):
-        permitted = True
-    if observed and previous.status is OrderStatus.CANCEL_PENDING and status in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
+    if observed and status is OrderStatus.CANCELED and previous.status in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
         permitted = True
     if not permitted:
         return None

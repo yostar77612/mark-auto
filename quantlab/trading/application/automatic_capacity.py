@@ -104,14 +104,6 @@ def automatic_daily_pnl(engine: 'TradingEngine') -> Decimal:
     return pnl
 
 
-def latest_protective_observation(engine: 'TradingEngine', account_ref: str) -> ManualAccountObservation | None:
-    """Return the freshest healthy observation for a protective/reduce-only check."""
-    full = getattr(engine, 'manual_observations', {}).get(account_ref)
-    protective = getattr(engine, 'manual_protective_observations', {}).get(account_ref)
-    candidates = tuple(row for row in (full, protective) if isinstance(row, ManualAccountObservation))
-    return max(candidates, key=lambda row: row.as_of) if candidates else None
-
-
 def assert_automatic_observation(engine: 'TradingEngine', account_ref: str, *, reduce_only: bool = False) -> None:
     """Admit new risk only with complete same-owner cached observations.
 
@@ -130,7 +122,9 @@ def assert_automatic_observation(engine: 'TradingEngine', account_ref: str, *, r
     validator = getattr(engine, 'automatic_observation_validator', None)
     if not callable(validator):
         raise DomainError('capability_missing', 'current owner generation validator required')
-    selected = {account_ref: latest_protective_observation(engine, account_ref)} if reduce_only else observations
+    selected = (
+        {account_ref: observations.get(account_ref) or getattr(engine, 'manual_protective_observations', {}).get(account_ref)} if reduce_only else observations
+    )
     for reference, row in selected.items():
         if (
             not isinstance(row, ManualAccountObservation)
@@ -150,7 +144,7 @@ def _assert_exit_scope(engine: 'TradingEngine', plan: 'OrderPlan') -> None:
     """An unrelated quarantine cannot block a proven owned-instrument reduction."""
     if any(row.account_ref == plan.account_ref and row.instrument_id == plan.instrument_id for row in engine.state.reconciliation):
         raise DomainError('reconciliation_required', 'exit instrument remains quarantined')
-    observation = latest_protective_observation(engine, plan.account_ref)
+    observation = engine.manual_observations.get(plan.account_ref) or getattr(engine, 'manual_protective_observations', {}).get(plan.account_ref)
     if any(
         row.plan.account_ref == plan.account_ref and row.plan.instrument_id == plan.instrument_id and row.status in UNRESOLVED
         for row in (*engine.state.orders, *observation.orders)

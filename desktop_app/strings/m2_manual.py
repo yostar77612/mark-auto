@@ -90,5 +90,4 @@ ENTRIES = (
     (63, 2949, 'm2m.allocation_exceeds_settings', '已確認的虛擬分配超過目前設定上限。請先調整設定；仍可退出合法部位。'),
     (63, 2950, 'm2m.order_columns', '委託欄位'),
     (63, 2951, 'm2m.order_columns_hint', '選擇委託表顯示的欄位，選擇會儲存在本機。'),
-    (63, 4258, 'm2m.submitting', '委託傳送中，等待券商回報。'),
 )
