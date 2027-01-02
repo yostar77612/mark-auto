@@ -111,7 +111,6 @@ class ExecutionService:
             plan.environment is Environment.BROKER_SIMULATION
             and key.startswith('forced-exit:')
             and is_program_exit(state, order)
-            and status is not OrderStatus.UNKNOWN
             and broker_ref
             and '\n' not in broker_ref
             and '\r' not in broker_ref

@@ -197,10 +197,6 @@ class TradingEngine:
         self.state = value
         if (history := getattr(self, 'exit_history', None)) is not None:
             history.record(kind)
-            if kind == 'submission_receipt' and value.environment is Environment.BROKER_SIMULATION:
-                order = value.orders[-1]
-                if order.broker_ref and order.status is not OrderStatus.UNKNOWN:
-                    history.numbered[order.order_id] = order.broker_ref
         previous, self.snapshot_bytes = self.snapshot_bytes, len(payload)  # dumps() is pure ASCII: characters are bytes
         for limit in (SNAPSHOT_WARNING_BYTES, SNAPSHOT_ENTRY_LIMIT_BYTES):
             if previous < limit <= self.snapshot_bytes:
