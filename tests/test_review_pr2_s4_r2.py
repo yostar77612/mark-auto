@@ -535,6 +535,7 @@ class CloseBusyPollReviewTests(unittest.TestCase):
 
         timer.timeout.connect(confirm_once_poll_is_in_flight)
         timer.start()
+        window.refresh()
         closed = window.close()
         timer.stop()
 
@@ -572,6 +573,7 @@ class CloseBusyPollReviewTests(unittest.TestCase):
                 return True
 
             window._confirm = confirm
+            window.refresh()
             self.assertTrue(window.close())
             self.assertEqual(len(prompts), 2, 'ownership change during in-flight poll must still re-prompt')
             self.assertNotIn('券商模擬', prompts[0])
@@ -660,6 +662,7 @@ class CloseBusyPollReviewTests(unittest.TestCase):
                 return True
 
             window.research_close_guard = guard
+            window.refresh()
             closed = window.close()
             self.assertEqual(guard_saw_poll, [True])
             self.assertTrue(closed, f'research close branch refused during read-only poll: {window.notice.text()!r}')
@@ -747,6 +750,7 @@ class CloseBusyPollReviewTests(unittest.TestCase):
                 return True
 
             window.research_close_guard = guard
+            window.refresh()
             self.assertFalse(window.close())
             self.assertTrue(window.isVisible())
             self.assertIn(ui_text('v2.close_changed'), window.notice.text())

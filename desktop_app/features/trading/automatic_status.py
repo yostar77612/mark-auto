@@ -164,6 +164,8 @@ class AutomaticControls:
     def operation_finished(self):
         if self.drawn_reachable != self.window._engine_reachable:
             self.render(self.window.state)  # no new state arrives while the engine does not answer
+        if self.window._closing_window:
+            return
         asked, self.asked = self.asked, None
         if asked is None:
             return

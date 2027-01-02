@@ -221,11 +221,10 @@ class UnifiedResearch(QObject):
         self.panel.page_requested.connect(self.show)
         self.panel.back_requested.connect(self.back)
         trading.research_close_guard = self.request_close
-        trading._research_restore = self._restore_if_released
+        trading._research_restore = self._reopen_after_cancelled_close
         self._host = None
         self._routing = False
         self._pending_close = False
-        self._pending_reopen = False
         self._closing = False
         self._appearance = None
         self.session.released.connect(self._released)
@@ -399,19 +398,10 @@ class UnifiedResearch(QObject):
     def _close_after_release(self):
         from shiboken6 import isValid
 
-        if not isValid(self.trading):
-            return
-        if getattr(self.trading, '_closing_window', False):
-            self._pending_reopen = True
+        if not isValid(self.trading) or not self.session._released or self.trading._closing_window:
             return
         if not self.trading.close() and isValid(self.trading) and self.trading.isVisible():
             self._reopen_after_cancelled_close()
-
-    def _restore_if_released(self):
-        if self._pending_reopen:
-            self._pending_reopen = False
-            if self.session._released and self.trading.isVisible():
-                self._reopen_after_cancelled_close()
 
     def _reopen_after_cancelled_close(self):
         if not self.session._released or not self.trading.isVisible():

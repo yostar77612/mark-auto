@@ -4,6 +4,7 @@ from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from functools import partial
 from itertools import count
+import logging
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
 
@@ -1286,19 +1287,6 @@ class TradingWindow(QMainWindow):
             return False
         return True
 
-    def _confirm_during_close(self, text: str) -> bool:
-        if self._closing_window or self._close_accepted:
-            return False
-        poll_active = self.poll.isActive()
-        self._closing_window = True
-        self.poll.stop()
-        try:
-            return self._confirm(text)
-        finally:
-            self._closing_window = False
-            if poll_active:
-                self.poll.start()
-
     def _detach_operations(self) -> None:
         _cancel_operation_tokens(self._live_ops)
         for attr in ('_operation', '_priority_operation'):
@@ -1309,7 +1297,7 @@ class TradingWindow(QMainWindow):
                     operation.cancel()
                     operation.deleteLater()
 
-    def _confirm_window_close(self) -> bool:
+    def _confirm_window_close(self) -> tuple[tuple[CloseEngineState, ...], str, bool] | None:
         snapshot = self._close_prompt()
         for _ in range(3):
             _, prompt, warning = snapshot
@@ -1319,45 +1307,54 @@ class TradingWindow(QMainWindow):
             finally:
                 self._next_confirm_warning = False
             if not confirmed or not self._close_ready():
-                return False
+                return None
             current = self._close_prompt()
             if current == snapshot:
-                return True
+                return snapshot
             snapshot = current
         self._feedback(ui_text('v2.close_changed'))
-        return False
+        return None
 
     def closeEvent(self, event) -> None:
+        event.ignore()
         if self._closing_window or self._close_accepted:
-            event.ignore()
             return
         poll_active = self.poll.isActive()
         self._closing_window = True
         self.poll.stop()
-        accepted = False
         try:
-            # (a) blocking check
             if not self._close_ready():
-                event.ignore()
                 return
-            # (b) confirmation dialog and (c) post-confirmation blocking check + prompt comparison
-            if not self.property('allow_close_for_tests') and not self._confirm_window_close():
-                event.ignore()
-                return
-            # (d) only then let research and other owners release
-            if self.research_close_guard is not None and not self.research_close_guard():
-                event.ignore()
-                return
-            accepted = True
-            self._close_accepted = True
+            confirmed = None
+            if not self.property('allow_close_for_tests'):
+                if not self.settings_tabs.confirm_close():
+                    return
+                confirmed = self._confirm_window_close()
+                if confirmed is None:
+                    return
+            if self.research_close_guard is not None:
+                if not self.research_close_guard() or not self._close_ready():
+                    return
+                if confirmed is not None and self._close_prompt() != confirmed:
+                    self._feedback(ui_text('v2.close_changed'))
+                    return
             self._detach_operations()
             self.notice_desk.stop()
             self.close_ui_requested.emit()
             super().closeEvent(event)
+            self._close_accepted = event.isAccepted()
+        except Exception as exc:
+            event.ignore()
+            logging.getLogger(__name__).error('Trading window close failed (%s)', type(exc).__name__)
+            self._feedback(ui_text('m2.connection.operation_failed'))
         finally:
             self._closing_window = False
-            if not accepted:
+            if self._close_accepted:
+                self.automatic_controls.asked = None
+            else:
                 if poll_active:
                     self.poll.start()
                 if self._research_restore is not None:
                     self._research_restore()
+                if self.automatic_controls.asked is not None:
+                    QTimer.singleShot(0, self, self.automatic_controls.operation_finished)

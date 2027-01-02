@@ -683,10 +683,10 @@ class TradingUiTests(unittest.TestCase):
             self.window.cancel_entries_button.click()
             self.window.cancel_entries_button.click()
             self.assertEqual(self.facade.commands, [])
-            self.assertFalse(self.window.close())
-            self.assertTrue(self.window.isVisible())
+            self.assertTrue(self.window.close())
             release.set()
             self.drain()
+            self.assertEqual(self.facade.commands, [])
 
     def test_priority_stop_is_accepted_while_research_blocks_and_old_result_cannot_restore_running(self):
         entered, release, stopped = threading.Event(), threading.Event(), threading.Event()

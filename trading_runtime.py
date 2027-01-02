@@ -78,6 +78,7 @@ class _V2SingleInstance:
         self._lock = None
         self._server = None
         self._window = None
+        self.pending_inspections: dict[subprocess.Popen, Thread] = {}
         self._acquired = False
         self.owner_pid: int | None = None
         self.activations = 0
@@ -231,6 +232,11 @@ def _notify_or_activate_existing(instance: _V2SingleInstance) -> bool:
 
 def _send_graceful_shutdown(root: Path, process: subprocess.Popen) -> None:
     """Ask one owned engine to stop, retrying a stale version at most three times; the caller confirms the exit."""
+    # The accepted warning already waited for this exact child's snapshot.
+    # A completed read (even an unverified account) still gets normal shutdown.
+    inspection = _ACTIVE_INSTANCE.pending_inspections.get(process) if _ACTIVE_INSTANCE else None
+    if inspection is not None and inspection.is_alive():
+        raise DomainError('outcome_unknown', 'owned engine close inspection still pending')
     args = process.args  # ensure_engine always launches with both scope options
     facade = IpcFacade(
         root,
@@ -266,6 +272,10 @@ def _reclaim_owned_engines(previous: dict, *, grace_seconds: float = _CLOSE_GRAC
         if previous.get(root) is process:
             continue
         try:
+            # Allow a late answer within the fallback grace, then recheck ownership.
+            inspection = _ACTIVE_INSTANCE.pending_inspections.get(process) if _ACTIVE_INSTANCE else None
+            if inspection is not None:
+                inspection.join(max(0.0, deadline - monotonic()))
             while process.poll() is None:
                 try:
                     session = read_session(root)
@@ -338,7 +348,7 @@ def _process_scope(process: subprocess.Popen, fallback_environment: Environment,
     return fallback_environment, fallback_account
 
 
-def _snapshots_with_deadline(facades: list[IpcFacade], timeout: float) -> list[object | None]:
+def _snapshots_with_deadline(facades: list[IpcFacade], timeout: float) -> list[tuple[object | None, Thread]]:
     """Query owned engines' snapshots in parallel under one shared deadline so hung children cannot compound."""
     results: list[object | None] = [None] * len(facades)
     workers: list[Thread] = []
@@ -356,10 +366,10 @@ def _snapshots_with_deadline(facades: list[IpcFacade], timeout: float) -> list[o
     deadline = monotonic() + max(0.0, timeout)
     for worker in workers:
         worker.join(max(0.0, deadline - monotonic()))
-    return results
+    return list(zip(results, workers))
 
 
-def _inspect_close_engines(previous: dict, current_state, current_reachable: bool, *, current_source: str | None = None):
+def _inspect_close_engines(previous: dict, current_state, current_reachable: bool, *, current_source: str | None = None, pending=None):
     """Inspect all engines owned by this window using the exact ownership rule of _close_window_engines."""
     from desktop_app.features.trading.shell_parts import CloseEngineState, close_state_counts
 
@@ -388,9 +398,13 @@ def _inspect_close_engines(previous: dict, current_state, current_reachable: boo
         owned.append((process, environment, source, matches_current))
 
     states: list[object | None] = [None] * len(owned)
+    if pending is not None:
+        pending.clear()
     if query_facades:
-        for slot, state in zip(query_indexes, _snapshots_with_deadline(query_facades, _CLOSE_INSPECT_TIMEOUT_SECONDS)):
+        for slot, (state, worker) in zip(query_indexes, _snapshots_with_deadline(query_facades, _CLOSE_INSPECT_TIMEOUT_SECONDS)):
             states[slot] = state
+            if pending is not None and state is None and worker.is_alive():
+                pending[owned[slot][0]] = worker
 
     entries = []
     for (process, environment, source, matches_current), state in zip(owned, states):
@@ -724,6 +738,7 @@ def _run_window(
         chart_labels=lambda key: (source_text(terminal._market_environment()), state_label(terminal._view(key).health.freshness)),
     )
     alerts.panel.select_sector = lambda group_id: (window.market_tabs.setCurrentWidget(sector_board), sector_board.select_group(group_id))
+    pending_inspections = {}
     window = TradingWindow(
         facade,
         initial,
@@ -737,7 +752,8 @@ def _run_window(
         auto_preflight=True,
         trading_days=built_in_calendar().days,
         close_inspector=lambda state, reachable: _inspect_close_engines(
-            startup_previous, state, reachable, current_source=facade.book_source(state.context_id, state.context_epoch)
+            startup_previous, state, reachable, current_source=facade.book_source(state.context_id, state.context_epoch),
+            pending=pending_inspections,
         ),
         **_presentation_options(root or default_root()),
     )
@@ -773,6 +789,8 @@ def _run_window(
         result = app.exec()
     finally:
         app.setProperty('maintenanceRequestClose', None)
+    if _ACTIVE_INSTANCE is not None and window._close_accepted:
+        _ACTIVE_INSTANCE.pending_inspections = pending_inspections
     if not updater_close_accepted:
         cancel_pending_install()
     # The normal close path already joins original workers and reconciles. An
