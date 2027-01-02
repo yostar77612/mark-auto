@@ -29,7 +29,8 @@ def _register_log_values(*values):
         # One write orders each registration before SDK output, even across reconnects.
         for value in values:
             if isinstance(value, str) and value:
-                os.write(1, b'\0mask:' + value.encode().hex().encode() + b'\n')
+                encoded = {value.encode(), value.encode('cp950', errors='backslashreplace')}
+                os.write(1, b''.join(b'\0mask:' + data.hex().encode() + b'\n' for data in encoded))
 
 
 def _budget(value: int) -> int:

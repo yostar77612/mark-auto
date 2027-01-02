@@ -25,6 +25,7 @@ from quantlab.trading.domain.models import Environment
 from quantlab.trading.domain.validation import DomainError, identity
 from .config import RuntimeLaunch, RuntimeProfile, load_profile, read_runtime_document
 from .engine_log import upgrade
+from .engine_log import warn as warn_engine_log
 from .ipc import IpcFacade, _SessionIdentity, _capture_authenticated_session, _session_identity, read_session
 
 if TYPE_CHECKING:
@@ -346,20 +347,32 @@ def start_logged(root, args):
         command.extend(('-B', str(Path(__file__).resolve().parents[3] / 'desktop.py')))
     command.extend(('--engine-log', str(root)))
     # Start draining before the engine can fill the pipe during logger startup.
-    writer = Popen(command, stdin=PIPE, stdout=PIPE, stderr=subprocess.DEVNULL, creationflags=flags)
-    with writer.stdin, writer.stdout:
-        ready = writer.stdout.read(1)
+    reader, output = os.pipe()
+
+    def wait_for_logger():
+        # Keep a second read handle so a dead logger cannot break engine writes.
+        with os.fdopen(reader, 'rb') as backup:
+            if status := writer.wait():
+                warn_engine_log(root, f'Engine log process exited ({status})')
+                while backup.read(65536):
+                    pass
+
+    with os.fdopen(output, 'wb') as pipe:
+        writer = Popen(command, stdin=reader, stdout=PIPE, stderr=subprocess.DEVNULL, creationflags=flags)
+        watcher = Thread(target=wait_for_logger, daemon=True)
+        watcher.start()
+        with writer.stdout:
+            ready = writer.stdout.read(1)
         process = subprocess.Popen(
             args,
             stdin=subprocess.DEVNULL,
-            stdout=writer.stdin if ready else subprocess.DEVNULL,
+            stdout=pipe if ready else subprocess.DEVNULL,
             stderr=STDOUT,
             close_fds=True,
             env=dict(os.environ, MARKAUTO_LOG_STREAM='1', PYTHONUNBUFFERED='1'),
             creationflags=flags,
         )
-    process.log_writer = Thread(target=writer.wait, daemon=True)
-    process.log_writer.start()
+    process.log_writer = watcher
     return process
 
 
