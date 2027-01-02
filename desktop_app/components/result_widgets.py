@@ -74,9 +74,10 @@ def shown(value=MISSING, key=''):
     number = finite_decimal(value)
     if number is not None:
         text = display_number(value, key)
-        if key not in RATIOS and key not in AMOUNTS and finite_decimal(text) is not None:
-            whole, dot, fraction = text.partition('.')
-            text = format(int(whole), ',') + (dot + fraction if dot else '')
+        if key not in RATIOS and key not in AMOUNTS:
+            rounded = finite_decimal(text)
+            if rounded is not None:
+                return format(rounded, ',f') if rounded else '0'
         return text
     if key in NUMERIC_FIELDS:
         return ui_text('presentation.display_number.diagnostics_required')

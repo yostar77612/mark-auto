@@ -249,11 +249,15 @@ def install_appearance_controls(parent, layout, store):
             values = store.load()
             values.update({THEME_KEY: theme, CONVENTION_KEY: convention})
             store.save(values)
-        parent.setProperty('appearanceTheme', theme)
-        parent.setProperty('appearanceConvention', convention)
         window = parent.window()
-        window.setProperty('appearanceTheme', theme)
-        window.setProperty('appearanceConvention', convention)
+        owner = parent
+        while owner is not None:
+            if owner is window or owner.property('appearanceTheme'):
+                owner.setProperty('appearanceTheme', theme)
+                owner.setProperty('appearanceConvention', convention)
+                if owner is not parent and owner is not window:
+                    owner.setStyleSheet(build_app_stylesheet(theme, convention))
+            owner = owner.parentWidget()
         apply_theme(window)
 
     for control in controls:

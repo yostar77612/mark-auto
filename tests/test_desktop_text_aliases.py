@@ -155,6 +155,50 @@ class DesktopTextAliasTests(unittest.TestCase):
         )
         self.assertEqual(expected['maintenance.update_error'], '無法核對更新資訊。請稍後重試，或自行查看專案發布頁；不會下載或安裝。')
         expected['maintenance.update_error'] = '無法核對更新資訊。請稍後重試，或自行查看專案發布頁。'
+        # PR 9: pin both sides of the reviewed wording changes.
+        changes = {
+            'expiry.uncovered': (
+                '內建到期日僅涵蓋 202510–202609 月契約；其他月份或週契約請手動提供到期日，不推算。交易日曆仍須手動提供。',
+                '內建到期日僅涵蓋 {}–{} 月契約；其他月份或週契約請手動提供到期日，不推算。交易日曆仍須手動提供。',
+            ),
+            'privacy.exports_raw': ('匯出檔案保留未遮罩的原始資料', '只遮蔽研究頁面。匯出檔案保留未遮罩的原始資料'),
+            'compare.overlay.title': ('Saved in-sample equity and drawdown overlay', '已儲存的樣本內權益與回撤疊圖'),
+            'compare.overlay.empty': ('No saved equity to display.', '尚無可顯示的權益資料。'),
+            'compare.overlay.equity': ('Equity (rebased)', '權益（基期調整後）'),
+            'compare.overlay.drawdown': ('Drawdown (peak-to-trough fraction)', '回撤（自高點下跌的比例）'),
+            'compare.overlay.value': ('{}: equity {}; drawdown {}', '{}：權益 {}，回撤 {}'),
+            'compare.overlay.summary': ('{} series | {} - {} | {} invalid observations omitted', '{} 組結果｜{} 至 {}｜已略過 {} 筆無效資料'),
+            'compare.overlay.cap': ('Displaying up to {} of {} selected results.', '最多顯示 {} 組結果，已選取 {} 組。'),
+            'compare.overlay.normalisation': (
+                'Daily closing in-sample equity; each series rebased to 1.0 at its own first observation (positive initial equity required). Missing dates remain gaps. Left/Right keys inspect dates.',
+                '採用樣本內每日收盤權益。各組以首筆權益為基準換算成 1.0，首筆權益須為正數。缺漏日期留空，不補值。按左右方向鍵查看各日期。',
+            ),
+            'quick_start.action': ('SYNTHETIC quick start', '快速開始（合成資料）'),
+            'quick_start.tooltip': (
+                'Create isolated synthetic demo data, apply the default strategy, and run a backtest. Available while idle.',
+                '在獨立環境建立合成資料，套用預設策略並執行回測。僅在沒有作業執行時可用。',
+            ),
+            'quick_start.busy': ('Wait until the current job finishes before starting the synthetic demo.', '請等目前的作業完成後，再啟動合成資料示範。'),
+            'quick_start.confirm': (
+                'SYNTHETIC: synthetic data, not real market data. Create an isolated demo and run a backtest? No performance guarantee. Cancel is the default.',
+                '本示範使用合成資料，並非真實行情。要在獨立環境建立示範資料並執行回測嗎？本示範不保證績效。預設選項為取消。',
+            ),
+            'quick_start.data': ('SYNTHETIC: synthetic data, not real market data. Creating demo data.', '本示範使用合成資料，並非真實行情。正在建立示範資料。'),
+            'quick_start.backtest': (
+                'SYNTHETIC: synthetic data, not real market data. Running the default strategy backtest.',
+                '本示範使用合成資料，並非真實行情。正在用預設策略執行回測。',
+            ),
+            'quick_start.done': ('SYNTHETIC: synthetic data, not real market data. Results ready.', '本示範使用合成資料，並非真實行情。回測結果已就緒。'),
+            'quick_start.cancelled': ('Synthetic quick start cancelled.', '已取消合成資料示範。'),
+            'quick_start.dataset': ('SYNTHETIC demo dataset', '合成示範資料集'),
+            'quick_start.disclaimer': (
+                'SYNTHETIC: synthetic data, not real market data. Demonstration only; no performance guarantee.',
+                '本示範使用合成資料，並非真實行情。結果僅供示範，不保證績效。',
+            ),
+        }
+        for key, (before, after) in changes.items():
+            self.assertEqual(expected[key], before, key)
+            expected[key] = after
         self.assertEqual({key: strings.ZH_TW[key] for key in previous['catalog']}, expected)
         for name, value in previous['registries'].items():
             self.assertEqual(json.loads(json.dumps(getattr(strings, name))), value, name)

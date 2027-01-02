@@ -41,8 +41,12 @@ def mask_account_id(value):
 
 
 def enabled(widget):
-    state = getattr(widget.window(), 'privacy', None)
-    return state is not None and state.enabled
+    while widget is not None:
+        state = getattr(widget, 'privacy', None)
+        if state is not None:
+            return state.enabled
+        widget = widget.parentWidget()
+    return False
 
 
 def display(widget, value, key):
