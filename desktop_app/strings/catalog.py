@@ -267,6 +267,9 @@ ZH_TW.update(_ZH_TW_CHUNKS[77])
 # Lane minute research: read-only day-trade research summary and guidance.
 ZH_TW.update(_ZH_TW_CHUNKS[78])
 
+# Lane L6: offline ChatGPT refresh preserves the saved login.
+ZH_TW.update(_ZH_TW_CHUNKS[79])
+
 RETAINED_CATALOG_KEYS = ('maintenance.checking', 'backup_inspection.required', 'help.hint.strategy', 'idea.entry_button')
 
 # Compatibility only: historical positional keys never store rendered text.

@@ -10,4 +10,5 @@ ENTRIES = (
     (11, 1576, 'outcome.auth_expired.action', '重新授權'),
     (11, 1577, 'outcome.generic_failure.title', '本次作業未完成'),
     (11, 1578, 'outcome.generic_failure.body', '請保留現有紀錄並核對連線與作業狀態；不會自動重送。'),
+    (79, 4258, 'outcome.refresh_offline', '目前離線，登入仍保留'),
 )

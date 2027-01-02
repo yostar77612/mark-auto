@@ -100,6 +100,10 @@ class ErrorGuidanceTests(unittest.TestCase):
         end = source.index('ERROR_LABELS =', start)
         self.assertEqual(hashlib.sha256(source[start:end].encode()).hexdigest(), 'd1cfaabe8de930c49b6b48cebba2b862f142e3454b9ed9c9e8237cdbddba43c5')
         historical = source[:start] + source[end:]
+        # Admit exactly the offline-refresh entry (review L6); the historical digest stays.
+        added = "    'refresh_endpoint_unreachable': ErrorText('目前離線，登入仍保留', '請在恢復連線後更新登入。'),\n"
+        self.assertEqual(historical.count(added), 1)
+        historical = historical.replace(added, '')
         self.assertEqual(hashlib.sha256(historical.encode()).hexdigest(), 'a4b2dd8ccefab7cef2fe9c4ec34ccd7613a10f774c7c89825569a2ddca8c2f4c')
 
     def test_form_failure_is_inline_without_message_box_then_clears(self):
