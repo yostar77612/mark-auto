@@ -21,6 +21,32 @@ class DailyStops(unittest.TestCase):
             bars[i] = replace(bars[i], **{k: D(v) for k, v in values.items()})
         return c.compute(replace(c.history, bars=tuple(bars)))
 
+    def test_worker_transports_count_separately_from_evidence(self):
+        from unittest.mock import Mock, patch
+        from quantlab.trading.application.codec import dumps, loads
+        from quantlab.trading.runtime import research_worker as worker
+
+        c = self.case
+        bars = list(c.history.bars)
+        bars[4] = replace(bars[4], low=D('90'))
+        job = c.job(replace(c.history, bars=tuple(bars)))
+        channel = Mock()
+        channel.recv_bytes.return_value = dumps(job).encode()
+        with patch.object(worker, '_owner_guard', return_value=None):
+            worker._research_child(channel, worker.WorkerFault.NONE.value, c.engine.clock.now().isoformat())
+        reply = loads(channel.send_bytes.call_args.args[0].decode())
+        self.assertEqual(reply.stop_count, 1)
+        self.assertNotIn('stop_count', dumps(reply.result))
+
+    def test_evidence_cannot_supply_session_count(self):
+        import json
+        from quantlab.trading.application.codec import dumps, loads
+
+        payload = json.loads(dumps(self.compute()))
+        for key in ('stop_count', 'run_stops'):
+            with self.subTest(key=key), self.assertRaises(DomainError):
+                loads(json.dumps({**payload, 'fields': {**payload['fields'], key: 1}}))
+
     def test_touch_recovery_and_stop_setting(self):
         c = self.case
         c.record = replace(c.record, parameters=replace(c.record.parameters, stop_fraction=D('.02')))

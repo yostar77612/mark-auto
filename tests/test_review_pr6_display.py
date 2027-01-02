@@ -1,6 +1,7 @@
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal as D
+import json
 from unittest.mock import patch
 import unittest
 
@@ -12,6 +13,7 @@ from desktop_app.features.trading.notice_feed import entry_text
 from desktop_app.features.trading.wizard import StrategyWizard
 from quantlab.trading.application.contracts import UiAction
 from quantlab.trading.application.manual_book import ManualAcquisition
+from quantlab.trading.application.workflows import observe_risk
 from quantlab.trading.domain.models import HoldingKind, Market, Quote
 
 
@@ -65,6 +67,49 @@ class Display(unittest.TestCase):
         text = w.strategy_controls.research_details.text()
         self.assertIn('停損次數', text)
         self.assertIn('以 1 張／1 口計算', text)
+
+    def test_stops_stay_out_of_ledger_after_activation_and_fill(self):
+        c = self.case
+        ref = c.deploy(stop_fraction=D('.01'))
+        order = c.submit(ref)
+        c.broker.fill(order, 1000, D('10'), fee=D('1'))
+        management.poll_events(self.engine)
+        observe_risk(self.engine)
+        self.assertTrue(self.engine.state.positions and self.engine.state.orders and self.engine.state.daily_pnl)
+        self.assertGreater(int(c.facade.snapshot().strategies[0].research_summary), 0)
+        blob = json.loads(self.engine.strategy(ref).research_blob)
+        self.assertEqual(
+            set(blob['fields']),
+            {
+                'strategy_id', 'version', 'dataset_id', 'producer', 'partition', 'net_pnl', 'costs', 'drawdown',
+                'trades', 'observations', 'fingerprint', 'producer_profile', 'source_digest',
+            },
+        )
+        for event in self.engine.journal.replay():
+            self.assertNotIn('stop_count', event.payload)
+            self.assertNotIn('CompletedBar', event.payload)
+
+    def test_count_and_restart_message(self):
+        c = self.case
+        ref = c.create(stop_fraction=D('.01'))
+        c.research(ref)
+        state = c.facade.snapshot()
+        count = int(state.strategies[0].research_summary)
+        self.assertGreater(count, 0)
+        self.assertIn(f'停損次數：{count} 次', self.window(state).strategy_controls.research_details.text())
+        restarted = management.StrategyManagementTests()
+        with patch.object(management, 'GuardJournal', return_value=self.engine.journal):
+            restarted.setUp()
+        text = self.window(restarted.facade.snapshot()).strategy_controls.research_details.text()
+        self.assertIn('請重新執行研究以查看停損次數', text)
+        restarted.command(UiAction.RESEARCH, target_id=ref)
+        self.assertEqual(restarted.facade.snapshot().strategies[0].research_summary, str(count))
+
+    def test_zero_stops_is_a_known_count(self):
+        c = self.case
+        c.research(c.create(stop_fraction=D('.20')))
+        text = self.window(c.facade.snapshot()).strategy_controls.research_details.text()
+        self.assertIn('停損次數：0 次', text)
 
     def fill(self):
         c = self.case

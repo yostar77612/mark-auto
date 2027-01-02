@@ -52,7 +52,8 @@ class ResearchResult:
     source_digest: str = ''
     daily_basis: 'DailyResearchBasis | None' = field(default=None, kw_only=True)
     data_period: str = field(default='', kw_only=True)
-    stop_count: int = field(default=0, kw_only=True)
+    # Session display only. The codec writes constructor fields, and evidence cannot supply this value.
+    stop_count: int | None = field(default=None, init=False, compare=False, repr=False)
 
 
 register(ResearchTrade, ResearchResult)
@@ -205,7 +206,7 @@ def research(
         drawdown = max(drawdown, peak - marked)
     dataset = sha256(dumps((bars, daily_basis) if daily_basis is not None else bars).encode()).hexdigest()
     fingerprint = research_fingerprint(strategy, spec, calendar, fees, dataset, source_profile)
-    return ResearchResult(
+    result = ResearchResult(
         strategy.strategy_id,
         strategy.version,
         dataset,
@@ -220,8 +221,9 @@ def research(
         source_profile.profile_id if source_profile else '',
         source_profile.source_digest if source_profile else '',
         daily_basis=daily_basis,
-        stop_count=stop_count,
     )
+    object.__setattr__(result, 'stop_count', stop_count)
+    return result
 
 
 # Version stamped by the broker resource reader, where effective_at is an observation time.

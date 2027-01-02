@@ -12,6 +12,8 @@ from quantlab.trading.domain.models import Environment
 def research_summary_text(strategy):
     if is_research_model_view(strategy):
         return research_model_research_summary_lines(strategy)
+    if strategy.research_summary == 'RERUN':
+        return ui_text('m5.rerun')
     return ui_text('m5.result').format(strategy.research_summary) if strategy.research_summary else ''
 
 

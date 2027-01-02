@@ -132,7 +132,7 @@ def _resolved_instruments(engine: 'TradingEngine', state):
     return resolved, blocked
 
 
-def _research_summary(record, is_model) -> str:
+def _research_summary(record, is_model, stop_count=None) -> str:
     if not record.research_blob:
         return ''
     from .codec import loads
@@ -142,7 +142,9 @@ def _research_summary(record, is_model) -> str:
     if not isinstance(result, ResearchResult):
         return ''
     if not is_model:
-        return str(result.stop_count) if result.producer == DAILY_PRODUCER else ''
+        if result.producer != DAILY_PRODUCER:
+            return ''
+        return str(stop_count) if stop_count is not None else 'RERUN'
     return f'{len(result.trades)}|{result.net_pnl:.0f}|{result.drawdown:.0f}|{result.data_period}'
 
 
@@ -263,7 +265,7 @@ def _strategy_view(engine: 'TradingEngine', state, s, verified, tracks, order_da
         else '',
         resolved_instrument_id=instrument,
         entry_block_code=block_code,
-        research_summary=_research_summary(s, is_model),
+        research_summary=_research_summary(s, is_model, getattr(engine, 'research_stop_counts', {}).get((*key, s.evidence_hash))),
         max_days=s.policy.max_days,
         model_notice_code=model_notice_code,
         expiry_conflict=engine.expiry_conflict(instrument) if raw_block == 'contract_expiry_mismatch' else None,
