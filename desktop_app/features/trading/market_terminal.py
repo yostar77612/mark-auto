@@ -155,6 +155,7 @@ class MarketTerminalWidget(QWidget):
         order = Qt.SortOrder.DescendingOrder if previous == (column, Qt.SortOrder.AscendingOrder) else Qt.SortOrder.AscendingOrder
         self._sorts[table] = column, order
         table.horizontalHeader().setSortIndicatorShown(True)
+        table.horizontalHeader().setSortIndicator(column, order)
         table.sortItems(column, order)
 
     def _colour(self, view):

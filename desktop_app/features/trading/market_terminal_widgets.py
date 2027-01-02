@@ -208,10 +208,11 @@ class QuoteItem(QTableWidgetItem):
         self.sort_value = sort_value
 
     def __lt__(self, other):
-        if self.sort_value is None:
-            return False
-        if other.sort_value is None:
-            return True
+        left_unknown = self.sort_value is None
+        right_unknown = other.sort_value is None
+        if left_unknown or right_unknown:
+            descending = self.tableWidget().horizontalHeader().sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+            return left_unknown > right_unknown if descending else left_unknown < right_unknown
         return self.sort_value < other.sort_value
 
 

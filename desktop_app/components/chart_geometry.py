@@ -57,7 +57,7 @@ def _prepare_chart_geometry(self, fm, text, start, end, visible, r):
     if extras:
         low = min(low, min(extras))
         high = max(high, max(extras))
-    pad = max((high - low) * 0.06, 0.5)
+    pad = (high - low) * 0.06 if high != low else max(abs(low) * 0.001, 0.01)
     low -= pad
     high += pad
     low, high = self.paper_orders.price_bounds(self, visible, start, end, references, marker_index, low, high)

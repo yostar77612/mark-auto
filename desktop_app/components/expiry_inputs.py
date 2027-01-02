@@ -31,8 +31,10 @@ class ExpiryPicker(QWidget):
         self.month.setAccessibleName(ui_text('expiry.month'))
         self.month.setEditable(True)
         self.month.addItem(ui_text('expiry.manual'), '')
-        for entry in self.data['expiries']:
-            self.month.addItem(entry['contract_month'], entry['contract_month'])
+        months = [entry['contract_month'] for entry in self.data['expiries']]
+        self.uncovered = ui_text('expiry.uncovered').format(min(months), max(months))
+        for month in months:
+            self.month.addItem(month, month)
         row.addWidget(self.product)
         row.addWidget(self.month)
         self.source_button = QPushButton(ui_text('expiry.source'))
@@ -59,7 +61,7 @@ class ExpiryPicker(QWidget):
     def _changed(self, *args):
         month = self.month.currentText().strip()
         match = lookup_expiry(self.product.currentText(), month, data=self.data)
-        self.summary.setText(ui_text('expiry.date').format(match['expiry_date']) if match else ui_text('expiry.uncovered'))
+        self.summary.setText(ui_text('expiry.date').format(match['expiry_date']) if match else self.uncovered)
         source = match['source'] if match else self.data['sources'][0]
         self.source.setText(ui_text('expiry.provenance').format(source['url'], self.data['data_version'], self.data['verified_date'], source['retrieval_date']))
         if match:

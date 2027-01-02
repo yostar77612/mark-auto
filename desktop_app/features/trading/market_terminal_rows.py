@@ -20,16 +20,16 @@ def number(value, *, signed=False, percent=False):
 def price_number(value, instrument, tick=None):
     if value is None:
         return ui_text('watch.unknown')
-    # TW equity/ETF quotations use hundredths below 50, tenths below 500,
-    # and integral ticks from 500. Indices use hundredths. Prices remain Decimal.
-    digits = (
-        max(0, -tick.as_tuple().exponent)
-        if tick is not None
-        else 0
-        if instrument is not None and instrument.exchange == 'TAIFEX'
-        else (2 if instrument is None or instrument.exchange == 'INDEX' or value < Decimal('50') else 1 if value < Decimal('500') else 0)
-    )
-    return format(value, f'.{digits}f')
+    if tick is not None:
+        digits = max(0, -tick.as_tuple().exponent)
+    elif instrument is not None and instrument.exchange == 'TAIFEX':
+        digits = 0
+    elif instrument is None or instrument.exchange == 'INDEX' or instrument.code.startswith('00') or value < 50:
+        digits = 2
+    else:
+        digits = 1 if value < 500 else 0
+    text = format(value, f'.{digits}f')
+    return text if Decimal(text) == value else format(value, 'f')
 
 
 def quota_text(usage):

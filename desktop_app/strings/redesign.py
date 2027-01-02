@@ -3,7 +3,7 @@
 ENTRIES = (
     (51, 2065, 'redesign.header.connection', '連接 ChatGPT'),
     (51, 2066, 'redesign.header.connected', 'ChatGPT 已連線'),
-    (51, 2067, 'redesign.privacy_hint', '只遮蔽畫面中的金額與帳戶識別；不修改資料，匯出仍保留原始內容。'),
+    (51, 2067, 'redesign.privacy_hint', '只遮蔽研究頁面的金額與帳戶識別，不修改資料，匯出仍保留原始內容。'),
     (51, 2068, 'redesign.guide.title', '開始使用'),
     (51, 2069, 'redesign.strategy.page_hint', '從一個想法開始，再用資料驗證。'),
     (51, 2070, 'redesign.preview.title', 'Mark Auto · 隔離預覽 · 合成資料'),
