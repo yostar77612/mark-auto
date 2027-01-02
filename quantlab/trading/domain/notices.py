@@ -142,7 +142,7 @@ class Snapshot:
     shadow: str = ''
     shadow_code: str = ''
     backup: str = ''
-    ledger_percent: int = 0
+    ledger_percent: int | None = None
     faulted: tuple[str, ...] = ()  # the background loops that met an unexpected exception since the last look
     market_connected: bool = False
     settlements: frozenset[date] | None = None  # the days that close at 13:30
@@ -180,7 +180,9 @@ def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str
     def add(code: str, subject: str = '', *, position: str = facts.position, level: str = '', **more) -> None:
         raised.append(Condition(code, subject, level or KINDS[code].level, position, **more))
 
-    if facts.ledger_percent >= 50:
+    if facts.ledger_percent is None:
+        undecided.add('LEDGER_USAGE')
+    elif facts.ledger_percent >= 50:
         add('LEDGER_USAGE', level=URGENT if facts.ledger_percent >= 75 else WARNING)
     if facts.lock is None:
         undecided.update(_LOCKS.values())

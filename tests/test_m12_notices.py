@@ -38,6 +38,7 @@ def well(now, **values):
         now,
         in_session=now.astimezone(TAIPEI).date() in DAYS and time(8, 45) <= now.astimezone(TAIPEI).time() < time(13, 45),
         position=YES,
+        ledger_percent=0,
         lock='',
         exits=(),
         unknown_orders=(),

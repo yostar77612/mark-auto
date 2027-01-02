@@ -136,7 +136,7 @@ class NoticeReader:
             exits, sending, known = self._part('exits', lambda: self._exits(engine, state, reconciliation == UP), (None, (), True))
             entries, on_the_way = self._part('orders', lambda: self._entries(state), (None, ()))
             book = dict(
-                ledger_percent=int(getattr(engine, 'ledger_usage', 0) * 100),
+                ledger_percent=self._part('ledger usage', lambda: int(engine.ledger_usage * 100), None),
                 exits=exits,
                 exits_known=known,
                 unknown_orders=entries,

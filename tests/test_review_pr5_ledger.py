@@ -4,7 +4,7 @@ from datetime import timedelta
 from desktop_app.features.trading.notice_feed import what_text
 from quantlab.trading.application.codec import MAX_BYTES
 from quantlab.trading.application.facade import LocalFacade
-from quantlab.trading.domain.notices import REPEAT_EVERY
+from quantlab.trading.domain.notices import CLEAR_FOR, REPEAT_EVERY
 from quantlab.trading.runtime.build import create_engine
 from tests import test_m12_notice_reader as reader
 
@@ -41,6 +41,19 @@ class LedgerTests(reader.Program):
 
     def test_count(self):
         self.check_levels(True)
+
+    def test_unopened_ledger_neither_clears_nor_realerts(self):
+        self.engine.snapshot_bytes = MAX_BYTES // 2
+        self.look()
+        notice = self.shown()['LEDGER_USAGE']
+        self.bundle.engine = None
+        self.look()
+        self.now += CLEAR_FOR
+        self.look()
+        disconnected = self.shown()['LEDGER_USAGE']
+        self.bundle.engine = self.engine
+        self.look()
+        self.assertEqual((disconnected.ended_at, self.shown()['LEDGER_USAGE'].notified_at), (None, notice.notified_at))
 
     def test_estimate_uses_last_twenty_completed_sessions(self):
         from tests import test_trading_application as local

@@ -1,6 +1,7 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -17,7 +18,9 @@ from tests import test_trading_application as local
 class QuoteTests(unittest.TestCase):
     def test_only_local_can_trigger_stop_even_at_entry_limit(self):
         case = local.ApplicationLifecycleTests()
-        with patch.object(local, 'WORKSPACE', Path.cwd() / '__pycache__'):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        with patch.object(local, 'WORKSPACE', Path(workspace.name)):
             case.setUp()
         self.addCleanup(case.tearDown)
         engine = case.engine
