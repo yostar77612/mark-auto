@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import multiprocessing
+from pathlib import Path
+import sys
 
 if __name__ == '__main__':
     # Frozen workers must dispatch before importing presentation/catalogue code.
     multiprocessing.freeze_support()
+    if sys.argv[1:2] == ['--engine-log']:
+        from quantlab.trading.runtime.engine_log import run
+
+        raise SystemExit(run(Path(sys.argv[2])))
 
 from desktop_app.strings.catalog import ui_text
 from quantlab.desktop_errors import error_message, startup_error_code
 from trading_entry import launch
 
 import argparse
-from pathlib import Path
-import sys
 import desktop_app.smoke  # Static package edge for the frozen entry point.
 from desktop_app.smoke.fixtures import _SmokeSettingsView
 from desktop_app.smoke.lifecycle import _close_smoke_worker, _retain_smoke_directory

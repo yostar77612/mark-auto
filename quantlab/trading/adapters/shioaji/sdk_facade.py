@@ -15,12 +15,21 @@ lazy and have no documented timeout argument; neither do login/logout, account
 listing, subscriptions, CA activation and callback registration.
 """
 
+import os
 from typing import Callable, cast
 
 from .sdk import SDK_VERSION, sdk_decimal, sdk_text, sdk_value
 from quantlab.trading.domain.models import Environment, PriceBand, validate_price_bands
 from quantlab.trading.domain.execution_policy import orders_enabled
 from quantlab.trading.domain.validation import DomainError, identity
+
+
+def _register_log_values(*values):
+    if os.environ.get('MARKAUTO_LOG_STREAM'):
+        # One write orders each registration before SDK output, even across reconnects.
+        for value in values:
+            if isinstance(value, str) and value:
+                os.write(1, b'\0mask:' + value.encode().hex().encode() + b'\n')
 
 
 def _budget(value: int) -> int:
@@ -40,6 +49,13 @@ def _rows(value: object) -> list[object]:
     if not isinstance(value, (list, tuple)):
         raise DomainError('reconciliation_required', 'SDK collection result is not a sequence')
     return list(value)
+
+
+def _account_rows(value: object) -> list[object]:
+    accounts = _rows(value)
+    for account in accounts:
+        _register_log_values(getattr(account, 'person_id', None), getattr(account, 'account_id', None))
+    return accounts
 
 
 def _contract_identity(contract: object) -> tuple[str, str, str]:
@@ -171,9 +187,10 @@ class ShioajiSDKFacade:
     def login(self, *, api_key: str, secret_key: str, subscribe_trade: bool) -> list[object]:
         if not isinstance(api_key, str) or not api_key or not isinstance(secret_key, str) or not secret_key or type(subscribe_trade) is not bool:
             raise DomainError('capability_missing', 'explicit broker credentials and subscription choice required')
+        _register_log_values(api_key, secret_key)
         result = _callable(self._client, 'login')(api_key=api_key, secret_key=secret_key, subscribe_trade=subscribe_trade)
         self.login_reached_broker = True  # the broker answered, so a session may exist even if the reply is malformed
-        return _rows(result)
+        return _account_rows(result)
 
     def logout(self) -> object:
         return _callable(self._client, 'logout')()
@@ -241,13 +258,14 @@ class ShioajiSDKFacade:
         self._callback('set_on_scanner_callback', callback)
 
     def activate_ca(self, *, ca_path: str, ca_passwd: str, person_id: str) -> bool:
+        _register_log_values(ca_passwd, person_id)
         result = _callable(self._client, 'activate_ca')(ca_path=ca_path, ca_passwd=ca_passwd, person_id=person_id)
         if type(result) is not bool:
             raise DomainError('capability_missing', 'SDK certificate activation result is not confirmed')
         return result
 
     def list_accounts(self) -> list[object]:
-        return _rows(_callable(self._client, 'list_accounts')())
+        return _account_rows(_callable(self._client, 'list_accounts')())
 
     def account_balance(self, *, account: object) -> object:
         return self._account_query('account_balance', account)

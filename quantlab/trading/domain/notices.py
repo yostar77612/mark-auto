@@ -249,8 +249,10 @@ def judge(facts: Snapshot, *, was_running: bool = False, deployed: frozenset[str
         elif part == DOWN:
             add(code, position=NO, detail=detail)
     for stage in facts.faulted:
-        if not (facts.lock and stage in ('HEARTBEAT', 'TRADING')):  # the lock says more
-            add('BACKGROUND_FAULT', stage)
+        if stage == 'TRADING_RETRY':
+            undecided.add(('BACKGROUND_FAULT', 'TRADING'))
+        elif not (facts.lock and stage in ('HEARTBEAT', 'TRADING')):  # the lock says more
+            add('BACKGROUND_FAULT', stage, level=URGENT if stage == 'TRADING' and facts.position == YES else WARNING)
     return Judgement(tuple(raised), frozenset(undecided), None if facts.strategies is None else facts.position, facts.ended)
 
 
@@ -358,7 +360,12 @@ class Episodes:
                 self._seen[row.key] = now
                 return []
             notice = Notice(f'{row.code}:{row.subject}:{now.isoformat()}', row.code, row.subject, row.level, row.position, row.detail, now, now)
-            if KINDS[row.code].clear and row.key in self.ended and _within(self.ended[row.key], now, FLAPPING_FOR):
+            if (
+                row.key != ('BACKGROUND_FAULT', 'TRADING')
+                and KINDS[row.code].clear
+                and row.key in self.ended
+                and _within(self.ended[row.key], now, FLAPPING_FOR)
+            ):
                 self._flapping.add(row.key)
             self.active[row.key], self.told[row.key] = notice, now
             return [*changes, ('START', notice)]

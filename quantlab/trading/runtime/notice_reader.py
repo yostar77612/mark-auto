@@ -170,12 +170,14 @@ class NoticeReader:
 
     def _faulted(self) -> tuple[str, ...]:
         faults = self.bundle.loop_faults
-        stages = []
+        stages = ['TRADING'] if faults.trading_interrupted() else []
         for stage, count in faults.counts.items():
             if stage == 'BACKUP':
                 continue  # a failed copy has its own notice
             if count != self._counts.get(stage, 0) or count and faults.failing.get(stage) and stage != 'REQUEST':
-                stages.append(stage)
+                # A short retry interrupts recovery but cannot start a notice.
+                if stage not in stages:
+                    stages.append('TRADING_RETRY' if stage == 'TRADING' else stage)
             self._counts[stage] = count
         stages += [stage for stage, thread in faults.threads if not thread.is_alive()]
         if self._unread:  # also since the last look: some parts are read after this
