@@ -84,46 +84,6 @@ foreach ($row in $rows) {
         )
         self.assertEqual(run.returncode, 0, run.stderr[-2000:])
 
-    def test_interface_after_empty_shutdown_recognizes_only_the_single_local_exit_warning(self):
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
-        import trading_runtime
-        from desktop_app.features.trading.shell_parts import build_close_prompt
-        from desktop_app.strings.catalog import ui_text
-        from tests.test_review_pr2_s4 import _standin_state
-
-        state = _standin_state('LOCAL', 'local-stock', engine_state='CLOSED')
-        child = SimpleNamespace(poll=lambda: 0)
-        with patch.dict(trading_runtime._STARTED, {ROOT / 'fake-engine': child}, clear=True):
-            entries = trading_runtime._inspect_close_engines({}, state, True)
-        prompt, warning = build_close_prompt(entries, state, reachable=True)
-        self.assertTrue(warning)
-        self.assertIn('未知', prompt)
-        multiple, _ = build_close_prompt(entries * 2, state, reachable=True)
-        command = r"""
-$ErrorActionPreference='Stop'
-. ./packaging/unified_acceptance_ui.ps1
-function Accepted($text, $afterShutdown) {
-  try { Assert-EmptyLocalAcceptanceClose interface $env:TEST_LOCAL local-stock $text -AfterEmptyShutdown:$afterShutdown }
-  catch { return $false }
-  return $true
-}
-if (-not (Accepted $env:TEST_EXIT $true)) { throw 'Rejected the S4-5 LOCAL exit after empty shutdown' }
-if (Accepted $env:TEST_EXIT $false) { throw 'Accepted unknown counts without empty shutdown' }
-if (Accepted $env:TEST_MULTIPLE $true) { throw 'Accepted multiple engines' }
-if (Accepted $env:TEST_OTHER $true) { throw 'Accepted another environment' }
-"""
-        local = ui_text('v2.local')
-        run = subprocess.run(
-            ['powershell' if sys.platform == 'win32' else 'pwsh', '-NoProfile', '-NonInteractive', '-Command', command],
-            cwd=ROOT,
-            env=dict(os.environ, TEST_LOCAL=local, TEST_EXIT=prompt, TEST_MULTIPLE=multiple, TEST_OTHER=prompt.replace(local, 'LIVE')),
-            capture_output=True,
-            timeout=90,
-        )
-        self.assertEqual(run.returncode, 0, run.stderr)
-
     def test_unified_lifecycle_keeps_original_install_smoke_and_refusal_guards(self):
         unified = (ROOT / 'packaging/test_unified_installer.ps1').read_text(encoding='utf-8-sig')
         sections = (

@@ -1,5 +1,5 @@
 # Unified lifecycle fixture extension; no functions execute on import.
-function Assert-EmptyLocalAcceptanceClose([string]$Stage, [string]$Environment, [string]$Account, [string]$Text, [switch]$AfterEmptyShutdown) {
+function Assert-EmptyLocalAcceptanceClose([string]$Stage, [string]$Environment, [string]$Account, [string]$Text) {
   # Exact semantic scope, whitespace-only normalization; never accept real assets.
   $local=[regex]::Unescape('\u672c\u6a5f\u6a21\u64ec')
   if ($Environment -cne $local -or $Account -cne 'local-stock') { throw 'Close fixture requires its empty LOCAL account' }
@@ -8,14 +8,8 @@ function Assert-EmptyLocalAcceptanceClose([string]$Stage, [string]$Environment, 
     'interface' { [regex]::Unescape('\u5f15\u64ce\u76ee\u524d\u70ba \u5df2\u95dc\u9589\uff0c\u4ecd\u8a18\u9304\u6301\u5009 0 \u7b46\u3002\n\u95dc\u9589\u4ecb\u9762\u4e0d\u6703\u5e73\u5009\uff1b\u672c\u6a5f\u76e3\u63a7\u53ca\u4fdd\u8b77\u5df2\u96a8\u5f15\u64ce\u505c\u6b62\u3002\u8acb\u4fdd\u7559\u672a\u5b8c\u6210\u4e8b\u9805\u4e26\u5728\u6062\u5fa9\u5f8c\u5c0d\u5e33\u3002') }
     default { throw 'Unknown close fixture stage' }
   }
-  $actual=[regex]::Replace($Text,'\s+',' ').Trim()
-  if ($Stage -ceq 'interface' -and $AfterEmptyShutdown) {
-    # S4-5 reports unknown counts after the owned process exits. Only the
-    # earlier empty shutdown review and CLOSED header prove this fixture's scope.
-    $exited=[regex]::Unescape('\u672c\u8996\u7a97\u555f\u52d5\u7684\u5f15\u64ce\u7a0b\u5e8f\u5df2\u7d93\u7d50\u675f\uff0c\u505c\u640d\u3001\u5f37\u5236\u51fa\u5834\u8207\u81ea\u52d5\u4ea4\u6613\u5df2\u505c\u6b62\u3002\n\u4e0d\u6703\u81ea\u52d5\u5e73\u5009\uff0c\u5238\u5546\u7aef\u6c92\u6709\u505c\u640d\u55ae\u3002\n\n\u672c\u6a5f\u6a21\u64ec\uff1a\u90e8\u4f4d \u672a\u77e5\u3001\u672a\u5b8c\u6210\u59d4\u8a17 \u672a\u77e5\uff08\u5f15\u64ce\u7a0b\u5e8f\u5df2\u7d93\u7d50\u675f\uff09\n\n\u8981\u95dc\u9589\u8996\u7a97\u55ce\uff1f')
-    if ($actual -ceq [regex]::Replace($exited,'\s+',' ').Trim()) { return }
-  }
-  if ($actual -cne [regex]::Replace($expected,'\s+',' ').Trim()) {
+  if ([regex]::Replace($Text,'\s+',' ').Trim() -cne [regex]::Replace($expected,'\s+',' ').Trim()) {
+    [Console]::Error.WriteLine("Actual $Stage close dialog: $Text")
     throw 'Close fixture scope is not proven empty or already stopped'
   }
 }
@@ -85,7 +79,7 @@ function Close-OwnedUnifiedAcceptanceWindow($Owned, [Diagnostics.Stopwatch]$Cloc
     }
     $Element.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
   }
-  function Confirm-EmptyCloseDialog([string]$Stage, [switch]$AfterEmptyShutdown) {
+  function Confirm-EmptyCloseDialog([string]$Stage) {
     $dialogHandle=[IntPtr]::Zero
     while ($dialogHandle -eq [IntPtr]::Zero) {
       Confirm-CloseIdentity
@@ -132,7 +126,7 @@ function Close-OwnedUnifiedAcceptanceWindow($Owned, [Diagnostics.Stopwatch]$Cloc
     }
     $environmentValue=$badgeName.Substring($envPrefix.Length)
     $accountValue=$badgeLines[1]
-    Assert-EmptyLocalAcceptanceClose $Stage $environmentValue $accountValue $text[0].GetCachedPropertyValue($nameProperty) -AfterEmptyShutdown:$AfterEmptyShutdown
+    Assert-EmptyLocalAcceptanceClose $Stage $environmentValue $accountValue $text[0].GetCachedPropertyValue($nameProperty)
     if ([MarkAutoAcceptanceJob]::OwnedDialog($AcceptanceJob,$Owned.Handle,$hwnd,[regex]::Unescape('\u6838\u5c0d\u64cd\u4f5c\u7bc4\u570d')) -ne $dialogHandle) {
       throw 'Close dialog identity changed before confirmation'
     }
@@ -178,7 +172,7 @@ function Close-OwnedUnifiedAcceptanceWindow($Owned, [Diagnostics.Stopwatch]$Cloc
   }
   $close=Find-OwnedCloseElement '.close_ui_button' ([Windows.Automation.ControlType]::Button) '' -Enabled
   Invoke-OwnedCloseElement $close
-  Confirm-EmptyCloseDialog 'interface' -AfterEmptyShutdown
+  Confirm-EmptyCloseDialog 'interface'
   return @{status='confirmed'; stages=@('empty-local-engine-shutdown','stopped-engine-interface-close');
     positions=0;orders=0;account='local-stock';total_close_budget_milliseconds=15000;force_stop=$false}
 }

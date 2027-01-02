@@ -387,6 +387,15 @@ def _inspect_close_engines(previous: dict, current_state, current_reachable: boo
 
     entries = []
     for (process, environment, source, matches_current), state in zip(owned, states):
+        # Keep the confirmation snapshot stable while an already stopped process exits.
+        if (
+            len(owned) == 1
+            and matches_current
+            and current_state.engine_state == 'CLOSED'
+            and close_state_counts(current_state) == (True, 0, 0)
+            and (state is None or (state.engine_state == 'CLOSED' and close_state_counts(state) == (True, 0, 0)))
+        ):
+            return (CloseEngineState(environment, False, 'CLOSED', 0, 0, displayed=True, identity=(source, process)),)
         exited = process.poll() is not None
         if exited or state is None:
             entries.append(
