@@ -103,6 +103,13 @@ EXPECTED_BALANCE_MODULES = frozenset(
         'test_ui_snapshot',
         'test_update_install',
         'test_wf_wizard',
+        # core-modules-v19
+        'test_account_queries',
+        'test_affected_tests',
+        'test_cli',
+        'test_linux_core_slices',
+        'test_review_pr7_paper',
+        'test_stock_research_after_ex_date',
     }
 )
 EXPECTED_PAPER_SHARD_MODULES = EXPECTED_PAPER_MODULES | EXPECTED_BALANCE_MODULES
@@ -116,6 +123,16 @@ EXPECTED_DESKTOP_MODULES = frozenset(
         'test_ds18_engine',
         'test_m11b_ds18_mxf',
         'test_m2_daily_native',
+        # core-modules-v19
+        'test_b4_appearance',
+        'test_claude_r3_fresh',
+        'test_fail_closed_producer_profile',
+        'test_m14_stream_capacity',
+        'test_m15_roll_r3_rulings',
+        'test_m2_strategy_management',
+        'test_restart_availability_contract',
+        'test_review_l6_connection',
+        'test_review_pr3_m1',
     }
 )
 EXPECTED_TRADING_MODULES = frozenset(
@@ -131,6 +148,10 @@ EXPECTED_TRADING_MODULES = frozenset(
         'test_market_terminal_service',
         'test_model_history_order',
         'test_page_services_r1',
+        # core-modules-v19
+        'test_m14_stream_market_controls',
+        'test_m14_stream_notice_activity',
+        'test_m14_stream_protection',
     }
 )
 # core-modules-v11
@@ -147,7 +168,7 @@ EXPECTED_CORE_SHARD_OVERRIDES = {
     'test_m15b_roll_b3_and_rulings': 'rehearsal',
     'test_m15b_roll_correction_and_guards': 'rehearsal',
     'test_m15b_roll_retry_review': 'rehearsal',
-    'test_m15b_roll_b2_refusals': 'full-day-matrix',
+    'test_m15b_roll_b2_refusals': 'full-day-by-hand',
     'test_m15b_roll_review': 'full-day-matrix',
     # core-modules-v13: the M15-B fee modules (about 200 s of tests) would all have landed in 'remaining'; they are
     # split over three slices that had room. No test limit or timeout changes.
@@ -166,8 +187,6 @@ EXPECTED_CORE_SHARD_OVERRIDES = {
     'test_m15b_fee_review_control': 'rehearsal-daily',
     'test_m15b_fee_schedule': 'rehearsal-daily',
     'test_m15b_fee_pause_codes': 'rehearsal-daily',
-    # core-modules-v14
-    'test_review_pr7_paper': 'rehearsal',
     # core-modules-v15
     'test_review_pr2_l5': 'rehearsal',
     'test_review_pr2_s4': 'full-day-matrix',
@@ -201,6 +220,9 @@ EXPECTED_CORE_SHARD_OVERRIDES = {
     'test_review_pr1_third_read': 'full-day-by-hand',
     'test_review_pr1_transient': 'rehearsal-daily',
     'test_review_pr1_unknown_rule': 'rehearsal-daily',
+    # core-modules-v19
+    'test_review_pr4_wake': 'rehearsal-daily',
+    'test_trading_full_day_notice_shadow_recovery': 'rehearsal',
 }
 EXPECTED_CORE_SHARDS = (
     'desktop',
@@ -253,7 +275,7 @@ class CoreShardAssignmentTests(unittest.TestCase):
 
     def test_versioned_rule_and_future_modules(self):
         self.assertEqual(group.CORE_SHARDS, EXPECTED_CORE_SHARDS)
-        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v18')
+        self.assertEqual(group.CORE_SHARD_PLAN, 'core-modules-v19')
         self.assertEqual(group.REHEARSAL_PREFIXES, EXPECTED_REHEARSAL_PREFIXES)
         self.assertEqual(group.FULL_DAY_PREFIX, EXPECTED_FULL_DAY_PREFIX)
         self.assertEqual(group.CORE_SHARD_OVERRIDES, EXPECTED_CORE_SHARD_OVERRIDES)
@@ -852,7 +874,7 @@ class CoreShardReportTests(unittest.TestCase):
                     'platform': 'win32',
                     'group': 'core',
                     'core_shard': label,
-                    'core_shard_plan': 'core-modules-v18',
+                    'core_shard_plan': 'core-modules-v19',
                     'core_shard_assignments': copy.deepcopy(assignments),
                     'shard_context': dict(self.CONTEXT),
                     'source_sha256_after': self.CONTEXT['source_sha256'],
@@ -888,7 +910,7 @@ class CoreShardReportTests(unittest.TestCase):
         self.assertEqual(result['coverage_scope'], 'original core only; research remains a separate mandatory gate')
         self.assertEqual(result['head_sha'], self.CONTEXT['head_sha'])
         self.assertEqual(result['python_profile'], self.CONTEXT['python_profile'])
-        self.assertEqual(result['core_shard_plan'], 'core-modules-v18')
+        self.assertEqual(result['core_shard_plan'], 'core-modules-v19')
         self.assertEqual(result['shards'], 9)
         self.assertEqual(result['tests_run'], len(reports[0]['partitions']['core']))
         self.assertIs(result['successful'], True)
